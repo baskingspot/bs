@@ -1800,6 +1800,11 @@ pub const Element = union(enum) {
     pub const Address = struct {
         child: ?Int, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
+        optional: bool,
+
+        pub fn init(child: ?Int, passing: pointer.Passing) Address {
+            return .{ .child = child, .passing = passing, .optional = false };
+        }
 
         pub fn pointee(a: Address) Element {
             return if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null };
@@ -1807,13 +1812,14 @@ pub const Element = union(enum) {
 
         pub fn decode(ptr: pointer.Type) !Address {
             if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
-            if (ptr.passing.isSingle() and ptr.elem == .anyopaque_type) return .{ .child = null, .passing = ptr.passing };
-            return .{ .child = try intType(ptr.elem), .passing = ptr.passing };
+            const child = if (ptr.passing.isSingle() and ptr.elem == .anyopaque_type) null else try intType(ptr.elem);
+            return .init(child, ptr.passing);
         }
 
         pub fn peer(a: Address, b: Address) !Address {
+            if (a.optional or b.optional) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
             if (a.child != b.child) return error.TypeMismatch;
-            return .{ .child = a.child, .passing = try a.passing.addressPeer(b.passing) };
+            return .init(a.child, try a.passing.addressPeer(b.passing));
         }
     };
 
@@ -3443,7 +3449,7 @@ pub const TypeValue = union(enum) {
                 .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
-            return .{ .child = child, .passing = .forSingle(ptr.writable, false) };
+            return .init(child, .forSingle(ptr.writable, false));
         }
     };
 
@@ -6264,7 +6270,7 @@ pub const Signature = struct {
         };
         const info = sig.aggregate_info[index];
         if (sig.address_params.isSet(index)) return .{
-            .elem = .{ .address = .{ .child = if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer, .passing = .forSingle(sig.writable_children.isSet(index), false) } },
+            .elem = .{ .address = .init(if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer, .forSingle(sig.writable_children.isSet(index), false)) },
             .passing = sig.passing[index],
             .tagged_optional = false,
             .array_len = 0,

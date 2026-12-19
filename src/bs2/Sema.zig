@@ -263,7 +263,7 @@ const Pointer = struct {
     }
 
     fn address(self: Pointer) !Program.Element.Address {
-        return .{ .child = self.ty, .passing = try pointer.Passing.forSingle(self.writable, self.is_volatile).qualified(self.allow_zero) };
+        return .init(self.ty, try pointer.Passing.forSingle(self.writable, self.is_volatile).qualified(self.allow_zero));
     }
 
     fn combine(self: *Pointer, other: Pointer) !void {
@@ -388,7 +388,7 @@ const Cursor = struct {
     }
 
     fn element(slot: ir.Ref, ty: Program.Element.Address, local: bool) Cursor {
-        return .{ .slot = slot, .elem = ty.pointee(), .passing = ty.passing, .optional = false, .local_storage = local };
+        return .{ .slot = slot, .elem = ty.pointee(), .passing = ty.passing, .optional = ty.optional, .local_storage = local };
     }
 
     fn global(slot: ir.Ref, g: Program.Global) Cursor {
@@ -6224,6 +6224,21 @@ const LayoutQuery = struct {
             break :blk value.integer.number;
         } else q.sema.knownInt(try q.sema.expression(ref, depth, usize_type)) orelse return error.RuntimeArgument;
         return std.math.cast(u64, n) orelse error.Overflow;
+    }
+
+    fn viewElement(q: LayoutQuery, ty: pointer.Type) !Program.Element {
+        const p = &q.file.program;
+        if (ty.passing == .many) if (ty.elem.toIndex()) |child| if (p.tag(child) == .optional_type) {
+            if (try pointer.decode(&p.zir, p.data(child).un_node.operand)) |inner| {
+                // Only a non-zero pointer has room for null in the address word.
+                if (inner.passing.isMany() and !inner.passing.acceptsZero()) {
+                    var address = try Program.Element.Address.decode(inner);
+                    address.optional = true;
+                    return .{ .address = address };
+                }
+            }
+        };
+        return q.element(ty.elem);
     }
 
     fn element(q: LayoutQuery, operand: Inst.Ref) !Program.Element {
@@ -15607,7 +15622,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 };
                 if (ty.passing.isMany() or ty.passing.isSlice()) {
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                    const elem = try query.element(ty.elem);
+                    const elem = try query.viewElement(ty);
                     if (ty.passing.isMany()) return s.manyArgument(cast.operand, .{ .elem = elem, .passing = ty.passing }, depth + 1);
                     return .{ .sequence = try s.sequenceArgument(cast.operand, elem, ty.passing, depth + 1) };
                 }
@@ -19214,7 +19229,7 @@ fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
     if (cursor.optional and cursor.elem == .callback) return .{ .optional_callback = .{ .ptr = ptr, .signature = cursor.elem.callback } };
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
-    if (cursor.word_view != null or cursor.passing.isSingle()) {
+    if (cursor.word_view != null or cursor.passing.isSingle() or (cursor.optional and cursor.passing.isMany())) {
         const value: OptionalSingle = .{ .ty = cursor.singleType(), .ptr = ptr, .local_storage = cursor.local_storage };
         if (cursor.word_view) |size| return .{ .pointer_word = .{ .value = value, .optional = cursor.optional, .size = size } };
         return if (cursor.optional) .{ .optional_single = value } else value.payload();
@@ -35352,17 +35367,17 @@ const AddressJoin = struct {
                 const ptr = ty.error_single.payload;
                 if (ptr.allow_zero or ptr.is_volatile or ptr.alignment != null or ptr.array_len != null) return error.UnsupportedSignature;
                 if (ptr.child != .scalar or ptr.child.scalar != .integer) return null;
-                break :blk .{ .child = ptr.child.scalar.integer, .passing = .forSingle(ptr.writable, false) };
+                break :blk .init(ptr.child.scalar.integer, .forSingle(ptr.writable, false));
             } else switch (owner.locals.get(base) orelse return null) {
                 .single_slot => |slot| blk: {
                     const ty = slot.ty;
                     if (ty.tagged() or ty.alignment != null or ty.child != .scalar or ty.child.scalar != .integer) return null;
                     optional = true;
-                    break :blk .{ .child = ty.child.scalar.integer, .passing = ty.passing };
+                    break :blk .init(ty.child.scalar.integer, ty.passing);
                 },
                 .cursor => |c| blk: {
                     if (!c.passing.isArray() or c.elem != .scalar or c.elem.scalar != .integer or c.field_alignment != null) return null;
-                    break :blk .{ .child = c.elem.scalar.integer, .passing = .forMany(c.passing == .const_array, c.sentinel_bits == 0) };
+                    break :blk .init(c.elem.scalar.integer, .forMany(c.passing == .const_array, c.sentinel_bits == 0));
                 },
                 else => return null,
             };
@@ -41496,7 +41511,17 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         else => return error.TypeMismatch,
     };
     if (writable and !ptr.writable) return error.TypeMismatch;
-    if (!ptr.elem.same(elem)) {
+    if (!writable and ptr.elem == .address and elem == .address and elem.address.optional) {
+        // A read-only table may expose non-null addresses as optional words.
+        // A writable view could put null back into a non-null slot.
+        const src = ptr.elem.address;
+        const dst = elem.address;
+        try checkOptionalPointer(
+            .{ .child = src.pointee(), .passing = src.passing, .nested = false },
+            .{ .child = dst.pointee(), .passing = dst.passing, .nested = false },
+        );
+        ptr.elem = elem;
+    } else if (!ptr.elem.same(elem)) {
         if (ptr.elem != .scalar or elem != .scalar or ptr.elem.scalar != .integer or elem.scalar != .integer) return error.TypeMismatch;
         const src = ptr.elem.scalar.integer;
         const dst = elem.scalar.integer;

@@ -897,6 +897,28 @@ test "C pointer views distinguish tagged absence from a nullable address word" {
     , "start", 0x1234);
 }
 
+test "a read-only table can view non-null many pointers as optional words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var names = [2][*:0]const u8{ "ab", "cd" };
+        \\    const table: [*]const ?[*:0]const u8 = &names;
+        \\    names[1] = "ef";
+        \\    const second: [*:0]const u8 = table[1].?;
+        \\    return second[1];
+        \\}
+    , "start", 'f');
+    const prefix = "export fn start() u8 { var names = [1][*]const u8{\"abc\"}; const table: ";
+    const suffix = " = &names; _ = table; return 1; }";
+    inline for (.{ "[*]const ?[*:0]const u8", "[*]const ?[*]u8", "[*]const ?[*]const u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+    inline for (.{ "[*]?[*]const u8", "[*]const ?[*]allowzero const u8", "[*]const ?[*c]const u8" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+}
+
 test "a typed optional pointer borrow keeps its C view through indexing" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
