@@ -5313,7 +5313,37 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
 
 fn registerLocal(s: *Sema, ns: namespace.Namespace) !void {
     try s.namespaces.append(s.arena, ns);
+    const p = &s.file.program;
+    if (ns.captures.len != 0 and p.data(ns.owner).extended.opcode == .struct_decl) {
+        // Capture by value now. A later write cannot initialize this field,
+        // but an unused container never demands its pointer children.
+        var fields = p.zir.getStructDecl(ns.owner).iterateFields();
+        while (fields.next()) |field| for (field.type_body) |inst| {
+            const slot = Program.generic.captureSlot(p.zir, inst) orelse continue;
+            const source = ns.captures[slot].unwrap();
+            if (source != .instruction_load) continue;
+            const cell = s.typeCellAt(source.instruction_load.toRef()) orelse continue;
+            try s.locals.put(s.arena, inst.toRef(), if (cell.value.* == null) .undefined_value else try cell.load());
+        };
+    }
     try s.checkLocal(ns.owner);
+}
+
+fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
+    if (decl.captures.len == 0) return;
+    const p = &s.file.program;
+    var fields = decl.iterateFields();
+    while (fields.next()) |field| for (field.type_body) |inst| {
+        if (p.tag(inst) != .ptr_type) continue;
+        const ptr = p.zir.extraData(Inst.PtrType, p.data(inst).ptr_type.payload_index).data;
+        const child = ptr.elem_type.toIndex() orelse continue;
+        if (Program.generic.captureSlot(p.zir, child) == null) continue;
+        const local = s.locals.get(ptr.elem_type) orelse continue;
+        if (local != .undefined_value) continue;
+        const node: Ast.Node.Offset = @fromBackingInt(@bitCast(p.data(child).extended.operand));
+        s.failed_expr = .{ .file = s.file, .node = node.toAbsolute(decl.fields_baseline_src_node) };
+        return error.Uninitialized;
+    };
 }
 
 fn checkLocal(s: *Sema, owner: Inst.Index) anyerror!void {
@@ -9509,6 +9539,7 @@ const LayoutQuery = struct {
         }
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         const decl = p.zir.getStructDecl(inst);
+        if (q.file == q.sema.file) try q.sema.checkFieldTypes(decl);
         if (decl.layout == .auto) {
             if (p.tag(i) == .decl_val or q.scalar != null or q.file != q.sema.file) return null;
             // @This() already names its declaration. Resolve sibling field
@@ -12777,6 +12808,7 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
         for (decl.decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
             return s.registerLocal(.{ .name = "", .owner = owner, .decls = decl.decls, .captures = decl.captures });
         };
+        return;
     }
     if (try s.functionBinding(ref, null)) |binding| {
         _ = try s.functionQuery(binding);
@@ -20389,6 +20421,8 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .type_info => {
             const ty = try s.arena.create(Local);
             ty.* = try s.reflectionBinding(p.data(i).un_node.operand);
+            if (ty.* == .struct_type and ty.struct_type == .declared and ty.struct_type.declared.file == s.file)
+                try s.checkFieldTypes(ty.struct_type.declared.schema());
             _ = try typeId(ty.*);
             return .{ .type_info = ty };
         },
@@ -35070,9 +35104,25 @@ fn indexPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64) !ir.Ref {
     return s.offsetPtr(ptr, index, size, .add);
 }
 
+// Keep the offset relative to the original object for later subtractions.
+// A stack allocation has a runtime address even if its offset is known.
+fn foldPtrSubtract(s: *Sema, ptr: ir.Ref, bytes: u64) !?ir.Ref {
+    const addr = try ir.baseAddress(s.values.items, ptr) orelse return null;
+    if (addr.offset == bytes) return addr.base;
+    if (s.values.items[addr.base].kind != .data) return null;
+    if (addr.offset < bytes) {
+        s.reason = .{ .lowering = "pointer computation here causes illegal behavior" };
+        return error.OutOfBounds;
+    }
+    return (try s.binary(.add, usize_type, .typed(usize_type, addr.base), .{ .literal = addr.offset - bytes })).value.ref;
+}
+
 fn offsetPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64, op: ir.Op) !ir.Ref {
     if (size == 0) return ptr;
     const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = size });
+    if (op == .sub) if (s.knownInt(offset)) |bytes| {
+        if (try s.foldPtrSubtract(ptr, @intCast(bytes))) |result| return result;
+    };
     const start = s.values.items.len;
     const result = (try s.binary(op, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
     const kind = &s.values.items[result].kind;
@@ -56167,7 +56217,7 @@ fn checkPointee(s: *Sema, address: FieldAddress, elem: Program.Element, writable
 fn recoverParent(s: *Sema, address: FieldAddress, field: AddressType, offset: u32, alignment: usize, checked: bool) !ir.Ref {
     try s.checkPointee(address, field.elem, field.writable);
     const ptr = if (offset == 0) address.ptr else blk: {
-        if (try ir.baseAddress(s.values.items, address.ptr)) |a| if (a.offset == offset) break :blk a.base;
+        if (try s.foldPtrSubtract(address.ptr, offset)) |base| break :blk base;
         break :blk (try s.binary(.sub_wrap, usize_type, .typed(usize_type, address.ptr), .{ .literal = offset })).value.ref;
     };
     const natural = try s.pointeeAlignment(field.elem);
@@ -56337,7 +56387,14 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         break :blk .{ child, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
     };
     const incoming = !address.local and !address.borrows_local and s.values.items[address.ptr].kind == .parameter;
-    address.ptr = try s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0);
+    address.ptr = s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0) catch |err| {
+        if (err == error.OutOfBounds) {
+            var buf: [2]Ast.Node.Index = undefined;
+            const params = p.tree.builtinCallParams(&buf, args.src_node.toAbsolute(s.baseline)).?;
+            s.failed_expr = .{ .file = s.file, .node = params[1] };
+        }
+        return err;
+    };
     // A forwarded field pointer says nothing about the lifetime of a
     // sibling table. Recovery permits reading it, not publishing it.
     if (elem == .record and elem.record.hasBorrow(.record_address)) {

@@ -10,6 +10,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constant pointer subtraction cannot precede the containing value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u32 { const x: u32 = 123; const p: [*]const u32 = @ptrCast(&x); ";
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "_ = p - 1; return x; }", "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "_ = p + 1 - 2; return x; }", "start"));
+    try tests.checkSource(&s, head ++ "return (p + 1 - 1)[0]; }", "start", 123);
+    try tests.checkSource(&s,
+        \\fn read(p: [*]const u32) u32 { return (p - 1)[0]; }
+        \\export fn start() u32 { var a = [_]u32{42,13}; return read(a[1..].ptr); }
+    , "start", 42);
+}
+
+test "constant parent recovery cannot precede the containing value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u32 { const S = extern struct { x: u32, y: u32 }; ";
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "const y: u32 = 123; const p: *const S = @fieldParentPtr(\"y\", &y); _ = p; return y; }", "start"));
+    try tests.checkSource(&s, head ++ "const a = S{ .x = 7, .y = 3 }; const p: *const S = @fieldParentPtr(\"y\", &a.y); return p.x; }", "start", 7);
+}
+
+test "reflecting a lazy pointer field requires a defined child type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime var T: type = undefined; _ = &T; ";
+    const decl = "const S = struct { x: *T }; ";
+    const body = "_ = @typeInfo(S); return 7; }";
+    try testing.expectError(error.Uninitialized, s.begin(head ++ decl ++ body, "start"));
+    try testing.expectEqual((head ++ "const S = struct { x: *").len + 1, s.diagnostic.?.location.column);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ decl ++ "T = u32; " ++ body, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ decl ++ "_ = @sizeOf(S); return 7; }", "start"));
+    try tests.checkSource(&s, head ++ "T = u32; " ++ decl ++ body, "start", 7);
+    try tests.checkSource(&s, head ++ decl ++ "_ = S; return 7; }", "start", 7);
+}
+
 test "the address of a pointer parameter names a stable slot holding the pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
