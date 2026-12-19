@@ -1027,6 +1027,48 @@ test "static factory aliases validate captures again after edits" {
     }
 }
 
+test "inline peer forwarding retains the caller's local record across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    return lib.pair(A{ .n = 4 }, A{ .n = 2 }) catch return 1;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub inline fn pair(a: anytype, b: anytype) !u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) !u8 { return a.n * 10 + b.n; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "record type parameters preserve nominal identity on replay" {
+    const helpers =
+        \\const A = struct { n: u8 };
+        \\const B = struct { n: u8 };
+        \\fn read(comptime T: type, a: T) u8 { return a.n; }
+    ;
+    const source = helpers ++
+        \\export fn start() u8 {
+        \\    return read(A, A{ .n = 40 }) + read(B, B{ .n = 2 });
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ source, 42, 3, 0 },
+        .{ "const unrelated = 1;\n" ++ source, 42, 3, 3 },
+    });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(helpers ++ "export fn start() u8 { return read(A, B{ .n = 42 }); }", "start"));
+}
+
 test "anytype record arguments rebind each named layout on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

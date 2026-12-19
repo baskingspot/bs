@@ -5731,8 +5731,7 @@ pub const Signature = struct {
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .record_type and !param.optional) {
-                    sig.aggregate_info[index] = .{ .record = ty.record_type.record };
-                    return;
+                    return sig.setElement(index, .{ .record = ty.record_type.record });
                 }
                 if (ty == .type_arg and ty.type_arg == .vector) {
                     break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);
