@@ -8605,6 +8605,26 @@ test "extern calls borrow the same live object in a register and a stack slot" {
     try testing.expectEqual(42, (try machine.step()).done);
 }
 
+test "extern function coercion checks the nullable result and keeps its C calling convention" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn probe() u32 {
+        \\    const S = struct { export fn supply() [*c]u32 { return null; } };
+        \\    _ = S;
+        \\    const f = @as(fn () callconv(.c) ?*u32, supply);
+        \\    const p = f() orelse return 71;
+        \\    return p.*;
+        \\}
+    ;
+    const image = try s.compile("extern fn supply() [*c]u32;" ++ body, "probe");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 71 });
+    inline for (.{ "[*c]u16", "[*c]const u32" }) |result| {
+        try testing.expectError(error.TypeMismatch, s.begin("extern fn supply() " ++ result ++ ";" ++ body, "probe"));
+    }
+}
+
 test "translated C pointer edits recheck the borrowed typedef and const access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

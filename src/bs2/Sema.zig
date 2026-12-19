@@ -17379,6 +17379,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             const binding = try s.typeBinding(outer);
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .function_type) {
+                if (try s.coerceExtern(cast.operand, binding.function_type, i)) |fp| return .{ .extern_function = fp };
                 const key = try s.functionArgument(cast.operand, depth + 1);
                 return .{ .function = .{ .returned = try s.coerceFunction(key, binding.function_type, i) } };
             }
@@ -47181,6 +47182,36 @@ fn externFunctionType(s: *Sema, ref: Inst.Ref) !?Local {
     return .{ .function_pointer_type = .{ .external = .{ .ty = ty, .alignment = try p.declAlignment(decl) } } };
 }
 
+fn coerceExtern(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, i: Inst.Index) !?FunctionPointer {
+    const p = &s.file.program;
+    if (p.tag(operand.toIndex() orelse return null) != .decl_val) return null;
+    const name = try p.declName(operand);
+    const source = p.decls.get(name) orelse return null;
+    if (source.linkage != .@"extern" or try s.caller.lookup(name) != .file) return null;
+    const binding = try s.bindFunctionAddress(.decl(name), .lexical, .address);
+    const sig = try s.arena.create(Program.Signature);
+    sig.* = binding.dependency.kind.call;
+    // Only the result view changes. Compare the entire prototype after
+    // replacing a nullable C address with its single-pointer equivalent.
+    if (sig.result == .slice and sig.result.slice.passing.isC()) {
+        const dest = expected.result orelse return error.TypeMismatch;
+        if (dest.* == .type_value and dest.type_value == .single_pointer and dest.type_value.single_pointer.optional) {
+            const slice = sig.result.slice;
+            const ptr = dest.type_value.single_pointer;
+            if (ptr.allow_zero or (ptr.writable and !slice.passing.isMutableMany())) return error.TypeMismatch;
+            try checkAlignment(slice.elem, slice.alignment, ptr.alignment);
+            sig.result = .{ .optional_single = .{
+                .child = slice.elem,
+                .passing = .forSingle(ptr.writable, ptr.is_volatile),
+                .alignment = ptr.alignment,
+                .nested = false,
+            } };
+        }
+    }
+    if (!try expected.same((try s.callbackPrototype(sig)).*, s, i)) return error.TypeMismatch;
+    return .{ .signature = sig, .ptr = try s.dataAddress(binding) };
+}
+
 fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionType {
     if (sig.named_result != null) return error.UnsupportedSignature;
     const params = try s.arena.alloc(FunctionType.Param, sig.count);
@@ -47190,15 +47221,16 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
         param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = false };
     }
     const result = try s.arena.create(Local);
-    result.* = .{ .type_value = switch (sig.result) {
-        .plain_void => .{ .ref = .void_type },
-        .scalar => |ty| try scalarTypeValue(ty),
+    result.* = switch (sig.result) {
+        .plain_void => .{ .type_value = .{ .ref = .void_type } },
+        .scalar => |ty| .{ .type_value = try scalarTypeValue(ty) },
+        .optional_single => |ty| try optionalPointerShape(ty) orelse return error.UnsupportedSignature,
         .slice => |slice| if (slice.elem == .scalar and slice.elem.scalar == .integer and slice.sentinel_bits == null)
-            .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, slice.passing, slice.alignment) }
+            .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, slice.passing, slice.alignment) } }
         else
             return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,
-    } };
+    };
     const f = try s.arena.create(FunctionType);
     f.* = .{ .params = params, .result = result, .convention = if (sig.c_abi) .c else .auto };
     return f;
