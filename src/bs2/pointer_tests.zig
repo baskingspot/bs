@@ -2395,6 +2395,47 @@ test "a record initializer borrows an imported incomplete pointee by identity" {
     }
 }
 
+test "incomplete pointer scalar fields follow imported aliases and explicit alignment" {
+    const root =
+        \\const ids = @import("ids.zig");
+        \\const State = struct { pad: i96, guard: u8, id: ids.Id align(1), tail: u8 };
+        \\fn edit(p: *State) i64 {
+        \\    const old = p.id;
+        \\    p.id = -7;
+        \\    return old;
+        \\}
+        \\const Ops = struct { f: *const fn (*State) i64 };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ i16, i32 }) |Id| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "ids.zig", .bytes = "pub const Id = " ++ @typeName(Id) ++ ";" },
+        };
+        try s.beginFiles(&files, "start");
+        const State = struct { pad: i96, guard: u8, id: Id align(1), tail: u8 };
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+        const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+        const id = ptr + @offsetOf(State, "id");
+        try mem.store(ptr + @offsetOf(State, "guard"), 1, 29);
+        try mem.store(id, @sizeOf(Id), @bitCast(@as(i64, -301)));
+        try mem.store(ptr + @offsetOf(State, "tail"), 1, 53);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        const old = try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem);
+        try testing.expectEqual(@as(i64, -301), @as(i64, @bitCast(old)));
+        try testing.expectEqual(29, try mem.load(ptr + @offsetOf(State, "guard"), 1));
+        const bits: @Int(.unsigned, @bitSizeOf(Id)) = @truncate(try mem.load(id, @sizeOf(Id)));
+        try testing.expectEqual(@as(Id, -7), @as(Id, @bitCast(bits)));
+        try testing.expectEqual(53, try mem.load(ptr + @offsetOf(State, "tail"), 1));
+        s.cancel();
+    }
+}
+
 test "incomplete pointer field addresses retain identity and constness" {
     const head =
         \\const R = @import("state.zig");

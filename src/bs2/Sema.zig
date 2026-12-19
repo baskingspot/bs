@@ -27434,7 +27434,7 @@ const PointerField = struct {
     }
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
-        if (f.value == .optional_error or f.value == .tagged or f.value == .optional_context) return f.value;
+        if (f.value == .scalar or f.value == .optional_error or f.value == .tagged or f.value == .optional_context) return f.value;
         const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
         if (optional) |payload| {
             if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
@@ -42445,8 +42445,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return value;
         }
         if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, field_type.optional);
-        const scalar = field_type.scalar;
-        return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }));
+        return s.loadScalarAt(ptr.ptr, f.offset, field_type.scalar, false);
     }
     if (obj == .comptime_address) return (try obj.comptime_address.member(name)).load(s);
     if (obj == .extern_snapshot) {
