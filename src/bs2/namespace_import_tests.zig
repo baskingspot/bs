@@ -54,6 +54,34 @@ test "optional fields use the selected pointer alias's null representation" {
     try tests.checkFiles(&s, &files, "start", 39);
 }
 
+test "size selectors choose imported record aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const records =
+        \\const Small = struct { n: u8 = 17 };
+        \\const Large = struct { pad: usize = 0, n: u8 = 42 };
+        \\pub const Header = switch (
+    ;
+    const arms = ") { 1...4 => Small, 8 => Large, else => @compileError(\"unknown size\") };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    const h: api.Header = .{};
+        \\    return h.n;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = records ++ "@sizeOf(usize)" ++ arms },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = records ++ "@sizeOf(u16)" ++ arms;
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = records ++ "@bitSizeOf(u16)) { 2 => Small, else => Large };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = records ++ "@sizeOf(usize)) { 8 => Large, 1...4, 4 => Small, else => Large };";
+    try testing.expectError(error.DuplicateSwitchValue, s.beginFiles(&files, "start"));
+}
+
 test "an imported config snapshots a null optional record beside a scalar" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

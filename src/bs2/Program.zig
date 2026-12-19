@@ -8315,6 +8315,13 @@ pub fn platformOperand(p: *const Program, abi: ?std.Target.Abi, subject: Inst.Re
 
 pub fn targetArm(p: *const Program, abi: ?std.Target.Abi, i: Inst.Index) ![]const Inst.Index {
     const block = p.zir.getSwitchBlock(i);
+    if (block.main_operand.toIndex()) |inst| switch (p.tag(inst)) {
+        .size_of, .bit_size_of => {
+            const key = try Signature.dimension(&.{}, p, &.{}, block.main_operand, 0);
+            return switch_cases.selectInteger(p.zir, i, block, key);
+        },
+        else => {},
+    };
     const operand = try p.platformOperand(abi, block.main_operand, null) orelse return error.UnsupportedExpression;
     return (try switch_cases.selectEnumField(p.zir, block, operand.field)).body;
 }
@@ -8486,6 +8493,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
         switch (p.tag(inst)) {
             .str, .has_decl => {},
             .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
+            .size_of => if (p.tag(selected) != .switch_block or p.zir.getSwitchBlock(selected).main_operand != inst.toRef()) return error.UnsupportedExpression,
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }

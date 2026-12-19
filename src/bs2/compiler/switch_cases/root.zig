@@ -158,6 +158,41 @@ pub fn selectEnumField(zir: Zir, block: Zir.UnwrappedSwitchBlock, field: anytype
     };
 }
 
+/// A comptime integer has no finite domain. Check every label, but leave
+/// the bodies (including dead compile errors) to declaration resolution.
+pub fn selectInteger(zir: Zir, i: Inst.Index, block: Zir.UnwrappedSwitchBlock, key: i128) ![]const Inst.Index {
+    if (block.has_continue or block.has_under) return error.UnsupportedExpression;
+    const other = block.else_case orelse return error.MissingSwitchCase;
+    if (other.capture != .none or other.has_tag_capture or other.is_inline) return error.UnsupportedExpression;
+    var ranges: [63]Range = undefined;
+    if (block.totalItemsLen() > ranges.len) return error.ExpressionTooDeep;
+    var used: usize = 0;
+    var selected = other.body;
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end };
+    var it = block.iterateCases();
+    while (it.next()) |c| {
+        const info = c.prong_info;
+        if (info.capture != .none or info.has_tag_capture) return error.UnsupportedExpression;
+        const body = reader.take(info.body_len);
+        const start = used;
+        for (c.item_infos) |item| {
+            const value = try reader.integer(item, null);
+            ranges[used] = .{ .first = value, .last = value };
+            used += 1;
+        }
+        for (c.range_infos) |pair| {
+            ranges[used].first = try reader.integer(pair[0], null);
+            ranges[used].last = try reader.integer(pair[1], null);
+            used += 1;
+        }
+        for (ranges[start..used]) |range| {
+            if (range.first <= key and key <= range.last) selected = body;
+        }
+    }
+    _ = try coversDomain(ranges[0..used], null);
+    return selected;
+}
+
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
 pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Selection {
