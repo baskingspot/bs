@@ -41665,7 +41665,12 @@ const CapturedRecord = struct {
 };
 
 fn storeFactoryWord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, name: []const u8, call: Inst.Index, argument: []const Inst.Index) !void {
-    const scalar = try record.factory.?.args[0].type_arg.scalar();
+    const ty = record.factory.?.args[0].type_arg;
+    // The constant writer verifies the constructor and requires null for a captured pointer.
+    const scalar: Program.Scalar = if (ty == .single_pointer and ty.single_pointer.optional and !ty.single_pointer.allow_zero)
+        .{ .integer = usize_type }
+    else
+        try ty.scalar();
     if (scalar != .integer or scalar.integer.bits() == 0 or scalar.integer.bits() > 64) return error.UnsupportedBody;
     if (record.fields.len != 1 or record.fields[0].offset != 0 or record.layout.size != scalar.layout().size) return error.UnsupportedBody;
     const bits = try constant_data.factoryWord(s, record, name, call, argument);

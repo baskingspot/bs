@@ -287,6 +287,14 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     };
     try tests.checkFiles(&s, &files, "start", 61);
     files[0].bytes = root ++
+        \\export fn start() u8 {
+        \\    const local: Pool = .{ .head = .init(null) };
+        \\    const word: *const usize = @ptrFromInt(@intFromPtr(&local));
+        \\    return if (word.* == 0) 42 else 2;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++
         \\fn read(t: *Pool) ?*Node {
         \\    var local: Node = .{ .next = null, .id = 8 };
         \\    return t.head.exchange(&local, null, false) orelse null;
