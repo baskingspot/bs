@@ -1200,6 +1200,28 @@ test "dynamic slice selection and swaps preserve the captured descriptor" {
     };
 }
 
+test "a writable many pointer can replace a descriptor without writable bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const Table = struct { keys: [*]";
+    const suffix =
+        \\[]const u8 };
+        \\fn pick(rows: [*][]const u8, i: usize) u8 {
+        \\    const t = Table{ .keys = rows };
+        \\    t.keys[1] = "12Y";
+        \\    const key = t.keys[i];
+        \\    if (key.len != 3) return 1;
+        \\    return key[2];
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [_][]const u8{ "A", "bc", "qq" };
+        \\    return pick(&rows, 1);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 'Y');
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const " ++ suffix, "start"));
+}
+
 test "generic descriptor pointers share storage but loads capture both words" {
     var s = Session.init(gpa);
     defer s.deinit();

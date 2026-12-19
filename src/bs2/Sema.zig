@@ -6571,6 +6571,10 @@ const LayoutQuery = struct {
             return Program.Element.sliceElement(p, ptr);
         }
         if (ref.toIndex()) |i| {
+            if (q.scalar) |ctx| if (ctx.walk.factory(q.file)) |f| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+                const arg = try f.capture(p, slot);
+                if (arg == .inline_enum) return .{ .enumeration = arg.inline_enum };
+            };
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load) {
                 if (try q.sema.tryImportRecord(ref)) |record| return .{ .record = record };
             }
@@ -20792,9 +20796,13 @@ fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror
     return s.coerce(operand, ty.integer);
 }
 
-fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
+fn zeroSizeAddress(alignment: usize) u64 {
     // Zero-bit values can be borrowed but need no storage. Match Zig Debug's address.
-    if (layout.size == 0) return s.coerce(.{ .literal = std.mem.alignForward(u64, 0xaaaa_aaaa_aaaa_aaaa, layout.alignment) }, usize_type);
+    return std.mem.alignForward(u64, 0xaaaa_aaaa_aaaa_aaaa, alignment);
+}
+
+fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
+    if (layout.size == 0) return s.coerce(.{ .literal = zeroSizeAddress(layout.alignment) }, usize_type);
     return s.add(.{ .width = .qword, .kind = .{ .alloc = layout } });
 }
 
@@ -20981,7 +20989,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
-            if (ptr.elem != .row and ptr.elem != .record and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            if (ptr.elem != .row and ptr.elem != .record and ptr.elem != .slice and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
@@ -23326,7 +23334,11 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         if (result == .struct_type and result.struct_type == .reified) return recordIdentity(result) orelse return error.UnsupportedSignature;
         return null;
     }
-    if (s.caller.context(s.symbols)) |c| return c.factory.selfType(c.arena, p, ty, null);
+    if (s.caller.context(s.symbols)) |c| {
+        if (try c.factory.selfType(c.arena, p, ty, null)) |record| return record;
+        if (p.tag(owner) == .decl_val) if (try s.siblingType(owner)) |local| return recordIdentity(local);
+        return null;
+    }
     if (s.caller.instance.len == 0) return null;
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl or p.zir.getStructDecl(owner).captures.len == 0) return null;
     const factory = (try s.localScope(try s.localOrdinal(owner))).factory.?;
@@ -25340,8 +25352,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         },
         .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), child, operand, null),
         .many => |many| {
-            const target: Program.Result.Slice = .{ .elem = many.pointee(), .passing = many.passing };
-            const address = (try s.manyArgument(operand, target, depth)).slice_ptr;
+            const address = (try s.manyArgument(operand, many, depth)).slice_ptr;
             if (address.local_storage) return error.UnsupportedBody;
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
         },
@@ -25494,7 +25505,7 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
     try p.checkDecl(decl);
     _ = try p.scalarResult(body, value.toRef());
     try s.reads.append(s.arena, .declSource(p, index));
-    var binding = try s.recordTable(p, record, literal);
+    var binding = try s.recordTable(p, record, literal, null);
     binding.decl = s.file.declaration(index);
     binding.dependency.target = .decl(name);
     return .{ .record = .{ .ty = record, .ptr = try s.dataAddress(binding), .borrow = .immutable_data } };
@@ -25678,7 +25689,7 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
         const elem = try s.recordElement(literal.ty);
         if (elem != .record or elem.record != child) return error.TypeMismatch;
     } else if (p.tag(index) == .struct_init_ref and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
-    return s.dataAddress(try s.recordTable(p, child, literal));
+    return s.dataAddress(try s.recordTable(p, child, literal, null));
 }
 
 pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Table {
@@ -25688,13 +25699,13 @@ pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Ta
     const fields = try s.arena.alloc(aggregate.InitField, table.record.fields.len);
     const literal = try aggregate.structInitOrRef(&p.zir, table.literal, fields);
     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
-    return (try s.recordTable(p, table.record, literal)).dependency.kind.literal_aggregate;
+    return (try s.recordTable(p, table.record, literal, null)).dependency.kind.literal_aggregate;
 }
 
-fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, literal: aggregate.StructInit) !Binding {
+fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, literal: aggregate.StructInit, factory: ?*const Program.Factory) !Binding {
     // Only literal fields can outlive this frame. Never publish a stack
     // address or keep initializer references across edits.
-    for (child.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .callback and field.ty != .record_pointer)) return error.UnsupportedSignature;
+    for (child.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .callback and field.ty != .record_pointer and field.ty != .many)) return error.UnsupportedSignature;
     const bytes = try s.arena.alloc(u8, child.layout.size);
     @memset(bytes, 0);
     const layout = try s.observeRecord(child);
@@ -25703,6 +25714,17 @@ fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, litera
         const field = try child.initField(literal.fields, j);
         if (field.ty == .scalar) {
             try constant_data.write(p, bytes[field.offset..], field.ty.scalar, item.operand);
+            continue;
+        }
+        if (field.ty == .many) {
+            const owner = factory orelse return error.UnsupportedSignature;
+            const file = s.files.by_path.get(child.file).?;
+            if (p.tag(item.operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
+            const decl = try factoryConstant(p, owner, try p.declName(item.operand));
+            const array = try s.factoryArrayDefault(file, owner, decl, field.ty.many);
+            // A nonempty array needs a relocation, not an address from this lowering.
+            if (array.len() != 0 or array.sentinel != null) return error.UnsupportedBody;
+            constant_data.writeBits(bytes[field.offset..][0..8], zeroSizeAddress(array.elem.layout().alignment));
             continue;
         }
         if (field.ty == .record_pointer) {
@@ -26184,28 +26206,39 @@ fn checkFixed(s: *Sema, record: *const Program.Record, field: Program.Record.Fie
     }
 }
 
+fn factoryConstant(p: *const Program, f: *const Program.Factory, name: []const u8) !Program.Decl {
+    const index = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return error.MissingMember;
+    const decl = p.zir.getDeclaration(index);
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
+    return decl;
+}
+
+fn factoryArrayDefault(s: *Sema, file: *const Files.File, f: *const Program.Factory, decl: Program.Decl, many: Program.Result.Slice) !Program.Array {
+    const literal = try file.program.constantArray(decl) orelse return error.UnsupportedBody;
+    if (literal.pointer) return error.TypeMismatch;
+    var walk: ScalarWalk = undefined;
+    const query: LayoutQuery = .specialization(s, file, f, &walk);
+    const array = try query.array(literal.init, null);
+    if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
+    const empty = many.passing.emptyView(true, array.len(), array.sentinel);
+    try checkSlice(array.elem, empty, many.elem, many.passing.isMutableMany());
+    if (many.passing.terminated() and array.sentinel != 0) return error.TypeMismatch;
+    return array;
+}
+
 fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !Binding {
     const f = record.factory.?;
     const file = s.files.by_path.get(record.file).?;
     const p = &file.program;
     const name = try p.declName(try p.result(field.default_body.?));
-    const index = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return error.MissingMember;
-    const decl = p.zir.getDeclaration(index);
-    try p.checkDecl(decl);
-    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
+    const decl = try factoryConstant(p, f, name);
     // Use the same namespace as a direct &member. A borrowed specialization
     // has a scope here but cannot be instantiated for persistent linkage.
     const scope = s.caller.enclosing;
     const prefix = if (scope != null and scope.?.factory == f) scope.?.prefix else (try s.recordTypeArgument(record) orelse return error.UnsupportedSignature).symbol;
     if (field.ty == .many) {
-        const many = field.ty.many;
-        const literal = try p.constantArray(decl) orelse return error.UnsupportedBody;
-        if (literal.pointer) return error.TypeMismatch;
-        const query: LayoutQuery = .{ .sema = s, .file = file };
-        const array = try query.array(literal.init, null);
-        const empty = many.passing.emptyView(true, array.len(), array.sentinel);
-        try checkSlice(array.elem, empty, many.pointee(), many.passing.isMutableMany());
-        if (many.passing.terminated() and array.sentinel != 0) return error.TypeMismatch;
+        const array = try s.factoryArrayDefault(file, f, decl, field.ty.many);
         // Use the sibling's own symbol, as a direct &array in a method does.
         const symbol = try s.symbols.print("{s}:{s}", .{ prefix, name });
         const data = try constant_data.encode(s.arena, s.arena, p, symbol, .rodata, array);
@@ -26217,8 +26250,8 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     const literal = try s.readStruct(p, value);
     const child = (try s.pointee(record, field.ty.record_pointer, .value)).record;
     if (!std.mem.eql(u8, child.name, try p.declName(literal.ty))) return error.TypeMismatch;
-    for (child.fields) |member| if (member.ty != .scalar) return error.UnsupportedBody;
-    var binding = try s.recordTable(p, child, literal);
+    for (child.fields) |member| if (member.ty != .scalar and member.ty != .many) return error.UnsupportedBody;
+    var binding = try s.recordTable(p, child, literal, f);
     binding.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":member:{d}:{s}:{s}", .{ prefix.len, prefix, name });
     return binding;
 }
@@ -27298,7 +27331,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base == .slice_ptr) {
             const many = base.slice_ptr;
             switch (many.elem) {
-                .address, .record => {},
+                .address, .record, .slice => {},
                 .scalar, .enumeration => if (op != .elem_ptr_load) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             }
@@ -46778,7 +46811,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 .local_storage = record.borrows_local,
             } };
         },
-        .many => |many| s.loadCursor(owner, &.element(try s.fieldPtr(record.ptr, f.offset), many, record.borrows_local)),
+        .many => |many| s.loadCursor(owner, &.{ .slot = try s.fieldPtr(record.ptr, f.offset), .elem = many.elem, .passing = many.passing, .optional = false, .local_storage = record.borrows_local }),
         .record_pointer => |field| blk: {
             if (field.array_len) |len| return .{ .optional_slice = .{
                 .elem = try s.pointee(record.ty, field, .value),

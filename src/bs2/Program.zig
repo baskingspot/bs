@@ -297,16 +297,14 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
-    if (view.passing.isMany())
-        return .{ .many = Element.Address.decode(view) catch return null };
-    if (view.passing != .slice and view.passing != .mutable_slice) return null;
-    if (try pointer.decode(&p.zir, view.elem)) |child| {
+    if (!view.passing.isMany() and view.passing != .slice and view.passing != .mutable_slice) return null;
+    const elem: Element = if (try pointer.decode(&p.zir, view.elem)) |child| blk: {
+        if (view.passing.isC()) return null;
         if (view.passing == .slice and child.passing == .many_z and child.elem == .u8_type) return .slice_string;
-        const elem = Element.sliceType(child) catch return null;
-        return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
-    }
-    const int = intType(view.elem) catch return null;
-    return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = int } }, .writable = view.passing == .mutable_slice } };
+        break :blk Element.sliceType(child) catch return null;
+    } else .{ .scalar = .{ .integer = intType(view.elem) catch return null } };
+    if (view.passing.isMany()) return .{ .many = .{ .elem = elem, .passing = view.passing } };
+    return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
 }
 
 fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
@@ -1607,7 +1605,7 @@ pub const Record = struct {
         // Copy and null initialization only. A null offset means the pointer itself encodes null.
         optional_storage: struct { layout: Layout, presence: ?u32 },
         optional_many,
-        many: Element.Address,
+        many: Result.Slice,
         optional_error: *error_flow.Capture,
         error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32, integer: ?Int = null },
         tag: EnumTag,
@@ -4675,7 +4673,20 @@ pub const Factory = struct {
             _ = try f.memberStruct(p, name) orelse return error.UnsupportedSignature;
             return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable } };
         }
-        if (body.len == 3) return f.sliceField(p, body[0], field.ty);
+        if (body.len == 3) {
+            const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            if (ptr.passing == .many or ptr.passing == .mutable_many) {
+                if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+                const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
+                const elem: Element = switch (try f.capture(p, slot)) {
+                    .inline_enum => |e| .{ .enumeration = e },
+                    .type_arg => |ty| .{ .scalar = try ty.scalar() },
+                    else => return error.UnsupportedSignature,
+                };
+                return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
+            }
+            return f.sliceField(p, body[0], field.ty);
+        }
         if (f.origin != .local or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
             .void_value => .void_value,
@@ -7821,24 +7832,23 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (inner.passing == .read_only or inner.passing == .writable) nested = .{ .address = try .decode(inner) };
             };
             if (passing == .slice_z and decl.linkage == .normal) nested = try p.optionalElement(ref);
-            if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) {
+            if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) if (generic.captureSlot(p.zir, param_body[0])) |slot| {
                 if (@TypeOf(resolver) != @TypeOf(null) and passing == .slice) {
-                    const slot = generic.captureSlot(p.zir, param_body[0]) orelse return error.UnsupportedSignature;
                     const arg = try c.factory.capture(p, slot);
                     if (arg == .inline_union) nested = try resolver.unionElementType(arg.inline_union.file, arg.inline_union.index);
                 }
                 if (nested == null) nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
         }
-        if ((passing == .many or passing == .slice or passing == .mutable_slice) and !external) {
+        if ((passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
-                if (passing.isSlice() and child.passing.isSlice()) {
+                if (child.passing.isSlice()) {
                     nested = try Element.sliceElement(p, child);
                     if (nested.?.slice.child == .nested and passing != .slice) return error.UnsupportedSignature;
                 } else if (passing.isSlice() and (child.passing == .writable or child.passing == .read_only)) {
                     nested = .{ .address = try .decode(child) };
                 } else {
-                    if (passing == .mutable_slice or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
+                    if (passing == .mutable_slice or passing == .mutable_many or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
                     passing = if (passing == .many) .many_string else .slice_string;
                     ref = .usize_type;
                 }

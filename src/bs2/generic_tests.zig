@@ -1246,6 +1246,79 @@ test "default pointers share a factory constant after return and follow edits to
     }
 }
 
+test "factory table defaults borrow empty sibling arrays with their element alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        ptr: *const Data = &blank,
+        \\        const Data = struct { keys: [*]const []const u8, vals: [*]const T, len: u32 };
+        \\        const blank = Data{ .keys = &words, .vals = &values, .len = 7 };
+        \\        const words = [0][]const u8{};
+        \\        const values = [0]
+    ;
+    const read =
+        \\{};
+        \\        fn read(expected: usize) usize {
+        \\            const x: @This() = .{};
+        \\            if (@intFromPtr(x.ptr.keys) != 0xaaaa_aaaa_aaaa_aab0) return 1;
+        \\            if (@intFromPtr(x.ptr.vals) != expected) return 2;
+        \\            return x.ptr.len;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+    ;
+    const value = read ++
+        \\    const E = @Enum(u0, .exhaustive, &.{"ok"}, &.{0});
+        \\    return Box(E).read(0xaaaa_aaaa_aaaa_aaaa);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "T" ++ value, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "u8" ++ value, "start"));
+    try tests.checkSource(&s, prefix ++ "T" ++ read ++ "return Box(u32).read(0xaaaa_aaaa_aaaa_aaac); }", "start", 7);
+}
+
+test "nested factory tables stride by a descriptor and preserve both levels of const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        const Data = struct { keys: [*]
+    ;
+    const fields = ", values: [*]const V, len: u32 };";
+    const suffix = fields ++
+        \\        fn read(rows: []const []const u8, vals: []const u8) u8 {
+        \\            const t = Data{ .keys = rows.ptr, .values = vals.ptr, .len = 3 };
+        \\            if (@intFromPtr(t.keys + 1) - @intFromPtr(t.keys) != 16) return 2;
+        \\            const key = t.keys[1];
+        \\            if (key.len != 3) return 1;
+        \\            return key[2] + t.values[1];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_][]const u8{ "A", "abZ", "qq" };
+        \\    const vals = [_]u8{ 3, 11, 22 };
+        \\    return Box(u8).read(&rows, &vals);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const []const u8" ++ suffix, "start", 'Z' + 11);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "[]const u8" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const []u8" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "const []const u8" ++ fields ++
+        \\        fn size() u8 { return @sizeOf(Data); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = @Enum(u0, .exhaustive, &.{"ok"}, &.{0});
+        \\    return Box(T).size();
+        \\}
+    , "start", 24);
+}
+
 test "factory pointers read the nested record in each specialization across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
