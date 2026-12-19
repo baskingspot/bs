@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory methods specialize on signed comptime_int arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Offset(comptime n: comptime_int) type {
+        \\    return struct { fn apply(x: i16) i16 { return x + n; } };
+        \\}
+        \\export fn answer() u8 {
+        \\    const A = Offset(-3);
+        \\    const B = Offset(
+    ;
+    const tail = "); return @intCast(B.apply(A.apply(40))); }";
+    try tests.checkSource(&s, head ++ "5" ++ tail, "answer", 42);
+    try tests.checkSource(&s, head ++ "7" ++ tail, "answer", 44);
+}
+
 test "recursive calls through an expanded tuple retain the caller-local specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -47575,7 +47575,7 @@ fn borrowsEnum(instance: []const Program.Argument) bool {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
-        .record_type, .function, .options, .value_arg, .vector_arg, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
+        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small => {},
