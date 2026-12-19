@@ -7164,7 +7164,7 @@ const LayoutQuery = struct {
                 _ = try e.runtimeTag();
                 return .{ .enumeration = e };
             }
-            if (p.tag(i) == .array_type or p.tag(i) == .vector_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
+            if (p.tag(i) == .array_type or p.tag(i) == .array_type_sentinel or p.tag(i) == .vector_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
                 local != null or (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load))
             {
                 // TypeValue holds the innermost scalar array. Keep each
@@ -7206,8 +7206,8 @@ const LayoutQuery = struct {
                     if (rows != null or ty.vector_array.inner != null) return error.UnsupportedSignature;
                     return .{ .vector_row = .{ .vector = ty.vector_array.vector, .len = ty.vector_array.len } };
                 }
-                if (ty == .array and ty.array.sentinel == null) {
-                    const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = rows, .planes = planes };
+                if (ty == .array) {
+                    const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = rows, .planes = planes, .sentinel = ty.array.sentinel };
                     try row.validate();
                     return .{ .row = row };
                 }
@@ -24878,7 +24878,7 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     }
     const empty = s.knownInt(.typed(usize_type, seq.len)) == 0;
     if (empty and seq.elem == .scalar and try s.emptySplatLoad(operand, seq.elem.scalar)) return;
-    if (seq.elem == .row) {
+    if (seq.elem == .row and seq.elem.row.sentinel == null) {
         const inner = operand.toIndex() orelse return error.TypeMismatch;
         if (p.tag(inner) == .splat and !s.locals.contains(operand)) {
             var lanes = seq;
@@ -24900,7 +24900,7 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
             break :blk (try s.recordOperand(operand, r, depth + 1)).ptr;
         },
         .row => |row| blk: {
-            const src = try s.arraySource(null, operand, row.element(), row.len(), depth + 1);
+            const src = try s.arraySource(null, operand, row.element(), row.len(), row.sentinel, depth + 1);
             if (try src.fixedLen(s) != row.len()) return error.TypeMismatch;
             break :blk src.ptr;
         },
@@ -27558,6 +27558,7 @@ fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable
     var flat = array;
     dimensions: while (true) {
         const row = flat.elem.rowInfo();
+        if (row) |r| if (r.sentinel != null) break;
         const ncols = if (row) |r| r.len else if (flat.elem == .vector) flat.elem.vector.len else break;
         for (flat.storage.operands) |op| {
             const child = op.toIndex() orelse break :dimensions;
@@ -27633,7 +27634,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row, .record_row, .vector_row => {
                 const row = elem.rowInfo().?;
-                try s.copyArray(try s.fieldPtr(ptr, offset), row.elem, row.len, null, operand, depth + 1);
+                try s.copyArray(try s.fieldPtr(ptr, offset), row.elem, row.len, row.sentinel, operand, depth + 1);
             },
             .vector => |v| try s.assignVector(try s.vectorSlots(try s.fieldPtr(ptr, offset), v), operand, depth + 1),
             .address => |ty| {
@@ -29090,6 +29091,7 @@ fn rowElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref, owner: Ins
         .array = true,
         .ptr = try s.elementPtr(seq, index),
         .len = try s.coerce(.{ .literal = row.len }, usize_type),
+        .sentinel = row.sentinel,
         .alignment = proof.alignment,
         .allow_zero = proof.allow_zero,
         .writer = if (writableElement(seq, base)) owner else .none,
@@ -30841,7 +30843,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         const fill = switch (elem) {
             .scalar => |scalar| try s.scalarValue(scalar, bin.rhs, 0),
             .row => |row| blk: {
-                const src = try s.arraySource(inst, bin.rhs, row.element(), row.len(), 0);
+                const src = try s.arraySource(inst, bin.rhs, row.element(), row.len(), row.sentinel, 0);
                 if (try src.fixedLen(s) != row.len()) return error.TypeMismatch;
                 break :blk src.ptr;
             },
@@ -31343,9 +31345,8 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
 }
 
 fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel: ?u64, operand: Inst.Ref, depth: u32) !void {
-    const src = try s.arraySource(null, operand, elem, len, depth);
+    const src = try s.arraySource(null, operand, elem, len, sentinel, depth);
     if (len != try src.fixedLen(s)) return error.TypeMismatch;
-    if (sentinel != null and sentinel != src.exactSentinel(s)) return error.TypeMismatch;
     if (elem == .record) {
         if (src.elem != .record or !src.elem.record.sameType(elem.record)) return error.TypeMismatch;
         if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
@@ -41895,7 +41896,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 return ptr_type;
             }
             if (peer.elem == .row and peer.elem.row.rows == null and peer.len == null and !peer.optional) {
-                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = null } }, peer.size(), .{
+                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.size(), .{
                     .is_const = !peer.writable,
                     .is_volatile = false,
                     .allow_zero = peer.allow_zero,
@@ -45804,7 +45805,7 @@ const CallArguments = struct {
             const seq = if (op.inferred != .none) op.inferred.sequence else if (op.value) |v|
                 try s.coerceSequence(arg, if (v.* == .sequence) v.sequence else return error.TypeMismatch, target)
             else if (ty.passing == .array_value)
-                try s.arraySource(op.call, arg, ty.elem, ty.array_len, depth + 1)
+                try s.arraySource(op.call, arg, ty.elem, ty.array_len, ty.sentinel_bits, depth + 1)
             else
                 try s.sequenceAs(arg, target, depth + 1);
             if (ty.passing == .array_value and ty.sentinel_bits != null and seq.exactSentinel(s) != ty.sentinel_bits) return error.TypeMismatch;
@@ -49164,7 +49165,7 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
 }
 
-fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, len: usize, depth: u32) !Sequence {
+fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, len: usize, sentinel: ?u64, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (isAddress(p, i)) return error.TypeMismatch;
@@ -49176,6 +49177,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             const base = try s.localAt(p.data(i).un_node.operand, depth + 1) orelse return error.UnsupportedBody;
             if (p.tag(i) == .load) break :blk base;
             if (base != .sequence or !base.sequence.array_ptr or !base.sequence.elem.same(elem)) return error.TypeMismatch;
+            if (sentinel != null and sentinel != base.sequence.exactSentinel(s)) return error.TypeMismatch;
             return base.sequence;
         },
         .field_ptr_load, .as_node, .array_cat => try s.infer(arg, depth, null),
@@ -49185,20 +49187,21 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             break :blk try s.castArray(try s.infer(cast.rhs, depth + 1, null), elem, len);
         },
         .splat => {
-            const seq = try s.arrayStorage(elem, len, null);
-            try s.fillSplat(seq, i, depth);
+            const seq = try s.arrayStorage(elem, len, sentinel);
+            try s.initSplat(seq, i, depth);
             return seq;
         },
         .array_init => blk: {
             const array = try aggregate.arrayInit(&p.zir, i);
             if (if (call) |c| argumentType(p, c, array.ty) else p.tag(array.ty.toIndex() orelse return error.TypeMismatch) == .array_init_elem_type)
-                break :blk try s.initArray(.literal(elem, array.operands, null), null, depth);
+                break :blk try s.initArray(.literal(elem, array.operands, sentinel), null, depth);
             break :blk try s.aggregateInit(i, depth, null);
         },
-        .struct_init_empty_result => try s.initArray(.literal(elem, &.{}, null), null, depth),
+        .struct_init_empty_result => try s.initArray(.literal(elem, &.{}, sentinel), null, depth),
         else => try s.localAt(arg, depth) orelse return error.TypeMismatch,
     };
     if (value != .sequence or !value.sequence.array or !value.sequence.elem.same(elem)) return error.TypeMismatch;
+    if (sentinel != null and sentinel != value.sequence.exactSentinel(s)) return error.TypeMismatch;
     if (call != null and value.sequence.writer != .none) return (try s.arrayCopy(value.sequence)).sequence;
     return value.sequence;
 }

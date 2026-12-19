@@ -2047,15 +2047,20 @@ pub const Element = union(enum) {
         leaf: FixedArray,
         rows: ?u32,
         planes: ?u32 = null,
+        sentinel: ?u64 = null,
 
         pub fn validate(a: Row) !void {
-            const rows = try std.math.mul(u32, a.leaf.len, a.rows orelse 1);
-            const total = try std.math.mul(u32, rows, a.planes orelse 1);
-            _ = try a.leaf.elem.layout().array(total);
+            _ = try a.leaf.elem.layout().array(try a.storageCount());
+        }
+
+        fn storageCount(a: Row) !u32 {
+            const stride = try std.math.add(u32, a.leaf.len, @intFromBool(a.sentinel != null));
+            const rows = try std.math.mul(u32, stride, a.rows orelse 1);
+            return std.math.mul(u32, rows, a.planes orelse 1);
         }
 
         pub fn count(a: Row) u32 {
-            return a.leaf.len * (a.rows orelse 1) * (a.planes orelse 1);
+            return a.storageCount() catch unreachable;
         }
 
         pub fn len(a: Row) u32 {
@@ -2129,9 +2134,9 @@ pub const Element = union(enum) {
         return std.meta.eql(a, b);
     }
 
-    pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32 } {
+    pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32, sentinel: ?u64 = null } {
         return switch (e) {
-            .row => |r| .{ .elem = r.element(), .len = r.len() },
+            .row => |r| .{ .elem = r.element(), .len = r.len(), .sentinel = r.sentinel },
             .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
             .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
             else => null,

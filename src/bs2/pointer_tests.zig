@@ -393,6 +393,30 @@ test "slice peers retain const and drop an unshared generic sentinel" {
     , "start", 42);
 }
 
+test "slice peers preserve the sentinel and stride of each row" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(first: bool) u8 {
+        \\    const a: [][2:7]u8 = &.{};
+        \\    const b: []const [2:7]u8 = &.{ .{ 10, 20 }, .{ 15, 30 } };
+        \\    const x = if (first) a else b;
+        \\    const y = if (first) b else a;
+        \\    comptime if (@TypeOf(x) != []const [2:7]u8 or @TypeOf(y) != @TypeOf(x)) unreachable;
+        \\    if (x.len != 2 or y.len != 0 or x[0].len != 2) return 1;
+        \\    return x[0][1] + x[0][2] + x[1][0];
+        \\}
+        \\export fn start() u8 { return pick(false); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const a: [][2:7]u8 = &.{};
+        \\    const b: []const [2:9]u8 = &.{};
+        \\    return @sizeOf(@TypeOf(b, a));
+        \\}
+    , "start"));
+}
+
 test "optional pointer aliases keep the selected pointee across field copies" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
