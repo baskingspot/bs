@@ -32,18 +32,23 @@ test "pointer capture advances an optional slice field in place" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Input = struct { bytes: ?[]const u8 };
+        \\noinline fn fallback() u8 { return 3; }
         \\fn take(s: *Input) u8 {
         \\    return if (s.bytes) |*bytes| next: {
-        \\        if (bytes.len == 0) break :next 3;
+        \\        if (bytes.len < 2) {
+        \\            bytes.* = &.{};
+        \\            break :next fallback();
+        \\        }
         \\        const n = bytes.*[0];
         \\        bytes.* = bytes.*[1..];
         \\        break :next n;
         \\    } else 7;
         \\}
         \\export fn start() u8 {
-        \\    var a = Input{ .bytes = "AB" };
+        \\    var a = Input{ .bytes = "ABC" };
         \\    var b = Input{ .bytes = null };
-        \\    return take(&a) + take(&a) + take(&a) + take(&b);
+        \\    const total = take(&a) + take(&a) + take(&a) + take(&b);
+        \\    return if (a.bytes.?.len == 0) total else 0;
         \\}
     , "start", 141);
 }

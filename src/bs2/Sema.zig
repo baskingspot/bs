@@ -32948,12 +32948,15 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
     const seq = if (child.optional) try s.optionalSliceValue(slice, operand, depth + 1) else try s.sequenceAs(operand, slice, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
+    // An empty literal uses a constant aligned pointer. A zero-length
+    // subslice alone does not rule out a borrow from another frame.
+    const empty_literal = s.values.items[seq.ptr].kind == .constant and s.knownInt(.typed(usize_type, seq.len)) == 0;
     // A pointer loaded from a record has no table identity. Count the
     // write as publication rather than claiming a private output slot.
     if (slot.ownership == .field or (child.optional and slot.ownership != .owned)) {
         if (seq.local_storage) return error.UnsupportedBody;
-        if (operand != .null_value and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
-    } else if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
+        if (operand != .null_value and !empty_literal and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
+    } else if (slot.ownership != .owned and !same_table and !empty_literal and !s.isDataAddress(seq.ptr)) {
         if (seq.local_storage) return error.UnsupportedBody;
         if (slot.ownership == .returned) {
             // A returned address carries no table identity across the call.
