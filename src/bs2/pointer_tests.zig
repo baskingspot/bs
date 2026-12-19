@@ -9374,6 +9374,42 @@ test "an expanded setter receives only incoming bytes while a sibling can publis
     }
 }
 
+test "clearing a returned receiver does not revoke a copy saved by an expanded call" {
+    const head =
+        \\const Writer = struct {
+        \\    buffer: []u8,
+        \\    saved: []u8,
+        \\    inline fn use(w: *Writer) u8 { return read(w); }
+        \\};
+        \\const File = struct { tag: usize, writer: Writer };
+        \\const Lock = struct { file: *File };
+        \\var file: File = .{ .tag = 0, .writer = .{ .buffer = &.{}, .saved = &.{} } };
+        \\fn lock(buffer: []u8) Lock {
+        \\    file.writer.buffer = buffer;
+        \\    return .{ .file = &file };
+        \\}
+        \\fn unlock() void { file.writer.buffer = &.{}; }
+        \\export fn start() u8 {
+        \\    var tmp = [_]u8{ 42, 7 };
+        \\    const l = lock(&tmp);
+        \\    defer unlock();
+        \\    return l.file.writer.use();
+        \\}
+        \\fn read(w: *Writer) u8 {
+    ;
+    const tail = "return w.buffer[0]; }";
+    const publish = head ++ "w.saved = w.buffer; " ++ tail;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(head ++ tail, "start");
+    defer testing.allocator.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(publish, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(publish, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded borrow needs a closed call graph even after a helper edit" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };

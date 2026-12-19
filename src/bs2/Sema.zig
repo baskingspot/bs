@@ -4134,7 +4134,16 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         };
         if (binding) |found| switch (found) {
             .sibling => |index| return s.bindMethod(s.file, e, index),
-            .missing => if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction,
+            .missing => {
+                if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction;
+                if (e.source == null and e.factory == null) if (e.parent) |parent| {
+                    if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent), target.start.decl)) |index| {
+                        const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), parent) orelse return error.UnknownNamespace;
+                        const prefix = s.file.symbols[p.decls.getIndex(p.zir.nullTerminatedString(name)).?];
+                        return s.bindMethod(s.file, .{ .source = null, .prefix = prefix, .owner = parent, .parent = null, .factory = null }, index);
+                    }
+                };
+            },
             .file => {},
         };
     }
@@ -25119,7 +25128,13 @@ const OptionalSingle = struct {
     fn payload(v: OptionalSingle) Local {
         if (v.ty.child == .const_indirect) return indirectRecord(v.ty.child.const_indirect, v.ptr);
         const passing = v.ty.passing;
-        if (v.ty.child == .slice and passing == .read_only) return .{ .descriptor = .{ .ptr = v.ptr, .child = v.ty.child.slice, .writable = false, .local_storage = v.local_storage } };
+        if (v.ty.child == .slice and passing.isSingle()) return .{ .descriptor = .{
+            .ptr = v.ptr,
+            .child = v.ty.child.slice,
+            .writable = v.ty.writable(),
+            .ownership = .returned,
+            .local_storage = v.local_storage,
+        } };
         if (passing.isMany()) return .{ .slice_ptr = .{
             .elem = v.ty.child,
             .ptr = v.ptr,
@@ -25368,6 +25383,12 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
         dest.alignment = ty.alignment;
         const ptr = try value.pointer.coerceTo(dest);
         return .{ .ty = ty, .ptr = ptr.ptr, .present = if (ty.tagged()) try s.coerce(.{ .literal = 1 }, usize_type) else null, .local_storage = ptr.local_storage };
+    }
+    if (ty.child == .slice and ty.passing.isSingle() and value == .descriptor) {
+        const desc = value.descriptor;
+        if ((ty.writable() and !desc.writable) or !ty.child.same(.{ .slice = desc.child })) return error.TypeMismatch;
+        try checkAlignment(ty.child, desc.alignment, ty.alignment);
+        return .{ .ty = ty, .ptr = desc.ptr, .local_storage = desc.local_storage };
     }
     var source = try OptionalSingle.fromLocal(value);
     if (value == .optional_single and !source.ty.tagged() and ty.passing.allowZero()) {
@@ -65125,6 +65146,7 @@ fn pointerInteger(s: *Sema, value: Local) !Operand {
         .function_pointer, .optional_callback => |fp| fp.ptr,
         .empty_tuple_ptr => |ptr| ptr,
         .slice_ptr => |ptr| ptr.ptr,
+        .descriptor => |desc| desc.ptr,
         .field_address => |address| address.ptr,
         .scalar_ptr => |address| address.ptr,
         .extended_slot => |slot| slot.ptr,

@@ -34,23 +34,46 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\        pub fn count(self: @This()) usize {
         \\            return self.len + @sizeOf(K) + @sizeOf(V) + @sizeOf(Context) + @intFromBool(extra);
         \\        }
+        \\        pub fn matches(_: @This(), key: K, ctx: Context) bool {
+        \\            return checked(ctx, key.len, key);
+        \\        }
+        \\        fn checked(ctx: anytype, len: anytype, key: K) bool { return ctx.eql(key, len); }
+        \\        pub fn get(self: @This(), key: K) ?V { return self.getAdapted(key); }
+        \\        fn getAdapted(self: @This(), key: anytype) ?V {
+        \\            if (self.len == 0) return null;
+        \\            return key;
+        \\        }
+        \\        pub fn getPtr(self: @This(), values: []V) ?*V { return getPtrAdapted(values, self.len); }
+        \\        fn getPtrAdapted(values: [][]const u8, len: anytype) ?*V {
+        \\            if (len == 0) return null;
+        \\            return &values[len - 1];
+        \\        }
         \\    };
         \\}
         },
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("factory.zig");
         \\const Map = struct {
-        \\    const Context = struct {};
+        \\    const Context = struct {
+        \\        pub fn eql(_: @This(), key: []const u8, len: usize) bool { return matchesKey(key, len); }
+        \\    };
+        \\    fn matchesKey(key: []const u8, len: usize) bool { return len == 3 and key[1] == 'b'; }
         \\    const A = lib.Table([]const u8, []const u8, Context, false);
         \\    const B = lib.Table([]const u8, []const u8, Context, true);
         \\    a: A,
         \\    b: B,
         \\    fn iterator(self: *const Map, keys: [][]const u8) A.Iterator { return self.a.iterator(keys); }
+        \\    fn last(self: *const Map, values: [][]const u8) ?*[]const u8 { return self.a.getPtr(values); }
         \\    fn count(self: Map) usize { return self.a.count() + self.b.count(); }
         \\};
         \\fn read(raw: *const anyopaque) usize {
         \\    const map: *const Map = @ptrCast(@alignCast(raw));
         \\    var keys = [_][]const u8{ "abc", "hello world" };
+        \\    if (!map.a.matches(keys[0], undefined) or map.a.matches(keys[1], undefined)) return 0;
+        \\    const value = map.a.get(keys[1]) orelse return 0;
+        \\    if (value.len != 11 or map.b.get(keys[0]) != null) return 0;
+        \\    const last = map.last(&keys) orelse return 0;
+        \\    if (@intFromPtr(last) != @intFromPtr(&keys[1]) or last.len != 11) return 0;
         \\    var it = map.iterator(&keys);
         \\    var total = map.count();
         \\    while (it.next()) |entry| total += entry.key.len;

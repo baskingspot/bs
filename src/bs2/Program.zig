@@ -3924,6 +3924,10 @@ pub const Result = union(enum) {
         };
     }
 
+    fn optionalDescriptor(child: Element.Slice) Result {
+        return .{ .optional_single = .{ .child = .{ .slice = child }, .passing = .writable, .nested = false } };
+    }
+
     pub fn fromSlice(ptr: pointer.Info) Result {
         assert(ptr.size == .slice);
         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
@@ -5193,7 +5197,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         if (context) |c| if (c.factory.nominal == null and c.factory.pointee == null) {
             if (signature.wrapper == .optional and signature.result == .ref and signature.result.ref.toIndex() != null) {
                 const i = signature.result.ref.toIndex().?;
-                if (generic.captureSlot(p.zir, i) != null) signature.result = .{ .ref = try c.factory.typeCapture(p, i) orelse return error.UnsupportedSignature };
+                if (try c.factory.typeCapture(p, i)) |ref| signature.result = .{ .ref = ref };
             } else if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
                 signature.result = .{ .ref = ref };
             }
@@ -7369,6 +7373,10 @@ pub const Signature = struct {
                         sig.setElement(index, ptr.child);
                         return;
                     }
+                    if (!param.optional) if (generic.captureSlot(p.zir, i)) |slot| if (resolver.enclosing) |scope| if (scope.factory) |f| {
+                        const captured = try f.capture(p, slot);
+                        if (captured == .type_arg and captured.type_arg == .pointer) return sig.pointerParameter(index, captured.type_arg.pointer);
+                    };
                     const elem = try resolver.resolve(sig, index, param.ty.ref, &sig.passing[index]);
                     if (elem == .row and param.optional) return error.UnsupportedSignature;
                     if (elem == .record or elem == .row) return sig.setElement(index, elem);
@@ -7472,6 +7480,14 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
+        if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
+            const ptr = spec.result.pointer;
+            if (!ptr.writable or ptr.many or ptr.alignment != null) return error.UnsupportedSignature;
+            const arg = try (context orelse return error.UnsupportedSignature).factory.capture(p, ptr.child.capture);
+            if (arg != .type_arg or arg.type_arg != .pointer) return error.UnsupportedSignature;
+            sig.result = .optionalDescriptor(try .fromInfo(arg.type_arg.pointer));
+            return;
+        }
         if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
             const ptr = spec.result.pointer;
             if (spec.wrapper != .plain or ptr.many or ptr.alignment != null) return error.UnsupportedSignature;
@@ -8387,6 +8403,11 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Signature, "wrapper"), resolver: anytype, context: ?Context) !?Result {
     const optional = wrapper == .optional;
     const i = ref.toIndex() orelse return null;
+    if (optional) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
+        const arg = try c.factory.capture(p, slot);
+        if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice)
+            return .{ .optional_slice = Result.fromSlice(arg.type_arg.pointer).slice };
+    };
     if (@TypeOf(resolver) != @TypeOf(null) and generic.captureSlot(p.zir, i) != null) {
         const captured = try resolver.resolveResult(ref, wrapper);
         return captured;
@@ -8498,6 +8519,10 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     }
     if (ptr.passing.isVolatile()) return error.UnsupportedSignature;
     const pointee = try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem));
+    if (parameter == null and !nested and alignment == null and ptr.passing == .writable) {
+        if (try pointer.decode(&p.zir, pointee)) |inner| if (inner.passing.isSlice())
+            return .optionalDescriptor((try Element.sliceType(inner)).slice);
+    }
     const elem: Element = if (p.namedMany(ptr.passing, pointee)) blk: {
         // Indexing the unwrapped pointer needs the record's stride, not just its identity.
         if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
@@ -8623,7 +8648,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     };
     if (context) |c| if (body.len == 4 and generic.captureSlot(p.zir, body[0]) != null and p.tag(body[2]) == .optional_type and try p.result(body) == body[2].toRef()) {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
-        return .{ .optional_slice = try c.factory.capturedSlice(p, body[0], body[1].toRef()) };
+        const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), null);
+        return switch (ptr) {
+            .slice => |slice| .{ .optional_slice = slice },
+            .descriptor_ptr => |child| .optionalDescriptor(child),
+            else => error.UnsupportedSignature,
+        };
     };
     if (body.len >= 2 and !info.inferred_error_set) {
         if (decl.linkage == .normal and !info.ret_ty_is_generic and try p.isConstSelfPointer(body)) {
@@ -8687,9 +8717,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (ty == .optional_single or ty == .optional_slice) {
                 var prefix = body[0 .. body.len - 2];
                 var child = p.data(last).un_node.operand;
-                if (ty == .optional_single and ty.optional_single.nested) {
+                if (ty == .optional_single and (ty.optional_single.nested or ty.optional_single.child == .slice)) {
                     if (prefix.len == 0 or prefix[prefix.len - 1].toRef() != child) return error.UnsupportedSignature;
-                    child = p.data(prefix[prefix.len - 1]).un_node.operand;
+                    child = if (ty.optional_single.nested) p.data(prefix[prefix.len - 1]).un_node.operand else (try pointer.decode(&p.zir, child)).?.elem;
                     prefix = prefix[0 .. prefix.len - 1];
                 }
                 try error_flow.optionalChild(p.zir, prefix, child);
