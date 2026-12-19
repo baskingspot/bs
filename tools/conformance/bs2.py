@@ -84,16 +84,34 @@ def supplement(rows, path, *names):
     read_rows(rows, subprocess.check_output(cmd, text=True).splitlines(), "supplement")
 
 
+def unselected_tests(files):
+    # Zig 0.17.1's remaining files have only simple, column-zero test
+    # declarations. Reject unfamiliar spellings rather than exempting a file.
+    for path in files:
+        unnamed = 0
+        for line in (TREE / path).read_text().splitlines():
+            if not line.startswith("test "):
+                continue
+            if line == "test {":
+                tail = f"test_{unnamed}"
+                unnamed += 1
+            elif match := re.fullmatch(r'test "([^"\\]*)" \{', line):
+                tail = "test." + match[1]
+            else:
+                raise ValueError(f"unknown test declaration in {path}: {line}")
+            yield path, Path(path).stem + "." + tail
+
+
 def compare(expected, rows, files):
-    selected = {path for path, _ in expected}
-    for key in sorted(expected.keys() | rows.keys()):
+    unselected = set(unselected_tests(files - {path for path, _ in expected}))
+    for key in sorted(expected.keys() | rows.keys() | unselected):
         path, name = key
         full, want, _ = expected.get(key, (None, None, False))
         row, source = rows.get(key, ({"path": path, "name": name, "result": "missing"}, None))
-        if want is None:
-            status = "unselected" if path in files and path not in selected else "unexpected"
-        elif source is None:
+        if source is None:
             status = "missing"
+        elif want is None:
+            status = "unselected" if key in unselected else "unexpected"
         elif row["result"] != want:
             status = "mismatch"
         else:
@@ -108,7 +126,7 @@ def main():
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise ValueError("expected Zig 0.17.1")
     files = {str(p.relative_to(TREE)) for p in TREE.rglob("*.zig")}
-    cmd = ["zig", "test", ROOT, "-target", "x86_64-linux-none", "-O", "Debug"]
+    cmd = ["zig", "test", ROOT, "-target", "x86_64-linux-musl", "-O", "Debug"]
     run = subprocess.run(cmd, check=False, stderr=subprocess.PIPE, text=True)
     if run.returncode:
         sys.exit(run.stderr)
