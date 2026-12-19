@@ -583,6 +583,24 @@ test "a union method specializes on the captured type even without payload bytes
     , "start", 42);
 }
 
+test "a local constant borrows its sibling global through optional anyopaque" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        x: u8,
+        \\        var storage: @This() = undefined;
+        \\        const ptr = &storage;
+        \\        fn present(p: ?*anyopaque) bool { return p != null; }
+        \\    };
+        \\    if (S.present(null)) return 1;
+        \\    if (!S.present(S.ptr)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime unions preserve the declared type, active field and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

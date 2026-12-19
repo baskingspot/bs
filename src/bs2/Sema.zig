@@ -4019,11 +4019,19 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     if (decl.type_body == null and instructions.len == 1 and ref.toIndex() == instructions[0]) {
         const idx = instructions[0];
         const value: ?Local = switch (p.tag(idx)) {
-            .decl_val => blk: {
+            .decl_val, .decl_ref => blk: {
                 const member = s.localMember(ordinal, try p.declName(ref)) catch |err| switch (err) {
                     error.MissingMember => break :blk null,
                     else => return err,
                 };
+                if (p.tag(idx) == .decl_ref) {
+                    if (member.kind != .@"var" and !p.selfInitializer(member)) {
+                        if (!try p.isThisBody(member.type_body orelse break :blk null)) break :blk null;
+                    }
+                    const binding = (try s.bindLocalStorage(ordinal, member, s.next_order)).binding;
+                    if (binding.dependency.kind != .global or binding.dependency.kind.global.ty != .record) break :blk null;
+                    break :blk try s.globalLocal(binding, ref);
+                }
                 break :blk try s.localConstant(ordinal, member, depth + 1);
             },
             .extended => if (Program.generic.captureSlot(p.zir, idx)) |slot|
