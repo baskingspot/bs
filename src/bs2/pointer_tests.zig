@@ -235,6 +235,43 @@ test "many pointer parameters follow imported record aliases across edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "projected union tag aliases preserve the declaring union across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const Pending = api.Op.Pending;
+        \\const Raw = extern struct { tag: u8 };
+        \\fn check(raw: *const anyopaque) u8 {
+        \\    const p: *const Pending = @ptrCast(@alignCast(raw));
+        \\    const Tag = @typeInfo(
+    ;
+    const tail =
+        \\).@"union".tag_type.?;
+        \\    if (p.tag == Tag.read) return 42;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { const raw = Raw{ .tag = 1 }; return check(&raw); }
+    ;
+    const api = "pub const Op = union(enum) {";
+    const members =
+        \\    pub const Tag = @typeInfo(Op).@"union".tag_type.?;
+        \\    pub const Pending = struct { tag: Tag };
+        \\};
+        \\pub const Other = union(enum) { idle, read: u32 };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "api.Op" ++ tail },
+        .{ .path = "api.zig", .bytes = api ++ "idle, read: u32," ++ members },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "api.Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "api.Op" ++ tail;
+    files[1].bytes = api ++ "read: u32, idle," ++ members;
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "tagged union field layout follows nested records with declarations across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

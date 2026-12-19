@@ -24315,8 +24315,12 @@ fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldTy
 // Tag edits can preserve both the method text and the carrier. A receiver
 // or field can cross files without a named import of the enum in the caller.
 fn observedEnum(s: *Sema, file: *const Files.File, inst: Inst.Index, name: []const u8) !*const Enum {
+    const inferred = file.program.data(inst).extended.opcode == .union_decl;
     if (file != s.file) {
         try s.visit(&.{});
+    } else if (inferred) {
+        const p = &file.program;
+        try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(name) orelse return error.UnsupportedSignature));
     } else if (std.mem.cutScalar(u8, name, ':')) |parts| {
         const p = &file.program;
         try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(parts[0]) orelse return error.UnsupportedSignature));
@@ -24324,6 +24328,7 @@ fn observedEnum(s: *Sema, file: *const Files.File, inst: Inst.Index, name: []con
         if (try s.rootEnum(name)) |ty| return ty;
         return try s.namedEnum(.decl(name), false) orelse error.TypeMismatch;
     }
+    if (inferred) return (try s.namedUnion(file, inst)).tag orelse error.UnsupportedUnionTag;
     return s.fileEnum(file, inst, name);
 }
 
@@ -27978,7 +27983,7 @@ const PointerLayout = struct {
     }
 
     // A union's inferred tag depends on its field count, not the payload layouts.
-    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl) !?Layout {
+    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl, field: ?*Field) !?Layout {
         const owner = bound.owner orelse return null;
         const p = &bound.file.program;
         if (p.data(owner).extended.opcode != .union_decl) return null;
@@ -27993,8 +27998,12 @@ const PointerLayout = struct {
         if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
         if (namespace.container(&p.zir, p.decls.get(name) orelse return null) != owner) return null;
         if ((try union_decl.read(&p.zir, owner)).tag != .inferred) return null;
+        try p.checkDecl(decl);
         const count = p.zir.getUnionDecl(owner).field_names.len;
-        return integerLayout(s, enum_tags.Assignment.init(null, @intCast(count)).tag);
+        const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
+        // Keep the union identity for projection without resolving its payloads here.
+        if (field) |f| f.value = .{ .tag = .{ .file = bound.file.path, .name = name, .ty = tag, .inst = owner } };
+        return integerLayout(s, tag);
     }
 
     fn errorStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!struct { set: Program.ErrorSet, child: Inst.Ref, storage: Layout.ErrorUnion } {
@@ -28098,13 +28107,18 @@ const PointerLayout = struct {
             }
         }
         const ns: ?Files.Namespace = if (sibling) |idx| blk: {
-            if (child != ref) break :blk null;
             const alias = p.zir.getDeclaration(idx);
+            const bound: Files.ScalarDecl = .{ .file = file, .decl = alias, .index = null, .owner = scope.?.owner };
+            if (path.fields.len == 0) {
+                if (try reflectedTag(s, bound, if (child == ref) field else null)) |tag|
+                    return if (child == ref) tag else optionalStorage(tag, field);
+            }
+            if (child != ref) break :blk null;
             if (path.fields.len == 0 and try conditionalAlias(p, alias)) {
                 if (depth >= 64) return error.ExpressionTooDeep;
                 var walk: ScalarWalk = .{ .reached = reached.* };
                 var level = depth;
-                const selected = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = scope.?.owner }, &walk, &level);
+                const selected = try s.selectedInitializer(bound, &walk, &level);
                 reached.* = walk.reached;
                 return storage(s, file, scope, selected, field, level, reached);
             }
@@ -28141,7 +28155,7 @@ const PointerLayout = struct {
         if (child != ref) {
             if (path.fields.len != 0 and sibling == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-                if (try reflectedTag(s, bound)) |tag| return optionalStorage(tag, field);
+                if (try reflectedTag(s, bound, null)) |tag| return optionalStorage(tag, field);
             }
             // Only proven error sets use the reserved zero error code for null.
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {
@@ -28179,7 +28193,7 @@ const PointerLayout = struct {
         const def = s.typeDefinition(file, path, reached) catch |err| {
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-            return try reflectedTag(s, bound) orelse return err;
+            return try reflectedTag(s, bound, field) orelse return err;
         };
         if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
             var walk: ScalarWalk = .{};
@@ -28787,7 +28801,10 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
             } else try file.program.optionalRecordPointer(field.raw.*, ns.container, null) orelse field.value,
             .aligned_bytes = field.aligned_bytes,
             .file = file,
-            .enumeration = field.enumeration,
+            .enumeration = field.enumeration orelse if (field.value == .tag)
+                try s.observedEnum(s.files.by_path.get(field.value.tag.file).?, field.value.tag.inst, field.value.tag.name)
+            else
+                null,
             .field = &layout.fields[index],
         };
     }
