@@ -641,6 +641,44 @@ test "pointer array peers weaken access without copying pointees or sharing slot
     , "main"));
 }
 
+test "runtime pointer array peers select independent slots and keep aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn choose(t: bool) u8 {
+        \\    var x: u8 = 3;
+        \\    var y: u8 = 7;
+        \\    const a = [2]*u8{ &x, &y };
+        \\    const b = [2]*const u8{ &y, &x };
+        \\    var c = if (t) a else b;
+        \\    const d = if (t) b else a;
+        \\    if (@TypeOf(c) != [2]*const u8 or @TypeOf(d) != @TypeOf(a, b)) return 0;
+        \\    c[0] = c[1];
+        \\    x += 1;
+        \\
+    ;
+    const end = "} export fn start() u8 { return choose(true) + choose(false) * 2; }";
+    try tests.checkSource(&s, source ++ "return c[0].* * 10 + d[1].* + a[0].*;" ++ end, "start", 180);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "d[0].* = 0; return c[0].*;" ++ end, "start"));
+}
+
+test "mutable array and tuple peers snapshot the selected array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(t: bool) i32 {
+        \\    const a = [3]i32{1, 2, 3};
+        \\    const b = .{4, 5, 6};
+        \\    var x = if (t) a else b;
+        \\    var y = if (t) b else a;
+        \\    x[0] += 10;
+        \\    y[1] += 20;
+        \\    return x[0] + y[1] * 2 + a[0] + a[1];
+        \\}
+        \\export fn start() i32 { return choose(true) + choose(false) * 2; }
+    , "start", 186);
+}
+
 test "generic array peers pass addresses by value and preserve pointee access" {
     var s = Session.init(gpa);
     defer s.deinit();

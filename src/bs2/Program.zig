@@ -4065,6 +4065,7 @@ pub const TupleField = struct {
 /// comptime fields needs new storage, owned by the query's scratch arena.
 pub const AggregatePeer = union(enum) {
     array: ArrayType,
+    address_array: TypeValue.AddressArray,
     vector: FixedArray,
     exact_vector: Vector,
     record: *const Record,
@@ -4076,6 +4077,14 @@ pub const AggregatePeer = union(enum) {
         // A vector takes precedence and reconciles all non-tuple lanes.
         var merged = operands[0];
         for (operands) |operand| {
+            if (operand == .address_array) {
+                var array = operand.address_array;
+                for (operands) |peer| {
+                    if (peer != .address_array or peer.address_array.len != array.len) return error.TypeMismatch;
+                    array.elem = try array.elem.peer(peer.address_array.elem);
+                }
+                return .{ .address_array = array };
+            }
             if (operand == .exact_vector) {
                 const v = operand.exact_vector;
                 for (operands) |peer| switch (peer) {
@@ -4094,7 +4103,7 @@ pub const AggregatePeer = union(enum) {
             var lanes: ScalarPeers = .empty;
             for (operands) |peer| {
                 const shape = switch (peer) {
-                    .record, .exact_vector => return error.TypeMismatch,
+                    .record, .exact_vector, .address_array => return error.TypeMismatch,
                     .tuple, .tuple_len => {
                         const count = if (peer == .tuple) peer.tuple.len else peer.tuple_len;
                         if (len != count) return error.TypeMismatch;

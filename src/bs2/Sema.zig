@@ -21720,8 +21720,9 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
     };
     if (value == .sequence and value.sequence.array and !s.locals.contains(rhs)) {
         const tag = s.file.program.tag(rhs.toIndex().?);
-        if (!error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
-        if (!value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
+        if (!error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val and tag != .block) return error.UnsupportedBody;
+        // A block may select an existing const array, even one on the stack.
+        if (tag == .block or !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
         try s.bindMutableAggregate(dest, value);
         return null;
     }
@@ -41101,6 +41102,7 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
     if (local == .optional_vector_slot) return .{ .optional_wide = .{ .vector = local.optional_vector_slot.ty } };
     if (local == .indirect_vector_slot) return .{ .vector = local.indirect_vector_slot.ty };
     if (local == .sequence and local.sequence.array) {
+        if (local.sequence.elem == .address) return .{ .address_array = .{ .len = try local.sequence.fixedLen(s), .elem = local.sequence.elem.address } };
         const array = try local.sequence.arrayInfo(s);
         return .{ .array = .{ .ty = array.ty, .sentinel = array.sentinel } };
     }
@@ -41263,6 +41265,7 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local == .empty_vector) return .{ .vector = .{ .len = 0, .elem = try local.empty_vector.lane.child().scalar() } };
     if (local == .undef) switch (local.undef) {
         .array => |array| return .{ .array = array },
+        .address_array => |array| return .{ .address_array = array },
         .vector => |v| return .{ .vector = .{ .len = v.len, .elem = try v.lane.child().scalar() } },
         else => {},
     };
@@ -41270,8 +41273,8 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local == .record and local.record.borrow == .none) return .{ .record = local.record.ty };
     if (local == .tuple) return .{ .tuple = local.tuple.fields orelse return error.UnsupportedSignature };
     if (local == .sequence and local.sequence.array) {
-        const array = try local.sequence.arrayInfo(s);
-        return .{ .array = .{ .ty = array.ty, .sentinel = array.sentinel } };
+        const ty = (try s.aggregateLoadType(local)).?;
+        return if (ty == .address_array) .{ .address_array = ty.address_array } else .{ .array = ty.array };
     }
     return null;
 }
@@ -41937,16 +41940,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .record_array_type = ty };
         }
-        if (index == 0 and local.arrayValue() and local.sequence.elem == .address) {
-            const len = try local.sequence.fixedLen(s);
-            var elem = local.sequence.elem.address;
-            for (args[1..]) |other| {
-                const v = try s.queryOperand(other);
-                if (!v.arrayValue() or v.sequence.elem != .address or try v.sequence.fixedLen(s) != len) return error.TypeMismatch;
-                elem = try elem.peer(v.sequence.elem.address);
-            }
+        if (args.len == 1 and local.arrayValue() and local.sequence.elem == .address) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .address_array = .{ .len = len, .elem = elem } } };
+            return .{ .type_value = (try s.aggregateLoadType(local)).? };
         }
         if (args.len > 1 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
             var pair: [2]Program.AggregatePeer = undefined;
@@ -41963,6 +41959,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (nullable) return .{ .type_value = (try optionalScalarType(try vectorTypeValue(result.vector.len, result.vector.elem))).? };
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
+                .address_array => |array| .{ .type_value = .{ .address_array = array } },
                 .vector => |v| .{ .type_value = try vectorTypeValue(v.len, v.elem) },
                 .exact_vector => |v| .{ .type_value = .{ .vector = v } },
                 .record => (try s.localShape(local)).?,
@@ -54498,7 +54495,7 @@ const AggregateJoin = struct {
     fn resolve(s: *Sema, peers: []const Program.AggregatePeer) !AggregateJoin {
         const peer = try Program.AggregatePeer.resolve(peers, s.evaluation.scratch);
         return switch (peer) {
-            .array, .vector, .tuple => .{ .peer = peer },
+            .array, .address_array, .vector, .tuple => .{ .peer = peer },
             else => error.UnsupportedExpression,
         };
     }
@@ -54517,6 +54514,7 @@ const AggregateJoin = struct {
             return (try s.storeFields(j.peer.tuple, tuple.tuple.values, .tuple)).ptr;
         }
         // A load already snapshots a mutable array in its own arm.
+        if (j.peer == .address_array) return if (value.arrayValue()) value.sequence.ptr else error.TypeMismatch;
         if (value.arrayValue() and j.peer == .array) return value.sequence.ptr;
         const shape = if (j.peer == .vector) j.peer.vector else j.peer.array.ty;
         const elem = shape.elem;
@@ -54539,12 +54537,15 @@ const AggregateJoin = struct {
             return slots.snapshot(s);
         }
         if (j.peer == .vector) return s.loadLanes(ptr, j.peer.vector.elem, j.peer.vector.len, false);
-        const array = j.peer.array;
+        const array: LayoutQuery.ArraySpec = if (j.peer == .address_array)
+            .{ .elem = .{ .address = j.peer.address_array.elem }, .len = j.peer.address_array.len, .sentinel = null }
+        else
+            .{ .elem = .{ .scalar = j.peer.array.ty.elem }, .len = j.peer.array.ty.len, .sentinel = j.peer.array.sentinel };
         // No arm's length definition dominates the join.
         return .{ .sequence = .{
             .ptr = ptr,
-            .elem = .{ .scalar = array.ty.elem },
-            .len = try s.coerce(.{ .literal = array.ty.len }, usize_type),
+            .elem = array.elem,
+            .len = try s.coerce(.{ .literal = array.len }, usize_type),
             .array = true,
             .sentinel = array.sentinel,
             .local_storage = true,
