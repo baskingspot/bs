@@ -1018,6 +1018,19 @@ const Reader = struct {
             const inst = r.zir.instructions.get(@backingInt(i));
             if (inst.tag == .as_node) source = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand;
         }
+        // AstGen appends a coerced void break even when a final if returns
+        // on both edges. Sema must lower the statements and prove no fallthrough.
+        if (r.mode == .catch_return and source == .void_value and body.len >= 4) {
+            const check = body[body.len - 4];
+            const restore = r.zir.instructions.get(@backingInt(body[body.len - 2]));
+            if (r.zir.instructions.items(.tag)[@backingInt(check)] == .ensure_result_used and
+                body[body.len - 3].toRef() == value and restore.tag == .extended and restore.data.extended.opcode == .restore_err_ret_index)
+            {
+                var terminal: Arm = .init(body[0 .. body.len - 3], check.toRef(), index);
+                terminal.terminal_statements = true;
+                return terminal;
+            }
+        }
         var array = source;
         var coercion: Inst.Ref = .none;
         var destination: Inst.Ref = .none;
@@ -1106,6 +1119,9 @@ const Reader = struct {
                     if (ref == value) break;
                     const inst = r.zir.instructions.get(@backingInt(user));
                     switch (inst.tag) {
+                        .bit_reverse, .byte_swap => if (inst.data.un_node.operand == ref) {
+                            ref = user.toRef();
+                        },
                         .as_node => {
                             if (r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand == ref) ref = user.toRef();
                         },

@@ -1422,6 +1422,14 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 .callback => if (f.fixed or ty.callback != .known) return null,
                 .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
+                .packed_record => |r| {
+                    // An inferred backing integer has no ABI signedness.
+                    if (p.zir.getStructDecl(r.inst).backing_int_type_body == null) return null;
+                    switch (r.int.bits()) {
+                        8, 16, 32, 64 => {},
+                        else => return null,
+                    }
+                },
                 .tag => |t| {
                     if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getEnumDecl(t.inst).tag_type_body == null) return null;
                     switch (t.ty.bits()) {
@@ -2073,7 +2081,7 @@ pub const Record = struct {
                 .relocate => if (!a.elem.same(.byte)) return false,
                 .many => if (a.elem != .scalar) return false,
             },
-            .tag => if (use != .relocate) return false,
+            .tag, .packed_record => if (use != .relocate) return false,
             .optional_record => |child| if (use != .relocate or !child.scalarFields()) return false,
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,
@@ -5393,8 +5401,7 @@ pub const Factory = struct {
         return if (ty == .slice) ty.slice else error.UnsupportedSignature;
     }
 
-    fn resultRecord(f: *const Factory, p: *const Program, slot: u16, resolver: anytype) !?*const Record {
-        const arg = try f.capture(p, slot);
+    fn resultRecord(arg: Argument, resolver: anytype) !?*const Record {
         if (arg == .record_type) return arg.record_type.record;
         if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_struct and arg.inline_struct == .declared) {
             const record = try resolver.declaredRecord(arg.inline_struct.declared);
@@ -7212,6 +7219,8 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .pointer and !ptr.many)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
+                if (arg_type.type_arg == .array and !ptr.many and !param.optional and arg_type.type_arg.array.sentinel == null)
+                    return sig.setElement(index, arg_type.type_arg.array.asRow());
                 if (arg_type.type_arg != .ref) return error.UnsupportedSignature;
                 break :blk arg_type.type_arg.ref;
             };
@@ -8535,6 +8544,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (generic.captureSlot(p.zir, info.ret_ty_body[0])) |slot| {
             const arg = try c.factory.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+            if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };
         }
     };
     if (context) |c| if (!info.inferred_error_set and !c_abi) {
@@ -8559,7 +8569,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const arg = try c.factory.capture(p, generic.captureSlot(p.zir, body[0]).?);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, true);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union) return .{ .optional_tagged = try resolver.capturedTagged(arg.inline_union.file, arg.inline_union.index) orelse return error.UnsupportedSignature };
-            if (try c.factory.resultRecord(p, generic.captureSlot(p.zir, body[0]).?, resolver)) |r| return .{ .optional_record = r };
+            if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;
             if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };

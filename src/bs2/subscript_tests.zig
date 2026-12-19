@@ -72,6 +72,44 @@ test "nested record arrays copy rows at runtime and comptime across layout edits
     try tests.checkSource(&s, prefix ++ "u8" ++ body, "start", 84);
 }
 
+test "an array receiver borrows its owner and a partial copy keeps the rows' slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Handle = struct { context: *anyopaque };
+        \\const Row = struct {
+        \\    bytes: []const u8,
+        \\    value: u8,
+        \\    inline fn visit(row: *Row, h: Handle) error{Empty}!void {
+        \\        const extra: *u8 = @ptrCast(h.context);
+        \\        if (row.bytes.len == 0) return error.Empty;
+        \\        row.value = row.bytes[0] + extra.*;
+        \\    }
+        \\};
+        \\const Table = struct { rows: [3]Row, len: usize };
+        \\fn read(bytes: []const u8, h: Handle) error{Empty}!Table {
+        \\    var table: Table = .{ .rows = undefined, .len = 2 };
+        \\    table.rows[0] = .{ .bytes = bytes, .value = 0 };
+    ;
+    const tail =
+        \\    table.rows[1] = .{ .bytes = rest, .value = 1 };
+        \\    for (table.rows[0..table.len]) |*r| try r.visit(h);
+        \\    return table;
+        \\}
+        \\export fn start() u8 {
+        \\    var extra: u8 = 3;
+        \\    const result = read(&.{ 11, 25 }, .{ .context = &extra }) catch return 1;
+        \\    return result.rows[0].value + result.rows[1].value;
+        \\}
+    ;
+    const good = head ++ "const rest = bytes[1..];" ++ tail;
+    try tests.checkSource(&s, good, "start", 42);
+    try tests.checkSource(&s, head ++ "const rest = bytes[2..];" ++ tail, "start", 1);
+    const local = "var buf = [_]u8{0}; buf[0] = bytes[1]; const rest: []const u8 = &buf;";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "an undefined imported array alias supplies mutable storage to an optional output pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1479,6 +1517,52 @@ test "error propagation preserves an independent caller pointer in a mixed recor
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "data" ++ tail ++ "h.data = h.scratch; }", "start"));
     const pos = comptime std.mem.find(u8, tail, "[*]u8").? + 3;
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "data" ++ tail[0..pos] ++ "align(8) " ++ tail[pos..] ++ read, "start"));
+}
+
+test "a mixed header keeps its control pointer only across the proven syscall" {
+    const caller =
+        \\const Out = struct { bytes: []u8 };
+        \\const Header = extern struct {
+        \\    scratch: ?*anyopaque, size: u32, vectors: usize, count: usize,
+        \\    data: ?*anyopaque, len: usize, flags: u32,
+        \\};
+        \\fn replace(out: *Out) void {
+        \\    var tmp = [_]u8{ 3, 4 };
+        \\    var h = Header{ .scratch = tmp[0..].ptr, .size = 2, .vectors = 0, .count = 0,
+        \\        .data = out.bytes.ptr, .len = 2, .flags = 0 };
+        \\    _ = invoke(42, &h, 0);
+        \\    out.* = .{ .bytes = if (h.data) |p| @as([*]u8, @ptrCast(p))[0..h.len] else out.bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 6, 17, 8 };
+        \\    var out = Out{ .bytes = &a };
+        \\    replace(&out);
+        \\    return out.bytes[1];
+        \\}
+        \\fn invoke(fd: u32, h: *Header, flags: u32) usize {
+    ;
+    const forward = "return raw(47, fd, @intFromPtr(h), flags); }";
+    const signature = "fn raw(n: usize, a: usize, b: usize, c: usize) usize {";
+    const body =
+        \\    return asm volatile ("syscall"
+        \\        : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (n), [fd] "{rdi}" (a), [msg] "{rsi}" (b), [flags] "{rdx}" (c),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+    ;
+    const leaf = signature ++ body;
+    // Compile only. Change each side of the forwarding edge independently.
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(caller ++ forward ++ leaf, "start");
+    defer gpa.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "h.data = h.scratch; " ++ forward ++ leaf, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "return raw(46, fd, @intFromPtr(h), flags); }" ++ leaf, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ forward ++
+        "fn raw(a: usize, n: usize, b: usize, c: usize) usize {" ++ body, "start"));
+    const recovered = try s.compile(caller ++ forward ++ leaf, "start");
+    defer gpa.free(recovered);
+    try testing.expectEqual(4, s.committed.?.reused);
 }
 
 test "a local record sequence requires a non-retaining consumer on every loop iteration" {

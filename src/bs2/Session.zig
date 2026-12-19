@@ -784,13 +784,14 @@ const Snapshot = struct {
     // Resolve each forwarding step against this revision, not the callee
     // seen when the caller was compiled. A chain longer than the unit count
     // repeats a body; leave cycles to the conservative retention check.
-    fn consumesBytes(s: *const Snapshot, first: usize, inputs: call_borrow.Inputs) bool {
+    fn consumesBytes(s: *const Snapshot, first: usize, inputs: call_borrow.Inputs, callbacks: call_borrow.Inputs) bool {
         var sources = inputs;
         var index = first;
         for (0..s.units.count()) |_| {
             const unit = &s.units.values()[index];
             sources = unit.retention.byte_uses.forwarded(sources) orelse return false;
             if (sources.count() == 0) return true;
+            if (unit.retention.byte_uses.indirect) return sources.subsetOf(callbacks);
             if (unit.relocations.len != 1 or unit.relocations[0].kind != .call) return false;
             index = s.units.getIndex(unit.relocations[0].target) orelse return false;
         }
@@ -886,9 +887,17 @@ const Snapshot = struct {
     fn blockingWait(s: *const Snapshot, caller: *const Unit, wait: u32, decoder: u32) bool {
         const decode = s.units.getPtr(caller.relocations[decoder].target) orelse return false;
         const wrapper = s.units.getPtr(caller.relocations[wait].target) orelse return false;
-        if (decode.retention.wait_body != .decoder or wrapper.retention.wait_body != .wait4) return false;
-        const syscall = s.units.getPtr(wrapper.relocations[wrapper.retention.wait_body.wait4].target) orelse return false;
-        return syscall.retention.wait_body == .syscall4;
+        if (decode.retention.linux_body != .decoder or wrapper.retention.linux_body != .wait4) return false;
+        const syscall = s.units.getPtr(wrapper.relocations[wrapper.retention.linux_body.wait4].target) orelse return false;
+        return syscall.retention.linux_body == .syscall4;
+    }
+
+    fn receivesMessage(s: *const Snapshot, wrapper: *const Unit) bool {
+        if (wrapper.retention.linux_body != .recvmsg) return false;
+        const edge = wrapper.relocations[wrapper.retention.linux_body.recvmsg];
+        if (edge.kind != .call) return false;
+        const syscall = s.units.getPtr(edge.target) orelse return false;
+        return syscall.retention.linux_body == .syscall3;
     }
 
     const Symbols = std.array_hash_map.String(void);
@@ -963,6 +972,7 @@ const Snapshot = struct {
             if (u.retention.check_indirect != null or u.retention.check_expanded != null) guarded = true;
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (dep.expanded_borrow != null) expanded_calls = true;
+                if (dep.check_expanded != null) guarded = true;
                 if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;
@@ -990,9 +1000,11 @@ const Snapshot = struct {
                 }
                 const site = dep.check_retention orelse continue;
                 guarded = true;
-                if (!dep.require_view and dep.require_unused.count() == 0) continue;
+                if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
                 if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| {
-                    if ((!dep.require_view or callee.retention.returns_view) and dep.require_unused.subsetOf(callee.retention.unused_inputs)) continue;
+                    if ((!dep.require_view or callee.retention.returns_view) and
+                        (!dep.require_control or callee.retention.unused_inputs.isSet(1) or s.receivesMessage(callee)) and
+                        dep.require_unused.subsetOf(callee.retention.unused_inputs)) continue;
                 };
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
                 if (live.?.contains(name)) return s.rejectRetention(session, name, site);
@@ -1000,14 +1012,19 @@ const Snapshot = struct {
             }
         }
         if (outputs) try s.checkOutputs(session);
-        if (!guarded) return;
+        if (!guarded and !expanded_calls) return;
 
         // Route indirect calls through one extra node. Taking an address
         // makes a target possible, but does not itself call that function.
         const indirect = units.len;
+        // Use the same target set as the indirect node. A callback can
+        // save an integer address without a typed descriptor store.
+        var callback_bytes: call_borrow.Inputs = .full;
         var graph = try call_borrow.Retention.init(scratch, units.len + 1);
         for (units, 0..) |*u, i| {
-            if (u.retention.stores_descriptor) graph.publish(i);
+            // @intFromPtr normally exposes the address. The exact recvmsg
+            // chain only lends it to the kernel for the duration of the call.
+            if (u.retention.stores_descriptor and !s.receivesMessage(u)) graph.publish(i);
             if (u.retention.forwards_descriptor) graph.forward(i);
             if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
             for (u.bindings(), u.relocations) |*dep, r| {
@@ -1019,6 +1036,7 @@ const Snapshot = struct {
                     graph.publish(caller);
                     continue;
                 };
+                if (caller == indirect) callback_bytes.setIntersection(units[callee].retention.byte_uses.consumed());
                 // A helper linking only this frame's records cannot publish
                 // them. Recheck its writes even when the caller was reused.
                 if (dep.record_arguments != .other and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
@@ -1031,9 +1049,11 @@ const Snapshot = struct {
                 graph.publish(indirect);
                 continue;
             };
+            callback_bytes.setIntersection(units[callee].retention.byte_uses.consumed());
             try graph.call(scratch, indirect, callee);
         };
         graph.propagate();
+        if (graph.retains(indirect)) callback_bytes = .empty;
 
         for (units, 0..) |*u, i| {
             const site: Location = blk: {
@@ -1041,20 +1061,22 @@ const Snapshot = struct {
                 if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
                 const closed = s.closedFrame(u);
                 for (u.bindings(), u.relocations) |*dep, r| {
+                    const origin = dep.check_expanded orelse dep.check_retention orelse continue;
+                    const target = s.units.getIndex(r.target) orelse break :blk origin;
+                    const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
+                    if (dep.check_expanded) |site| if (r.kind != .call or (!private and graph.retains(target))) break :blk site;
                     const site = dep.check_retention orelse continue;
-                    const target = s.units.getIndex(r.target) orelse break :blk site;
                     // An opaque write need not be a typed descriptor store.
                     // Check even graphs without publishers on every replay.
                     const proof = dep.sources;
                     const unused = units[target].retention.unused_inputs;
-                    const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
                     if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
                         if (slots.subsetOf(unused)) continue;
                     };
                     if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
                     if (!proof.records.subsetOf(units[target].retention.record_inputs)) break :blk site;
                     if (proof.bytes.count() != 0) {
-                        if (s.consumesBytes(target, proof.bytes)) continue;
+                        if (s.consumesBytes(target, proof.bytes, callback_bytes)) continue;
                     } else if (proof.records.count() != 0) continue;
                     break :blk site;
                 }

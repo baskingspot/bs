@@ -7,6 +7,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record copies preserve packed fields alongside borrowed bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Flags = packed struct(u8) { code: u7, high: bool };
+        \\const Item = struct { flags: Flags, name: []const u8 };
+        \\const Alias = Item;
+        \\fn copy(dst: []Alias, src: []const Item) void {
+        \\    const items = src;
+        \\    @memcpy(dst, items);
+        \\}
+    ;
+    const local =
+        \\    var bytes = [_]u8{ 1, 2 };
+        \\    const f: Flags = @bitCast(@as(u8, 135));
+        \\    var src: [1]Item = undefined;
+        \\    src[0] = .{ .flags = f, .name = &bytes };
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 {" ++ local ++
+        \\    var dst: [1]Item = undefined;
+        \\    copy(&dst, &src);
+        \\    bytes[1] = 35;
+        \\    if (!dst[0].flags.high) return 0;
+        \\    return dst[0].name[1] + dst[0].flags.code;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn escape(dst: []Item) void {" ++ local ++
+        \\    copy(dst, &src);
+        \\}
+        \\export fn start() u8 {
+        \\    var dst: [1]Item = undefined;
+        \\    escape(&dst);
+        \\    return dst[0].name[1];
+        \\}
+    , "start"));
+}
+
 test "record copies preserve optional byte views and cannot publish a caller's stack" {
     var s = Session.init(gpa);
     defer s.deinit();

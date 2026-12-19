@@ -948,6 +948,31 @@ test "a pointer publishes an optional union with a writable record slice" {
     , "start", 42);
 }
 
+test "a conditional optional union initializer copies the captured table only when present" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { count: usize, entries: []const u8 };
+        \\const Header = struct { table: ?Table };
+        \\const State = struct {
+        \\    lookup: ?union(enum) { other: u32, direct: struct { base: usize, table: Table } },
+        \\};
+        \\fn init(header: Header, base: usize) State {
+        \\    return .{ .lookup = if (header.table) |t| .{ .direct = .{ .base = base, .table = t } } else null };
+        \\}
+        \\fn read(s: *const State) usize {
+        \\    const u = s.lookup orelse return 7;
+        \\    return switch (u) { .other => 0, .direct => |d| d.base + d.table.count + d.table.entries[0] };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = init(.{ .table = null }, 9);
+        \\    const b = init(.{ .table = .{ .count = 5, .entries = "!" } }, 4);
+        \\    if (read(&a) != 7 or read(&b) != 42) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "an optional union field snapshots the active payload and checks presence before unwrap" {
     var s = Session.init(gpa);
     defer s.deinit();

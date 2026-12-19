@@ -415,14 +415,14 @@ pub const Sources = struct {
 
     pub const empty: Sources = .{ .bytes = .empty, .records = .empty, .unused = .empty, .fallback = .empty };
 
-    pub fn collect(values: []const ir.Value, args: []const ir.Ref, read_only: Inputs, snapshots: Inputs, destinations: Inputs) ?Sources {
+    pub fn collect(values: []const ir.Value, args: []const ir.Ref, byte_slices: Inputs, snapshots: Inputs, destinations: Inputs) ?Sources {
         var result: Sources = .empty;
         for (args, 0..) |ref, slot| {
             const kind = values[ref].kind;
             if (kind == .parameter) continue;
             if (destinations.isSet(slot)) return null;
             if (kind == .constant) continue;
-            if (read_only.isSet(slot)) {
+            if (byte_slices.isSet(slot)) {
                 result.bytes.set(slot);
             } else if (kind == .alloc and snapshots.isSet(slot)) {
                 result.records.set(slot);
@@ -545,7 +545,15 @@ pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: any
             if (site) |location| {
                 dep.check_retention = location;
                 for (args, 0..) |arg, slot| if (p.names(f, arg)) {
-                    dep.require_unused.set(slot);
+                    // Linux x86_64 recvmsg updates lengths and flags, never
+                    // the control pointer. Keep other obligations on this
+                    // same input separate: they still require non-use.
+                    if (slot == 1 and args.len == 3 and !c.variadic and p.region == .field and
+                        p.region.field == @offsetOf(std.os.linux.msghdr, "control") and
+                        f.values[base].kind.alloc.size == @sizeOf(std.os.linux.msghdr))
+                    {
+                        dep.require_control = true;
+                    } else dep.require_unused.set(slot);
                 };
             }
         },
@@ -589,13 +597,16 @@ pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: any
     return found;
 }
 
-// Each bit certifies that the address itself is never used except to load
-// bytes or as an input of the sole direct call. Keep every occurrence of a
+// Each bit certifies that the address itself is never used except to access
+// bytes or as an input of the sole call. Keep every occurrence of a
 // forwarded input: a wrapper can pass the same slice to two different slots.
 pub const ByteUses = struct {
     safe: Inputs,
     len: u8,
     from: [ir.max_arguments]u8,
+    indirect: bool = false,
+
+    const not_parameter = ir.max_arguments;
 
     pub const empty: ByteUses = .{ .safe = .empty, .len = 0, .from = undefined };
 
@@ -603,9 +614,19 @@ pub const ByteUses = struct {
         if (!sources.subsetOf(uses.safe)) return null;
         var next: Inputs = .empty;
         for (uses.from[0..uses.len], 0..) |slot, i| {
-            if (sources.isSet(slot)) next.set(i);
+            if (slot != not_parameter and sources.isSet(slot)) next.set(i);
         }
         return next;
+    }
+
+    // Stop at the indirect edge. Every possible callback must consume
+    // these inputs itself, without forwarding them to another call.
+    pub fn consumed(uses: *const ByteUses) Inputs {
+        var result = uses.safe;
+        for (uses.from[0..uses.len]) |slot| {
+            if (slot != not_parameter) result.unset(slot);
+        }
+        return result;
     }
 };
 
@@ -654,9 +675,9 @@ pub const Handles = struct {
     }
 };
 
-// Only the address is private. Loads and copies read the contents, whose
-// lifetime the caller checked separately. Charge every incoming edge before
-// an address can lose its identity in a merge or loop parameter.
+// Only the address is private. The caller checks the contents separately.
+// Charge every incoming edge before an address can lose its identity in
+// a merge or loop parameter.
 pub fn readAddresses(f: ir.Function) Inputs {
     return scanInputs(f, .address, null);
 }
@@ -824,11 +845,21 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             if (c.abi.extended_result) |result| scan.use(result.ptr);
             if (mode == .forward) continue;
             if (!expanded) if (bytes) |uses| {
-                if (c.target != null or c.variadic or c.len == 0 or uses.len != 0) return .empty;
+                if (c.variadic or c.len == 0 or uses.len != 0) return .empty;
+                if (c.target) |target| {
+                    scan.use(target);
+                    uses.indirect = true;
+                }
                 for (f.arguments[c.start..][0..c.len], 0..) |arg, i| {
                     const value = f.values[arg].kind;
-                    if (value != .parameter) return .empty;
-                    uses.from[i] = value.parameter;
+                    if (value == .parameter) {
+                        uses.from[i] = value.parameter;
+                    } else {
+                        // A projected context may accompany the slice. Charge
+                        // derived addresses here rather than losing their base.
+                        scan.use(arg);
+                        uses.from[i] = ByteUses.not_parameter;
+                    }
                 }
                 uses.len = c.len;
                 continue;
@@ -847,7 +878,9 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             scan.use(l.ptr);
         },
         .store => |s| {
-            scan.use(s.ptr);
+            // A store yields the stored word, never its destination. Unlike
+            // copy_bytes, it cannot expose the destination through its result.
+            if ((expanded or mode != .address) and (bytes == null or v.width != .byte)) scan.use(s.ptr);
             scan.use(s.value);
         },
         .copy_bytes => |c| {
@@ -866,10 +899,11 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward and mode != .handle) return .empty;
+            if (mode != .forward and mode != .handle and mode != .address) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
+        .unary => |u| if (mode == .address) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle) scan.use(ref) else return .empty,
         .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle) return .empty,
@@ -947,7 +981,11 @@ const InputScan = struct {
         const b = v.kind.binary;
         if (b.op != (if (s.mode == .bytes or s.mode == .address) ir.Op.add else ir.Op.bit_and)) return null;
         if (s.values[b.rhs].kind != .constant and !((s.mode == .bytes or s.mode == .address) and b.pointer_check == .offset)) return null;
-        const lhs = s.values[b.lhs].kind;
+        // A field offset can precede or follow an index. Bound the
+        // walk: a third projection charges the first two at its definition.
+        var lhs = s.values[b.lhs].kind;
+        if (s.mode == .address and lhs == .binary and lhs.binary.op == .add)
+            lhs = s.values[lhs.binary.lhs].kind;
         return if (lhs == .parameter) lhs.parameter else null;
     }
 
@@ -1082,6 +1120,23 @@ test "a byte load consumes the address but storing its offset publishes it" {
         const f: ir.Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 4 } }}, .result = .byte };
         try testing.expectEqual(value == 4, byteUses(f).safe.isSet(1));
         try testing.expect(!unusedInputs(f).isSet(1));
+    }
+}
+
+test "storing through an indexed field keeps its address private unless the stored word carries it" {
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1, .pointer_check = .offset } } },
+        .{ .width = .qword, .kind = .{ .constant = 8 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 3 } } },
+        undefined,
+    };
+    for ([_]ir.Ref{ 0, 2, 3, 4 }) |word| {
+        values[5] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = word } } };
+        const reads = readAddresses(.{ .values = &values, .arguments = &.{}, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 5 } }}, .result = .qword });
+        try testing.expectEqual(word == 3, reads.isSet(0));
+        try testing.expect(!reads.isSet(1));
     }
 }
 

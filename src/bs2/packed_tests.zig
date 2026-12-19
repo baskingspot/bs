@@ -8,6 +8,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local extern type arguments preserve unaligned packed fields across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "low: u9, flag: bool, high: u6", "low: u8, flag: bool, high: u7" }, .{ 42, 41 }) |fields, expected| {
+        try tests.checkSource(&s,
+            \\inline fn read(comptime T: type, bytes: *const [4]u8) T {
+            \\    var res: T = undefined;
+            \\    const dest: []u8 = @ptrCast(&res);
+            \\    @memcpy(dest, bytes);
+            \\    return res;
+            \\}
+            \\export fn start() u8 {
+            \\    const Packet = extern struct {
+            \\        prefix: u8,
+            \\        bits: packed struct(u16) {
+        ++ fields ++
+            \\        } align(1),
+            \\        suffix: u8,
+            \\    };
+            \\    const p = read(Packet, "\x0b\x80\x02\x1e");
+            \\    return p.prefix + p.suffix + @as(u8, @intFromBool(p.bits.flag));
+            \\}
+        , "start", expected);
+    }
+}
+
+test "extern packed fields require an explicit ABI backing integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const Packet = extern struct { bits: packed struct
+    ;
+    const tail = " }; return size(Packet); }";
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ " { x: u8 }" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "(u24) { x: u24 }" ++ tail, "start"));
+}
+
 test "typed tuple breaks join packed values without losing field names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -13,6 +13,24 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "reflected enum fields expose their tag type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) { first = 1, _ };
+        \\const Header = extern struct { kind: Kind, size: u64 };
+        \\export fn start() u8 {
+        \\    inline for (@typeInfo(Header).@"struct".field_types) |T| {
+        \\        switch (@typeInfo(T)) {
+        \\            .@"enum" => |e| return @bitSizeOf(e.tag_type),
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 32);
+}
+
 test "type queries distinguish selected panic and void without executing either" {
     var s = Session.init(gpa);
     defer s.deinit();

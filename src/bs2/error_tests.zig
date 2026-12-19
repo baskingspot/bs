@@ -5770,6 +5770,50 @@ test "a read catch operand only recovers exhaustion after progress" {
     }
 }
 
+test "a returned catch prong ends in a conditional with two explicit returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { done: bool, code: u8 };
+        \\fn read(n: u8) error{End, Bad, Full}!u8 {
+        \\    if (n == 0) return error.End;
+        \\    if (n == 1) return error.Bad;
+        \\    if (n == 2) return error.Full;
+        \\    return n;
+        \\}
+        \\fn parse(s: *State, n: u8) error{Invalid, Full, End}!u8 {
+        \\    return read(n) catch |err| switch (err) {
+        \\        error.End => {
+        \\            if (s.done) {
+        \\                return error.End;
+        \\            } else {
+        \\                s.code =
+    ;
+    const tail =
+        \\;
+        \\                return error.Invalid;
+        \\            }
+        \\        },
+        \\        error.Full => |e| return e,
+        \\        else => { s.code = 7; return error.Invalid; },
+        \\    };
+        \\}
+        \\fn probe(n: u8, done: bool) u8 {
+        \\    var s: State = .{ .done = done, .code = 0 };
+        \\    return parse(&s, n) catch |e| switch (e) {
+        \\        error.End => 1,
+        \\        error.Invalid => s.code,
+        \\        error.Full => 2,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return probe(0, true) * 100 + probe(0, false) * 10 + probe(1, true) + probe(2, false) + probe(5, false);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 144);
+    try tests.checkSource(&s, head ++ "6" ++ tail, "start", 174);
+}
+
 test "a returned catch switch remaps one error and forwards another by name" {
     var s = Session.init(gpa);
     defer s.deinit();

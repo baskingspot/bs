@@ -56,6 +56,45 @@ test "a queued factory method takes an anonymous record by value and tracks its 
     try tests.checkFiles(&s, &files, "start", 26);
 }
 
+test "pop forwards the anonymous record returned by a factory getter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const list =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        len: usize,
+        \\        pub fn pop(self: *Self) ?T {
+        \\            if (self.len == 0) return null;
+        \\            const val = self.get(self.len - 1);
+        \\            self.len -= 1;
+        \\            return val;
+        \\        }
+        \\        fn get(self: Self, index: usize) T {
+        \\            _ = self;
+        \\            return .{ .offset = index, .code = 41 };
+        \\        }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const State = struct { list: @import("list.zig").List(struct { offset: usize, code: u8 }) };
+        \\const Other = struct { offset: usize, code: u8 };
+        \\export fn start() usize {
+        \\    var state: State = undefined;
+        \\    state.list.len = 2;
+        \\    const item
+    ;
+    const tail = " = state.list.pop() orelse return 0; return item.offset + item.code; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ tail },
+        .{ .path = "list.zig", .bytes = list },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ ": Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "factory slice fields preserve captured record elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -702,6 +741,45 @@ test "factory methods borrow a record slot but pop an independent value" {
         \\}
         \\export fn answer() u32 { const p = leak() catch return 0; return p.a; }
     , "answer"));
+}
+
+test "a generic method borrows a pointer field through an incomplete receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct {
+        \\    n: u32,
+        \\    fn take(r: *Reader, comptime T: type, x: T) T {
+        \\        r.n += x;
+        \\        return r.n;
+        \\    }
+        \\};
+        \\const Box = struct { input: *
+    ;
+    const tail =
+        \\Reader, mode: @import("mode.zig").Mode };
+        \\fn make(r: *Reader) Box { return .{ .input = r, .mode = .a }; }
+        \\fn run(b: *Box, n: u32) u32 {
+        \\    const in = b.input;
+        \\    return in.take(u32, n);
+        \\}
+        \\export fn start() u32 {
+        \\    var r: Reader = .{ .n = 17 };
+        \\    var b = make(&r);
+        \\    const x = run(&b, 25);
+        \\    if (x != r.n) return 0;
+        \\    return x;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "mode.zig", .bytes = "pub const Mode = enum { a, b };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "factory pointer field addresses and generic methods share storage across edits" {
@@ -3784,6 +3862,62 @@ test "record array peers require equal lengths and nominal element identity" {
     , "start", 1);
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const B = struct { n: u8 };" ++ call ++ "[1]B{.{ .n = 1 }}); }", "start"));
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ call ++ "[2]A{.{ .n = 1 }, .{ .n = 3 }}); }", "start"));
+}
+
+test "a reflected array pointer specializes a generic aligned parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = extern struct { ident: [16]u8 };
+        \\fn change(comptime T: type, ptr: *align(1) T) void {
+        \\    changeElements(@typeInfo(T).array.child, ptr);
+        \\}
+        \\fn changeElements(comptime E: type, items: []E) void {
+        \\    items[items.len - 1] += 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var h: Header = .{ .ident = @splat(40) };
+        \\    inline for (@typeInfo(Header).@"struct".field_types, @typeInfo(Header).@"struct".field_names) |T, name| {
+        \\        change(T, &@field(&h, name));
+        \\    }
+        \\    return h.ident[15];
+        \\}
+    , "start", 42);
+}
+
+test "reflected record fields store into slices by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { n: u8, m: u8 };
+        \\const Row = struct { item: Item };
+        \\fn set(dst: []Dest, row: Row) void {
+        \\    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        \\        dst[1] = @field(row, name);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [2]Dest{ .{ .n = 1, .m = 3 }, .{ .n = 5, .m = 7 } };
+        \\    set(&items, .{ .item = .{ .n = 4, .m = 2 } });
+        \\    return items[0].n + items[1].n * 10 + items[1].m;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const Dest = Item;", "start", 43);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const Dest = struct { n: u8, m: u8 };", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\const Item = struct { bytes: []const u8 };
+        \\const Row = struct { item: Item };
+        \\fn set(dst: []Item) void {
+        \\    var buf = [1]u8{42};
+        \\    const row = Row{ .item = .{ .bytes = &buf } };
+        \\    dst[0] = @field(row, "item");
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [1]Item = undefined;
+        \\    set(&items);
+        \\    return items[0].bytes[0];
+        \\}
+    , "start"));
 }
 
 test "reflected record array fields pass by value to generic functions" {
@@ -9418,6 +9552,32 @@ test "generic calls bind record literals to the callee and forward them by value
     try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 42);
     fmt.bytes = "pub const Options = struct { pad: u8 = 1, fill: u8 = 7 };\n" ++ render;
     try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 29);
+}
+
+test "a field switch on @TypeOf distinguishes equal-layout extern records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { n: u8 };
+        \\const B = extern struct { n: u8 };
+        \\const Out = struct { second: bool, n: u8 };
+        \\fn classify(x: anytype) Out {
+        \\    return .{
+        \\        .second = switch (@TypeOf(x)) {
+        \\            A => false,
+        \\            B => true,
+        \\            else => @compileError("bad type"),
+        \\        },
+        \\        .n = x.n,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = classify(A{ .n = 11 });
+        \\    const b = classify(B{ .n = 31 });
+        \\    if (a.second or !b.second) return 0;
+        \\    return a.n + b.n;
+        \\}
+    , "start", 42);
 }
 
 test "generic record returns preserve both mantissa words across edits" {

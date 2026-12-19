@@ -10,6 +10,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an empty list initializer leaves its many pointer undefined without borrowing storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const List = struct {
+        \\    bytes: [*]u8,
+        \\    len: usize,
+        \\    const empty: List = .{ .bytes = undefined, .len = 0 };
+        \\};
+        \\const State = struct { list: List, n: usize };
+        \\fn init(n: usize) State {
+        \\    return .{ .list = .empty, .n = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const state = init(42);
+        \\    if (state.list.len != 0 or state.n != 42) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "local handle and external slice backing have distinct lifetimes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -60,6 +81,8 @@ test "local handle and external section bytes beside an inline array" {
         \\export fn start() u8 { return load("*")[0]; }
         \\fn read(h: Handle, t: *Table) error{Bad}![]const u8 {
         \\    _ = h;
+        \\    t.tag[t.bytes.len] = 42;
+        \\    if (t.tag[1] != 42) return error.Bad;
     ;
     try tests.checkSource(&s, source ++ "return t.bytes; }", "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return &t.tag; }", "start"));
@@ -8839,6 +8862,37 @@ test "an expanded inferred error edge can leave an incoming handle unused" {
     , "start", 42);
 }
 
+test "an expanded borrow checks its own stores and calls on replay" {
+    const head =
+        \\const View = struct { bytes: []const u8, n: u8 };
+        \\export fn start() u8 {
+        \\    var v = View{ .bytes = "!", .n = 0 };
+        \\    run(&v, "#");
+        \\    return v.n + v.bytes[0];
+        \\}
+        \\fn run(v: *View, keep: []const u8) void {
+        \\    var local = [_]u8{ 1, 7 };
+        \\    v.bytes = keep;
+        \\    read(v, &local);
+        \\}
+        \\inline fn read(v: *View, bytes: []const u8) void {
+    ;
+    const relay = head ++ "helper(v, bytes); } fn helper(v: *View, bytes: []const u8) void {";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, relay ++ "v.n = bytes[1]; }", "start", 42);
+    inline for (.{ head, relay }) |prefix| {
+        const source = prefix ++ "const alias = bytes[1..]; v.bytes = alias; }";
+        try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(source, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, relay ++ "v.n = bytes[0]; }", "start", 36);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "an expanded borrow needs a closed call graph even after a helper edit" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };
@@ -8872,6 +8926,54 @@ test "an expanded borrow needs a closed call graph even after a helper edit" {
     try tests.checkSource(&s, relay ++ "_ = cb; return msgs[0].bytes[0]; }", "start", 7);
     // Expansion reads a body, so only the independent leaf is reusable.
     try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "an incoming handle writes loop-local bytes until its callback retains them" {
+    const head =
+        \\const Sink = struct { saved: []u8, address: usize };
+        \\const Ops = struct { fill: *const fn (?*anyopaque, []u8) void };
+        \\const Handle = struct {
+        \\    ctx: ?*anyopaque,
+        \\    ops: *const Ops,
+        \\    fn write(h: Handle, bytes: []u8) void { h.ops.fill(h.ctx, bytes); }
+        \\};
+        \\export fn start() u64 {
+        \\    var buf = [_]u8{0};
+        \\    var sink = Sink{ .saved = &buf, .address = 0 };
+        \\    return invoke(&sink);
+        \\}
+        \\fn invoke(p: *anyopaque) u64 {
+        \\    return run(.{ .ctx = p, .ops = &.{ .fill = fill } });
+        \\}
+        \\fn run(h: Handle) u64 {
+        \\    var sum: u64 = 0;
+        \\    for (0..2) |_| {
+        \\        var x: u64 = 0;
+        \\        h.write(@ptrCast(&x));
+        \\        sum += x;
+        \\    }
+        \\    return sum;
+        \\}
+        \\fn fill(ctx: ?*anyopaque, bytes: []u8) void {
+        \\    const sink: *Sink = @ptrCast(@alignCast(ctx.?));
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "bytes[0] = sink.saved[0] + 21; }", "start", 42);
+    inline for (.{
+        "sink.saved = bytes; }",
+        "sink.address = @intFromPtr(bytes.ptr); }",
+    }) |body| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ body, "start"));
+        // Reject the loan at h.write, not the caller's longer-lived context.
+        try testing.expectEqual(20, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(head ++ body, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, head ++ "bytes[0] = sink.saved[0] + 17; }", "start", 34);
+    try testing.expectEqual(4, s.committed.?.reused);
 }
 
 test "a loop may lend read-only bytes beside a used opaque destination until the callee retains them" {
@@ -8985,6 +9087,7 @@ test "a fallible record call reads a temporary but only returns the other input 
         \\}
         \\fn load(other: *const Options, opts: *const Options) error{Bad}!Result {
         \\    var n = other.tag;
+        \\    if (@byteSwap(@as(u16, opts.tag) << 8) != 17) return error.Bad;
         \\    for (0..2) |_| n += opts.tag;
         \\    return .{ .bytes = "abc", .link = null, .address = @intFromPtr(
     ;
@@ -11486,6 +11589,46 @@ test "scalar reads after byte slice calls observe only bytes actually written" {
     try tests.checkSource(&s, start ++ "full(bytes(&x)); return @intFromBool(x == 0x1212121212121207); }", "start", 1);
     try testing.expectError(error.Uninitialized, s.begin(start ++ "_ = &x; return x; }", "start"));
     try testing.expectError(error.Uninitialized, s.begin(start ++ "full(bytes(&x)); x = undefined; return x; }", "start"));
+}
+
+test "byte view edits cannot initialize unrelated storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\fn full(b: []u8) void { @memset(b, 0xaa); }
+        \\export fn start() u16 {
+        \\    var x: u16 = undefined;
+        \\    full(bytes(&x));
+        \\    return x;
+        \\}
+    ;
+    const helper = "var data: [2]u8 = undefined; fn bytes(p: *u16) *[2]u8 { ";
+    const view = helper ++ "return @ptrCast(p); }";
+    const other = helper ++ "_ = p; return &data; }";
+    try tests.checkSource(&s, view ++ caller, "start", 0xaaaa);
+    try testing.expectError(error.Uninitialized, s.begin(other ++ caller, "start"));
+    try tests.checkSource(&s, view ++ caller, "start", 0xaaaa);
+}
+
+test "byte view replay checks the selected branch and actual loop trips" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn full(b: []u8) void { @memset(b, 9); }
+        \\fn partial(b: []u8) void { b[0] = 7; }
+        \\fn empty(_: []u8) void {}
+        \\fn run(n: u8) u16 {
+        \\    var x: u16 = undefined;
+        \\    const b: []u8 = @ptrCast(&x);
+    ;
+    inline for (.{ "0", "1" }, 0..) |n, i| {
+        const tail = "return x; } export fn start() u16 { return run(" ++ n ++ "); }";
+        try tests.checkSource(&s, head ++ "if (n == 0) { full(b); } else { full(b); partial(b); }" ++ tail, "start", if (i == 0) 0x909 else 0x907);
+        try tests.checkSource(&s, head ++ "if (n == 0) { x = 8; } else { full(b); }" ++ tail, "start", if (i == 0) 8 else 0x909);
+        try tests.checkSource(&s, head ++ "if (n == 0) { partial(b); } else { empty(b); }" ++ tail, "start", error.Uninitialized);
+        try tests.checkSource(&s, head ++ "partial(b); if (n == 0) { full(b); } else { empty(b); }" ++ tail, "start", if (i == 0) 0x909 else error.Uninitialized);
+        try tests.checkSource(&s, head ++ "var j: u8 = 0; while (j < n) : (j += 1) { full(b); }" ++ tail, "start", if (i == 0) error.Uninitialized else 0x909);
+    }
 }
 
 test "resetting an integer discards writes through a byte view even without a definite assignment" {

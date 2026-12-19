@@ -1,6 +1,5 @@
-//! Linux x86_64 wait4 writes the status on a positive return. With flags
-//! zero there is no non-error zero return. Check the caller and the three
-//! direct bodies separately, joining their facts by relocation each revision.
+//! Linux x86_64 syscall effects. Check the caller, wrapper and instruction
+//! separately, joining their facts by relocation each revision.
 
 const std = @import("std");
 
@@ -8,7 +7,7 @@ const call_borrow = @import("call_borrow");
 const ir = @import("ir");
 const Location = @import("source").Location;
 
-pub const Body = union(enum) { unknown, syscall4, wait4: u32, decoder };
+pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, wait4: u32, decoder };
 pub const Requirement = struct { wait: u32, decoder: u32, site: Location };
 
 fn constant(f: ir.Function, ref: ir.Ref, n: u64) bool {
@@ -28,17 +27,24 @@ pub fn classify(f: ir.Function, bindings: anytype) Body {
     if (f.result != .qword or f.blocks.len != 1 or f.blocks[0].exit != .ret) return .unknown;
     const result = f.blocks[0].exit.ret;
     const v = f.values;
-    if (v.len == 6 and result == 5 and v[5].kind == .syscall) {
-        const op = v[5].kind.syscall;
-        if (op.pair != null or op.len != 5) return .unknown;
-        for (f.arguments[op.start..][0..5], 0..) |arg, i| {
+    if (result + 1 != v.len) return .unknown;
+    if (v[result].kind == .syscall) {
+        const op = v[result].kind.syscall;
+        if (op.pair != null or op.len != result or (op.len != 4 and op.len != 5)) return .unknown;
+        for (f.arguments[op.start..][0..op.len], 0..) |arg, i| {
             if (v[arg].kind != .parameter or v[arg].kind.parameter != i or v[arg].width != .qword) return .unknown;
         }
-        return .syscall4;
+        return if (op.len == 4) .syscall3 else .syscall4;
     }
-    if (v.len != 8 or result != 7) return .unknown;
-    const args = arguments(f, result, 5) orelse return .unknown;
-    if (!constant(f, args[0], @backingInt(std.os.linux.syscalls.X64.wait4))) return .unknown;
+    // Both wrappers widen the first and third inputs and pass the pointer
+    // unchanged. Exact counts leave no room for stores or other calls.
+    const number: std.os.linux.syscalls.X64 = switch (v.len) {
+        7 => .recvmsg,
+        8 => .wait4,
+        else => return .unknown,
+    };
+    const args = arguments(f, result, v.len - 3) orelse return .unknown;
+    if (!constant(f, args[0], @backingInt(number))) return .unknown;
     for (args[1..], 0..) |arg, i| {
         if (v[arg].width != .qword) return .unknown;
         const narrow = i == 0 or i == 2;
@@ -47,7 +53,8 @@ pub fn classify(f: ir.Function, bindings: anytype) Body {
         if (v[param].kind != .parameter or v[param].kind.parameter != i or
             v[param].width != (if (narrow) ir.Width.dword else .qword)) return .unknown;
     }
-    return .{ .wait4 = call_borrow.bindingIndex(bindings, result) orelse return .unknown };
+    const binding = call_borrow.bindingIndex(bindings, result) orelse return .unknown;
+    return if (number == .recvmsg) .{ .recvmsg = binding } else .{ .wait4 = binding };
 }
 
 // Follow one path for the entire kernel error range. Ordered comparisons
@@ -100,6 +107,8 @@ fn rejectsErrors(f: ir.Function) bool {
     }
 }
 
+// wait4 writes the status on a positive return. With flags zero there is
+// no non-error zero return.
 pub const Read = struct {
     slot: ir.Ref,
     load: ir.Ref,

@@ -355,6 +355,31 @@ test "a failed try in an inline union switch skips only the chosen tail" {
     , "start", 42);
 }
 
+test "a switch result consumes a fallible operand through bit reversal or byte swap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(n: u16) error{Bad}!u16 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn decode(n: u16, kind: u8) error{Bad}!u32 {
+        \\    return switch (kind) {
+        \\        0 => 9,
+        \\        1 => @as(u32, @bitReverse(try read(n))) + 3,
+        \\        else => @as(u32, @byteSwap(try read(n))) + 7,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    if ((decode(0, 0) catch 0) != 9) return 0;
+        \\    if ((decode(0, 1) catch 5) != 5) return 1;
+        \\    if ((decode(0x4000, 1) catch 0) != 5) return 2;
+        \\    return decode(
+    ;
+    try tests.checkSource(&s, head ++ "0x2300, 2) catch 0; }", "start", 42);
+    try tests.checkSource(&s, head ++ "0x2300, 1) catch 0; }", "start", 199);
+}
+
 test "a failed try in a switch prong exits only the expanded function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1319,6 +1344,7 @@ test "a field initializer calls a nested union's named self constructor across e
         \\                .raw => .raw,
         \\            };
         \\        }
+        \\        fn tag(m: Metadata) Kind { return m; }
         \\    };
         \\};
         \\const Box = struct { metadata: Kind.Metadata };
@@ -1326,7 +1352,7 @@ test "a field initializer calls a nested union's named self constructor across e
         \\export fn start() u32 {
         \\    const a = make(.raw);
         \\    const b = make(.wrapped);
-        \\    if (a.metadata != .raw or b.metadata != .wrapped) return 0;
+        \\    if (a.metadata.tag() != .raw or b.metadata.tag() != .wrapped) return 0;
         \\    return b.metadata.wrapped.count;
         \\}
     ;
