@@ -2586,6 +2586,28 @@ test "catch switch runs stores before a bare return only on failure" {
     , "start", 42);
 }
 
+test "returned void catch unreachable traps only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn attempt(p: *u8, fail: bool) error{Busy}!void {
+        \\    p.* += 2;
+        \\    if (fail) return error.Busy;
+        \\}
+        \\fn wait(p: *u8, fail: bool) void {
+        \\    defer p.* *= 3;
+        \\    return attempt(p, fail) catch unreachable;
+        \\}
+        \\fn run(fail: bool) u8 {
+        \\    var n: u8 = 5;
+        \\    wait(&n, fail);
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return run(false); }", "start", 21);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return run(true); }", "start", error.ReachedUnreachable);
+}
+
 test "catch switch runs a guarded return before the prong's final value return" {
     var s = Session.init(gpa);
     defer s.deinit();
