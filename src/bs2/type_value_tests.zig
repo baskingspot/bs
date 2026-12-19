@@ -1385,6 +1385,34 @@ test "type comparisons follow imported aliases through edits" {
     try tests.checkFiles(&s, &files, "start", 33);
 }
 
+test "void comparisons follow a namespace alias without evaluating its declarations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const present =
+        \\pub const Feature = struct {
+        \\    pub const version = 23;
+        \\    const unused = @compileError("unused");
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Feature = api.Feature;
+        \\export fn start() u8 {
+        \\    if (Feature != void) return Feature.version;
+        \\    if (void == Feature) return 41;
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = present },
+    };
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[1].bytes = "pub const Feature = void;";
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[1].bytes = present;
+    try tests.checkFiles(&s, &files, "start", 23);
+}
+
 const lang_import = "pub const lang = @import(\"lang.zig\");";
 const lang_source =
     \\pub const Type = union(enum) {

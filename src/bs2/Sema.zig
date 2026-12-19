@@ -31900,7 +31900,9 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (try s.functionAddress(ref)) |value| return .{ .function = value };
     // A type comparison needs the declaration identity, not a runtime
     // representation of a record, enum or union.
-    if (peer.toIndex()) |i| if (s.file.program.tag(i) == .field_type_ref) if (try s.nominalLocal(ref)) |ty| return ty;
+    if (peer == .void_type or (peer.toIndex() != null and p.tag(peer.toIndex().?) == .field_type_ref)) {
+        if (try s.nominalLocal(ref)) |ty| return ty;
+    }
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
         if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
     };
