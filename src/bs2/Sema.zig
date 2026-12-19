@@ -40382,7 +40382,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     const base = switch (p.tag(address)) {
         .extended => if (extendedAlloc(p, address)) arg else return error.TypeMismatch,
-        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr => arg,
+        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr, .switch_block_ref => arg,
         .alloc_comptime_mut => if (s.evaluation.depth != 0) arg else return error.TypeMismatch,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
@@ -40434,7 +40434,12 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (r.borrow == .none or (writable and r.borrow != .writable)) return error.TypeMismatch;
         return .{ .ptr = r.ptr, .base = r.writer, .local = r.local_projection or r.borrows_local };
     }
-    if ((r.borrow != .none) != (p.tag(address) == .param or p.tag(address) == .as_node or p.tag(address) == .optional_payload_safe_ptr)) return error.TypeMismatch;
+    // Even a switch_block_ref can bind a value copy in another prong.
+    const borrowed = switch (p.tag(address)) {
+        .param, .as_node, .optional_payload_safe_ptr, .switch_block_ref => true,
+        else => false,
+    };
+    if ((r.borrow != .none) != borrowed) return error.TypeMismatch;
     if (writable and !r.writable(base)) return error.TypeMismatch;
     return .{ .ptr = r.ptr, .base = r.writer orelse base, .local = r.borrow == .none or r.local_projection or r.borrows_local };
 }

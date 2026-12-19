@@ -36,6 +36,45 @@ test "pointer switch compares whole addresses without loading the pointee" {
     try testing.expectEqual(397, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 32 }, &mem));
 }
 
+test "runtime union record captures pass only borrowed payloads to pointer parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const api = @import("api.zig");
+        \\fn read(p: *const api.Op.Query) u32 { return p.code; }
+        \\fn edit(p: *api.Op.Query) u32 { p.code += 1; return p.code; }
+        \\fn run(op: api.Op) u32 {
+        \\    switch (op) {
+        \\        .other => |*p| return read(p),
+        \\        .query =>
+    ;
+    const tail =
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    const table = api.Table{ .call = run };
+        \\    return table.call(.{ .query = .{ .code = 301 } });
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " |*p| return read(p)," ++ tail },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Op = union(enum) {
+        \\    query: Query, other: Query,
+        \\    pub const Query = struct { code: u32 };
+        \\};
+        \\pub const Table = struct { call: *const fn (Op) u32 };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 301);
+    files[0].bytes = head ++ " |p| return read(&p)," ++ tail;
+    try tests.checkFiles(&s, &files, "start", 301);
+    files[0].bytes = head ++ " |p| return read(p)," ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ " |*p| return edit(p)," ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "runtime union statement switch reads the selected payload by value or pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
