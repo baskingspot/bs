@@ -57,12 +57,16 @@
     lea (%rbx,%rbx,4), %rax
     add %r14, %rax
     call .Ltest
-    mov %al, 12(%rsp)
-    mov $0x7fffffff, %ecx         # TestResults.Flags.leak_count: u31 at bit 33
-    cmp %rcx, %rdx
-    cmova %ecx, %edx
-    shl $1, %edx
-    mov %edx, 16(%rsp)
+    mov $0x3fffffff, %edi         # TestResults.Flags.log_err_count: u30 at bit 3
+    cmp %rdi, %rcx
+    cmova %rdi, %rcx
+    mov $0x7fffffff, %edi         # leak_count: u31 at bit 33
+    cmp %rdi, %rdx
+    cmova %rdi, %rdx
+    shl $33, %rdx
+    lea (%rdx,%rcx,8), %rdx
+    or %al, %dl
+    mov %rdx, 12(%rsp)
     mov %rsp, %rsi
     mov $20, %edx
     call .Lwrite
@@ -120,7 +124,7 @@
 .Lcall:
     mov %r14, %rax
     call .Ltest
-    test %rdx, %rdx               # standalone has only one status byte
+    or %rcx, %rdx                 # standalone has only one status byte
     jz .Lreport
     mov $1, %al
 .Lreport:
@@ -142,22 +146,6 @@
 .Lbad:
     mov $1, %al
     jmp .Lreturn
-
-# A test can mutate the entire StackTrace. Reuse _start's storage, but
-# restore the header before each invocation, including repeated requests.
-.Ltest:
-    movq $0, (%r15)
-    lea 24(%r15), %rdx
-    mov %rdx, 8(%r15)
-    movq $32, 16(%r15)
-    push %rax                     # aligned calls; save target, then status
-    call .Lsetup
-    call *(%rsp)
-    mov %al, (%rsp)
-    call .Lteardown
-    mov %rax, %rdx
-    pop %rax
-    ret
 
 .Lread:
     xor %edi, %edi
@@ -186,6 +174,23 @@
 
 .Lfd: .ascii "--bs2-fd="
 .Llisten: .asciz "--listen=-"
+# A test can mutate the entire StackTrace. Reuse _start's storage, but
+# restore the header before each invocation, including repeated requests.
+.Ltest:
+    movq $0, (%r15)
+    lea 24(%r15), %rdx
+    mov %rdx, 8(%r15)
+    movq $32, 16(%r15)
+    push %rax                     # aligned calls; save target, then status
+    call .Lsetup
+    call *(%rsp)
+    mov %al, (%rsp)
+    call .Lteardown
+    mov %rax, %rdx
+    pop %rax
+    xor %ecx, %ecx
+    .space 7, 0x90                # optional xchg %rcx, log_err_count(%rip)
+    ret
 # Last two five-byte slots become rel32 jumps for allocator users.
 .Lsetup:
     ret

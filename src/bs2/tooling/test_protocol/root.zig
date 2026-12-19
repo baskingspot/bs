@@ -15,7 +15,7 @@ pub const run_test = le(5) ++ le(4);
 pub const greeting = le(0) ++ le(6) ++ "0.17.1".*;
 pub const started = le(5) ++ le(0);
 /// Copy to writable storage, patch the index at byte 8 and the returned
-/// status byte at 12 and leak count at bit 33 of flags. Fuzz and logs stay zero.
+/// flags at byte 12 (status, error logs at bit 3, leaks at bit 33). Fuzz stays zero.
 pub const result = le(4) ++ le(12) ++ le(0) ++ le(0) ++ le(0);
 
 fn le(n: u32) [4]u8 {

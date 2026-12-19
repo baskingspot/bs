@@ -1785,7 +1785,10 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const relocatable = attempt.output == .object or attempt.output == .library;
     const object_start = relocatable and attempt.entry != null;
     const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
-    if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator);
+    if (attempt.tests) |tests| {
+        const logs = attempt.data.get(import_path.test_runner ++ ":log_err_count");
+        atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator, logs);
+    }
     var call: [1]TextReloc = undefined;
     if (object_start) {
         call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
