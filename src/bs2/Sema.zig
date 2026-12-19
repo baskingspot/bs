@@ -6774,7 +6774,7 @@ const LayoutQuery = struct {
                 break :blk q.integerShape(usize_type.bits());
             } else if (namespace.structIndex(&p.zir, ty)) |inst| blk: {
                 if (p.zir.getStructDecl(inst).layout == .auto and q.scalar == null and q.file == q.sema.file and try p.recordType(inst) == null)
-                    break :blk try q.autoShape(inst, owner, depth + 1, shapes);
+                    break :blk Shape{ .layout = (try q.autoLayout(inst, owner, depth + 1, shapes)).layout, .bits = null };
                 break :blk try q.shape(ty, depth + 1, shapes);
             } else try q.shape(ty, depth + 1, shapes);
             if (variants) |items| {
@@ -6932,26 +6932,80 @@ const LayoutQuery = struct {
         return layout;
     }
 
+    fn capturesTuple(q: LayoutQuery, inst: Inst.Index) bool {
+        const p = &q.file.program;
+        if (q.scalar != null or q.file != q.sema.file or p.tag(inst) != .extended or p.data(inst).extended.opcode != .struct_decl) return false;
+        const decl = p.zir.getStructDecl(inst);
+        if (decl.layout != .auto or decl.captures.len == 0) return false;
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            const slot = Program.generic.captureSlot(p.zir, field.type_body[0]) orelse continue;
+            const cap = decl.captures[slot].unwrap();
+            if (cap != .instruction or p.tag(cap.instruction) != .typeof_builtin) continue;
+            const local = q.sema.locals.get(cap.instruction.toRef()) orelse continue;
+            if (local == .struct_type and local.struct_type == .tuple) return true;
+        }
+        return false;
+    }
+
+    fn capturedTupleLayout(q: LayoutQuery, inst: Inst.Index) !Layout {
+        const s = q.sema;
+        const p = &q.file.program;
+        if (p.tag(inst) != .typeof_builtin) return error.UnsupportedCapture;
+        const ty = s.locals.get(inst.toRef()) orelse return error.UnsupportedCapture;
+        if (ty != .struct_type or ty.struct_type != .tuple) return error.UnsupportedCapture;
+        if (ty.struct_type.tuple.fields) |fields| return (try s.fieldLayout(fields, .tuple)).layout;
+        // Inline borrowed records have no storable tuple field type. Only
+        // their pointer occupies space; never materialize the pointee here.
+        const arg = s.locals.get(try p.result(p.blockBody(inst))) orelse return error.UnsupportedCapture;
+        if (arg != .tuple) return error.UnsupportedCapture;
+        const values = arg.tuple.values;
+        const slots = try s.arena.alloc(Layout, values.len);
+        for (values, slots, 0..) |v, *slot, index| {
+            if (v == .record and v.record.borrow != .none) {
+                slot.* = (try pointerShape(false, false)).layout;
+                continue;
+            }
+            const field = try s.inferredTupleFields(values[index..][0..1]) orelse return error.UnsupportedCapture;
+            slot.* = try field[0].layout();
+        }
+        return Layout.structure(.tuple, slots, try s.arena.alloc(u32, slots.len));
+    }
+
     // A layout query doesn't need a runtime representation for every field.
-    fn autoShape(q: LayoutQuery, inst: Inst.Index, parent: ?Inst.Index, depth: u32, shapes: *Shapes) anyerror!Shape {
+    fn autoLayout(q: LayoutQuery, inst: Inst.Index, parent: ?Inst.Index, depth: u32, shapes: *Shapes) anyerror!struct { layout: Layout, offsets: []const u32 } {
         const p = &q.file.program;
         const decl = p.zir.getStructDecl(inst);
         if (decl.field_align_body_lens != null or decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
         const layouts = try q.sema.arena.alloc(Layout, decl.field_names.len);
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
+            if (parent == null and decl.captures.len != 0 and field.type_body.len == 2 and p.tag(field.type_body[0]) == .decl_val) {
+                const ref = try p.scalarBody(field.type_body);
+                const scope: names.Container = .{ .owner = inst, .scope = .local };
+                const sibling = try PointerLayout.siblingDecl(p, scope, .decl(try p.declName(ref)));
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                const enclosing = if (sibling != null) scope else ScalarWalk.lexical(q.sema).container;
+                layouts[field.idx] = try PointerLayout.storage(q.sema, q.file, enclosing, ref, null, depth + 1, &reached);
+                try q.sema.visit(reached.items);
+                continue;
+            }
             // A descriptor has fixed size, but an unresolved child name
             // still needs the record resolver's type and dependency checks.
             for (field.type_body) |step| switch (p.tag(step)) {
                 .decl_val, .field_ptr_load, .call, .field_call, .import => {
                     if (parent == null) return error.UnsupportedSignature;
-                    return .{ .layout = try q.payloadLayout(q.file, inst, depth), .bits = null };
+                    return .{ .layout = try q.payloadLayout(q.file, inst, depth), .offsets = &.{} };
                 },
                 else => {},
             };
             var ty = try p.scalarBody(field.type_body);
             if (ty.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
                 const capture = decl.captures[slot].unwrap();
+                if (parent == null and capture == .instruction) {
+                    layouts[field.idx] = try q.capturedTupleLayout(capture.instruction);
+                    continue;
+                }
                 if (capture != .decl_val) return error.UnsupportedCapture;
                 const decls = p.zir.typeDecls(parent orelse return error.UnsupportedDeclaration);
                 const member = try names.findMember(&p.zir, .checked, decls, p.zir.nullTerminatedString(capture.decl_val)) orelse return error.MissingMember;
@@ -6964,7 +7018,7 @@ const LayoutQuery = struct {
                 (try q.shape(ty, depth + 1, shapes)).layout;
         }
         const offsets = try q.sema.arena.alloc(u32, Layout.storageLen(.auto, @intCast(layouts.len)));
-        return .{ .layout = try Layout.structure(.auto, layouts, offsets), .bits = null };
+        return .{ .layout = try Layout.structure(.auto, layouts, offsets), .offsets = offsets };
     }
 
     fn containerShape(q: LayoutQuery, i: Inst.Index, depth: u32, shapes: *Shapes) anyerror!?Shape {
@@ -6984,11 +7038,11 @@ const LayoutQuery = struct {
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         const decl = p.zir.getStructDecl(inst);
         if (decl.layout == .auto) {
-            if (p.tag(i) != .decl_val and q.scalar == null and q.file == q.sema.file and decl.captures.len == 0 and decl.field_align_body_lens == null and decl.field_comptime_bits == null) {
-                const info = try q.autoShape(inst, null, depth, shapes);
-                return info;
-            }
-            return null;
+            if (p.tag(i) == .decl_val or q.scalar != null or q.file != q.sema.file) return null;
+            if (decl.field_align_body_lens != null or decl.field_comptime_bits != null) return null;
+            if (decl.captures.len != 0 and !q.capturesTuple(inst)) return null;
+            const info = try q.autoLayout(inst, null, depth, shapes);
+            return .{ .layout = info.layout, .bits = null };
         }
         try shapes.put(arena, inst, null);
         if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_align_body_lens != null or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
@@ -7344,6 +7398,16 @@ const LayoutQuery = struct {
                 return if (p.tag(i) == .bit_offset_of) offset * 8 else offset;
             };
             if (ref.toIndex()) |idx| if (try q.containerInst(idx)) |inst| {
+                if (q.capturesTuple(inst)) {
+                    var shapes: Shapes = .empty;
+                    const layout = try q.autoLayout(inst, null, depth, &shapes);
+                    for (p.zir.getStructDecl(inst).field_names, 0..) |field_name, index| {
+                        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field_name), name)) continue;
+                        const offset: u64 = layout.offsets[index];
+                        return if (p.tag(i) == .bit_offset_of) offset * 8 else offset;
+                    }
+                    return error.MissingMember;
+                }
                 if (p.data(inst).extended.opcode == .struct_decl and p.zir.getStructDecl(inst).layout == .@"packed") {
                     const bits = try q.packedBits(inst, name);
                     return if (p.tag(i) == .bit_offset_of) bits else bits / 8;
@@ -28410,6 +28474,18 @@ const PointerLayout = struct {
             if (field != null and set.members.len <= 255) field.?.value = .{ .optional_error = try set.fieldCodes(s.evaluation.symbols) };
             return Program.ErrorSet.layout;
         }
+        // A file alias can name the same extern factory as a direct field.
+        // Only the layout is available through the alias, not its operations.
+        if (sibling == null and path.start == .decl and path.fields.len == 0) alias: {
+            const decl = p.decls.get(path.start.decl) orelse break :alias;
+            if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :alias;
+            const body = decl.value_body orelse break :alias;
+            const call = (try p.result(body)).toIndex() orelse break :alias;
+            if (p.tag(call) != .field_call) break :alias;
+            try p.checkDecl(decl);
+            if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
+            return (try factoryCallRecord(s, s.arena, file, null, call, reached)).layout;
+        }
         const def = s.typeDefinition(file, path, reached) catch |err| {
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
@@ -28652,7 +28728,11 @@ const PointerLayout = struct {
                 .alignment = null,
             } };
         }
-        if (body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
+        if (body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) {
+            const ty = try s.fileEnum(file, body[0], null);
+            nominal.* = .{ .file = file.path, .inst = body[0] };
+            ref = try Program.intRef(ty.tag);
+        } else if (body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
             const actual = try s.files.memberType(s.arena, file, scope, .decl(try p.declName(ref)), reached, &origin);
             ref = actual.ref;
             if (ref.toIndex()) |idx| {

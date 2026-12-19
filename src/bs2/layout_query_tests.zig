@@ -758,6 +758,39 @@ test "an extern field override places the full payload at a weaker offset" {
     , "start", 42);
 }
 
+test "local structs lay out captured argument tuples per specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const box = @import("box.zig");
+        \\const Mark = box.Value(enum(if (@import("builtin").zig_backend == .stage2_x86_64) u32 else u8) { a, b });
+        \\const State = struct { n: u8 };
+        \\const Pool = struct {
+        \\    const Header = struct { mark: Mark };
+        \\    inline fn measure(args: anytype) usize {
+        \\        const Args = @TypeOf(args);
+        \\        const Instance = struct { args: Args, header: Header };
+        \\        return @sizeOf(Instance) * 1000 + @alignOf(Instance) * 100 +
+        \\            @offsetOf(Instance, "args") * 10 + @offsetOf(Instance, "header");
+        \\    }
+        \\};
+        \\fn run(t: *State, n: u16) u8 {
+        \\    if (Pool.measure(.{t}) != 16808) return 1;
+        \\    if (Pool.measure(.{n}) != 8440) return 2;
+        \\    if (Pool.measure(.{ n, t }) != 24816) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{ .n = 3 };
+        \\    return run(&state, 7);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "box.zig", .bytes = "pub fn Value(comptime T: type) type { return extern struct { raw: T }; }" },
+    }, "start", 42);
+}
+
 test "overaligned rows need only the captured layout, not a materialized payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
