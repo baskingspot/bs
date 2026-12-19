@@ -977,6 +977,8 @@ const Local = union(enum) {
     // Target bits in a comptime vector are not interpreter addresses.
     target_address: ir.Ref,
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
+    // The scalar slot implements a packed lane borrow, never a *T.
+    lane_ptr: ScalarPointer,
     literal_view: LiteralView,
     comptime_array: InlineArray,
     comptime_element: struct { array: InlineArray, index: usize },
@@ -13879,6 +13881,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             .slice => |slot| .{ .descriptor = slot },
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
+            .lane => |ptr| .{ .lane_ptr = ptr },
             .record, .tuple_slice, .vector, .address, .union_slot => error.TypeMismatch,
         },
         .deref => blk: {
@@ -13899,6 +13902,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (base == .pointer) return s.loadPointer(base.pointer);
             if (base == .optional_slot) return s.loadOptional(base.optional_slot.ptr, 0, base.optional_slot.ty);
             if (base == .scalar_ptr) return s.loadScalar(base.scalar_ptr.ptr, base.scalar_ptr.ty);
+            if (base == .lane_ptr) return s.loadScalar(base.lane_ptr.ptr, base.lane_ptr.ty);
             if (base == .vector_ptr) {
                 const seq = base.vector_ptr.slots;
                 return s.loadLanes(seq.ptr, seq.elem.scalar, try seq.fixedLen(s), base.vector_ptr.is_volatile);
@@ -18360,6 +18364,7 @@ const ElementAddress = union(enum) {
     address: Cursor,
     integer: Pointer,
     scalar: @FieldType(Local, "scalar_ptr"),
+    lane: ScalarPointer,
     slice: Descriptor,
     tuple_slice: struct { storage: TupleStorage, index: usize },
     record: struct { ptr: ir.Ref, ty: *const Program.Record },
@@ -18419,17 +18424,27 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
             else => error.UnsupportedExpression,
         };
     }
-    const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
+    const operand = try s.expression(target.rhs, depth + 1, usize_type);
+    const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
             if (ptr.elem != .record and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
-        .vector_storage => if (use == .store) base.vector_storage else return error.TypeMismatch,
+        .vector_storage => base.vector_storage,
         else => return error.TypeMismatch,
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
+    if (base == .vector_storage and use == .borrow) {
+        if (s.knownInt(operand) == null) return error.RuntimeArgument;
+        return .{ .lane = .{
+            .ptr = try s.elementPtr(seq, index),
+            .ty = seq.elem.scalar,
+            .writable = s.locals.contains(target.lhs) or writableElement(seq, target.lhs),
+            .local_storage = seq.local_storage,
+        } };
+    }
     if (seq.elem == .vector) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
@@ -26486,9 +26501,12 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = slot.ptr, .offset = 0, .value = code } } });
         return;
     };
-    if (s.pointerLocal(store.lhs)) |dest| if (dest == .scalar_ptr) {
-        if (!dest.scalar_ptr.writable) return error.TypeMismatch;
-        return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
+    if (s.pointerLocal(store.lhs)) |dest| switch (dest) {
+        .scalar_ptr, .lane_ptr => |ptr| {
+            if (!ptr.writable) return error.TypeMismatch;
+            return s.storeScalar(ptr.ptr, 0, ptr.ty, store.rhs, 0);
+        },
+        else => {},
     };
     if (store.lhs.toIndex()) |i| if (p.tag(i) == .optional_payload_safe_ptr and !s.locals.contains(store.lhs)) {
         const dest = s.pointerLocal(p.data(i).un_node.operand) orelse return error.UnsupportedBody;
@@ -33690,7 +33708,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
     if (try s.resultField(ptr)) |field| return fieldResultType(field.ty);
     if (s.pointerLocal(ptr)) |v| switch (v) {
         .comptime_element => |elem| if (elem.array.slots == .integers) return .{ .integer = elem.array.slots.integers.lane },
-        .scalar_ptr => |addr| return addr.ty,
+        .scalar_ptr, .lane_ptr => |addr| return addr.ty,
         else => {},
     };
     if (try s.packedSlot(ptr)) |field| return switch (field.ty) {
@@ -37104,6 +37122,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .slice_ptr) {
                     op.inferred = .{ .many = value.slice_ptr };
                     break :blk .{ .inferred_pointer = try value.slice_ptr.info() };
+                }
+                if (value == .lane_ptr) {
+                    if (value.lane_ptr.local_storage) frame.local.data = true;
+                    const local = try s.arena.create(Local);
+                    local.* = value;
+                    named.inline_locals[index] = local;
+                    break :blk .inline_local;
                 }
                 if (value == .pointer) {
                     const ptr = value.pointer;
@@ -41246,6 +41271,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 const base = try s.derefBase(d.un_node.operand, depth + 1) orelse return error.TypeMismatch;
                 if (base == .literal_view and base.literal_view.pointer) return s.integerOperand(ref, try base.literal_view.load());
                 if (base == .comptime_address) return s.integerOperand(ref, try base.comptime_address.load(s));
+                if (base == .lane_ptr) return s.integerOperand(ref, try s.loadScalar(base.lane_ptr.ptr, base.lane_ptr.ty));
                 if (base != .pointer) return error.TypeMismatch;
                 return (try s.loadPointer(base.pointer)).integer;
             }

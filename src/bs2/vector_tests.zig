@@ -51,6 +51,38 @@ test "pointer slice parameters preserve lane addresses and pointee permissions" 
     , "start", 8199);
 }
 
+test "anytype borrows the selected vector lane at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn load(p: anytype) i32 { return p.*; }
+        \\fn store(p: anytype, x: i32) void { p.* = x; }
+        \\fn probe() i32 {
+        \\    var v = @Vector(4, i32){ 1, 5, -3, undefined };
+        \\    store(&v[0], load(&v[2]));
+        \\    store(&v[2], 40);
+        \\    return v[0] + v[1] + v[2];
+        \\}
+        \\export fn start() i32 { return probe() + comptime probe(); }
+    , "start", 84);
+}
+
+test "lane borrows require a comptime index and cannot become plain pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn plain(p: *i32) i32 { return p.*; }
+        \\fn load(p: anytype) i32 { return p.*; }
+        \\export fn start() i32 { return probe(1); }
+        \\fn probe(i: usize) i32 {
+        \\    var v = @Vector(2, i32){ 1, @intCast(i) };
+        \\    return
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " plain(&v[0]); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ " load(&v[i]); }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ " load(&v[2]); }", "start"));
+}
+
 test "comptime vector remainder assignment checks every divisor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
