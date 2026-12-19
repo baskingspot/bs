@@ -51,9 +51,17 @@ pub const Diagnostic = struct {
     location: Location,
     reason: Reason,
     span: struct { start: u32, main: u32, end: u32 },
+    /// File-level errors use 1:1 for display only. A real position can lack a byte span.
+    file_only: bool,
 
     pub fn at(file: []const u8, location: Location, reason: Reason) Diagnostic {
-        return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 } };
+        return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 }, .file_only = false };
+    }
+
+    pub fn forFile(file: []const u8, reason: Reason) Diagnostic {
+        var d = at(file, .{ .line = 1, .column = 1 }, reason);
+        d.file_only = true;
+        return d;
     }
 
     pub fn write(d: Diagnostic, w: *Io.Writer) !void {

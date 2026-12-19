@@ -53386,6 +53386,7 @@ fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason) Dia
         .file = file.path,
         .location = file.program.lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .file_only = false,
         .reason = reason,
     };
 }

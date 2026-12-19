@@ -176,7 +176,7 @@ const Root = struct {
         const file, const loc = if (root.session.failed_decl) |d|
             .{ d.file, d.location }
         else if (root.session.diagnostic) |d|
-            if (d.span.end != 0) .{ d.file, d.location } else return null
+            if (d.file_only) return null else .{ d.file, d.location }
         else
             return null;
         const path = if (Session.library(file) != null) file else if (root.module_path) |full|
@@ -1001,6 +1001,36 @@ test "execute isolates linked siblings across traps and retries blocked files" {
         \\{"path":"mixed.zig","name":"mixed.test.prefix","result":"pass","blocker":null}
         \\{"path":"mixed.zig","name":"mixed.test.prefix longer","result":"pass","blocker":null}
         \\{"path":"mixed.zig","name":"mixed.test.blocked","result":"blocked","blocker":"ComptimeError","site":{"path":"mixed.zig","line":4,"column":18,"kind":"diagnostic"}}
+        \\
+    , rows.written());
+}
+
+test "a deferred diagnostic has a source position without a byte span" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    var rows = Io.Writer.Allocating.init(testing.allocator);
+    defer rows.deinit();
+    const root: Root = .{
+        .gpa = testing.allocator,
+        .session = &session,
+        .io = testing.io,
+        .dir = .cwd(),
+        .path = "sub/a.zig",
+        .syntax = undefined,
+        .dependencies = undefined,
+        .jsonl = &rows.writer,
+    };
+    defer session.diagnostic = null;
+    session.diagnostic = .at("std:dep.zig", .{ .line = 7, .column = 12 }, .{ .expression_failure = error.UnsupportedBody });
+    try root.record("a.test.call", "blocked", error.UnsupportedBody);
+    session.diagnostic = .at("dep.zig", .{ .line = 1, .column = 1 }, .{ .lowering = "invalid value" });
+    try root.record("a.test.first", "blocked", error.Uninitialized);
+    session.diagnostic = .forFile("dep.zig", .{ .lowering = "module conflict" });
+    try root.record("a.test.file", "blocked", error.ModuleConflict);
+    try testing.expectEqualStrings(
+        \\{"path":"sub/a.zig","name":"a.test.call","result":"blocked","blocker":"UnsupportedBody","site":{"path":"std:dep.zig","line":7,"column":12,"kind":"diagnostic"}}
+        \\{"path":"sub/a.zig","name":"a.test.first","result":"blocked","blocker":"Uninitialized","site":{"path":"sub/dep.zig","line":1,"column":1,"kind":"diagnostic"}}
+        \\{"path":"sub/a.zig","name":"a.test.file","result":"blocked","blocker":"ModuleConflict"}
         \\
     , rows.written());
 }

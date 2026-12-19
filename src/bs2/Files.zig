@@ -1347,7 +1347,7 @@ fn claim(files: *Files, gpa: Allocator, arena: Allocator, modules: *const import
         gpa.free(message);
         return err;
     };
-    failure.* = .at(file, .{ .line = 1, .column = 1 }, .{ .lowering = message });
+    failure.* = .forFile(file, .{ .lowering = message });
     return error.ModuleConflict;
 }
 

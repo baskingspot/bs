@@ -132,6 +132,7 @@ fn frontendError(gpa: Allocator, path: []const u8, lines: LineIndex, span: Ast.S
         .file = file,
         .location = lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .file_only = false,
         .reason = if (syntax) .{ .syntax = message } else .{ .lowering = message },
     };
     return if (syntax) error.Syntax else error.Lowering;
