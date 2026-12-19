@@ -16345,8 +16345,13 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 .enum_literal => |name| std.meta.stringToEnum(std.lang.Signedness, name) orelse return error.TypeMismatch,
                 else => return error.TypeMismatch,
             };
-            const width = try s.expression(try Program.generic.castTarget(p.zir, bin.rhs), depth + 1, null);
-            const bits = std.math.cast(u16, s.knownInt(width) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
+            const operand = try Program.generic.castTarget(p.zir, bin.rhs);
+            const n: Literal = blk: {
+                if (operand.toIndex()) |root| if (error_flow.isCall(p.tag(root)) and !s.locals.contains(operand))
+                    break :blk try s.evaluateDimension(s.caller, root, p.data(root).pl_node.src_node.toAbsolute(s.baseline));
+                break :blk s.knownInt(try s.expression(operand, depth + 1, null)) orelse return error.RuntimeArgument;
+            };
+            const bits = std.math.cast(u16, n) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
         .array_type, .array_type_sentinel, .vector_type => return types.sequenceBinding(i, depth),

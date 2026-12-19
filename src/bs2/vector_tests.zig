@@ -945,6 +945,35 @@ test "indirect signed vector counts exclude padding and return narrow lanes" {
     , "main", 0);
 }
 
+test "byte swap widens signed scalars and unsigned lanes to a computed byte width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn alignBits(bits: u16) u16 { return (bits + 7) & ~@as(u16, 7); }
+        \\fn scalar(comptime T: type) type { return switch (@typeInfo(T)) { .vector => |v| v.child, else => T }; }
+        \\fn replace(comptime T: type, comptime S: type) type { return switch (@typeInfo(T)) { .vector => |v| @Vector(v.len, S), else => S }; }
+        \\fn rounded(comptime T: type) type {
+        \\    return replace(T, switch (@typeInfo(scalar(T))) {
+        \\        .int => |i| @Int(i.signedness, alignBits(i.bits)),
+        \\        else => unreachable,
+        \\    });
+        \\}
+        \\inline fn swap(comptime T: type, x: T) rounded(T) { return @byteSwap(@as(rounded(T), x)); }
+        \\fn probe(x: i9, y: @Vector(2, u17)) u8 {
+        \\    if (swap(i9, x) != -257) return 1;
+        \\    const z = swap(@Vector(2, u17), y);
+        \\    if (z[0] != 0x452301 or z[1] != 256) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime swap(i9, -2) != -257) return 3;
+        \\    const z = comptime swap(@Vector(2, u17), .{ 0x12345, 256 });
+        \\    if (z[0] != 0x452301 or z[1] != 256) return 4;
+        \\    return probe(-2, .{ 0x12345, 256 });
+        \\}
+    , "start", 42);
+}
+
 test "multiword vector byte swaps cross word boundaries without moving lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
