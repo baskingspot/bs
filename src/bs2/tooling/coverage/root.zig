@@ -434,9 +434,12 @@ const Report = struct {
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
             .jsonl = r.jsonl,
         };
-        // JSONL has no file totals, and a batch image can never run in isolation.
-        if (r.jsonl != null and n > 1 and !zir.hasCompileErrors())
-            return r.individual.retry(arena, root, n);
+        // A single root test can import an entire suite. JSONL never runs
+        // the batch image, so select the root before compiling its imports.
+        if (r.jsonl != null and n != 0 and !zir.hasCompileErrors()) {
+            if (n > 1 or zir.extra[@backingInt(frontend.Zir.ExtraIndex.imports)] != 0)
+                return r.individual.retry(arena, root, n);
+        }
         switch (try root.link(count, .{ .filters = &.{} })) {
             .linked => {
                 r.compiled += 1;
@@ -802,6 +805,22 @@ test "exact retries keep module paths and file-local inventory names" {
         \\{"path":"sub/model.zig","name":"model.test.names blocked","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/model.zig","line":7,"column":24,"kind":"diagnostic"}}
         \\
     , rows.written());
+}
+
+test "JSONL never builds the imported batch for a single root test" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "suite.zig", .data = "test { unreachable; }" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "root.zig", .data = "test { _ = @import(\"suite.zig\"); }" });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rows = Io.Writer.Allocating.init(arena.allocator());
+    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer };
+    defer report.dependencies.deinit(testing.allocator);
+    try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "root.zig");
+    try testing.expectEqual(0, report.compiled);
+    try testing.expectEqual(1, report.outcomes.get(.pass));
 }
 
 test "execute isolates linked siblings across traps and retries blocked files" {
