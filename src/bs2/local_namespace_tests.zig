@@ -164,6 +164,31 @@ test "union scope resolves factory fields with self pointers" {
     try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "@This()" ++ tail, "start"));
 }
 
+test "local array defaults snapshot before a receiver writes through the field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const S = struct {
+        \\        arr: [2]u32 = .{ 3,
+    ;
+    const tail =
+        \\        },
+        \\        fn change(self: *@This()) u32 {
+        \\            const old = self.arr;
+        \\            self.arr[1] = 9;
+        \\            return old[0] + old[1] * 10;
+        \\        }
+        \\    };
+        \\    var value = S{};
+        \\    const result = value.change();
+        \\    return result + value.arr[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 52);
+    try tests.checkSource(&s, head ++ "7" ++ tail, "start", 82);
+}
+
 test "constant tuple checks each function in its declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

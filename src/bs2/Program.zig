@@ -1275,7 +1275,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                     p.zir.extraData(Inst.As, p.data(body[1]).pl_node.payload_index).data.operand == .void_value;
                 const empty = (rows orelse len) == 0 and body.len == 2 and init == body[0].toRef() and p.tag(body[0]) == .struct_init_empty_result;
                 if (!empty and !void_splat and (body.len != 1 or init != .undef)) {
-                    if (rows != null or p.tag(init.toIndex() orelse return null) != .field_call) return null;
+                    if (rows != null) return null;
+                    switch (p.tag(init.toIndex() orelse return null)) {
+                        .field_call => {},
+                        .array_init => {
+                            _ = intType(leaf.elem) catch return null;
+                            if (len == 0) return null;
+                        },
+                        else => return null,
+                    }
                     observe_source = true;
                 }
             };
