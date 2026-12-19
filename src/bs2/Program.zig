@@ -4109,12 +4109,12 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         }
         return signature;
     }
-    // A literal vector result uses the same lane expansion as a dependent
-    // vector result, even when every parameter has a fixed type.
+    // Literal vectors and @Tuple results expand even with fixed parameters.
     const body = info.ret_ty_body;
-    if (body.len >= 2 and p.tag(body[body.len - 2]) == .vector_type) {
-        const signature = try generic.decodeAt(p.zir, func, buf, site);
-        return signature;
+    if (body.len >= 2) {
+        const last = body[body.len - 2];
+        if (p.tag(last) == .vector_type or (p.tag(last) == .extended and p.data(last).extended.opcode == .reify_tuple))
+            return try generic.decodeAt(p.zir, func, buf, site);
     }
     // A result peer query depends on parameters even when all their
     // types are fixed. Resolve it after placing the parameters too.

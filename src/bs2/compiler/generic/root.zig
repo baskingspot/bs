@@ -354,6 +354,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .extended) {
             const tuple = body[body.len - 2];
             const ext = zir.instructions.items(.data)[@backingInt(tuple)].extended;
+            if (ext.opcode == .reify_tuple) {
+                if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;
+                for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+                    .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .int_type => {},
+                    else => return error.UnsupportedSignature,
+                };
+                break :result .{ .ref = tuple.toRef() };
+            }
             if (ext.opcode == .tuple_decl and (isInline(zir, func) or comptimeTuple(zir, tuple))) {
                 if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;
                 const header = zir.extraData(Inst.TupleDecl, ext.operand);

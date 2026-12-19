@@ -4120,6 +4120,38 @@ test "nested comptime tuples keep mixed fields and row boundaries across edits" 
     });
 }
 
+test "nested generic argument preserves a comptime @Tuple result beside runtime slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(x: u8, y: u8) @Tuple(&.{ u8, u8 }) { return .{ x, y }; }
+        \\fn read(a: u8, rows: anytype, b: u8) u8 { return a + rows[0][0] - rows[0][1] - b; }
+        \\export fn start() u8 {
+        \\    const row = comptime pair(81, 9);
+        \\    return read(4, .{row}, 3);
+        \\}
+    , "start", 73);
+}
+
+test "tuple snapshots a nested union payload and checks its declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const E = union(enum) { text: []const u8 };
+        \\    const W = union(enum) { item: E };
+    ;
+    const body =
+        \\    var e = Source{ .text = "aI" };
+        \\    const row = .{W{ .item = e }};
+        \\    e = Source{ .text = "ab" };
+        \\    return row[0].item.text[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const Source = E;" ++ body, "start", 73);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const Source = union(enum) { text: []const u8 };" ++ body, "start"));
+}
+
 test "nested tuple arguments check unused runtime fields and inner bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1591,6 +1591,7 @@ trace_scope: struct {
 variadic_prefix: ?u8 = null,
 extended_result: ?Inst.Ref = null,
 vector_result: ?Program.Vector = null,
+return_tuple: ?Inst.Ref = null,
 optional_literal_result: bool,
 widened_result: bool,
 field_names_result: bool,
@@ -4761,7 +4762,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
-    const aggregate_return = s.return_union != null or result.recordPayload() != null or result == .error_tagged or result.arrayPayload() != null;
+    const aggregate_return = s.return_union != null or s.return_tuple != null or result.recordPayload() != null or result == .error_tagged or result.arrayPayload() != null;
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
@@ -5062,11 +5063,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (bin.lhs != ret.operand or p.tag(bin.rhs.toIndex() orelse return unsupported) != .struct_init_empty_result) return unsupported;
                     break :blk null;
                 } else (try components.take(ret.operand)).toIndex() orelse return unsupported;
-                if (s.return_union) |ty| {
-                    const v = validation orelse return error.TypeMismatch;
-                    if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
-                    var fields: [1]aggregate.InitField = undefined;
-                    const value = try s.unionInit(ty, try components.record(&p.zir, v, &fields), &components, depth);
+                if (s.return_union != null or s.return_tuple != null) {
+                    const value = if (s.return_union) |ty| blk: {
+                        const v = validation orelse return error.TypeMismatch;
+                        if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
+                        var fields: [1]aggregate.InitField = undefined;
+                        break :blk try s.unionInit(ty, try components.record(&p.zir, v, &fields), &components, depth);
+                    } else try s.typedAggregate(s.return_tuple.?, if (validation) |v| v.toRef() else store.?.rhs, &components) orelse return unsupported;
                     if (components.values.count() != 0) return unsupported;
                     try s.bindConst(inst.toRef(), value);
                     s.folded_return.?.* = inst.toRef();
@@ -12198,6 +12201,15 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
         const children = try s.tupleFields(p, record, operand.toIndex() orelse return error.TypeMismatch, stores);
         payload.* = try s.recordInit(.{ .record = record }, children, stores, depth + 1);
     } else if (namespace.ownerIndex(&p.zir, ty)) |inst| init: {
+        if (p.data(inst).extended.opcode == .union_decl) if (s.locals.get(s.recordSource(operand))) |value| {
+            const nested = try s.localUnionDecl(inst);
+            payload.* = switch (value) {
+                .union_value => |v| if (v.ty == nested) try v.snapshot(s) else return error.TypeMismatch,
+                .union_slot => |slot| if (slot.ty == nested) try s.unionCopy(slot) else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            };
+            break :init;
+        };
         if (p.data(inst).extended.opcode == .struct_decl and s.locals.contains(s.recordSource(operand))) {
             const record = try p.recordType(inst) orelse return error.UnsupportedUnionType;
             const source = try s.recordOperand(operand, record, depth + 1);
@@ -39104,7 +39116,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
             break :result .inline_vector;
         }
-        if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (isTupleDecl(callee, v)) break :result .inline_tuple;
+        if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (isTupleDecl(callee, v)) {
+            inline_only = true;
+            break :result .inline_tuple;
+        };
         break :result if (sig.comptimeInt(g.result)) .literal else .emitted;
     };
     // Keep masks in their existing SSA carrier. Resolve the result type
@@ -39670,11 +39685,12 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             if (args.rhs.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try child.bindLocal(args.rhs);
             break :blk (try child.boundType(ref.toRef())).vector;
         };
+        if (kind == .inline_tuple) child.return_tuple = try p.result(info.ret_ty_body);
         var returned: ?Inst.Ref = null;
         child.folded_return = &returned;
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
-        var operand = p.data(last).un_node.operand;
+        var operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
         if (kind == .function) {
             if (payload.?.result == .prototype) {
                 const method = namespace.projection(&p.zir, operand) orelse return error.ExpectedFunction;
