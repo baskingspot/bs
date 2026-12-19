@@ -7624,9 +7624,12 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();
         },
-        .validate_ref_ty => {
+        .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .validate_ref_ty => {
             const addr = result_ref.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(addr) != .decl_ref and p.tag(addr) != .field_ptr) return error.UnsupportedExpression;
+            switch (p.tag(addr)) {
+                .decl_ref, .field_ptr, .struct_init, .array_init_ref, .struct_init_empty_ref_result => {},
+                else => return error.UnsupportedExpression,
+            }
         },
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round, .min, .max, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .mul_add => {},

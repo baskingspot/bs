@@ -1104,6 +1104,7 @@ const Local = union(enum) {
     tuple_ref: []const Local,
     tuple_pointer: Sequence,
     type_list: struct { values: []const Local, kind: enum { array, pointer, slice } },
+    record_list: struct { values: []const Local },
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     extern_snapshot: *ComptimeArray,
     empty_tuple_ptr: ir.Ref,
@@ -6966,9 +6967,52 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
     return ref;
 }
 
+const Projection = union(enum) { scalar: ScalarValue, records: []const Local };
+
+fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, walk: *ScalarWalk) ![]const Local {
+    const refs = try aggregate.referenceOperands(&p.zir, ref.toIndex() orelse return error.TypeMismatch) orelse return error.UnsupportedExpression;
+    const source = &def.file.program;
+    const owner = def.extended() orelse return error.TypeMismatch;
+    if (source.data(owner).extended.opcode != .struct_decl) return error.TypeMismatch;
+    // Empty slices need the element declaration, but no field values or layout.
+    if (refs.len == 0) return &.{};
+    const count = source.zir.getStructDecl(owner).field_names.len;
+    if (refs.len > walk.remaining / (count + 1)) return error.ExpressionTooDeep;
+    walk.remaining -= refs.len * (count + 1);
+    const schema = try aggregate.fields(&source.zir, owner, try s.arena.alloc(aggregate.Field, count));
+    const labels = try s.arena.alloc([]const u8, count);
+    const types = try s.arena.alloc(?*const Enum, count);
+    for (schema, labels, types) |field, *label, *ty| {
+        if (field.default_body != null or field.align_body != null) return error.UnsupportedExpression;
+        label.* = field.name;
+        const t = try source.scalarBody(field.type_body);
+        ty.* = null;
+        if (t == .enum_literal_type) continue;
+        const named = try s.namedType(def.file, t, &walk.reached);
+        if (named != .enum_type) return error.TypeMismatch;
+        ty.* = named.enum_type;
+    }
+    const items = try s.arena.alloc(Local, refs.len);
+    for (refs, items) |operand, *item| {
+        const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
+        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
+        if (literal.fields.len != count) return error.MissingMember;
+        const values = try s.arena.alloc(Local, count);
+        for (labels, types, values) |label, ty, *value| {
+            const input = for (literal.fields) |field| {
+                if (std.mem.eql(u8, label, field.name)) break field.operand;
+            } else return error.MissingMember;
+            const tag: Local = .{ .enum_literal = try literalName(p, input) };
+            value.* = if (ty) |e| try s.enumValue(s.caller.decl.src_node, e, tag) else tag;
+        }
+        item.* = .{ .anonymous = .{ .ty = .{ .labels = labels }, .values = values } };
+    }
+    return items;
+}
+
 /// Follow the selected initializer without requiring a runtime layout for
 /// unrelated fields. Defaults live in the type's file, overrides in the caller's.
-fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !ScalarValue {
+fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !Projection {
     var current = bound;
     const program = &bound.file.program;
     const annotation = try program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression);
@@ -7013,7 +7057,7 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
         for (literal.fields) |input| {
             if (try supplied.fetchPut(s.arena, input.name, input.operand) != null) return error.DuplicateName;
         }
-        var result: ?ScalarValue = null;
+        var result: ?Projection = null;
         var fields = record.iterateFields();
         while (fields.next()) |field| {
             const key = source.zir.nullTerminatedString(field.name);
@@ -7023,6 +7067,13 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
             if (!selected and !(field.is_comptime and input != null)) continue;
             var resolved: ?ScalarValue = null;
             const ref = try source.scalarBody(field.type_body);
+            if (selected and !unwrap and !field.is_comptime) if (try pointer.decode(&source.zir, ref)) |ptr| {
+                if (ptr.passing != .slice) return error.UnsupportedSignature;
+                const elem = try s.packedDefinition(def.file, ptr.elem, walk);
+                if (field.default_body) |body| result = .{ .records = try s.recordList(elem, source, try source.scalarBody(body), walk) };
+                if (input) |entry| result = .{ .records = try s.recordList(elem, p, entry.value, walk) };
+                continue;
+            };
             const ty = if (selected and unwrap) try optionalInteger(source, ref) else try source.scalarCastType(ref);
             // An override replaces the value, not Zig's check of the default.
             if (field.default_body) |body| {
@@ -7036,7 +7087,7 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
                 if (field.is_comptime and !std.meta.eql(resolved orelse return error.TypeMismatch, actual)) return error.TypeMismatch;
                 resolved = actual;
             }
-            if (selected) result = resolved;
+            if (selected) result = .{ .scalar = resolved.? };
         }
         if (supplied.count() != 0) return error.MissingMember;
         return result orelse error.MissingMember;
@@ -7049,8 +7100,14 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 }
 
 fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
+    return switch (try s.bindingProjection(bound, walk, depth, unwrap)) {
+        .scalar => |value| value,
+        .records => error.UnsupportedExpression,
+    };
+}
+
+fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!Projection {
     const p = &bound.file.program;
-    var site: expression_site.Scalar = .declaration;
     errdefer if (s.error_file == null) {
         const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
         s.error_file = bound.file;
@@ -7069,7 +7126,13 @@ fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dept
         walk.captures = null;
         walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
     }
-    if (bound.field) |name| return s.projectedScalar(bound, name, walk, depth, unwrap);
+    if (bound.field) |name| return s.projectedField(bound, name, walk, depth, unwrap);
+    return .{ .scalar = try s.unprojectedScalar(bound, walk, depth, unwrap) };
+}
+
+fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
+    const p = &bound.file.program;
+    var site: expression_site.Scalar = .declaration;
     // Only an orelse consumes the payload. Ordinary scalar reads must still
     // reject an optional, even when its initializer is non-null.
     if (unwrap) {
@@ -8453,7 +8516,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.field) |name| return s.recordMember(local.record, name, base, i.toRef());
         return local;
     }
-    const value = s.resolveScalar(bound, &walk, 0) catch |err| {
+    const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
         if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
             error.ExpressionTooDeep => .constant_depth,
@@ -8461,6 +8524,11 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         };
         return err;
     };
+    if (projected == .records) {
+        try s.visit(walk.reached.items);
+        return .{ .record_list = .{ .values = projected.records } };
+    }
+    const value = projected.scalar;
     try s.scalars.append(s.arena, .{ .read = .{ .target = target, .source = .constant, .value = value, .order = s.next_order }, .reached = walk.reached.items });
     s.next_order += 1;
     return s.scalarLocal(value);
@@ -28969,7 +29037,7 @@ const ForInputs = struct {
                     item.len = table.len;
                     item.value = .{ .strings = .{ .ptr = table.ptr, .nullable = nullable } };
                 },
-                inline .tuple, .type_list => |tuple| {
+                inline .tuple, .type_list, .record_list => |tuple| {
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
                     item.value = .{ .tuple = tuple.values };

@@ -241,6 +241,38 @@ test "scalar projection replays the selected initializer and declaration default
     try tests.checkFiles(&s, &files, "start", 23);
 }
 
+test "inline iteration projects default and overridden slices of comptime records" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.lookup(.red) * 10 + lib.lookup(.blue); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\const Level = enum(u8) { low = 2, high = 4 };
+        \\const Entry = struct { key: @EnumLiteral(), level: Level };
+        \\pub const Settings = struct { levels: []const Entry = &.{} };
+        \\const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{};
+        \\pub fn lookup(comptime key: @EnumLiteral()) u8 {
+        \\    inline for (settings.levels) |entry| {
+        \\        if (entry.key == key) return @backingInt(entry.level);
+        \\    }
+        \\    return 1;
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{ .{ .level = .low, .key = .blue }, .{ .key = .red, .level = .high } } };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{ .{ .key = .red, .level = .low } } };";
+    try tests.checkFiles(&s, &files, "start", 21);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{} };";
+    try tests.checkFiles(&s, &files, "start", 11);
+}
+
 test "a quoted method and a nested method have distinct symbols" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
