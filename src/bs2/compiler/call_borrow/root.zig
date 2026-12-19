@@ -1188,6 +1188,22 @@ pub const Receiver = struct {
         return dst;
     }
 
+    // A constructor returns its hidden output argument. Check both names
+    // for the receiver against calls, stores, block edges and the result.
+    pub fn reads(f: Expansion, other: ir.Ref) bool {
+        const ref = f.inputs[0];
+        if (ref >= f.first or ref == other) return false;
+        var uses = f;
+        uses.values = f.values[f.first..];
+        if (f.values[ref].kind == .alloc) return uses.readsAddress(0);
+        const dst = destination(f.values, f.arguments, ref) orelse return false;
+        if (dst == other) return false;
+        uses.inputs = &.{ ref, dst };
+        uses.required.set(0);
+        uses.required.set(1);
+        return uses.required.subsetOf(scanInputs(uses, .address, null));
+    }
+
     // Before and during expansion both spellings must stay private. Only
     // the expanded calls themselves can borrow the constructor result.
     pub fn factory(f: Expansion, bindings: anytype) ?u32 {
@@ -1537,6 +1553,27 @@ test "a dispatch uses one handle for the table and context and the original rece
     try testing.expect(!body.dispatches(13, 7, 2));
     values[4] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 12 } } };
     try testing.expect(!body.dispatches(13, 7, 2));
+}
+
+test "an expanded receiver and its hidden slot can be read but not forwarded" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 2 } } },
+    };
+    var args = [_]ir.Ref{ 0, 2, 3 };
+    var body: Expansion = .{ .inputs = &.{ 1, 2 }, .required = .empty, .values = &values, .first = 3, .arguments = &args, .blocks = &.{}, .result = 4 };
+    try testing.expect(Receiver.reads(body, 2));
+    for ([_]ir.Ref{ 0, 1 }) |alias| {
+        args[2] = alias;
+        try testing.expect(!Receiver.reads(body, 2));
+        args[2] = 3;
+        body.result = alias;
+        try testing.expect(!Receiver.reads(body, 2));
+        body.result = 4;
+    }
 }
 
 test "a checked address is still used if its bits reach a call" {

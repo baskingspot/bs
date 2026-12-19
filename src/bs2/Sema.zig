@@ -56042,6 +56042,34 @@ const CallArguments = struct {
         return found;
     }
 
+    // Two owned addresses can trigger a cross-record link check even when
+    // neither record contains a local borrow. If the expansion only reads
+    // the scalar receiver, the destination is the sole remaining address.
+    fn readsReceiver(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion) bool {
+        if (a.records.items.len != a.layout.count or a.layout.count < 2 or a.local_scalar) return false;
+        const values = s.values.items;
+        var destination: ?ir.Ref = null;
+        for (a.records.items, proof.inputs, 0..) |arg, ptr, slot| {
+            if (arg.local or arg.local_sequence) return false;
+            if (arg.value_slot) |i| {
+                if (slot == 0 or i != slot or arg.writable or arg.local_address or values[ptr].kind != .parameter) return false;
+                continue;
+            }
+            if (!arg.owned or !arg.local_address or arg.temporary_slot != null) return false;
+            const base = arg.base orelse return false;
+            const owner = s.locals.get(base).?.record;
+            if (owner.writer != base or owner.local_projection or owner.ptr != ptr) return false;
+            if (slot == 0) {
+                if (!owner.ty.scalarFields()) return false;
+            } else {
+                if (destination != null or (arg.address_slot orelse return false) != slot or !arg.writable) return false;
+                if (!owner.ty.hasBorrow(.record_address) or values[ptr].kind != .alloc) return false;
+                destination = ptr;
+            }
+        }
+        return call_borrow.Receiver.reads(proof, destination orelse return false);
+    }
+
     fn recordArguments(a: *const CallArguments, values: []const ir.Value) @FieldType(Dependency, "record_arguments") {
         if (a.records.items.len != a.layout.count or a.layout.count == 0) return .other;
         for (a.records.items) |arg| if (!arg.local_address or arg.ty == null) return .other;
@@ -57207,17 +57235,24 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         for (s.bindings.items[binding_start..]) |*binding| {
             if (binding.call_ref != null) binding.dependency.expanded_borrow = result_borrow.check.?;
         }
-    } else if (check) |site| {
+    } else if (check) |site| guarded: {
+        const proof: call_borrow.Expansion = .{
+            .values = s.values.items,
+            .first = body_start,
+            .blocks = s.blocks.items[block_start..],
+            .arguments = s.arguments.items,
+            .inputs = frame.words(),
+            .required = .empty,
+            .result = if (expanded == .emitted) expanded.emitted.value else null,
+        };
+        if (!result_borrow.local and pending.has_receiver and expanded == .emitted and
+            (sig.result == .plain_void or sig.result == .error_void) and frame.readsReceiver(s, proof))
+        {
+            check = null;
+            break :guarded;
+        }
         const factory = if (!s.in_loop and frame.records.items.len == 1 and frame.records.items[0].owned and frame.records.items[0].local_address)
-            call_borrow.Receiver.factory(.{
-                .values = s.values.items,
-                .first = body_start,
-                .blocks = s.blocks.items[block_start..],
-                .arguments = s.arguments.items,
-                .inputs = frame.words(),
-                .required = .empty,
-                .result = if (expanded == .emitted) expanded.emitted.value else null,
-            }, s.bindings.items)
+            call_borrow.Receiver.factory(proof, s.bindings.items)
         else
             null;
         // Only the byte-slice proof separates incoming words from this

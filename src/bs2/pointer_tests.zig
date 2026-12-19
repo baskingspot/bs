@@ -9309,6 +9309,42 @@ test "expanded calls follow a fresh receiver's selected method on replay" {
     try tests.checkSource(&s, head ++ "s.bytes[0] = 42; }" ++ prepare, "start", 42);
 }
 
+test "an expanded loop can copy a scalar field but cannot publish its owner" {
+    const head =
+        \\const Input = struct { bytes: []const u8 };
+        \\const Output = struct { saved: ?*Row = null, bytes: []const u8, n: u8 = 0 };
+        \\fn save(out: *Output, input: Input, n: u8) void { out.bytes = input.bytes; out.n = n; }
+        \\fn leak(out: *Output, row: *Row) void { out.saved = row; }
+        \\const Row = struct {
+        \\    n: u8,
+        \\    fn init(n: u8) Row { return .{ .n = n }; }
+        \\    inline fn copy(row: *Row, input: Input, out: *Output) void {
+        \\        save(out, input, row.n);
+    ;
+    const tail =
+        \\    }
+        \\};
+        \\fn run(input: Input) u8 {
+        \\    var row = Row.init(7);
+        \\    var out = Output{ .bytes = "!" };
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) row.copy(input, &out);
+        \\    return out.n + out.bytes[0];
+        \\}
+        \\export fn start() u8 { return run(.{ .bytes = "#" }); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    const edit = head ++ "leak(out, row);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
 test "an expanded borrow checks its own stores and calls on replay" {
     const head =
         \\const View = struct { bytes: []const u8, n: u8 };
