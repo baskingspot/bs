@@ -2545,14 +2545,19 @@ test "frontend diagnostics outlive failed discovery until the next request" {
     try testing.expectEqual(null, s.diagnostic);
 }
 
-test "frontend primary errors match Zig Debug even after releasing the input" {
+test "frontend errors and notes match Zig Debug even after releasing the input" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, anyerror, []const u8 }{
-        .{ "const a = 1;\nconst a = 2;", error.Lowering, "app.zig:1:7: error: duplicate struct member name 'a'\n" },
+        .{ "const a = 1;\nconst a = 2;", error.Lowering, "app.zig:1:7: error: duplicate struct member name 'a'\n" ++
+            "app.zig:2:7: note: duplicate name here\n" ++
+            "app.zig:1:1: note: struct declared here\n" },
+        .{ "const S = struct {\n a: u8,\n const x = 1;\n b: u8,\n};", error.Syntax, "app.zig:3:2: error: declarations are not allowed between container fields\n" ++
+            "app.zig:2:2: note: field before declarations here\n" ++
+            "app.zig:4:2: note: field after declarations here\n" },
         .{ "test missing {}", error.Lowering, "app.zig:1:6: error: use of undeclared identifier 'missing'\n" },
         .{ "const name = \"abc", error.Syntax, "app.zig:1:18: error: string literal contains invalid byte: '\\x00'\n" },
     }) |case| {
@@ -2562,7 +2567,7 @@ test "frontend primary errors match Zig Debug even after releasing the input" {
             defer gpa.free(bytes);
             try testing.expectError(case[1], s.supply(bytes));
         }
-        var buf: [128]u8 = undefined;
+        var buf: [256]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try s.diagnostic.?.write(&w);
         try testing.expectEqualStrings(case[2], w.buffered());
@@ -2585,7 +2590,7 @@ test "allocation failure cannot publish a partial frontend diagnostic" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "pub fn leaf(", error.Syntax });
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "test missing {}", error.Lowering });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "const a = 1;\nconst a = 2;", error.Lowering });
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "export fn leaf() u8 { return 256; }", error.OutOfRange });
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "const bad = 1; export fn leaf() u8 { return bad.pick(); }", error.ExpectedNamespace });
 }

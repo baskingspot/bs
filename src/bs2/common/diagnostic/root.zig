@@ -46,14 +46,55 @@ pub const Reason = union(enum) {
     }
 };
 
-/// The caller keeps the file path, source name and frontend message alive through write.
+/// Borrows all strings and notes through write. A clone owns them until deinit.
 pub const Diagnostic = struct {
     file: []const u8,
     location: Location,
     reason: Reason,
-    span: struct { start: u32, main: u32, end: u32 },
+    span: Span,
+    /// Frontend notes refer to the same file as the primary error.
+    notes: []const Note = &.{},
     /// File-level errors use 1:1 for display only. A real position can lack a byte span.
     file_only: bool,
+
+    const Span = struct { start: u32, main: u32, end: u32 };
+    pub const Note = struct { location: Location, span: Span, message: []const u8 };
+
+    pub fn clone(d: Diagnostic, gpa: std.mem.Allocator) !Diagnostic {
+        var owned = d;
+        owned.file = try gpa.dupe(u8, d.file);
+        errdefer gpa.free(owned.file);
+        const notes = try gpa.alloc(Note, d.notes.len);
+        var copied: usize = 0;
+        errdefer {
+            for (notes[0..copied]) |note| gpa.free(note.message);
+            gpa.free(notes);
+        }
+        for (notes, d.notes) |*dest, note| {
+            dest.* = note;
+            dest.message = try gpa.dupe(u8, note.message);
+            copied += 1;
+        }
+        owned.notes = notes;
+        switch (d.reason) {
+            .lookup => |r| owned.reason.lookup.name = try gpa.dupe(u8, r.name),
+            .syntax => |msg| owned.reason.syntax = try gpa.dupe(u8, msg),
+            .lowering => |msg| owned.reason.lowering = try gpa.dupe(u8, msg),
+            else => {},
+        }
+        return owned;
+    }
+
+    pub fn deinit(d: Diagnostic, gpa: std.mem.Allocator) void {
+        gpa.free(d.file);
+        for (d.notes) |note| gpa.free(note.message);
+        gpa.free(d.notes);
+        switch (d.reason) {
+            .lookup => |r| gpa.free(r.name),
+            .syntax, .lowering => |message| gpa.free(message),
+            else => {},
+        }
+    }
 
     pub fn at(file: []const u8, location: Location, reason: Reason) Diagnostic {
         return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 }, .file_only = false };
@@ -68,18 +109,27 @@ pub const Diagnostic = struct {
     pub fn write(d: Diagnostic, w: *Io.Writer) !void {
         try writePrefix(w, d.file, d.location);
         try d.writeMessage(w);
+        for (d.notes) |note| {
+            try writeLocation(w, d.file, note.location);
+            try w.print("note: {s}\n", .{note.message});
+        }
     }
 
     /// Use Zig string escapes, also escaping the field separator. A failed
     /// write may leave a prefix in the caller's writer. No allocation or flush.
     pub fn writePrefix(w: *Io.Writer, file: []const u8, location: Location) !void {
+        try writeLocation(w, file, location);
+        try w.writeAll("error: ");
+    }
+
+    fn writeLocation(w: *Io.Writer, file: []const u8, location: Location) !void {
         var parts = std.mem.splitScalar(u8, file, ':');
         try std.zig.stringEscape(parts.first(), w);
         while (parts.next()) |part| {
             try w.writeAll("\\x3a");
             try std.zig.stringEscape(part, w);
         }
-        try w.print(":{d}:{d}: error: ", .{ location.line, location.column });
+        try w.print(":{d}:{d}: ", .{ location.line, location.column });
     }
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
@@ -146,8 +196,10 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
 }
 
 test "escaped path stays in one field and every short writer fails" {
-    const d: Diagnostic = .at("é:\\n\n\r\t\x1b\xff:", .{ .line = 1, .column = 7 }, .{ .syntax = "syntax error" });
-    const expected = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a:1:7: error: syntax error\n";
+    var d: Diagnostic = .at("é:\\n\n\r\t\x1b\xff:", .{ .line = 1, .column = 7 }, .{ .syntax = "syntax error" });
+    d.notes = &.{.{ .location = .{ .line = 2, .column = 3 }, .span = d.span, .message = "here" }};
+    const escaped = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a";
+    const expected = escaped ++ ":1:7: error: syntax error\n" ++ escaped ++ ":2:3: note: here\n";
     var buf: [expected.len]u8 = undefined;
     for (0..buf.len) |len| {
         var short = Io.Writer.fixed(buf[0..len]);

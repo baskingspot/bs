@@ -429,24 +429,35 @@ const Revision = struct {
         return null;
     }
 
+    fn sourceLocation(src_path: std.zig.ErrorBundle.String, item: anytype) std.zig.ErrorBundle.SourceLocation {
+        return .{
+            .src_path = src_path,
+            .line = item.location.line - 1,
+            .column = item.location.column - 1,
+            .span_start = item.span.start,
+            .span_main = item.span.main,
+            .span_end = item.span.end,
+        };
+    }
+
     fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
         if (session.diagnostic) |d| {
             var text: Io.Writer.Allocating = .init(r.arena);
             try d.writeMessage(&text.writer);
-            try wip.addRootErrorMessage(.{
+            const src_path = try wip.addString(try r.path(d.file));
+            const notes = try r.arena.alloc(std.zig.ErrorBundle.ErrorMessage, d.notes.len);
+            for (notes, d.notes) |*dest, note| dest.* = .{
+                .msg = try wip.addString(note.message),
+                .src_loc = try wip.addSourceLocation(sourceLocation(src_path, note)),
+            };
+            try wip.addRootErrorMessageWithNotes(.{
                 // Only the final newline belongs to writeMessage, not @compileError.
                 .msg = try wip.addString(std.mem.cutSuffix(u8, text.written(), "\n").?),
-                .src_loc = try wip.addSourceLocation(.{
-                    .src_path = try wip.addString(try r.path(d.file)),
-                    .line = d.location.line - 1,
-                    .column = d.location.column - 1,
-                    .span_start = d.span.start,
-                    .span_main = d.span.main,
-                    .span_end = d.span.end,
-                }),
-            });
+                .notes_len = @intCast(notes.len),
+                .src_loc = try wip.addSourceLocation(sourceLocation(src_path, d)),
+            }, notes);
         } else if (err == error.CCompilationFailed and r.cc_errors.written().len != 0) {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
         } else if (r.linkHint(err)) |hint| {
@@ -601,8 +612,13 @@ test "listener retries publication after an edit, independent of earlier diagnos
     const original = "pub fn leaf() u8 { return 42; }";
     const edit = "pub fn leaf() u8 { return 7; }";
     var attempts: std.ArrayList(Digest) = .empty;
-    for ([_]struct { leaf: ?[]const u8, message: ?[]const u8 = null, column: ?u32 = null, full: bool = false }{
+    const Note = struct { message: []const u8, line: u32, column: u32, offset: u32 };
+    for ([_]struct { leaf: ?[]const u8, message: ?[]const u8 = null, column: ?u32 = null, notes: []const Note = &.{}, full: bool = false }{
         .{ .leaf = original },
+        .{ .leaf = "const a = 1;\nconst a = 2;", .message = "duplicate struct member name 'a'", .column = 6, .notes = &.{
+            .{ .message = "duplicate name here", .line = 1, .column = 6, .offset = 19 },
+            .{ .message = "struct declared here", .line = 0, .column = 0, .offset = 0 },
+        } },
         .{ .leaf = "pub fn leaf() u8 { return (; }", .message = "expected expression, found ';'", .column = 27 },
         .{ .leaf = null, .message = "cannot read src/lib.zig: FileNotFound" },
         .{ .leaf = "pub fn leaf() ?u256 { return 1; }", .message = "UnsupportedSignature while analyzing expression", .column = 14 },
@@ -627,6 +643,17 @@ test "listener retries publication after an edit, independent of earlier diagnos
             try testing.expectEqual(1, errors.errorMessageCount());
             const err = errors.getErrorMessage(errors.getMessages()[0]);
             try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
+            const notes = errors.getNotes(errors.getMessages()[0]);
+            try testing.expectEqual(step.notes.len, notes.len);
+            for (step.notes, notes) |expected, index| {
+                const note = errors.getErrorMessage(index);
+                try testing.expectEqualStrings(expected.message, errors.nullTerminatedString(note.msg));
+                const loc = errors.getSourceLocation(note.src_loc);
+                try testing.expectEqualStrings("src/lib.zig", errors.nullTerminatedString(loc.src_path));
+                try testing.expectEqual(expected.line, loc.line);
+                try testing.expectEqual(expected.column, loc.column);
+                try testing.expectEqual(expected.offset, loc.span_main);
+            }
             if (step.column) |column| {
                 const loc = errors.getSourceLocation(err.src_loc);
                 try testing.expectEqualStrings("src/lib.zig", errors.nullTerminatedString(loc.src_path));

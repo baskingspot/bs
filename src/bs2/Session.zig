@@ -1888,23 +1888,13 @@ fn saveFailure(s: *Session, sema: *const Sema, err: anyerror) !void {
 }
 
 fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
-    var d = borrowed;
-    d.file = try s.gpa.dupe(u8, borrowed.file);
-    errdefer s.gpa.free(d.file);
-    if (d.reason == .lookup) d.reason.lookup.name = try s.gpa.dupe(u8, borrowed.reason.lookup.name);
-    if (d.reason == .lowering) d.reason.lowering = try s.gpa.dupe(u8, borrowed.reason.lowering);
-    s.diagnostic = d;
+    s.diagnostic = try borrowed.clone(s.gpa);
 }
 
 fn clearDiagnostic(s: *Session) void {
     s.failed_decl = null;
     const d = s.diagnostic orelse return;
-    s.gpa.free(d.file);
-    switch (d.reason) {
-        .lookup => |r| s.gpa.free(r.name),
-        .syntax, .lowering => |message| s.gpa.free(message),
-        else => {},
-    }
+    d.deinit(s.gpa);
     s.diagnostic = null;
 }
 

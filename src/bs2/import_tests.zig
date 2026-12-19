@@ -790,6 +790,20 @@ test "ZON scalar floats replay integers wider than the integer literal carrier" 
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "ZON notes survive rollback in frontend order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", "main");
+    _ = try s.supply("const unused = @import(\"n.zon\");");
+    try testing.expectError(error.Lowering, s.supply("\n-0"));
+    var buf: [256]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.diagnostic.?.write(&w);
+    try testing.expectEqualStrings("n.zon:2:2: error: integer literal '-0' is ambiguous\n" ++
+        "n.zon:2:2: note: use '0' for an integer zero\n" ++
+        "n.zon:2:2: note: use '-0.0' for a floating-point signed zero\n", w.buffered());
+}
+
 test "ZON is checked even when unused, and shares bytes across spellings and embedFile" {
     var s = Session.init(gpa);
     defer s.deinit();

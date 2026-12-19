@@ -75,7 +75,7 @@ const LocalRecords = struct {
 
 /// Let the frontend free temporary buffers as it goes. The declaration and
 /// import indexes and cached record layouts live as long as the source.
-/// On Syntax or Lowering the caller owns failure's path and message via gpa.
+/// On Syntax or Lowering the caller owns failure via Diagnostic.deinit(gpa).
 pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
     errdefer tree.deinit(gpa);
@@ -111,30 +111,51 @@ pub fn parseZon(gpa: Allocator, path: []const u8, bytes: [:0]const u8, failure: 
     if (!zoir.hasCompileErrors()) return zoir;
     defer zoir.deinit(gpa);
     const first = zoir.compile_errors[0];
-    const span = if (first.token.unwrap()) |tok| token: {
-        var span = tree.tokenToSpan(tok);
-        span.start += first.node_or_offset;
-        span.main = span.start;
-        break :token span;
-    } else tree.nodeToSpan(@fromBackingInt(first.node_or_offset));
     var lines = try LineIndex.init(gpa, bytes);
     defer lines.deinit(gpa);
-    return frontendError(gpa, path, lines, span, tree.errors.len != 0, first.msg.get(&zoir), failure);
+    const notes = try gpa.alloc(Diagnostic.Note, first.note_count);
+    defer gpa.free(notes);
+    if (notes.len != 0) {
+        for (notes, first.getNotes(&zoir)) |*note, item| note.* = zonMessage(tree, lines, &zoir, item);
+    }
+    return frontendError(gpa, path, tree.errors.len != 0, zonMessage(tree, lines, &zoir, first), notes, failure);
 }
 
-fn frontendError(gpa: Allocator, path: []const u8, lines: LineIndex, span: Ast.Span, syntax: bool, text: []const u8, failure: *?Diagnostic) error{ Syntax, Lowering, OutOfMemory } {
-    const message = gpa.dupe(u8, text) catch return error.OutOfMemory;
-    const file = gpa.dupe(u8, path) catch |err| {
-        gpa.free(message);
-        return err;
-    };
-    failure.* = .{
-        .file = file,
+fn zonMessage(tree: Ast, lines: LineIndex, zoir: *const frontend.Zoir, item: anytype) Diagnostic.Note {
+    const span = if (item.token.unwrap()) |tok| tokenSpan(tree, tok, item.node_or_offset) else tree.nodeToSpan(@fromBackingInt(item.node_or_offset));
+    return frontendMessage(lines, span, item.msg.get(zoir));
+}
+
+fn zigMessage(tree: Ast, lines: LineIndex, zir: Zir, item: Inst.CompileErrors.Item) Diagnostic.Note {
+    const span = if (item.node.unwrap()) |node| tree.nodeToSpan(node) else tokenSpan(tree, item.token.unwrap().?, item.byte_offset);
+    return frontendMessage(lines, span, zir.nullTerminatedString(item.msg));
+}
+
+fn tokenSpan(tree: Ast, token: Ast.TokenIndex, offset: u32) Ast.Span {
+    var span = tree.tokenToSpan(token);
+    span.start += offset;
+    span.main = span.start;
+    return span;
+}
+
+fn frontendMessage(lines: LineIndex, span: Ast.Span, text: []const u8) Diagnostic.Note {
+    return .{
         .location = lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
-        .file_only = false,
-        .reason = if (syntax) .{ .syntax = message } else .{ .lowering = message },
+        .message = text,
     };
+}
+
+fn frontendError(gpa: Allocator, path: []const u8, syntax: bool, first: Diagnostic.Note, notes: []const Diagnostic.Note, failure: *?Diagnostic) error{ Syntax, Lowering, OutOfMemory } {
+    const d: Diagnostic = .{
+        .file = path,
+        .location = first.location,
+        .span = first.span,
+        .file_only = false,
+        .reason = if (syntax) .{ .syntax = first.message } else .{ .lowering = first.message },
+        .notes = notes,
+    };
+    failure.* = d.clone(gpa) catch return error.OutOfMemory;
     return if (syntax) error.Syntax else error.Lowering;
 }
 
@@ -145,13 +166,14 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
     if (zir.hasCompileErrors()) {
         const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
         const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
-        const span = if (first.node.unwrap()) |node| tree.nodeToSpan(node) else token: {
-            var span = tree.tokenToSpan(first.token.unwrap().?);
-            span.start += first.byte_offset;
-            span.main = span.start;
-            break :token span;
-        };
-        return frontendError(gpa, file_path, lines, span, tree.errors.len != 0, zir.nullTerminatedString(first.msg), failure);
+        const notes = try arena.alloc(Diagnostic.Note, first.notesLen(zir));
+        if (first.notes != 0) {
+            const block = zir.extraData(Inst.Block, first.notes);
+            for (notes, zir.extra[block.end..][0..notes.len]) |*note, index| {
+                note.* = zigMessage(tree, lines, zir, zir.extraData(Inst.CompileErrors.Item, index).data);
+            }
+        }
+        return frontendError(gpa, file_path, tree.errors.len != 0, zigMessage(tree, lines, zir, first), notes, failure);
     }
     var p: Program = .{
         .file_path = file_path,
