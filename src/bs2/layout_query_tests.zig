@@ -1430,6 +1430,124 @@ test "comptime size assertions follow factory field layout edits" {
     try tests.checkFiles(&s, &files, "start", 8);
 }
 
+test "nested fields bind both factory arguments in the declaring scope across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const h = @import("holder.zig");
+        \\const U = union(enum) { a: h.First, fp: u8 };
+        \\const V = union(enum) { a: h.Second, fp: u8 };
+        \\export fn start() usize { return @sizeOf(U) * 100 + @sizeOf(V); }
+    ;
+    const holder =
+        \\const pair = @import("pair.zig");
+        \\const Small = struct {
+        \\    const Key = u8;
+        \\    const Value = Word;
+        \\    data: pair.Pair(Key, Value),
+        \\};
+        \\const Big = struct {
+        \\    const Key = u64;
+        \\    const Value = u16;
+        \\    data: pair.Pair(Key, Value),
+        \\};
+        \\pub const First = struct { inner: Small };
+        \\pub const Second = struct { inner: Big };
+        \\const Word =
+    ;
+    const pair = "pub fn Pair(comptime K: type, comptime V: type) type { return extern struct { key: K, value: V";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "holder.zig", .bytes = holder ++ " u32;" },
+        .{ .path = "pair.zig", .bytes = pair ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 1224);
+    files[1].bytes = holder ++ " u16;";
+    try tests.checkFiles(&s, &files, "start", 624);
+    files[2].bytes = pair ++ ", extra: u64 }; }";
+    try tests.checkFiles(&s, &files, "start", 2432);
+    files[1].bytes = holder ++ " false;";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+
+    const bank =
+        \\const Index = @import("index.zig").Index;
+        \\pub fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const ByKey = Index(K);
+        \\        const ByValue = Index(V);
+        \\        data: [Selected.count]V,
+        \\        const Selected =
+    ;
+    const index = "pub fn Index(comptime T: type) type { return struct { pub const count = @sizeOf(T)";
+    files[1].bytes = holder ++ " u32;";
+    files[2].bytes = bank ++ " ByKey; }; }";
+    var graph = files ++ [_]Session.Source{.{ .path = "index.zig", .bytes = index ++ "; }; }" }};
+    try tests.checkFiles(&s, &graph, "start", 818);
+    graph[2].bytes = bank ++ " ByValue; }; }";
+    try tests.checkFiles(&s, &graph, "start", 2006);
+    graph[3].bytes = index ++ " + 1; }; }";
+    try tests.checkFiles(&s, &graph, "start", 2408);
+    graph[3].bytes = "pub fn Index(comptime T: type) type { return struct { pub const other = @sizeOf(T); }; }";
+    try testing.expectError(error.MissingMember, s.beginFiles(&graph, "start"));
+}
+
+test "factory array lengths reflect the captured enum's declared names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const h = @import("holder.zig");
+        \\const A = union(enum) { a: h.First, end };
+        \\const B = union(enum) { b: h.Second, end };
+        \\export fn start() usize { return @sizeOf(A) * 100 + @sizeOf(B); }
+    ;
+    const holder =
+        \\const lib = @import("lib.zig");
+        \\pub const First = struct { data: lib.Bank(Key, u16) };
+        \\pub const Second = struct { data: lib.Bank(Other, u16) };
+        \\const Other = enum(u8) { x, y, z, _ };
+        \\const Key =
+    ;
+    const lib =
+        \\pub fn Bank(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Info = Index(K);
+        \\        data: [Info.count]V,
+        \\    };
+        \\}
+        \\fn Index(comptime T: type) type {
+    ;
+    const direct = lib ++
+        \\    return struct { pub const count: comptime_int = @typeInfo(T).@"enum".field_names.len; };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "holder.zig", .bytes = holder ++ " enum(u8) { a = 5, b = 90 };" },
+        .{ .path = "lib.zig", .bytes = direct },
+    };
+    try tests.checkFiles(&s, &files, "start", 608);
+    files[1].bytes = holder ++ " enum(u8) { a, b, c, d };";
+    try tests.checkFiles(&s, &files, "start", 1008);
+    files[1].bytes = holder ++ " u8;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+
+    files[2].bytes = lib ++
+        \\    const n = @typeInfo(T).@"enum".field_names.len;
+        \\    if (n == 2) return struct { pub const count = @compileError("two keys"); };
+        \\    return struct {
+        \\        pub const unused = @compileError("unused member");
+        \\        pub const count: comptime_int = n;
+        \\    };
+        \\}
+    ;
+    files[1].bytes = holder ++ " enum(u8) { a, b, c, d };";
+    try tests.checkFiles(&s, &files, "start", 1008);
+    files[1].bytes = holder ++ " enum(u8) { a, b };";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+    files[1].bytes = holder ++ " enum(u8) { a };";
+    try tests.checkFiles(&s, &files, "start", 408);
+}
+
 test "imported extern records place named packed fields, aliases and arrays in declaration order" {
     const root =
         \\const R = @import("api.zig").R;
