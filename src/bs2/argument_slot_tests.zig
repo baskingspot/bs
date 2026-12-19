@@ -9,6 +9,30 @@ fn repeat(comptime text: []const u8, comptime n: usize) []const u8 {
     return if (n == 0) "" else text ++ repeat(text, n - 1);
 }
 
+test "C slots preserve a sibling packed carrier and a sentinel pointer result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { first, second, test {} };
+        \\fn read(comptime T: type, p: [*:0]const T) T { return p[2]; }
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Bits = packed struct(u32) { low: u7, high: u25 };
+        \\        fn name(bits: Bits, n: u32) callconv(.c) [*:0]const u8 {
+        \\            var tag: Tag = if (bits.low == 5 and bits.high == n) .second else .first;
+        \\            _ = &tag;
+        \\            return @tagName(tag);
+        \\        }
+        \\    };
+        \\    return read(u8, S.name(S.Bits{ .low = 5, .high = 0x1000001 }, 0x1000001));
+        \\}
+    , "start", 'c');
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\fn bad() callconv(.c) []const u8 { return "abc"; }
+        \\export fn start() u8 { return bad()[0]; }
+    , "start"));
+}
+
 test "imported empty arguments materialize only the named record they use" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

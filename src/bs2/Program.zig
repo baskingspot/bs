@@ -5055,6 +5055,7 @@ pub const Signature = struct {
         switch (sig.result) {
             .plain_void => {},
             .scalar => |ty| try checkCSlot(ty),
+            .slice => |ty| if (!ty.passing.isMany()) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
     }
@@ -5681,8 +5682,10 @@ pub const Signature = struct {
             };
             sig.scalars[index] = .{ .integer = try intType(child) };
             if (ptr.many_sentinel) |source| {
-                const end = sig.instance[source];
-                if (end != .value_arg or !std.meta.eql(end.value_arg.ty, sig.scalars[index]) or try end.value_arg.integerBits() != 0) return error.UnsupportedSignature;
+                if (source == .parameter) {
+                    const end = sig.instance[source.parameter];
+                    if (end != .value_arg or !std.meta.eql(end.value_arg.ty, sig.scalars[index]) or try end.value_arg.integerBits() != 0) return error.UnsupportedSignature;
+                }
                 sig.passing[index] = .many_z;
             }
             return;

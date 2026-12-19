@@ -25,7 +25,7 @@ pub const Type = union(enum) {
     pointer: struct {
         child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref },
         writable: bool,
-        many_sentinel: ?usize = null,
+        many_sentinel: ?union(enum) { zero, parameter: usize } = null,
     },
     type_of: usize,
     type_call: Call,
@@ -625,15 +625,22 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         const cast = zir.extraData(Inst.As, first.data.pl_node.payload_index).data;
         const child = try direct(info.data.elem_type, params);
         const sentinel = try direct(cast.operand, params);
-        if (cast.dest_type != info.data.elem_type or sentinel != .parameter) return error.UnsupportedSignature;
-        if (ptr.size == .slice) return .{ .slice = .{
+        if (cast.dest_type != info.data.elem_type) return error.UnsupportedSignature;
+        if (ptr.size == .many) {
+            if (child != .parameter) return error.UnsupportedSignature;
+            return .{ .pointer = .{
+                .child = .{ .parameter = child.parameter },
+                .writable = false,
+                .many_sentinel = if (cast.operand == .zero) .zero else if (sentinel == .parameter) .{ .parameter = sentinel.parameter } else return error.UnsupportedSignature,
+            } };
+        }
+        if (sentinel != .parameter) return error.UnsupportedSignature;
+        return .{ .slice = .{
             .parameter = try Slice.childParameter(child),
             .sentinel = sentinel.parameter,
             .elem = info.data.elem_type,
             .writable = ptr.flags.is_mutable,
         } };
-        if (child != .parameter) return error.UnsupportedSignature;
-        return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = false, .many_sentinel = sentinel.parameter } };
     }
     switch (inst.tag) {
         .int_type, .decl_val, .error_set_decl => return .{ .ref = body[0].toRef() },

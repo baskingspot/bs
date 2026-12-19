@@ -10414,6 +10414,12 @@ const NamedParams = struct {
         const p = &params.file.program;
         const index = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ref)) orelse return null;
         if (try p.isThisAlias(index)) return .{ .record = try p.recordType(e.owner) orelse return null };
+        if (namespace.container(&p.zir, p.zir.getDeclaration(index))) |child| {
+            if (isPacked(p, child.toRef())) {
+                var walk: ScalarWalk = .{};
+                return .{ .packed_type = try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk) };
+            }
+        }
         const ty = try params.sema.memberType(p, e, index) orelse return null;
         return switch (ty) {
             .enum_type => |t| .{ .enum_type = t },
@@ -10989,6 +10995,7 @@ const NamedParams = struct {
                 break :blk info.child;
             },
             .packed_type => |ty| blk: {
+                if (sig.c_abi and ty.backing.bits() > 64) return error.UnsupportedSignature;
                 params.records[index] = .{ .record = ty };
                 break :blk params.records[index].?.carrier();
             },

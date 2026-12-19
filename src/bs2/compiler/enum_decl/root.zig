@@ -35,7 +35,7 @@ pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
         const member = zir.getDeclaration(i);
         if (member.linkage != .normal) return error.UnsupportedEnum;
         switch (member.kind) {
-            .@"const" => {},
+            .@"const", .unnamed_test, .@"test", .decltest => {},
             .@"comptime" => has_checks = true,
             else => return error.UnsupportedEnum,
         }
