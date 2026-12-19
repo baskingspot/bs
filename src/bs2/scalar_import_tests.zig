@@ -480,6 +480,34 @@ test "scalar projection replays the selected initializer and declaration default
     try tests.checkFiles(&s, &files, "start", 23);
 }
 
+test "reflected record address checks the selected initializer without a runtime layout" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { lib.check(); return lib.settings.limit; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\fn noop() void {}
+        \\fn visit(comptime T: type) void { _ = &@field(T, "settings"); }
+        \\pub fn check() void { visit(@This()); }
+        \\pub const Settings = struct { limit: u8 = 7, hook: fn () void = noop };
+        \\pub const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{};
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .limit = 42 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++
+        \\pub const custom: lib.Settings = .{ .limit = 42, .hook = bad };
+        \\fn bad() u8 { return 1; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "projected enum follows qualified mode default and root override" {
     const root =
         \\const lib = @import("lib.zig");

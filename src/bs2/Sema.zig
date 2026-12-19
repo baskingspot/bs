@@ -10234,7 +10234,6 @@ fn recordList(s: *Sema, def: TypeDefinition, file: *const Files.File, ref: Inst.
 /// Follow the selected initializer without requiring a runtime layout for
 /// unrelated fields. Defaults live in the type's file, overrides in the caller's.
 fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !Projection {
-    var current = bound;
     const program = &bound.file.program;
     if (!unwrap and std.mem.eql(u8, name, "len") and bound.decl.kind == .@"const") {
         if (try program.constantArray(bound.decl)) |literal| {
@@ -10249,21 +10248,29 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             return .{ .scalar = .{ .integer = .{ .number = array.len(), .ty = usize_type } } };
         }
     }
+    const def = try s.projectionType(bound, walk);
+    return try s.projectRecord(bound, def, walk, initial_depth, unwrap) orelse error.MissingMember;
+}
+
+fn projectionType(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !TypeDefinition {
+    const program = &bound.file.program;
     const annotation = try program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression);
-    const def = sibling: {
-        if (bound.owner) |owner| if (annotation.toIndex()) |i| if (program.tag(i) == .decl_val) {
-            if (try names.findMember(&program.zir, .local, program.zir.typeDecls(owner), try program.declName(annotation))) |member| {
-                const decl = program.zir.getDeclaration(member);
-                try program.checkDecl(decl);
-                const child = namespace.container(&program.zir, decl) orelse return error.ExpectedNamespace;
-                break :sibling TypeDefinition{ .file = bound.file, .ref = child.toRef() };
-            }
-        };
-        break :sibling try s.packedDefinition(bound.file, annotation, walk);
+    if (bound.owner) |owner| if (annotation.toIndex()) |i| if (program.tag(i) == .decl_val) {
+        if (try names.findMember(&program.zir, .local, program.zir.typeDecls(owner), try program.declName(annotation))) |member| {
+            const decl = program.zir.getDeclaration(member);
+            try program.checkDecl(decl);
+            const child = namespace.container(&program.zir, decl) orelse return error.ExpectedNamespace;
+            return .{ .file = bound.file, .ref = child.toRef() };
+        }
     };
+    return s.packedDefinition(bound.file, annotation, walk);
+}
+
+// A discarded address demands every field, but no runtime storage or result.
+fn projectRecord(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !?Projection {
+    var current = bound;
     const source = &def.file.program;
-    const index = def.extended() orelse return error.ExpectedNamespace;
-    if (source.data(index).extended.opcode != .struct_decl) return error.ExpectedNamespace;
+    const index = namespace.structIndex(&source.zir, def.ref) orelse return error.ExpectedNamespace;
     const record = source.zir.getStructDecl(index);
     var depth = initial_depth;
     while (depth < 64) : (depth += 1) {
@@ -10297,7 +10304,7 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             const key = source.zir.nullTerminatedString(field.name);
             const input = supplied.fetchRemove(key);
             if (input == null and field.default_body == null) return error.MissingMember;
-            const selected = std.mem.eql(u8, key, name);
+            const selected = if (bound.field) |name| std.mem.eql(u8, key, name) else true;
             if (!selected and !(field.is_comptime and input != null)) continue;
             if (selected and !unwrap and field.type_body.len == 2) if (try functionPrototype(source, try source.result(field.type_body))) |proto| {
                 if (field.default_body) |body| result = .{ .function = try s.projectedFunction(def.file, proto, record.fields_baseline_src_node, def.file, try source.scalarBody(body), walk) };
@@ -10357,7 +10364,7 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             } else result = .{ .scalar = value };
         }
         if (supplied.count() != 0) return error.MissingMember;
-        return result orelse error.MissingMember;
+        return if (bound.field != null) result else null;
     }
     return error.ExpressionTooDeep;
 }
@@ -12753,7 +12760,7 @@ fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
     var origin: Files.Origin = .empty;
     const ns = s.files.bindScoped(.alias, s.arena, file, scope, .decl(name), &walk.reached, &origin) catch |err| switch (err) {
         error.ExpectedNamespace, error.ExpectedName, error.UnsupportedExpression => {
-            _ = try s.resolveScalar(.{ .file = file, .decl = decl, .index = index, .owner = walk.owner() }, &walk, 0);
+            try s.demandConstant(.{ .file = file, .decl = decl, .index = index, .owner = walk.owner() }, &walk);
             return s.visit(walk.reached.items);
         },
         else => return err,
@@ -12783,6 +12790,20 @@ fn demandFunction(s: *Sema, bound: Files.Decl) !void {
     const scope: CallScope = .{ .file_namespace = .init(s.files.by_path.getIndex(bound.file.path).?, .main_struct_inst, null) };
     const target: names.Path = .decl(p.zir.nullTerminatedString(bound.decl.name));
     _ = try s.functionQuery(try s.resolvedFunctionAddress(target, scope, .address, bound, .empty));
+}
+
+fn demandConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void {
+    const p = &bound.file.program;
+    if (bound.decl.type_body) |body| if ((try p.result(body)).toIndex()) |i| {
+        if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
+            const def = try s.projectionType(bound, walk);
+            if (namespace.structIndex(&def.file.program.zir, def.ref) != null) {
+                _ = try s.projectRecord(bound, def, walk, 0, false);
+                return;
+            }
+        }
+    };
+    _ = try s.resolveScalar(bound, walk, 0);
 }
 
 fn sealSnapshot(s: *Sema, src: ir.Ref, layout: Layout, ty: Comptime.Snapshot) !ir.Ref {
