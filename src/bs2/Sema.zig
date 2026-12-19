@@ -9786,6 +9786,7 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
             if (!try expected.same(actual.*, s, param)) return error.TypeMismatch;
             continue;
         }
+        if (ref == .enum_literal_type) continue;
         const i = ref.toIndex().?;
         const ty = try s.namedType(file, if (p.tag(i) == .optional_type) p.data(i).un_node.operand else ref, null);
         if (ty != .enum_type) return error.TypeMismatch;
@@ -9800,6 +9801,7 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
 fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local {
     const p = &s.file.program;
     const ref = try p.parameterType(param);
+    if (ref == .enum_literal_type) return .{ .enum_literal = name.? };
     if (p.tag(ref.toIndex().?) == .optional_type) {
         const named = try s.namedType(s.file, p.data(ref.toIndex().?).un_node.operand, null);
         if (named != .enum_type) return error.TypeMismatch;
@@ -14433,12 +14435,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (try s.declaredFunctions(found.file)) |functions| return functions;
                 if (try s.declaredSequence(found.file, depth)) |seq| return seq;
-                if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
-                    if (decl.value_body) |body| if (body.len == 2 and p.tag(body[0]) == .enum_literal and try p.result(body) == body[0].toRef()) {
-                        try p.checkDecl(decl);
-                        try s.reads.append(s.arena, .declSource(p, found.file));
-                        return .{ .enum_literal = p.data(body[0]).str_tok.get(p.zir) };
-                    };
+                if (try p.constantEnumLiteral(decl)) |literal| {
+                    try s.reads.append(s.arena, .declSource(p, found.file));
+                    return .{ .enum_literal = literal };
                 }
                 if (try s.targetCpu(ref, .value)) return .target_cpu;
                 if (try s.rootContainer(name)) |ty| return ty;
@@ -37632,7 +37631,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const argument = try s.comptimeEnum(i, expected.enum_type, value);
                 try s.discardComptimeArgument(start);
                 break :blk argument;
-            } else if ((param.is_comptime and param.ty == .enum_decl) or callee.pointerSizeParameter(param)) blk: {
+            } else if (param.isEnumLiteralArgument() or (param.is_comptime and param.ty == .enum_decl) or callee.pointerSizeParameter(param)) blk: {
                 const value = try s.enumArgument(i, arg, depth + 1, null);
                 if (value != .enum_literal) return error.TypeMismatch;
                 break :blk .{ .enum_arg = value.enum_literal };

@@ -2549,6 +2549,14 @@ fn sectionName(p: *const Program, expr: []const Inst.Index) ![]const u8 {
     return error.NameTooDeep;
 }
 
+pub fn constantEnumLiteral(p: *const Program, decl: Decl) !?[]const u8 {
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .enum_literal or try p.result(body) != body[0].toRef()) return null;
+    try p.checkDecl(decl);
+    return p.data(body[0]).str_tok.get(p.zir);
+}
+
 pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
@@ -4693,13 +4701,19 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
     if (call.count != spec.params.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
-        if (Signature.namedComptime(callee, param)) {
+        if (param.isEnumLiteralArgument() or Signature.namedComptime(callee, param)) {
             const arm = try p.selectedSwitch(expr, files.abi);
             if (param.optional and arm.len == 1 and try p.result(arm) == .null_value) {
                 arg.* = .null_enum;
                 continue;
             }
-            if (arm.len != 2 or try p.result(arm) != arm[0].toRef() or p.tag(arm[0]) != .decl_literal) return null;
+            if (arm.len != 2 or try p.result(arm) != arm[0].toRef()) return null;
+            if (param.isEnumLiteralArgument() and p.tag(arm[0]) == .decl_val) {
+                const constant = p.decls.get(try p.declName(arm[0].toRef())) orelse return null;
+                arg.* = .{ .enum_arg = try p.constantEnumLiteral(constant) orelse return null };
+                continue;
+            }
+            if (p.tag(arm[0]) != .decl_literal) return null;
             const field = p.zir.extraData(Inst.Field, p.data(arm[0]).pl_node.payload_index).data;
             if (field.lhs != call.inst.toRef()) return null;
             // Sema validates the name and all computed tags in the parameter's scope.
@@ -5453,6 +5467,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .enum_arg) {
+            if (param.isEnumLiteralArgument()) return;
             if (p.pointerSizeParameter(param)) {
                 _ = std.meta.stringToEnum(pointer.Size, arg.enum_arg) orelse return error.MissingMember;
                 return;

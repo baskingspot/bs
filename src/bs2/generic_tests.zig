@@ -2230,6 +2230,33 @@ test "anonymous comptime enum members select distinct instances across edits" {
     try testing.expect(s.diagnostic != null);
 }
 
+test "comptime enum literals distinguish scopes and reuse unchanged specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn scoped(comptime scope: @EnumLiteral()) type {
+        \\    return struct {
+        \\        fn value() u8 { return weight(scope); }
+        \\    };
+        \\}
+        \\fn weight(comptime scope: @EnumLiteral()) u8 {
+        \\    if (scope == .red) return 4;
+        \\    if (scope == .tan) return 2;
+        \\    return 7;
+        \\}
+        \\const default = scoped(other);
+        \\const value = default.value;
+        \\export fn start() u8 { return scoped(.red).value() * 10 + value(); }
+    ;
+    try tests.checkSource(&s, body ++ "const other = .tan;", "start", 42);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try tests.checkSource(&s, body ++ "const other = .sky;", "start", 47);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, body ++ "const other = .red;", "start", 44);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "named factory methods rebind typed record captures across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

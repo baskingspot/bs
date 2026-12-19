@@ -105,6 +105,10 @@ pub const Parameter = struct {
         return param.ty == .ref and param.ty.ref == .type_type;
     }
 
+    pub fn isEnumLiteralArgument(param: Parameter) bool {
+        return param.is_comptime and !param.optional and param.ty == .ref and param.ty.ref == .enum_literal_type;
+    }
+
     pub fn isStringArgument(param: Parameter) bool {
         return param.is_comptime and param.ty == .slice and param.ty.slice.isString();
     }
