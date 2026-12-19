@@ -14211,6 +14211,12 @@ const NamedParams = struct {
     packed_result: ?PackedParam = null,
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
+    last_alias: ?struct {
+        name: frontend.Zir.NullTerminatedString,
+        file: *const Files.File,
+        ref: Inst.Ref,
+        reached: std.ArrayList(Files.Namespace),
+    } = null,
 
     fn comptimeRecord(params: *NamedParams, index: usize, obj: RecordValue) !Program.Argument {
         if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
@@ -15153,6 +15159,7 @@ const NamedParams = struct {
                 if (try params.capturedRecord(p.data(i).extended.small)) |record| return .{ .record = record };
             }
         };
+        if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) return params.aliasType(i);
         if (!names.isThis(&p.zir, ref)) return s.namedType(params.file, ref, params.call);
         const scope = params.enclosing orelse return error.UnsupportedSignature;
         if (p.tag(scope.owner) != .extended) return error.UnsupportedSignature;
@@ -15182,6 +15189,30 @@ const NamedParams = struct {
             },
             else => return error.UnsupportedSignature,
         }
+    }
+
+    // Adjacent parameters often name the same alias. Reuse only the
+    // binding within this signature, after lexical lookup. Each use
+    // still records its own scalar read or call namespaces.
+    fn aliasType(params: *NamedParams, i: Inst.Index) !NamedType {
+        const s = params.sema;
+        const p = &params.file.program;
+        const name = p.data(i).str_tok.start;
+        if (params.last_alias) |alias| if (alias.name == name) {
+            const path = names.Path.decl(p.zir.nullTerminatedString(name));
+            return s.resolvedType(params.file, path, params.call, .{ .file = alias.file, .ref = alias.ref }, alias.reached);
+        };
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, i.toRef(), null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const order = s.next_order;
+        const def = try s.typeDefinition(params.file, path, &reached);
+        // Skip computed bindings with their own reads and nominal types.
+        const literal = if (def.ref.toIndex()) |inst| def.file.program.tag(inst) == .vector_type else true;
+        if (literal and order == s.next_order) {
+            params.last_alias = .{ .name = name, .file = def.file, .ref = def.ref, .reached = reached };
+        }
+        return s.resolvedType(params.file, path, params.call, def, reached);
     }
 
     pub fn memberInteger(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!?Int {
