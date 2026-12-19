@@ -34289,6 +34289,11 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
             },
             .type_value => .{ .ref = .type_type },
             .void_value => .{ .ref = .void_type },
+            .incomplete_pointer => |ptr| {
+                if (ptr.optional or ptr.base != null) return null;
+                field.* = .{ .ty = .{ .single_pointer = .{ .child = .{ .incomplete = ptr.identity }, .writable = ptr.writable, .is_volatile = false, .optional = false, .alignment = null } } };
+                continue;
+            },
             .pointer, .scalar_ptr, .optional_single, .slice_ptr => {
                 // Keep the address and its borrow in the value, never in a type default.
                 field.* = .{ .ty = if (element == .slice_ptr)
@@ -34358,6 +34363,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .union_slot, .captured_error => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
+            .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .slice_ptr, .optional_single => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
@@ -34382,9 +34388,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             needs_expansion = true;
             _ = try s.checkTuple(tuple.values, is_comptime, borrows_local, remaining, depth + 1);
         },
-        inline .pointer, .scalar_ptr, .slice_ptr, .optional_single, .optional_slice => |ptr| {
+        inline .pointer, .scalar_ptr, .slice_ptr, .optional_single, .optional_slice, .incomplete_pointer => |ptr, tag| {
             if (is_comptime) return error.RuntimeArgument;
-            if (ptr.local_storage) borrows_local.* = true;
+            const local = if (tag == .incomplete_pointer) ptr.local else ptr.local_storage;
+            if (local) borrows_local.* = true;
             needs_expansion = true;
         },
         .sequence => |seq| {
@@ -35488,7 +35495,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     const base = switch (p.tag(address)) {
         .extended => if (extendedAlloc(p, address)) arg else return error.TypeMismatch,
-        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => arg,
+        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr => arg,
         .alloc_comptime_mut => if (s.evaluation.depth != 0) arg else return error.TypeMismatch,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
@@ -35496,9 +35503,10 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         else => return error.TypeMismatch,
     };
     const obj = s.locals.get(base) orelse switch (p.tag(address)) {
-        .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => try s.infer(arg, depth + 1, null),
+        .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr => try s.infer(arg, depth + 1, null),
         else => return error.TypeMismatch,
     };
+    if (p.tag(address) == .elem_ptr_load and obj != .incomplete_pointer) return error.TypeMismatch;
     if (obj == .union_slot) {
         if (writable and !obj.union_slot.writable) return error.TypeMismatch;
         if (base != arg or elem != .incomplete or elem.incomplete != &p.zir.instructions.items(.data)[@backingInt(obj.union_slot.ty.owner)]) return error.TypeMismatch;

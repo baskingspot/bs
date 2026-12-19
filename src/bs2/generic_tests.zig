@@ -4053,6 +4053,28 @@ test "inline tuple forwarding keeps mutable and const slice instances distinct" 
     }});
 }
 
+test "forwarded tuples preserve incomplete pointer identity and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = opaque {};
+        \\const Other = opaque {};
+        \\fn use(p: *Handle) u8 { return @truncate(@intFromPtr(p)); }
+        \\fn read(xs: anytype) u8 { return use(xs[0]); }
+        \\fn pass(xs: anytype) u8 { return read(xs); }
+    ;
+    const tail =
+        \\export fn start() u8 {
+        \\    const p = open() catch return 1;
+        \\    return pass(.{p});
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn open() error{Busy}!*Handle { return @ptrFromInt(42); }" ++ tail, "start", 42);
+    inline for (.{ "*const Handle", "*Other" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn open() error{Busy}!" ++ ty ++ " { return @ptrFromInt(42); }" ++ tail, "start"));
+    }
+}
+
 test "forwarded tuples preserve pointer types, nulls and caller borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
