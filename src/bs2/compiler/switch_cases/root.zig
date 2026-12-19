@@ -401,12 +401,12 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const specialize = (scalar or closed_tags != null) and mode != .dispatch;
     const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
     const recovery = tag == .switch_block_err_union and (mode == .catch_return or mode == .catch_label);
-    const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
-        !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
+    const errors = named and !value_operand and mode != .dispatch;
+    const residual = if (block.else_case) |fallback| errors and fallback.capture == .by_val and labels.count() != null else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         const bind = by_value or recovery;
         if (!residual and fallback.capture != .none and !(bind and fallback.capture == .by_val)) return error.UnsupportedExpression;
-        if (fallback.is_inline and !recovery and !inline_else) return error.UnsupportedExpression;
+        if (fallback.is_inline and !residual and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
@@ -419,9 +419,9 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         break :blk try reader.arm(fallback.body, .@"else", false);
     } else null;
     // An explicit unnamed tag occupies a slot without covering a named tag.
-    const capacity = if (open_tags) |tags| @min(max_items, count + tags.len) else if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
+    const capacity = if (open_tags) |tags| @min(max_items, count + tags.len) else if (named and residual) @max(count, labels.count().?) else count;
     if (capacity > max_items) return error.ExpressionTooDeep;
-    const storage = try arena.alloc(Case, if (catching or (open_tags != null and inline_else)) capacity else block.prong_infos.len);
+    const storage = try arena.alloc(Case, if (errors or (open_tags != null and inline_else)) capacity else block.prong_infos.len);
     const ranges = try arena.alloc(Range, capacity);
     var n_cases: usize = 0;
     var used: usize = 0;
@@ -430,12 +430,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     var it = block.iterateCases();
     while (it.next()) |c| {
         const info = c.prong_info;
-        const capture = catching and info.capture == .by_val;
+        const capture = errors and info.capture == .by_val;
         if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
-        if (info.has_tag_capture or (info.is_inline and !recovery and !specialize)) return error.UnsupportedExpression;
+        if (info.has_tag_capture or (info.is_inline and !capture and !recovery and !specialize)) return error.UnsupportedExpression;
         captured = captured or info.capture == .by_val;
         const raw = reader.take(info.body_len);
-        const forward = capture and !(recovery and zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break");
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
         var omitted: usize = 0;
@@ -483,7 +482,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
         items.len -= omitted;
         if (omitted != 0 and items.len == 0) continue;
-        const arm = try reader.arm(raw, c.index, forward);
+        const arm = try reader.arm(raw, c.index, capture);
         if (has_under) under = arm;
         for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
             range.first = try reader.integer(pair[0], labels);
@@ -491,8 +490,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
         used += items.len;
         if (has_under) continue;
-        if (named and forward) {
-            n_cases += try reader.errorCases(arena, storage[n_cases..], arm, labels.errorNames(), items);
+        if (named and capture) {
+            n_cases += try reader.errorCases(arena, storage[n_cases..], arm, labels.errorNames(), items, info.is_inline);
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
             if (value_operand and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
@@ -576,7 +575,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 ranges[used] = .{ .first = code, .last = code };
                 used += 1;
             }
-            n_cases += try reader.errorCases(arena, storage[n_cases..], other.?, labels.errorNames(), ranges[start..used]);
+            n_cases += try reader.errorCases(arena, storage[n_cases..], other.?, labels.errorNames(), ranges[start..used], block.else_case.?.is_inline);
         }
         // Only after proving coverage can the last arm serve as the default.
         if (used == labels.count()) {
@@ -730,23 +729,22 @@ const Reader = struct {
 
     // Direct returns forward one name per edge. Lower a statement body once,
     // with a capture covering exactly the errors that reach it.
-    fn errorCases(r: Reader, arena: Allocator, out: []Case, a: Arm, names: []const []const u8, codes: []const Range) !usize {
-        if (!a.terminal_statements) {
-            for (codes, 0..) |item, n| {
-                out[n] = .{ .ranges = codes[n..][0..1], .arm = a };
-                out[n].arm.forwarded_error = names[@intCast(item.first - 1)];
+    fn errorCases(r: Reader, arena: Allocator, out: []Case, a: Arm, names: []const []const u8, codes: []const Range, is_inline: bool) !usize {
+        const ref = (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef();
+        const forwards = r.forward(a.body, ref);
+        const count = if (forwards or is_inline) codes.len else 1;
+        for (out[0..count], 0..) |*case, n| {
+            const items = if (count == 1) codes else codes[n..][0..1];
+            case.* = .{ .ranges = items, .arm = a };
+            if (forwards) {
+                case.arm.forwarded_error = names[@intCast(items[0].first - 1)];
+            } else {
+                const capture = try arena.create(Arm.ErrorCapture);
+                capture.* = .{ .ref = ref, .names = names, .codes = items };
+                case.arm.error_capture = capture;
             }
-            return codes.len;
         }
-        const capture = try arena.create(Arm.ErrorCapture);
-        capture.* = .{
-            .ref = (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef(),
-            .names = names,
-            .codes = codes,
-        };
-        out[0] = .{ .ranges = codes, .arm = a };
-        out[0].arm.error_capture = capture;
-        return 1;
+        return count;
     }
 
     fn forward(r: Reader, body: []const Inst.Index, capture: Inst.Ref) bool {
@@ -770,8 +768,7 @@ const Reader = struct {
             const tags = r.zir.instructions.items(.tag);
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
-                .block, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},
-                .block_comptime => if (r.mode == .error_statement) return error.UnsupportedBody,
+                .block, .block_comptime, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},
                 else => return error.UnsupportedBody,
             }
         }
@@ -829,8 +826,7 @@ const Reader = struct {
         const recovery = r.mode == .catch_return or r.mode == .catch_label;
         const exits = reader.mode == .returns or recovery or reader.mode == .error_statement;
         const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
-        if (forwarding and (!exits or body.len == 0)) return error.UnsupportedExpression;
-        if (forwarding and r.forward(body, capture)) return .init(body, capture, index);
+        if (forwarding and exits and r.forward(body, capture)) return .init(body, capture, index);
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
         if (r.mode == .break_value) reader.target = r.mode.break_value;
@@ -872,7 +868,6 @@ const Reader = struct {
                 r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst == r.mode.catch_label;
             if (leaves_label or end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
-            if (forwarding) return error.UnsupportedExpression;
             if (end.tag == .@"break" and recovery) break :blk try r.result(body, .@"break");
             if (end.tag == .@"break") return r.statementArm(body, index);
             return error.UnsupportedBody;
@@ -947,6 +942,10 @@ const Reader = struct {
                         .as_node => {
                             if (r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand == ref) ref = user.toRef();
                         },
+                        .struct_init => {
+                            const init = r.zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
+                            if (init.data.fields_len == 1 and r.zir.extraData(Inst.StructInit.Item, init.end).data.init == ref) ref = user.toRef();
+                        },
                         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap => {
                             const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
                             if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
@@ -972,6 +971,8 @@ const Reader = struct {
             .array_init, .array_init_ref => if (array != i.toRef()) return error.UnsupportedExpression,
             .slice_start => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
+            .validate_struct_init_ty, .struct_init_field_type => if (r.mode != .return_expression) return error.UnsupportedExpression,
+            .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
@@ -994,6 +995,7 @@ const Reader = struct {
                 }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
+                    .validate_struct_init_ty => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .block_comptime => {
                         // @Int and @Vector can wrap both operands in separate blocks.
                         const user = r.zir.instructions.get(@backingInt(body[consumer + 1]));
@@ -1332,6 +1334,23 @@ test "catch switch partitions private codes before choosing a default" {
     const head = "fn get() !u8 { return 0; } fn f() !u8 { return get() catch |e| switch (e) { error.A => 7, ";
     const tail = " }; }";
     const labels: Labels = .{ .names = &.{ "C", "A", "B" } };
+    const grouped = try Fixture.init(a,
+        \\fn f(e: error{C,A,B,D}) void {
+        \\    switch (e) {
+        \\        error.B, error.C => |x| comptime { _ = @TypeOf(x); },
+        \\        inline else => |x| comptime { _ = @TypeOf(x); },
+        \\    }
+        \\}
+    );
+    const four: Labels = .{ .names = &.{ "C", "A", "B", "D" } };
+    const narrowed = try decodeCases(a, grouped.zir, grouped.index, 4, four, .error_statement);
+    try testing.expectEqual(2, narrowed.cases.len);
+    const codes = narrowed.cases[0].arm.error_capture.?.codes;
+    try testing.expectEqual(2, codes.len);
+    try testing.expectEqual(3, codes[0].first);
+    try testing.expectEqual(1, codes[1].first);
+    try testing.expectEqual(2, narrowed.cases[1].arm.error_capture.?.codes[0].first);
+    try testing.expectEqual(4, narrowed.fallback.error_capture.?.codes[0].first);
     const f = try Fixture.init(a, head ++ "else => |x| return x" ++ tail);
     const sw = try decodeCases(a, f.zir, f.index, 3, labels, .catch_return);
     try testing.expectEqual(2, sw.cases.len);

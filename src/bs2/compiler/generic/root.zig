@@ -29,6 +29,7 @@ pub const Type = union(enum) {
         many_sentinel: ?union(enum) { zero, parameter: usize } = null,
     },
     type_of: usize,
+    choice: struct { parameter: usize, yes: Inst.Ref, no: Inst.Ref },
     type_call: Call,
     prototype: Prototype,
     callback: struct { ptr: Inst.Index, outer: []const Inst.Index },
@@ -322,6 +323,12 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
     }
     const result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
+        if (body.len == 4 and tags[@backingInt(body[0])] == .type_info and tags[@backingInt(body[1])] == .dbg_stmt and tags[@backingInt(body[2])] == .switch_block) {
+            const source = zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand;
+            if (try direct(source, params) != .parameter or zir.getSwitchBlock(body[2]).main_operand != body[0].toRef() or
+                try operand(zir, func, body[3]) != body[2].toRef()) return error.UnsupportedSignature;
+            break :result .{ .ref = body[2].toRef() };
+        }
         // AstGen spells []const [:0]const u8 with two pointer instructions.
         if (body.len == 3 and tags[@backingInt(body[0])] == .ptr_type and tags[@backingInt(body[1])] == .ptr_type) {
             const inner = zir.instructions.items(.data)[@backingInt(body[0])].ptr_type;
@@ -628,12 +635,16 @@ fn addressChoice(zir: Zir, addr: Inst.Index, block: Inst.Index, params: []const 
         zir.bodySlice(branch.end, branch.data.then_body_len)
     else
         zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len);
+    return direct(try choiceArm(zir, block, arm), params);
+}
+
+fn choiceArm(zir: Zir, block: Inst.Index, arm: []const Inst.Index) Error!Inst.Ref {
     if (arm.len != 1) return error.UnsupportedSignature;
     const end = zir.instructions.get(@backingInt(arm[0]));
     if (end.tag != .@"break") return error.UnsupportedSignature;
     const br = end.data.@"break";
     if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != block) return error.UnsupportedSignature;
-    return direct(br.operand, params);
+    return br.operand;
 }
 
 fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
@@ -699,6 +710,20 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     }
     switch (inst.tag) {
         .int_type, .decl_val, .error_set_decl => return .{ .ref = body[0].toRef() },
+        .block => {
+            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+            if (block.data.body_len != 1) return error.UnsupportedSignature;
+            const step = zir.instructions.get(@backingInt(zir.bodySlice(block.end, 1)[0]));
+            if (step.tag != .condbr) return error.UnsupportedSignature;
+            const branch = zir.extraData(Inst.CondBr, step.data.pl_node.payload_index);
+            const condition = try direct(branch.data.condition, params);
+            if (condition != .parameter) return error.UnsupportedSignature;
+            return .{ .choice = .{
+                .parameter = condition.parameter,
+                .yes = try choiceArm(zir, last, zir.bodySlice(branch.end, branch.data.then_body_len)),
+                .no = try choiceArm(zir, last, zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len)),
+            } };
+        },
         .block_inline => {
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             const inner = zir.bodySlice(block.end, block.data.body_len);

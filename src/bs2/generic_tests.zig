@@ -8,6 +8,85 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline signatures use known arguments without specializing ordinary runtime calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(small: bool, n: if (small) u8 else u16) if (small) bool else u32 {
+        \\    if (small) return n == 7 else return n * 10;
+        \\}
+    ;
+    try tests.checkSource(&s, "inline " ++ source ++
+        \\export fn start() u32 {
+        \\    if (!pick(true, 7)) return 0;
+        \\    return pick(false, 300);
+        \\}
+    , "start", 3000);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u32 { return @call(.always_inline, pick, .{ false, 400 }); }
+    , "start", 4000);
+    try testing.expectError(error.RuntimeArgument, s.begin(source ++ "export fn start() u32 { return pick(false, 300); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin("inline " ++ source ++ "export fn start() u32 { var flag = false; _ = &flag; return pick(flag, 300); }", "start"));
+}
+
+test "only the inline result type runs in the helper's comptime context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u16 {
+        \\    const S = struct {
+        \\        inline fn requireKnown(x: anytype) @TypeOf(x) {
+        \\            if (!@inComptime()) comptime unreachable;
+        \\            return x;
+        \\        }
+        \\        inline fn widen(x: anytype) requireKnown(u16) {
+        \\            if (@inComptime()) return 0;
+        \\            return x;
+        \\        }
+        \\    };
+        \\    return S.widen(513);
+        \\}
+    , "start", 513);
+}
+
+test "comptime array results freeze bytes without accepting runtime dimensions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn bytes(n: u32) [3]u8 {
+        \\    const a: [n]u8 = .{ 7, 11 };
+        \\    const b: [1]u8 = .{13};
+        \\    return a ++ b;
+        \\}
+        \\export fn start() u8 { const a =
+    ;
+    const tail = " bytes(2); return a[1] * 2 + a[2]; }";
+    try tests.checkSource(&s, source ++ " comptime" ++ tail, "start", 35);
+    try testing.expectError(error.RuntimeArgument, s.begin(source ++ tail, "start"));
+}
+
+test "a type switch returns the name and value selected by a computed enum parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime _: type) type { return @Enum(u1, .exhaustive, &.{"A", "Beta"}, &.{0, 1}); }
+        \\fn get(comptime T: type, comptime key: Index(T)) switch (@typeInfo(T)) {
+        \\    .@"enum" => struct { name: [:0]const u8, value: comptime_int },
+        \\    else => void,
+        \\} {
+        \\    return .{
+        \\        .name = @typeInfo(T).@"enum".field_names[@backingInt(key)],
+        \\        .value = @typeInfo(T).@"enum".field_values[@backingInt(key)],
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { A = 6, Beta = 19 };
+        \\    const b = get(E, .Beta);
+        \\    return b.name[0] + b.value;
+        \\}
+    , "start", 'B' + 19);
+}
+
 test "generic tuple forwarding preserves C and many pointer fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

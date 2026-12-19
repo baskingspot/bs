@@ -4260,13 +4260,17 @@ pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref) ?Inst.Index {
     const name = p.declName(ref) catch return null;
     const decl = p.decls.get(name) orelse return null;
     const owner = if (p.thisAliasDecl(decl) catch return null) Inst.Index.main_struct_inst else p.recordDecl(decl) catch return null;
+    return if (p.hasComptimeField(owner)) owner else null;
+}
+
+pub fn hasComptimeField(p: *const Program, owner: Inst.Index) bool {
     var it = p.zir.getStructDecl(owner).iterateFields();
     while (it.next()) |field| {
         if (field.is_comptime or field.type_body.len != 1) continue;
         const ty = p.result(field.type_body) catch continue;
-        if (ty == .type_type or ty == .comptime_int_type) return owner;
+        if (ty == .type_type or ty == .comptime_int_type) return true;
     }
-    return null;
+    return false;
 }
 
 fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
@@ -4340,6 +4344,11 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
             }
         };
         if (signature.result == .type_call and signature.wrapper != .optional) {
+            // A local method's siblings are visible to Sema, not to file lookup.
+            if (context == null) {
+                const file_decl = p.decls.get(p.zir.nullTerminatedString(decl.name)) orelse return signature;
+                if (file_decl.src_node != decl.src_node) return signature;
+            }
             var budget: usize = 16;
             signature.result = try p.helperResult(signature, resolver, if (context) |c| c.factory else null, signature.result.type_call, null, &budget) orelse signature.result;
         }
@@ -4353,7 +4362,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         const peer = info.ret_ty_is_generic and body.len == 2;
         const expand = switch (p.tag(last)) {
             .vector_type => !info.inferred_error_set,
-            .typeof_builtin => peer,
+            .typeof_builtin, .block => peer,
             .extended => switch (p.data(last).extended.opcode) {
                 .reify_tuple => true,
                 .typeof_peer => peer,
@@ -4398,6 +4407,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         // A helper with a body needs the concrete argument type. Leave
         // the original call intact for Sema after argument inference.
         const original = signature.result.type_call;
+        if (call.inst == original.inst and generic.isInline(p.zir, index)) return null;
         if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
         if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
             .type_of, .type_call => return null,
@@ -5178,7 +5188,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             };
             break :blk try peers.result() orelse error.UnsupportedSignature;
         },
-        .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call => error.UnsupportedSignature,
+        .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice => error.UnsupportedSignature,
     };
 }
 
@@ -5417,7 +5427,7 @@ pub const Signature = struct {
                 while (it.next()) |i| if (!sig.instance[i].isLiteral()) break :blk false;
                 break :blk true;
             },
-            .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .reify_int, .vector_child => false,
+            .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice, .reify_int, .vector_child => false,
         };
     }
 
@@ -5878,11 +5888,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_single) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            const ptr = arg.inferred_single;
-            sig.passing[index] = try pointer.Passing.forSingle(ptr.writable, ptr.is_volatile).qualified(ptr.allow_zero);
-            sig.scalars[index] = ptr.child.scalar;
-            sig.alignments[index] = ptr.alignment;
-            return;
+            return sig.singleParameter(index, arg.inferred_single);
         }
         if (arg == .inferred_packed_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
@@ -6095,6 +6101,10 @@ pub const Signature = struct {
                 if (ty == .type_arg and ty.type_arg == .vector) {
                     break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);
                 }
+                if (ty == .type_arg and ty.type_arg == .single_pointer and !param.optional) {
+                    const ptr = ty.type_arg.single_pointer;
+                    if (!ptr.optional and ptr.child == .scalar) return sig.singleParameter(index, ptr);
+                }
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     sig.pointerParameter(index, ty.type_arg.pointer);
                     return;
@@ -6136,6 +6146,12 @@ pub const Signature = struct {
 
     pub fn typeArgument(sig: *const Signature, param: generic.Parameter) bool {
         return param.isTypeArgument() or (param.ty == .parameter and sig.boundToType(param.ty.parameter));
+    }
+
+    fn singleParameter(sig: *Signature, index: usize, ptr: anytype) !void {
+        sig.passing[index] = try pointer.Passing.forSingle(ptr.writable, ptr.is_volatile).qualified(ptr.allow_zero);
+        sig.scalars[index] = ptr.child.scalar;
+        sig.alignments[index] = ptr.alignment;
     }
 
     fn pointerParameter(sig: *Signature, index: usize, ptr: pointer.Info) void {
