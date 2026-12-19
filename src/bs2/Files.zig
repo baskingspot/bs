@@ -306,6 +306,10 @@ pub const Decl = struct {
                 try v.number.writeKey(&name.writer);
             },
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
+            .vector_array_arg => |a| {
+                try writeType(&name.writer, .{ .vector_array = a.ty });
+                try name.writer.print("={x}:", .{a.bytes});
+            },
             .options => |options| {
                 try name.writer.writeByte('{');
                 for (options.fields) |field| {
@@ -366,6 +370,10 @@ pub const Decl = struct {
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
             .address_array => |a| try writer.print("AP{d}:{d}:{?d}", .{ a.len, @backingInt(a.elem.passing), if (a.elem.child) |int| @backingInt(int) else null }),
+            .vector_array => |a| {
+                try writer.print("AV{d}:{?d}:", .{ a.len, a.inner });
+                try writeType(writer, .{ .vector = a.vector });
+            },
             .single_pointer => |ptr| {
                 try writer.print("S{d}{d}{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), @intFromBool(ptr.is_volatile), @intFromBool(ptr.allow_zero), if (ptr.alignment) |a| a.toByteUnits() else 0 });
                 switch (ptr.child) {

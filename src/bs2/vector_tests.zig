@@ -541,6 +541,40 @@ test "a moved vector keeps its reflected shape and uses the scalar float peer fo
     }
 }
 
+test "array bitcasts skip vector tail padding and narrow lane padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn main() u8 {
+        \\    const Src = [2][2]@Vector(4, u5);
+        \\    const a: Src = .{
+        \\        .{ .{ 3, 19, 7, 31 }, .{ 2, 30, 10, 17 } },
+        \\        .{ .{ 4, 21, 26, 12 }, .{ 6, 27, 1, 23 } },
+        \\    };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const Dest = [5]@Vector(2, u8);
+        \\    const expected: Dest = .{ .{ 0x63, 0x9e }, .{ 0x2f, 0xbc }, .{ 0x8a, 0xa4 }, .{ 0x6a, 0x66 }, .{ 0x76, 0xb8 } };
+        \\    const S = struct {
+        \\        fn check(src: Src) bool {
+        \\            const b: Dest = @bitCast(src);
+        \\            for (b, expected) |got, want| {
+        \\                if (got[0] != want[0] or got[1] != want[1]) return false;
+        \\            }
+        \\            return true;
+        \\        }
+        \\    };
+        \\    if (!comptime S.check(a)) return 0;
+        \\    return @intFromBool(S.check(a));
+        \\}
+    , "main", 1);
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++
+        \\    const b: [4]@Vector(2, u8) = @bitCast(a);
+        \\    return b[0][0];
+        \\}
+    , "main"));
+}
+
 test "vector slice stores preserve neighbors and previously loaded lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

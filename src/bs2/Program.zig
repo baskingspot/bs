@@ -1730,6 +1730,7 @@ pub const Element = union(enum) {
     scalar: Scalar,
     extended: Inst.Ref,
     row: Row,
+    vector_row: VectorRow,
     vector: Vector,
     record: *const Record,
     record_address: *const Record,
@@ -1751,16 +1752,6 @@ pub const Element = union(enum) {
             return if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null };
         }
 
-        pub fn fromSingle(ptr: TypeValue.SinglePointer) !Address {
-            if (ptr.optional or ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
-            const child: ?Int = switch (ptr.child) {
-                .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
-                .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
-                else => return error.UnsupportedSignature,
-            };
-            return .{ .child = child, .passing = .forSingle(ptr.writable, false) };
-        }
-
         pub fn decode(ptr: pointer.Type) !Address {
             if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
             if (ptr.passing.isSingle() and ptr.elem == .anyopaque_type) return .{ .child = null, .passing = ptr.passing };
@@ -1772,6 +1763,8 @@ pub const Element = union(enum) {
             return .{ .child = a.child, .passing = try a.passing.addressPeer(b.passing) };
         }
     };
+
+    pub const VectorRow = struct { len: u32, vector: Vector };
 
     pub const Row = struct {
         leaf: FixedArray,
@@ -1851,6 +1844,7 @@ pub const Element = union(enum) {
         assert(e != .incomplete);
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
+        if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
@@ -3292,7 +3286,19 @@ pub const TypeValue = union(enum) {
     single_pointer: SinglePointer,
     array: ArrayType,
     address_array: AddressArray,
+    vector_array: VectorArray,
     array_pointer: ArrayInfo,
+
+    pub const VectorArray = struct {
+        len: u32,
+        inner: ?u32 = null,
+        vector: Vector,
+
+        pub fn element(a: VectorArray) Element {
+            if (a.inner) |n| return .{ .vector_row = .{ .len = n, .vector = a.vector } };
+            return .{ .vector = a.vector };
+        }
+    };
 
     const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
@@ -3303,6 +3309,16 @@ pub const TypeValue = union(enum) {
         allow_zero: bool = false,
         optional: bool,
         alignment: ?std.mem.Alignment,
+
+        pub fn address(ptr: SinglePointer) !Element.Address {
+            if (ptr.optional or ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
+            const child: ?Int = switch (ptr.child) {
+                .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
+                .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .child = child, .passing = .forSingle(ptr.writable, false) };
+        }
     };
 
     pub const AddressArray = struct { len: u32, elem: Element.Address };
@@ -3327,7 +3343,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .zero_enum, .tuple_record, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .array, .address_array, .vector_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3372,7 +3388,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
+            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -3395,7 +3411,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .pointer, .array, .address_array, .vector_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -3794,6 +3810,7 @@ pub const Argument = union(enum) {
     singleton: Singleton,
     function: *const Callback,
     string: []const u8,
+    vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     options: struct { schema: []const u8, fields: []const Option },
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
@@ -3877,6 +3894,7 @@ pub const Argument = union(enum) {
             .string => b == .string and std.mem.eql(u8, a.string, b.string),
             .source_location => |x| b == .source_location and x.line == b.source_location.line and x.column == b.source_location.column and
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
+            .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
@@ -3933,6 +3951,7 @@ pub const Argument = union(enum) {
             }
             if (arg.* == .source_location) arg.source_location = try arg.source_location.clone(arena);
             if (arg.* == .string) arg.string = try arena.dupe(u8, arg.string);
+            if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
             if (arg.* == .options) {
                 arg.options.schema = try arena.dupe(u8, arg.options.schema);
@@ -4529,9 +4548,13 @@ pub const Factory = struct {
     pub fn captureBinding(f: *const Factory, p: *const Program, slot: u16) !struct { param: Inst.Index, arg: Argument } {
         const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
         if (item == .nested) return (f.parent orelse return error.UnsupportedCapture).captureBinding(p, item.nested);
-        if (item != .instruction) return error.UnsupportedCapture;
-        const index = std.mem.findScalar(Inst.Index, f.params, item.instruction) orelse return error.UnsupportedCapture;
-        return .{ .param = item.instruction, .arg = f.args[index] };
+        const param = switch (item) {
+            .instruction, .instruction_load => |i| i,
+            else => return error.UnsupportedCapture,
+        };
+        const index = std.mem.findScalar(Inst.Index, f.params, param) orelse return error.UnsupportedCapture;
+        if (item == .instruction_load and f.args[index] != .vector_array_arg) return error.UnsupportedCapture;
+        return .{ .param = param, .arg = f.args[index] };
     }
 };
 
@@ -4896,12 +4919,12 @@ pub const Signature = struct {
     // Share resolved shapes across calls and retries without widening every slot.
     const NestedArray = struct {
         len: u32,
-        row: Element.Row,
+        elem: Element,
 
         fn intern(shape: NestedArray, cache: *LocalRecords) !*const NestedArray {
             if (cache.arrays.get(shape)) |saved| return saved;
-            try shape.row.validate();
-            _ = try (Element{ .row = shape.row }).layout().array(shape.len);
+            if (shape.elem == .row) try shape.elem.row.validate();
+            _ = try shape.elem.layout().array(shape.len);
             const saved = try cache.arena.create(NestedArray);
             saved.* = shape;
             try cache.arrays.put(cache.arena, shape, saved);
@@ -5227,7 +5250,7 @@ pub const Signature = struct {
         if (leaf) |n| {
             const shape: NestedArray = .{
                 .len = len,
-                .row = .{ .leaf = .{ .elem = scalar, .len = n }, .rows = rows, .planes = planes },
+                .elem = .{ .row = .{ .leaf = .{ .elem = scalar, .len = n }, .rows = rows, .planes = planes } },
             };
             sig.nested_arrays.set(index);
             sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -5524,7 +5547,7 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.setElement(index, .{ .address = try .fromSingle(ty.type_arg.single_pointer) });
+                    return sig.setElement(index, .{ .address = try ty.type_arg.single_pointer.address() });
                 }
             }
             const slice = try sig.resolveSlice(param.ty.slice);
@@ -5905,6 +5928,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
+            .vector_array_arg => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
@@ -6020,7 +6044,7 @@ pub const Signature = struct {
             .alignment = sig.alignments[index],
         };
         if (sig.nested_arrays.isSet(index)) return .{
-            .elem = .{ .row = info.nested_array.row },
+            .elem = info.nested_array.elem,
             .passing = .array_value,
             .tagged_optional = false,
             .array_len = info.nested_array.len,
@@ -7085,6 +7109,14 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 sig.setElement(index, .{ .record = arg.record_type.record });
             } else if (arg == .type_arg and arg.type_arg == .array and arg.type_arg.array.sentinel == null) {
                 sig.arrayParameter(index, arg.type_arg.array.ty, .value);
+            } else if (arg == .type_arg and arg.type_arg == .vector_array) {
+                if (decl.linkage != .normal) return error.UnsupportedSignature;
+                const a = arg.type_arg.vector_array;
+                const shape: Signature.NestedArray = .{ .len = a.len, .elem = a.element() };
+                sig.passing[index] = .array_value;
+                sig.scalars[index] = try a.vector.storageLane();
+                sig.nested_arrays.set(index);
+                sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.pointerParameter(index, ptr);

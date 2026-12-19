@@ -2598,6 +2598,11 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
         return switch (binding.arg) {
             .source_location => |loc| .{ .source_location = loc },
             .type_arg => |ty| .{ .type_value = ty },
+            .vector_array_arg => |a| blk: {
+                const elem = a.ty.element();
+                const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
+                break :blk .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.ty.len }, usize_type), .array = true } };
+            },
             .record_type => |ty| .{ .record_type = ty },
             .inline_enum => |e| .{ .enum_type = e },
             .inline_union => |u| .{ .union_type = try s.namedUnion(u.file, u.index) },
@@ -4240,7 +4245,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .record_address, .extended, .union_storage => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .union_storage => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -4406,7 +4411,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
-            .inline_union => unreachable, // Only a factory name borrows the declaration.
+            .inline_union, .vector_array_arg => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -5875,12 +5880,16 @@ const LayoutQuery = struct {
                 }
                 const ty = try q.resolveType(child, 0);
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
-                if (ty == .single_pointer and !ty.single_pointer.optional) return .{ .address = try .fromSingle(ty.single_pointer) };
+                if (ty == .single_pointer and !ty.single_pointer.optional) return .{ .address = try ty.single_pointer.address() };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
                 if (ty == .vector) {
                     _ = ty.vector.storageLane() catch return error.UnsupportedVectorValue;
                     _ = try ty.vector.layout();
                     return .{ .vector = ty.vector };
+                }
+                if (ty == .vector_array) {
+                    if (rows != null or ty.vector_array.inner != null) return error.UnsupportedSignature;
+                    return .{ .vector_row = .{ .vector = ty.vector_array.vector, .len = ty.vector_array.len } };
                 }
                 if (ty == .array and ty.array.sentinel == null) {
                     const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = rows, .planes = planes };
@@ -5998,7 +6007,16 @@ const LayoutQuery = struct {
         };
         const child = try q.resolveType(ty.elem_type, depth + 1);
         if (ty.sentinel == .none and child == .single_pointer and !child.single_pointer.optional)
-            return .{ .address_array = .{ .len = len, .elem = try .fromSingle(child.single_pointer) } };
+            return .{ .address_array = .{ .len = len, .elem = try child.single_pointer.address() } };
+        if (ty.sentinel == .none and (child == .vector or child == .vector_array)) {
+            if (child == .vector_array and child.vector_array.inner != null) return error.UnsupportedSignature;
+            const v = if (child == .vector) child.vector else child.vector_array.vector;
+            _ = try v.storageLane();
+            const inner = if (child == .vector) null else child.vector_array.len;
+            const row = try (try v.layout()).array(inner orelse 1);
+            _ = try row.array(len);
+            return .{ .vector_array = .{ .len = len, .inner = inner, .vector = v } };
+        }
         const elem: Program.Scalar = if (child.is(.void_type)) .void_value else try child.scalar();
         return .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } };
     }
@@ -6585,6 +6603,11 @@ const LayoutQuery = struct {
         const ty = try q.resolveType(operand, depth + 1);
         if (ty.extendedFloat()) return .{ .layout = .{ .size = 16, .alignment = 16 }, .bits = (try NumericInfo.init(ty)).bits };
         if (ty == .layout_int) return q.integerShape(ty.layout_int.bits());
+        if (ty == .vector_array) {
+            const a = ty.vector_array;
+            const count = @as(u64, a.len) * (a.inner orelse 1);
+            return .{ .layout = try a.element().layout().array(a.len), .bits = count * a.vector.len * try a.vector.lane.bits() };
+        }
         if (ty == .address_array) {
             const elem: Program.Element = .{ .address = ty.address_array.elem };
             const layout = try elem.layout().array(ty.address_array.len);
@@ -9001,6 +9024,22 @@ fn negate(s: *Sema, operand: Operand, wrap: bool) !Operand {
     return s.binary(if (wrap) .sub_wrap else .sub, operand.value.ty, .{ .literal = 0 }, operand);
 }
 
+// A vector array has two physical strides. The next vector starts after
+// any register padding, while adjacent lanes use the scalar ABI size.
+const VectorSlots = struct {
+    lane: Program.Scalar,
+    len: u32,
+    size: u32,
+
+    fn init(v: Program.Vector) !VectorSlots {
+        return .{ .lane = try v.storageLane(), .len = v.len, .size = (try v.layout()).size };
+    }
+
+    fn offset(slots: VectorSlots, index: usize) u32 {
+        return @intCast(index / slots.len * slots.size + index % slots.len * slots.lane.layout().size);
+    }
+};
+
 // Little-endian bitcasts consume the low bits of lane zero first. Array
 // slots and signed carriers can have padding that belongs to no lane.
 const CastBits = struct {
@@ -9009,7 +9048,10 @@ const CastBits = struct {
     offset: u16 = 0,
 
     fn needsPacking(input: Local) bool {
-        return input.hasLanes() or (input.arrayValue() and input.sequence.elem == .row);
+        return input.hasLanes() or (input.arrayValue() and switch (input.sequence.elem) {
+            .row, .vector, .vector_row => true,
+            else => false,
+        });
     }
 
     fn laneBits(elem: Program.Scalar) !u16 {
@@ -9036,6 +9078,18 @@ const CastBits = struct {
         if (input.arrayValue()) {
             const seq = input.sequence;
             var len = @as(u64, try seq.fixedLen(s)) + @intFromBool(seq.sentinel != null);
+            if (seq.elem == .vector or seq.elem == .vector_row) {
+                const v = if (seq.elem == .vector) seq.elem.vector else seq.elem.vector_row.vector;
+                if (seq.elem == .vector_row) len *= seq.elem.vector_row.len;
+                const slots = try VectorSlots.init(v);
+                const stride = try laneBits(slots.lane);
+                if (len * v.len * stride != bits) return error.InvalidBitCast;
+                const refs = try s.arena.alloc(ir.Ref, @intCast(len * v.len));
+                for (refs, 0..) |*r, n| {
+                    r.* = try s.add(.{ .width = slots.lane.storage(), .kind = .{ .load = .{ .ptr = seq.ptr, .offset = slots.offset(n) } } });
+                }
+                return .{ .refs = refs, .stride = stride };
+            }
             const lane = switch (seq.elem) {
                 .scalar => |elem| elem,
                 .row => |row| blk: {
@@ -13509,7 +13563,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const target = try s.boundType(cast.lhs);
             if (tag == .bitcast) {
                 if (target.wordPair()) |to| return s.wideBitCast(cast.rhs, to, depth + 1);
-                if (target == .array) return try s.arrayBitCast(cast.lhs, i) orelse error.UnsupportedExpression;
+                if (target == .array or target == .vector_array) return try s.arrayBitCast(cast.lhs, i) orelse error.UnsupportedExpression;
             }
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
@@ -14560,7 +14614,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .packed_words = .{ .ty = .{ .integer = int }, .ptr = try s.wordPointer(src, bits) } };
                 };
             }
-            if (target == .array or target == .address_array) {
+            if (target == .array or target == .address_array or target == .vector_array) {
                 if (cast.operand == .undef) return try s.undefinedAggregate(cast.dest_type) orelse error.UnsupportedExpression;
                 return s.checkArrayValue(try p.typeOperand(cast.dest_type), try s.infer(cast.operand, depth + 1, null));
             }
@@ -19160,6 +19214,7 @@ fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     if (local != .type_value) return null;
     return switch (local.type_value) {
         .array => |a| .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
+        .vector_array => |a| .{ .elem = a.element(), .len = a.len, .sentinel = null },
         .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
         else => null,
     };
@@ -19699,7 +19754,7 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
         const vector = if (value == .empty_vector) value.empty_vector else value.indirect_vector.ty;
         if (vector.lane == .single_pointer) {
             if (spec.len != vector.len) return error.ArrayLengthMismatch;
-            const elem: Program.Element = .{ .address = try .fromSingle(vector.lane.single_pointer) };
+            const elem: Program.Element = .{ .address = try vector.lane.single_pointer.address() };
             if (spec.sentinel != null or !spec.elem.same(elem)) return error.TypeMismatch;
             const seq = try s.arrayStorage(spec.elem, spec.len, null);
             if (vector.len != 0) try s.copyToFreshArray(seq.ptr, value.indirect_vector.ptr, try IndirectVector.sizeOf(vector));
@@ -19760,6 +19815,21 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
     const elem = array.elem;
     const len = array.len;
     const input = try s.infer(cast.rhs, 0, null);
+    if (elem == .vector or elem == .vector_row) {
+        const slots = try VectorSlots.init(if (elem == .vector) elem.vector else elem.vector_row.vector);
+        const bits = try CastBits.laneBits(slots.lane);
+        const per_row = if (elem == .vector) 1 else elem.vector_row.len;
+        const lanes = std.math.mul(u64, len, @as(u64, slots.len) * per_row) catch return error.InvalidBitCast;
+        const total = std.math.mul(u64, lanes, bits) catch return error.InvalidBitCast;
+        var src = try CastBits.init(s, input, total);
+        const seq = try s.arrayStorage(elem, len, null);
+        const carrier = if (slots.lane == .integer) slots.lane.integer else try Int.init(.unsigned, bits);
+        for (0..lanes) |n| {
+            const value = try src.scalar(s, carrier);
+            _ = try s.add(.{ .width = slots.lane.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = slots.offset(n), .value = value } } });
+        }
+        return .{ .sequence = seq };
+    }
     if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value)) {
         const lanes = try s.castLanes(input, elem.scalar, len);
         return .{ .sequence = try s.vectorArray(lanes) };
@@ -20346,7 +20416,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const array = try query.arrayValue(ty, operands);
             const dest = aggregate.Stores.destination(&p.zir, i);
-            if (array.elem == .row) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
+            if (array.elem == .row or array.elem == .vector_row or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
             if (p.tag(dest.toIndex().?) == .alloc) {
                 if (array.elem == .scalar or array.elem == .slice) try s.const_arrays.put(s.arena, dest, operands);
                 if (array.elem == .scalar or array.elem == .address) return try s.immutableArray(array, 0);
@@ -21993,24 +22063,54 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
 fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable: bool) !Local {
     const p = &s.file.program;
     var flat = array;
-    dimensions: while (flat.elem == .row) {
-        const row = flat.elem.row;
+    dimensions: while (true) {
+        const ncols = switch (flat.elem) {
+            .row => |row| row.len(),
+            .vector_row => |row| row.len,
+            .vector => |v| v.len,
+            else => break,
+        };
         for (flat.storage.operands) |op| {
             const child = op.toIndex() orelse break :dimensions;
             if (p.tag(child) != .validate_ptr_array_init) break :dimensions;
-            if (aggregate.Stores.components(&p.zir, child).len != row.len()) return error.ArrayLengthMismatch;
+            if (aggregate.Stores.components(&p.zir, child).len != ncols) return error.ArrayLengthMismatch;
         }
-        const children = try s.arena.alloc(Inst.Ref, flat.len() * row.len());
+        const children = try s.arena.alloc(Inst.Ref, flat.len() * ncols);
         for (flat.storage.operands, 0..) |op, n| {
             const entries = aggregate.Stores.components(&p.zir, op.toIndex().?);
-            for (entries, 0..) |entry, j| children[n * row.len() + j] = try stores.take(entry.toRef());
+            for (entries, 0..) |entry, j| children[n * ncols + j] = try stores.take(entry.toRef());
         }
-        flat = .literal(row.element(), children, null);
+        if (flat.elem == .vector) return s.initVectorRows(array, flat.elem.vector, children, immutable);
+        flat = .literal(if (flat.elem == .row) flat.elem.row.element() else .{ .vector = flat.elem.vector_row.vector }, children, null);
     }
     var value = if (immutable and flat.elem == .scalar) try s.immutableArray(flat, 0) else try s.initArray(flat, stores, 0);
     value.sequence.elem = array.elem;
     value.sequence.len = try s.coerce(.{ .literal = array.len() }, usize_type);
     return value;
+}
+
+fn initVectorRows(s: *Sema, array: Program.Array, v: Program.Vector, operands: []const Inst.Ref, immutable: bool) !Local {
+    const slots = try VectorSlots.init(v);
+    const lane = slots.lane;
+    if (array.sentinel != null) return error.UnsupportedSignature;
+    if (immutable and lane == .integer and s.evaluation.depth == 0) {
+        const storage = try array.layout();
+        const bytes = try s.arena.alloc(u8, @max(1, storage.size));
+        @memset(bytes, 0);
+        for (operands, 0..) |operand, n| {
+            const bits = try s.immutableInteger(operand, lane.integer, 0) orelse break;
+            constant_data.writeBits(bytes[slots.offset(n)..][0..lane.layout().size], bits);
+        } else {
+            const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = storage.alignment, .slots = &.{} } }));
+            return .{ .sequence = .{ .elem = array.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
+        }
+    }
+    const seq = try s.arrayStorage(array.elem, array.len(), null);
+    for (operands, 0..) |operand, n| {
+        const value = try s.scalarValue(lane, operand, 0);
+        _ = try s.add(.{ .width = lane.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = slots.offset(n), .value = value } } });
+    }
+    return .{ .sequence = seq };
 }
 
 fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
@@ -22041,6 +22141,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             .incomplete, .union_storage => unreachable,
             .record_address => return error.UnsupportedBody,
             .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), null, operand, depth + 1),
+            .vector_row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), .{ .vector = row.vector }, row.len, null, operand, depth + 1),
             .vector => |v| try s.assignVector(try s.vectorSlots(try s.fieldPtr(ptr, offset), v), operand, depth + 1),
             .address => |ty| {
                 var slot = Cursor.element(try s.fieldPtr(ptr, offset), ty, true);
@@ -23045,7 +23146,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .incomplete => unreachable,
-        .row, .union_storage => return error.UnsupportedBody,
+        .row, .vector_row, .union_storage => return error.UnsupportedBody,
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
         .address => |ty| s.loadCursor(owner, &.element(ptr, ty, seq.local_storage)),
         .record_address => |ty| s.loadRecordSlot(.{ .ty = ty, .ptr = ptr, .borrow = .writable, .local_projection = seq.local_storage, .borrows_local = seq.local_storage }),
@@ -23781,13 +23882,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (writableElement(seq, lhs)) lanes.writer = i.toRef();
             return .{ .vector_storage = lanes };
         }
-        if (seq.elem == .row) {
+        if (seq.elem == .row or seq.elem == .vector_row) {
             const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, start);
             const row: Sequence = .{
-                .elem = seq.elem.row.element(),
+                .elem = if (seq.elem == .row) seq.elem.row.element() else .{ .vector = seq.elem.vector_row.vector },
                 .array = true,
                 .ptr = try s.elementPtr(seq, start),
-                .len = try s.coerce(.{ .literal = seq.elem.row.len() }, usize_type),
+                .len = try s.coerce(.{ .literal = if (seq.elem == .row) seq.elem.row.len() else seq.elem.vector_row.len }, usize_type),
                 .alignment = proof.alignment,
                 .allow_zero = proof.allow_zero,
                 .writer = if (writableElement(seq, lhs)) i.toRef() else .none,
@@ -24878,7 +24979,7 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
     switch (elem) {
         .scalar => |scalar| try s.snapshotArray(dst, src, scalar, len),
         .row => |row| try s.snapshotArray(dst, src, row.leaf.elem, len * row.count()),
-        .record, .record_address, .vector => {
+        .record, .record_address, .vector, .vector_row => {
             const layout = try elem.layout().array(len);
             if (layout.size == 0) return;
             if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, layout.size);
@@ -25016,7 +25117,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 }
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
-    if (seq.elem != .scalar and seq.elem != .slice and seq.elem != .row and seq.elem != .vector and seq.elem != .address) return error.UnsupportedBody;
+    if (seq.elem != .scalar and seq.elem != .slice and seq.elem != .row and seq.elem != .vector_row and seq.elem != .vector and seq.elem != .address) return error.UnsupportedBody;
     const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
     const ptr = try s.stackSpace(layout);
     try s.copyToFreshArray(ptr, seq.ptr, layout.size);
@@ -37761,6 +37862,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
     // Keep the existing replay path for scopes that need no evaluated locals.
     for (captures) |capture| {
         const item = capture.unwrap();
+        if (item == .instruction_load and s.vectorArrayCapture(item.instruction_load) != null) break;
         if (item != .instruction) continue;
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         if (factory.origin == .file or params.len != 0) break;
@@ -37777,6 +37879,21 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
     var count = params.len;
     for (captures) |capture| {
         const item = capture.unwrap();
+        if (item == .instruction_load) {
+            const owner = s.vectorArrayCapture(item.instruction_load) orelse continue;
+            const seq = owner.locals.get(item.instruction_load.toRef()).?.sequence;
+            const bytes = owner.knownStorage(seq) catch |err| switch (err) {
+                error.RuntimeArgument => continue,
+                else => return err,
+            };
+            keys[count] = item.instruction_load;
+            args[count] = .{ .vector_array_arg = .{
+                .ty = .{ .len = try seq.fixedLen(owner), .vector = seq.elem.vector },
+                .bytes = try s.symbols.dupe(u8, bytes),
+            } };
+            count += 1;
+            continue;
+        }
         if (item != .instruction) continue;
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         keys[count] = item.instruction;
@@ -37788,12 +37905,19 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
     factory.args = args[0..count];
 }
 
+fn vectorArrayCapture(s: *Sema, i: Inst.Index) ?*Sema {
+    const local = s.locals.get(i.toRef()) orelse return if (s.outer) |outer| outer.vectorArrayCapture(i) else null;
+    if (!local.arrayValue()) return null;
+    const seq = local.sequence;
+    return if (seq.elem == .vector and seq.writer == .none and seq.sentinel == null) s else null;
+}
+
 // Keep runtime slots opaque until demanded, just like runtime parameters.
 fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .source_location) return .{ .source_location = value.source_location };
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
-    if (value == .type_value and (value.type_value == .array or value.type_value == .small)) return .{ .type_arg = value.type_value };
+    if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .small)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
     const ty, const ref = value.scalarArgument() catch return .fixed;
     const word = s.values.items[ref];
@@ -38240,7 +38364,7 @@ fn knownBytes(s: *Sema, seq: Sequence) ![]const u8 {
 }
 
 fn knownStorage(s: *Sema, seq: Sequence) ![]const u8 {
-    if (seq.elem != .scalar) return error.UnsupportedSignature;
+    if (seq.elem != .scalar and seq.elem != .vector) return error.UnsupportedSignature;
     const len = try std.math.mul(usize, try seq.fixedLen(s), seq.elem.layout().size);
     const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
     const ptr = s.values.items[addr.base].kind;
