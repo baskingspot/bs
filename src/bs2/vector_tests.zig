@@ -11,6 +11,53 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a vector store through an array pointer preserves adjacent elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(out: []u16, items: []const u16) void {
+        \\    const v: @Vector(8, u16) = items[0..8].*;
+        \\    out[1..9].* = v;
+        \\}
+        \\export fn start() u16 {
+        \\    var out = [_]u16{3,0,0,0,0,0,0,0,0,7};
+        \\    write(&out, &.{1,2,3,4,5,6,7,513});
+        \\    return out[0] + out[1] + out[8] + out[9];
+        \\}
+    , "start", 524);
+}
+
+test "a generic word vector parameter preserves high bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn hold(comptime T: type, v: T) T { return v; }
+        \\fn read(items: []const u16) u16 {
+        \\    const V = @Vector(8, u16);
+        \\    const v: V = items[0..8].*;
+        \\    const result = hold(V, v);
+        \\    return result[7];
+        \\}
+        \\export fn start() u16 { return read(&.{1,2,3,4,5,6,7,513}); }
+    , "start", 513);
+}
+
+test "a vector snapshots a dereferenced slice of multi-byte elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(items: []u16) u16 {
+        \\    const v: @Vector(2, u16) = items[1..3].*;
+        \\    items[2] = 0;
+        \\    return v[1] - v[0];
+        \\}
+        \\export fn start() u16 {
+        \\    var items = [_]u16{ 1, 258, 812 };
+        \\    return read(&items);
+        \\}
+    , "start", 554);
+}
+
 test "try on a vector array element forwards the selected error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3847,7 +3894,9 @@ test "a vector reduction cannot read adjacent storage or reinterpret other lanes
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(16, u8) = a[0..15].*" ++ suffix, "main"));
     try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@Vector(16, u8) = @bitCast(a[0..15].*)" ++ suffix, "main"));
     try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@Vector(8, u8) = @bitCast(a[0..16].*)" ++ suffix, "main"));
-    try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "@Vector(16, i8) = a[0..16].*" ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ "@Vector(16, i8) = a[0..16].*; return @intCast(v[15]); }", "main", 'p');
+    try testing.expectError(error.TypeMismatch, s.begin("fn read(a: []const u8) u8 { const v: @Vector(16, i8) = a[0..16].*" ++ suffix ++
+        "export fn main() u8 { return read(\"abcdefghijklmnop\"); }", "main"));
     const mask = "export fn main() u8 { const v: @Vector(16, u8) = @splat(1); const matches = v == v; ";
     try testing.expectError(error.InvalidBitCast, s.begin(mask ++ "return @bitCast(matches); }", "main"));
     try testing.expectError(error.UnsupportedCondition, s.begin(mask ++ "if (matches) return 1; return 0; }", "main"));

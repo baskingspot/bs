@@ -22031,7 +22031,6 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     };
                 };
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .deref) {
-                    if (elem != .integer or elem.integer != byte) return error.UnsupportedVectorValue;
                     const ptr = try s.localAt(p.data(load).un_node.operand, depth + 1) orelse return error.UnsupportedVectorValue;
                     return s.coerceLanes(.{ .sequence = try borrowArray(ptr) }, target.vector.len, elem);
                 };
@@ -22709,6 +22708,16 @@ fn coerceLanes(s: *Sema, source: Local, len: u32, elem: Program.Scalar) !Local {
         if (try seq.fixedLen(s) != len or seq.elem != .scalar or seq.elem.scalar == .optional) return error.TypeMismatch;
         if (elem == .integer and elem.integer == byte and seq.elem.same(.{ .scalar = elem }) and (len == 8 or len == 16))
             return s.snapshotVector(seq.ptr, try maskWidth(len));
+        if (elem == .integer and !byte.canCoerceTo(elem.integer) and seq.elem.same(.{ .scalar = .{ .integer = byte } })) {
+            // A static byte array can fit by value even when u8 cannot.
+            const bytes = s.knownBytes(seq) catch |err| switch (err) {
+                error.RuntimeArgument => return error.TypeMismatch,
+                else => return err,
+            };
+            const refs = try s.arena.alloc(ir.Ref, len);
+            for (refs, bytes) |*ref, b| ref.* = try s.coerce(.{ .literal = b }, elem.integer);
+            return .lanes(elem, refs);
+        }
         break :blk try s.loadVector(seq);
     } else switch (source) {
         .vector_storage => |seq| try s.loadVector(seq),
@@ -39040,7 +39049,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     }
     const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
     const len = s.knownInt(.typed(usize_type, dst.len)) orelse return error.UnsupportedBody;
-    if (s.locals.get(store.rhs)) |local| if (local == .widened_bytes) {
+    if (s.locals.get(store.rhs)) |local| if (local.hasLanes()) {
+        if (dst.sentinel != null) return error.TypeMismatch;
+        try s.storeVector(dst, local);
+        return true;
+    } else if (local == .widened_bytes) {
         if (len != 8 or dst.sentinel != null or !dst.elem.same(.{ .scalar = .{ .integer = ir.Width.word.integer() } })) return error.TypeMismatch;
         _ = try s.add(.{ .width = .qword, .kind = .{ .store_widened_bytes = .{ .src = local.widened_bytes, .dst = dst.ptr } } });
         return true;
@@ -60956,6 +60969,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = usize_type };
             } else if (ordinary and instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, spec.?.result)) {
+                const vector = instance[param.ty.parameter].type_arg.vector;
+                const value = try op.vectorValue(s, try vectorScalar(vector), vector.len, depth);
+                inline_only = true;
+                if (value != .widened_bytes) {
+                    instance[index] = try s.inlineVector(value, ordinary);
+                    continue;
+                }
+                op.inferred = .{ .word = value.widened_bytes };
                 named.widened.set(index);
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = usize_type };
@@ -61087,11 +61108,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 continue;
             };
         }
-        if (op.inferred == .word and (sig.error_params.isSet(index) or (instance.len != 0 and instance[index] == .inferred_record))) {
+        if (op.inferred == .word and (sig.error_params.isSet(index) or named.widened.isSet(index) or (instance.len != 0 and instance[index] == .inferred_record))) {
             frame.inputs[span.start] = op.inferred.word;
-        } else if (named.widened.isSet(index)) {
-            frame.inputs[span.start] = (try s.widenBytes(arg, depth + 1)).widened_bytes;
-            inline_only = true;
         } else if (named.vectors[index]) |width| {
             const value = try s.infer(arg, depth + 1, null);
             if (value != .byte_vector or !matchesVector(value, width, byte)) return error.TypeMismatch;
