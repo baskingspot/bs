@@ -5324,6 +5324,10 @@ fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
     if (p.tag(param) != .param_comptime) return local;
     const ty = (try p.parameterType(param)).toIndex() orelse return local;
     if (p.tag(ty) != .optional_type and try p.optionalPrototypeAlias(ty.toRef(), s.caller.enclosing) == null) return local;
+    return s.presentValue(local);
+}
+
+fn presentValue(s: *Sema, local: Local) !Local {
     const payload = try s.arena.create(Local);
     payload.* = local;
     return .{ .optional_present = payload };
@@ -20925,6 +20929,9 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const record = try s.localPackedType(literal.ty) orelse {
                 if (p.tag(inst) != .struct_init_ref) return null;
                 if (try s.localUnion(literal.ty)) |ty| break :blk try s.unionInit(ty, literal.fields, null, depth + 1);
+                if (namespace.structIndex(&p.zir, try s.localTypeOperand(literal.ty))) |owner| {
+                    if (comptimeField(p, owner.toRef())) break :blk try s.typeRecord(p, owner, literal.fields, depth + 1);
+                }
                 const value = try s.recordInit(try s.recordElement(literal.ty), literal.fields, null, depth + 1);
                 break :blk value.record.constAddress();
             };
@@ -49337,26 +49344,65 @@ fn comptimeField(p: *const Program, ref: Inst.Ref) bool {
     if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;
     const i = ref.toIndex() orelse return false;
     if (p.tag(i) == .optional_type) return comptimeField(p, p.data(i).un_node.operand);
+    if (p.tag(i) == .block_inline) return (functionPrototype(p, ref) catch null) != null;
     const owner = namespace.structIndex(&p.zir, ref) orelse return false;
     var it = p.zir.getStructDecl(owner).iterateFields();
     while (it.next()) |f| if (!f.is_comptime and f.type_body.len != 0 and comptimeField(p, p.result(f.type_body) catch continue)) return true;
     return false;
 }
 
+// Check the default in the record's namespace even when the caller supplies
+// an override. Keep the function itself until the call specializes it.
+fn functionField(s: *Sema, owner: Inst.Index, field: aggregate.Field, input: ?Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const i = field.ty.toIndex() orelse return null;
+    const optional = p.tag(i) == .optional_type;
+    const child = if (optional) p.data(i).un_node.operand else field.ty;
+    const proto = try functionPrototype(p, child) orelse return null;
+    const len: usize = if (optional) 3 else 2;
+    if (field.type_body.len != len or field.type_body[0].toRef() != child or field.align_body != null) return error.UnsupportedSignature;
+    const expected = try s.prototype(proto);
+    var target: ?Callback = null;
+    if (field.default_body) |body| {
+        const ref = try p.result(body);
+        if (optional and ref == .null_value) {
+            if (body.len != 1) return error.UnsupportedExpression;
+        } else {
+            if (body.len != 2 or ref != body[0].toRef()) return error.UnsupportedExpression;
+            const scope = try s.localScope(try s.localOrdinal(owner));
+            const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), try p.declName(ref)) orelse return error.MissingMember;
+            const method = try s.bindMethod(s.file, scope, member);
+            target = .{ .returned = try s.coerceFunction(try s.fileCallback(method), expected, proto) };
+        }
+    } else if (input == null) return error.MissingMember;
+    if (input) |ref| target = if (optional and ref == .null_value) null else try s.functionElement(ref, expected, proto);
+    const value: Local = .{ .function = target orelse return Local.null_value };
+    return if (optional) try s.presentValue(value) else value;
+}
+
 fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     const decl = p.zir.getStructDecl(owner);
-    if (decl.layout != .auto or decl.field_names.len != fields.len) return error.UnsupportedDeclaration;
+    if (decl.layout != .auto) return error.UnsupportedDeclaration;
     if (!comptimeField(p, owner.toRef())) return error.UnsupportedDeclaration;
-    const schema = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, fields.len));
-    const labels = try s.arena.alloc([]const u8, fields.len);
-    const values = try s.arena.alloc(Local, fields.len);
+    const schema = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, decl.field_names.len));
+    const labels = try s.arena.alloc([]const u8, schema.len);
+    const values = try s.arena.alloc(Local, schema.len);
+    var supplied: usize = 0;
     for (schema, labels, values) |field, *label, *value| {
         const optional = field.type_body.len == 2 and p.tag(field.type_body[0]) == .optional_type and
             field.ty == field.type_body[0].toRef() and p.data(field.type_body[0]).un_node.operand == .type_type;
         label.* = field.name;
-        const ref = for (fields) |item| {
-            if (std.mem.eql(u8, item.name, field.name)) break item.operand;
-        } else return error.MissingMember;
+        const input: ?Inst.Ref = for (fields) |item| {
+            if (std.mem.eql(u8, item.name, field.name)) {
+                supplied += 1;
+                break item.operand;
+            }
+        } else null;
+        if (p == &s.file.program) if (try s.functionField(owner, field, input)) |callback_value| {
+            value.* = callback_value;
+            continue;
+        };
+        const ref = input orelse return error.MissingMember;
         if (ref == .undef) {
             value.* = .undefined_value;
             continue;
@@ -49396,6 +49442,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             value.* = .{ .reflected_type = slot };
         } else value.* = ty;
     }
+    if (supplied != fields.len) return error.MissingMember;
     return .{ .anonymous = .{ .ty = .{ .labels = labels }, .values = values } };
 }
 

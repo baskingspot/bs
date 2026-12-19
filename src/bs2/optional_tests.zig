@@ -64,6 +64,22 @@ test "optional field through a type function keeps its recursive sibling" {
     , "start", 42);
 }
 
+test "optional field defaults to a generic function in its namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bits(comptime T: type) u8 { return @bitSizeOf(T); }
+        \\export fn start() u8 {
+        \\    const Options = struct {
+        \\        size: ?fn (comptime type) u8 = measure,
+        \\        fn measure(comptime T: type) u8 { return @sizeOf(T); }
+        \\    };
+        \\    if ((Options{ .size = null }).size != null) return 0;
+        \\    return (Options{}).size.?(u32) + (Options{ .size = bits }).size.?(u16);
+        \\}
+    , "start", 20);
+}
+
 test "optional indirect record arguments preserve depth, identity and null" {
     var s = Session.init(gpa);
     defer s.deinit();
