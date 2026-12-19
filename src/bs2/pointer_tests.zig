@@ -554,6 +554,34 @@ test "erased contexts cast to aligned many pointers to imported records" {
     , "start"));
 }
 
+test "a returned record borrows through a pointer field of a value parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Child = struct { n: u32 };
+        \\const Owner = struct { pad: u64, child: Child };
+    ;
+    const view = "const View = struct { ptr: *Child };";
+    const body =
+        \\fn view(h: Handle) View { return .{ .ptr = &h.owner.child }; }
+        \\fn edit(p: *Owner) void {
+        \\    const h = Handle{ .owner = p };
+        \\    const v = view(h);
+        \\    v.ptr.n = 42;
+        \\}
+        \\export fn start() u32 {
+        \\    var owner = Owner{ .pad = 7, .child = .{ .n = 11 } };
+        \\    edit(&owner);
+        \\    return owner.child.n;
+        \\}
+    ;
+    const handle = "const Handle = struct { owner: *Owner };";
+    try tests.checkSource(&s, types ++ handle ++ view ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ view ++ "const Handle = struct { owner: *const Owner };" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ handle ++
+        "const Other = struct { n: u32 }; const View = struct { ptr: *Other };" ++ body, "start"));
+}
+
 test "a returned record can borrow a naturally aligned child of a writable pointer parameter" {
     const types =
         \\const Child = struct { n: u64 };

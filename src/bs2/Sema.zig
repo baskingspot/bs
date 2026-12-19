@@ -24910,6 +24910,29 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 if (child != .incomplete_pointer or child.incomplete_pointer.identity != elem.incomplete) return error.TypeMismatch;
                 break :blk child.incomplete_pointer.ptr;
             }
+            // A by-value parameter is a copy. Only a pointer stored in it
+            // can lend a writable child, never the copy's own bytes.
+            const parent = p.zir.extraData(Inst.Field, p.data(operand.toIndex().?).pl_node.payload_index).data.lhs;
+            if (s.localProjection(parent)) |source| if (source.obj == .record and source.obj.record.borrow == .none) {
+                const base = referenceBase(p, source.base).toIndex() orelse return error.TypeMismatch;
+                if (p.tag(base) != .param) return error.UnsupportedBody;
+                const ty = source.obj.record.ty;
+                const member = ty.fields[try ty.fieldIndex(source.name)].ty;
+                if (member != .record_pointer or member.record_pointer.optional or member.record_pointer.is_volatile) return error.TypeMismatch;
+                const address = try s.infer(operand, depth + 1, null);
+                const elem = try s.pointee(record, field, .identity);
+                if (address == .incomplete_pointer) {
+                    const child = address.incomplete_pointer;
+                    if (child.identity != elem.incomplete or !child.writable or child.optional or child.local or child.alignment != null) return error.TypeMismatch;
+                    break :blk child.ptr;
+                }
+                if (address != .record) return error.TypeMismatch;
+                const child = address.record;
+                if (child.borrow != .writable or child.local_projection or child.borrows_local) return error.TypeMismatch;
+                if (!s.incomplete_types.get(elem.incomplete.?).?.identifies(s.files, child.ty)) return error.TypeMismatch;
+                try checkAlignment(.{ .record = child.ty }, child.field_alignment, null);
+                break :blk child.ptr;
+            };
         }
         if (field.target != null and field.alignment == null) if (s.locals.get(operand)) |obj| if (obj == .incomplete_pointer) {
             const elem = try s.pointee(record, field, .identity);
