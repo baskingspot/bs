@@ -1300,6 +1300,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                     observe_source = true;
                 }
             };
+            if (rows == null and parent != null and leaf.elem.toIndex() != null) if (generic.captureSlot(p.zir, leaf.elem.toIndex().?)) |slot| {
+                const capture = container.captures[slot].unwrap();
+                if (capture == .nested) if (try p.capturedVectorField(parent.?.owner, capture.nested)) |ty|
+                    break :blk .{ .array = .{ .elem = .{ .vector = ty.vector }, .len = len } };
+            };
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
             if (rows == null and name.len != 0 and leaf.elem.toIndex() != null and p.tag(leaf.elem.toIndex().?) == .decl_val) {

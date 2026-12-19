@@ -44,7 +44,12 @@ test "local container splat in tagged unions and nested records" {
         \\            .{ .b = true, .s = .{ .v = @splat(6), .b = false } },
         \\            .{ .b = false, .s = .{ .v = @splat(5), .b = true } },
         \\        };
+        \\        const arrays: [2]struct { a: [2]V, b: bool } = .{
+        \\            .{ .a = .{ @splat(1), @splat(2) }, .b = false },
+        \\            .{ .a = .{ @splat(3), @splat(4) }, .b = true },
+        \\        };
         \\        fn check(i: usize) bool {
+        \\            if (!arrays[i].b or arrays[i].a[1][7] != 4) return false;
         \\            if (nested[i].b or !nested[i].s.b or nested[i].s.v[6] != 5) return false;
         \\            return variants[i].a[7] == 3 and variants[0].b[1] == 9;
         \\        }

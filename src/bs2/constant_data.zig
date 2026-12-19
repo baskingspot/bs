@@ -1009,7 +1009,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide, .vector => {},
             .record => if (global == null and field.default_body != null) return error.UnsupportedSignature,
-            .array, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .array => |a| if (global == null and a.elem != .vector) return error.UnsupportedSignature,
+            .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -1104,9 +1105,19 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try global.?.nested(scratch, bytes, child, item.operand, if (global.?.scope) |scope| scope.inst else null, field.offset);
         } else if (field.ty == .array) {
             const array = field.ty.array;
-            if (item.operand != .undef or array.sentinel != null) return error.UnsupportedSignature;
+            if (array.sentinel != null) return error.UnsupportedSignature;
             const layout = try array.elem.layout().array(array.len);
-            @memset(row[field.offset..][0..layout.size], 0xaa);
+            const bytes = row[field.offset..][0..layout.size];
+            if (item.operand == .undef) {
+                @memset(bytes, 0xaa);
+                continue;
+            }
+            if (array.elem != .vector) return error.UnsupportedSignature;
+            const literal = try p.arrayInit(item.operand.toIndex() orelse return error.TypeMismatch);
+            if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.UnsupportedSignature;
+            if (literal.operands.len != array.len) return error.ArrayLengthMismatch;
+            const stride = array.elem.layout().size;
+            for (literal.operands, 0..) |operand, i| try writeVectorSplat(p, bytes[i * stride ..][0..stride], array.elem.vector, operand);
         } else if (item.operand == .undef) {
             @memset(row[field.offset..][0..8], 0xaa);
         } else if (item.operand == .null_value) {
