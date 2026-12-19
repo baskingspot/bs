@@ -3460,6 +3460,73 @@ test "qualified union switch labels use the declared enum in expanded calls" {
     , "start", 42);
 }
 
+test "unionInit through an alias replaces both payload and tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const U = union(enum) { small: u8, big: u16 };
+    ;
+    const tail =
+        \\    const p = &u;
+        \\    p.* = @unionInit(U, "big", 513);
+        \\    if (u != .big or u.big != 513) return 1;
+        \\    p.* = @unionInit(U, "small", 37);
+        \\    if (u != .small) return 2;
+        \\    return u.small;
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "var u: U = undefined;" ++ tail, "start", 37);
+    try tests.checkSource(&session, head ++ "var u = U{ .small = 9 };" ++ tail, "start", 37);
+}
+
+test "ordinary union method mutates the receiver slot" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union {
+        \\        x: u8, y: u16,
+        \\        fn set(self: *@This()) void { self.* = @unionInit(@This(), "x", 53); }
+        \\    };
+        \\    var u = U{ .y = 259 };
+        \\    u.set();
+        \\    return u.x;
+        \\}
+    , "start", 53);
+}
+
+test "local sibling ordinary union return uses its declared field type" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const U = union { x: u8, y: f64 };
+        \\        fn make() U { return .{ .y = 8.75 }; }
+        \\        fn check() bool { const v = make(); return v.y == 8.75; }
+        \\    };
+        \\    return if (S.check() and comptime S.check()) 71 else 3;
+        \\}
+    , "start", 71);
+}
+
+test "temporary union method receives the selected tag and runtime payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union(enum) {
+        \\        a: u8, b: u8,
+        \\        fn get(self: @This()) u8 { return if (self == .b) self.b else 7; }
+        \\    };
+        \\    var x: u8 = 32;
+        \\    _ = &x;
+        \\    return (U{ .a = x }).get() + (U{ .b = x }).get();
+        \\}
+    , "start", 39);
+}
+
 test "unionInit resolves slice payloads across runtime and comptime calls" {
     var session = Session.init(gpa);
     defer session.deinit();

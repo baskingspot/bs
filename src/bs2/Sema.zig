@@ -12427,11 +12427,11 @@ const NamedParams = struct {
         if (params.call == null or params.file != params.sema.file or scope.source == null or scope.factory != null) return false;
         const p = &params.file.program;
         const member = try namespace.typeMember(&p.zir, ref, &.{}, scope.owner) orelse return false;
+        const child = namespace.container(&p.zir, p.zir.getDeclaration(member.index)) orelse return false;
+        if (p.data(child).extended.opcode != .union_decl) return false;
         if (c_abi) {
-            const child = namespace.container(&p.zir, p.zir.getDeclaration(member.index)) orelse return false;
-            if (p.data(child).extended.opcode != .union_decl) return false;
             try params.checkCUnion(try params.sema.localUnionDecl(child));
-        } else _ = taggedSibling(p, member.index) orelse return false;
+        } else if (p.zir.getUnionDecl(child).kind.layout() != .auto) return false;
         params.union_result = ref;
         return true;
     }
@@ -20302,6 +20302,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const literal = try s.readStructOrRef(p, inst);
             const record = try s.localPackedType(literal.ty) orelse {
                 if (p.tag(inst) != .struct_init_ref) return null;
+                if (try s.localUnion(literal.ty)) |ty| break :blk try s.unionInit(ty, literal.fields, null, depth + 1);
                 const value = try s.recordInit(try s.recordElement(literal.ty), literal.fields, null, depth + 1);
                 break :blk value.record.constAddress();
             };
@@ -32425,12 +32426,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         for (source.tuple.values, 0..) |value, index| try t.write(s, index, value);
         return;
     };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .union_value) {
-        return s.replaceUnion(store.lhs, dest.union_value, try s.unionRhs(dest.union_value.ty, store.rhs));
-    };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .union_slot) {
-        if (!dest.union_slot.writable) return error.TypeMismatch;
-        return s.assignUnion(dest.union_slot, store.rhs);
+    const base_ref = s.pointerBase(store.lhs);
+    if (s.locals.get(base_ref)) |dest| switch (dest) {
+        .union_value => |v| return s.replaceUnion(base_ref, v, try s.unionRhs(v.ty, store.rhs)),
+        .union_slot => |slot| {
+            if (!slot.writable) return error.TypeMismatch;
+            return s.assignUnion(slot, store.rhs);
+        },
+        else => {},
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .vector_storage) return s.assignVector(dest.vector_storage, store.rhs, 0);
     // A type result accepts only folded control flow and constant IR. Keep
@@ -44753,12 +44756,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (sig.passing[0] == .value) {
                     u.value = try s.unionArgumentValue(obj, u.fields, ordinary);
                 } else {
-                    if (obj != .union_value or sig.passing[0] != .writable) return error.TypeMismatch;
-                    const v = obj.union_value;
-                    const slot = v.address orelse return error.TypeMismatch;
-                    if (u.fields != v.ty or !slot.writable) return error.TypeMismatch;
+                    if (sig.passing[0] != .writable) return error.TypeMismatch;
+                    const slot = if (obj == .union_slot) obj.union_slot else obj.union_value.address orelse return error.TypeMismatch;
+                    if (u.fields != slot.ty or !slot.writable) return error.TypeMismatch;
                     if (sig.alignments[0] != null or slot.alignment != null) return error.UnsupportedSignature;
-                    u.value = .{ .union_pointer = v };
+                    u.value = if (obj == .union_slot) try slot.parent(s) else .{ .union_pointer = obj.union_value };
                     frame.local.data = true;
                 }
                 inline_only = true;
