@@ -2812,6 +2812,30 @@ test "factory slice parameters preserve element stride and access per specializa
     try testing.expectError(error.UnsupportedBody, s.begin(factory ++ "const " ++ body, "main"));
 }
 
+test "a second by-value Self parameter keeps the receiver's factory identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Sample(comptime n: u8) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        f: u64,
+        \\        e: i32,
+        \\        fn init(x: u64) Self { return .{ .f = x, .e = n }; }
+        \\        fn eql(self: Self, other: Self) bool { return self.f == other.f and self.e == other.e; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = Sample(1).init(9);
+        \\    if (!x.eql(Other.init(9))) return 1;
+        \\    if (x.eql(Other.init(8))) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const Other = Sample(1);", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = Sample(2);", "start"));
+}
+
 test "factory width aliases agree in Self fields, signatures and method bodies across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

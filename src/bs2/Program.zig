@@ -7711,7 +7711,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .slice or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk try resolver.unionSliceParameter(index, ref);
         } else if (self) |r| blk: {
-            if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
+            if (passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
             if (try p.optionalPayload(ref)) |payload| {
