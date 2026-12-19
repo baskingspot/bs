@@ -11,6 +11,52 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime record arrays copy fields without rebasing pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const Node = struct { next: ?*
+    ;
+    const body =
+        \\@This() = null, n: u8 = 3 };
+        \\    comptime var a = [_]Node{ .{ .n = 5 }, .{} };
+        \\    a[0].next = &a[1];
+        \\    const b = a;
+    ;
+    const head = prefix ++ "const " ++ body;
+    try tests.checkSource(&s, head ++
+        \\    if (b[0].next.? != &a[1]) return 1;
+        \\    if (b[0].next.? == &b[1]) return 2;
+        \\    if (b[1].next != null) return 4;
+        \\    if (b[0].n != 5) return 6;
+        \\    a[1].n = 8;
+        \\    a[0].next = null;
+        \\    return b[0].next.?.n + b[1].n;
+        \\}
+    , "start", 11);
+    const write =
+        \\    b[0].next.?.n = 21;
+        \\    return a[1].n + b[1].n;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ body ++ write, "start", 24);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ write, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++
+        \\    var leaked = b;
+        \\    _ = &leaked;
+        \\    return leaked[1].n;
+        \\}
+    , "start"));
+    try tests.checkSource(&s, head ++
+        \\    a[0].next = null;
+        \\    var safe = a;
+        \\    safe[1].n = 7;
+        \\    return safe[1].n + b[1].n;
+        \\}
+    , "start", 10);
+}
+
 test "type-producing calls lend comptime integer slices to expanded helpers" {
     var s = Session.init(gpa);
     defer s.deinit();
