@@ -60,6 +60,98 @@ test "pointer identities preserve volatile array element access and offset align
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p = @as(*const volatile [2]u32, @ptrFromInt(16)); p[0] = 1; return 0; }", "start"));
 }
 
+test "aggregate pointer parameter resolves its inline struct at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *const struct { field: u32 }) u32 { return p.field; }
+        \\export fn start() u32 { return read(&.{ .field = 17 }) + comptime read(&.{ .field = 25 }); }
+    , "start", 42);
+}
+
+test "aggregate pointer defaults preserve nested static identity without reading undefined storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn equal(a: anytype, b: anytype) u8 { return if (a == b) 21 else 1; }
+        \\export fn start() u8 {
+        \\    const N = struct {
+        \\        const S = struct {
+        \\            s: *S = &S.instance,
+        \\            var instance: S = undefined;
+        \\            var other: S = undefined;
+        \\        };
+        \\        fn check() u8 {
+        \\            var foo: S = .{};
+        \\            _ = &foo;
+        \\            if (&S.other == foo.s) return 0;
+        \\            return equal(&S.instance, foo.s);
+        \\        }
+        \\    };
+        \\    return N.check() + comptime N.check();
+        \\}
+    , "start", 42);
+}
+
+test "aggregate pointer field survives type erasure and repeated comptime callback calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Wrapper(comptime T: type, comptime update: fn (T, u32) void) type {
+        \\    return struct {
+        \\        context: T,
+        \\        const Self = @This();
+        \\        inline fn erase(self: *const Self) Handle { return .{ .ctx = @ptrCast(&self.context), .call = invoke }; }
+        \\        fn invoke(ctx: *const anyopaque, n: u32) void {
+        \\            const ptr: *const T = @ptrCast(@alignCast(ctx));
+        \\            update(ptr.*, n);
+        \\        }
+        \\    };
+        \\}
+        \\const Handle = struct {
+        \\    ctx: *const anyopaque,
+        \\    call: *const fn (*const anyopaque, u32) void,
+        \\    fn apply(h: Handle, n: u32) void { h.call(h.ctx, n); }
+        \\};
+        \\const A = struct {
+        \\    before: u32, value: u32,
+        \\    const W = Wrapper(*u32, add);
+        \\    fn add(p: *u32, n: u32) void { p.* += n; }
+        \\    fn get(a: *A) W { return .{ .context = &a.value }; }
+        \\};
+        \\fn run() u32 {
+        \\    var a: A = .{ .before = 7, .value = 35 };
+        \\    const w = a.get();
+        \\    w.erase().apply(2);
+        \\    w.erase().apply(5);
+        \\    return a.value;
+        \\}
+        \\export fn start() u32 { return comptime run(); }
+    , "start", 42);
+}
+
+test "aggregate pointer fields keep initialization and lifetime checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Box = struct { ptr: *u32 };
+        \\fn run() u32 {
+        \\    var n: u32 = undefined;
+        \\    const box = Box{ .ptr = &n };
+    ;
+    const tail = " return box.ptr.*; } export fn start() u32 { return comptime run(); }";
+    try tests.checkSource(&s, head ++ " box.ptr.* = 42;" ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn Wrapper(comptime T: type) type { return struct { ptr: T }; }
+        \\const A = struct {
+        \\    const W = Wrapper(*u32);
+        \\    fn bad() W { var n: u32 = 41; return .{ .ptr = &n }; }
+        \\};
+        \\export fn start() u32 { const w = A.bad(); return w.ptr.*; }
+    , "start"));
+}
+
 test "optional many pointers erase to opaque without losing null or access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

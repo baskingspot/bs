@@ -12601,7 +12601,25 @@ const NamedParams = struct {
                 return .{ .packed_type = try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk) };
             }
         }
-        const ty = try params.sema.memberType(p, e, index) orelse return null;
+        const ty = try params.sema.memberType(p, e, index) orelse {
+            if (e.factory != null or decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+            const body = decl.value_body orelse return null;
+            const call = Program.generic.directCall(p.zir, body[0 .. body.len - 1], try p.result(body), &.{}) catch return null;
+            const s = params.sema;
+            if (s.replaying or s.inline_depth >= 16) return error.UnsupportedSignature;
+            try p.checkDecl(decl);
+            // Arguments can name sibling functions. Resolve them in the
+            // alias's namespace, without sharing locals with its caller.
+            var owner: Files.Decl = .init(params.file, decl, e.prefix);
+            owner.enclosing = e;
+            var child = init(s.arena, s.symbols, s.files, owner, s.evaluation);
+            child.inline_depth = s.inline_depth + 1;
+            child.baseline = decl.src_node;
+            const result = try child.lowerCall(call.inst, 0);
+            if (result != .factory) return null;
+            for (child.evaluations.items) |evaluation| try s.visit(evaluation.reached);
+            return .{ .record = try s.factoryLayout(result.factory) };
+        };
         return switch (ty) {
             .enum_type => |t| .{ .enum_type = t },
             .record_type => |r| .{ .record = r.record },
@@ -17039,6 +17057,8 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const obj = try s.localAt(field.lhs, depth + 1) orelse {
                     if (try s.siblingTypeRecord(field.lhs, depth)) |obj| return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                     const binding = try s.globalBinding(ref) orelse return error.UnsupportedExpression;
+                    if (binding.dependency.kind.global.storage == .direct and binding.dependency.kind.global.ty == .record)
+                        return .{ .record = .global(binding.dependency.kind.global, try s.dataAddress(binding)) };
                     return .{ .pointer = try s.globalPointer(binding) };
                 };
                 if (obj == .tuple) {
@@ -20723,7 +20743,46 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     return binding;
 }
 
+// A nested static can name its own record through a capture. Its address
+// needs the completed layout, never the value of the uninitialized static.
+fn siblingStatic(s: *Sema, target: names.Path, order: u32) !?Binding {
+    if (target.start != .decl or target.fields.len != 1) return null;
+    const e = s.caller.enclosing orelse return null;
+    if (e.source == null or e.factory != null) return null;
+    const p = &s.file.program;
+    const decls = p.zir.typeDecls(e.owner);
+    const index = try names.findMember(&p.zir, e.container().scope, decls, target.start.decl) orelse return null;
+    const owner = namespace.container(&p.zir, p.zir.getDeclaration(index)) orelse return null;
+    if (p.data(owner).extended.opcode != .struct_decl) return null;
+    const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), target.fields[0]) orelse return null;
+    const decl = p.zir.getDeclaration(member);
+    if (decl.kind != .@"var" or decl.linkage != .normal or decl.is_threadlocal or decl.align_body != null) return null;
+    const ty = decl.type_body orelse return null;
+    if (ty.len != 2 or try p.result(ty) != ty[0].toRef()) return null;
+    if (!namespace.capturedSelf(&p.zir, decls, owner, Program.generic.captureSlot(p.zir, ty[0]) orelse return null)) return null;
+    const initializer = decl.value_body orelse return null;
+    if (initializer.len != 1 or try p.result(initializer) != .undef) return null;
+    if (std.mem.findScalar(u8, target.start.decl, ':') != null or std.mem.findScalar(u8, target.fields[0], ':') != null) return error.UnsupportedName;
+    try p.checkDecl(p.zir.getDeclaration(index));
+    try p.checkDecl(decl);
+    const record = try s.bodyRecord(owner) orelse return null;
+    var binding = s.inlineData(.{ .global = .{
+        .ty = .{ .record = record },
+        .storage = .direct,
+        .operand = .undef,
+        .owner = owner,
+        .alignment = null,
+        .read_only = false,
+        .tags = &.{},
+    } });
+    binding.decl = .init(s.file, decl, try s.symbols.print("{s}:{s}:{s}", .{ e.prefix, target.start.decl, target.fields[0] }));
+    binding.dependency.target = target;
+    binding.dependency.order = order;
+    return binding;
+}
+
 fn bindGlobal(s: *Sema, target: names.Path, order: u32, pointer_access: ?Program.StaticPointer.Access) !?Binding {
+    if (pointer_access == null) if (try s.siblingStatic(target, order)) |binding| return binding;
     if (s.replaying and pointer_access == null and target.start == .decl and target.fields.len == 0) {
         if (try s.packedAlias(target.start.decl, order)) |alias| return alias.binding;
     }
@@ -27768,6 +27827,11 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 }
 
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
+    if (ty == .single) {
+        const value = try s.singleArgument(operand, depth, .scalar(ty.single.pointee().scalar, ty.single.passing));
+        try s.storeWord(ptr, usize_type, offset, value.ptr);
+        return value.local_storage;
+    }
     if (ty == .optional_single) {
         const value = try s.optionalSingleValue(ty.optional_single, operand, depth);
         try s.storeOptionalSingle(try s.fieldPtr(ptr, offset), value);
@@ -28293,12 +28357,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .context, .optional_context => |writable| {
                 if (try s.storeContext(ptr, offset + field.offset, writable, field.ty == .optional_context, init_field.operand, depth)) borrows_local = true;
             },
-            .single => |ty| {
-                const value = try s.singleArgument(init_field.operand, depth, .scalar(ty.pointee().scalar, ty.passing));
-                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.ptr } } });
-                borrows_local = borrows_local or value.local_storage;
-            },
-            .record_pointer, .optional_single => {
+            .record_pointer, .single, .optional_single => {
                 if (try s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth)) borrows_local = true;
             },
             .indirect_optional => |elem| {
@@ -28773,6 +28832,24 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden) continue;
             const value = try s.dataAddress(binding);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            initialized += 1;
+            continue;
+        }
+        if (field.ty == .record_pointer and !field.ty.record_pointer.optional) {
+            const p = &s.file.program;
+            const e = s.caller.enclosing orelse return error.UnsupportedBody;
+            if (!std.mem.eql(u8, record.file, s.file.path) or e.factory != null) return error.UnsupportedBody;
+            const body = field.default_body.?;
+            if (body.len != 4 or p.tag(body[0]) != .validate_ref_ty or p.tag(body[2]) != .field_ptr or try p.result(body) != body[2].toRef()) return error.UnsupportedBody;
+            const projection = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
+            const slot = Program.generic.captureSlot(p.zir, body[1]) orelse return error.UnsupportedBody;
+            if (projection.lhs != body[1].toRef() or !namespace.capturedSelf(&p.zir, p.zir.typeDecls(e.owner), record.inst, slot)) return error.TypeMismatch;
+            const name = namespace.declaringName(&p.zir, p.zir.typeDecls(e.owner), record.inst).?;
+            var target: names.Path = .decl(p.zir.nullTerminatedString(name));
+            target.fields = try s.arena.dupe([]const u8, &.{p.zir.nullTerminatedString(projection.field_name_start)});
+            const binding = try s.siblingStatic(target, s.next_order) orelse return error.TypeMismatch;
+            if (overridden) continue;
+            try s.storeWord(ptr, usize_type, offset + field.offset, try s.dataAddress(binding));
             initialized += 1;
             continue;
         }
@@ -33676,12 +33753,12 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (try s.initVariant(field.ptr, field.offset, field.ty.tagged, store.rhs, null, 0, null)) return error.UnsupportedBody;
             return;
         }
-        if ((field.ty == .record_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
+        if ((field.ty == .record_pointer or field.ty == .single or field.ty == .optional_single) and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
             const owner = field.record orelse return error.UnsupportedBody;
             const dest = s.locals.get(field.base) orelse return error.UnsupportedBody;
             if (dest != .record or dest.record.ptr != field.ptr) return error.UnsupportedBody;
-            if (field.ty == .optional_single and dest.record.borrow != .none) return error.UnsupportedBody;
+            if (field.ty != .record_pointer and dest.record.borrow != .none) return error.UnsupportedBody;
             if (try s.storePointerField(field.ptr, field.offset, owner, field.ty, store.rhs, 0)) {
                 try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
             }
@@ -42175,6 +42252,11 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
         // Reflection can expose a child layout without its declaring scope.
         // Keep it in the expanded body instead of inventing a linkage name.
         if (file != s.file) return null;
+        if (s.caller.enclosing) |e| if (e.source != null and e.factory == null) {
+            const zir = &file.program.zir;
+            if (namespace.declaringName(zir, zir.typeDecls(e.owner), record.inst)) |name|
+                break :identity try s.symbols.print("{s}:{s}:{s}", .{ file.path, e.prefix, zir.nullTerminatedString(name) });
+        };
         if (s.query_depth != 0) {
             const scope = try s.localMethodScope(record.inst);
             if (scope == .factory) break :identity scope.factory.prefix;
@@ -44333,6 +44415,7 @@ const FieldAddress = struct {
     }
 
     fn matches(a: FieldAddress, elem: Program.Element) bool {
+        if (a.elem == .address) return a.elem.same(elem);
         if (a.elem == .incomplete) return elem == .incomplete and elem.incomplete == a.elem.incomplete;
         if (a.elem == .record) return elem == .record and a.elem.record.sameType(elem.record);
         return elem == .scalar and std.meta.eql(a.elem.scalar, elem.scalar);
@@ -44903,7 +44986,14 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     if (elem == .record) try checkAlignment(elem, r.field_alignment, alignment);
     if (p.tag(address) == .field_ptr_load) {
         if (elem != .record or r.ty != elem.record or r.borrow == .none or (writable and r.borrow != .writable)) return error.TypeMismatch;
-        if (r.borrow != .immutable_data and s.values.items[r.ptr].kind != .constant) return error.TypeMismatch;
+        if (r.borrow != .immutable_data and s.values.items[r.ptr].kind != .constant) {
+            // A stored pointer can outlive the record holding it. Never
+            // infer that from the address of an embedded value field.
+            const source = s.localProjection(arg) orelse return error.TypeMismatch;
+            if (source.obj != .record or r.local_projection or r.borrows_local) return error.TypeMismatch;
+            const owner = source.obj.record.ty;
+            if (owner.fields[try owner.fieldIndex(source.name)].ty != .record_pointer) return error.TypeMismatch;
+        }
         return .{ .ptr = r.ptr };
     }
     if (elem == .record) {

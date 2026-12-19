@@ -247,8 +247,8 @@ pub const RecordOutput = struct {
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();
             }
-            if (ty == .callback or ty == .single) return error.UnsupportedBody;
-            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many) {
+            if (ty == .callback) return error.UnsupportedBody;
+            if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .single or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = try mem.load(address + base, 8);
                 if (FrozenStorage.zeroAddress(ty, ptr)) {
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = ptr, .bytes = null });
