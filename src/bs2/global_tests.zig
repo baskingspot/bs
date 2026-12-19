@@ -2587,6 +2587,61 @@ test "an empty optional slice has a relocation while null has none" {
     for (state.pointers, [_]u32{ 0, 32, 64 }) |ptr, offset| try testing.expectEqual(offset, ptr.offset);
 }
 
+test "optional callback globals follow initializer edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Callback = *align(1) const fn (usize) callconv(.c) usize;
+        \\fn one(n: usize) callconv(.c) usize { return n + 1; }
+        \\fn two(n: usize) callconv(.c) usize { return n * 2; }
+        \\fn wrong() callconv(.c) usize { return 0; }
+        \\export fn start() usize {
+        \\    if (slot == null) return 41;
+        \\    const f = slot.?;
+        \\    slot = null;
+        \\    if (slot != null) return 0;
+        \\    slot = f;
+        \\    if (slot.? != f) return 1;
+        \\    return f(7);
+        \\}
+        \\var slot: ?Callback =
+    ;
+    try tests.checkSource(&s, prefix ++ "&one;", "start", 8);
+    const cell = s.committed.?.data.get("root.zig:slot").?;
+    try testing.expectEqual(.data, cell.kind);
+    try testing.expectEqual(.callback64, cell.pointers[0].encoding);
+    try testing.expectEqualStrings("root.zig:one", cell.pointers[0].target);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "&wrong;", "start"));
+    try tests.checkSource(&s, prefix ++ "null;", "start", 41);
+    try testing.expectEqual(.bss, s.committed.?.data.get("root.zig:slot").?.kind);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "&two;", "start", 14);
+    try testing.expectEqualStrings("root.zig:two", s.committed.?.data.get("root.zig:slot").?.pointers[0].target);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "optional callback globals check nominal C parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Id = enum(u32) { first, second };
+        \\const Other = enum(u32) { first, second };
+        \\const Out = extern struct { n: usize };
+        \\const Callback = *align(1) const fn (Id, *Out) callconv(.c) usize;
+        \\var slot: ?Callback = &read;
+        \\export fn start() usize {
+        \\    var out: Out = .{ .n = 17 };
+        \\    const f = slot.?;
+        \\    return f(.second, &out);
+        \\}
+        \\fn read(id:
+    ;
+    const suffix = ", out: *Out) callconv(.c) usize { return if (id == .second) out.n else 0; }";
+    try tests.checkSource(&s, prefix ++ "Id" ++ suffix, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other" ++ suffix, "start"));
+}
+
 test "a comptime constructor preserves callback table targets across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

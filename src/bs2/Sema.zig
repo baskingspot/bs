@@ -16523,6 +16523,7 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         result.unions[index] = params.unions[index];
         sig.setElement(index, elem);
     }
+    if (sig.c_abi) try sig.checkCScalars();
     return result;
 }
 
@@ -16973,6 +16974,13 @@ fn globalLocal(s: *Sema, binding: Binding, ref: Inst.Ref) !?Local {
     return .{ .record = .global(g, try s.dataAddress(binding)) };
 }
 
+pub fn globalCallback(s: *Sema, g: Program.Global) ![]const u8 {
+    const binding = try s.functionBinding(g.operand, g.ty.callback) orelse return error.TypeMismatch;
+    _ = try s.functionQuery(binding);
+    try s.evaluation.queries.append(s.evaluation.scratch, binding.decl);
+    return binding.decl.symbol;
+}
+
 fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
     const g = binding.dependency.kind.global;
     const ty = g.ty;
@@ -16990,6 +16998,10 @@ fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
         return s.loadCursor(ref, &cursor);
     }
     if (g.storage == .optional_record) return s.loadOptionalRecord(ptr, ty.record);
+    if (ty == .callback) return .{ .optional_callback = .{
+        .signature = ty.callback,
+        .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
+    } };
     if (ty == .union_storage) return s.unionCopy(try s.staticUnionSlot(ty, ptr));
     if (ty == .record) return s.recordCopy(.{ .ty = ty.record, .ptr = ptr });
     return s.loadScalar(ptr, ty.scalar);
@@ -27107,6 +27119,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (ty == .scalar) return s.storeScalar(ptr, 0, ty.scalar, store.rhs, 0);
+        if (ty == .callback) {
+            const value = if (store.rhs == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(store.rhs, ty.callback, 0);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+            return;
+        }
         if (ty == .union_storage) return s.assignUnion(try s.staticUnionSlot(ty, ptr), store.rhs);
         if (g.storage == .optional_record) {
             const present = store.rhs != .null_value;

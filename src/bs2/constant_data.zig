@@ -177,7 +177,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             try pending.append(scratch, target);
         }
         std.mem.sort(Pointer, pointers, {}, Table.lessThan);
-        data.pointers = pointers;
+        if (pointers.len != 0) data.pointers = pointers;
         try data.validate();
         slot.value_ptr.* = data;
     }
@@ -195,6 +195,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     else
         global.ty.layout();
     if (global.storage == .optional_record) return .bss(symbol, try std.math.add(u32, layout.size, layout.alignment), layout.alignment);
+    if (global.storage == .direct and global.ty == .callback) {
+        if (global.operand == .null_value) return .bss(symbol, 8, 8);
+        const writer = cell.sema orelse return error.UnsupportedSignature;
+        const pointers = try arena.alloc(Pointer, 1);
+        pointers[0] = .{ .offset = 0, .target = try writer.globalCallback(global), .target_offset = 0, .encoding = .callback64 };
+        return .initialized(symbol, kind, &@as([8]u8, @splat(0)), 8, pointers);
+    }
     if (global.storage == .pointer and global.storage.pointer.optional) return .bss(symbol, layout.size, layout.alignment);
     if (kind == .data and global.operand == .zero and global.ty == .scalar and cell.decl.decl.linksection_body == null) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {

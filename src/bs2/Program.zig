@@ -1847,6 +1847,7 @@ pub const Element = union(enum) {
     }
 
     pub fn same(a: Element, b: Element) bool {
+        if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .union_storage and b == .union_storage) {
             const x = a.union_storage.tagged orelse return false;
@@ -2345,6 +2346,17 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         const declared = try p.result(annotation);
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         const last = annotation[annotation.len - 2];
+        if (owner == null and decl.kind == .@"var" and annotation.len == 3 and declared == last.toRef() and
+            p.tag(last) == .optional_type and p.data(last).un_node.operand == annotation[0].toRef() and p.tag(annotation[0]) == .decl_val)
+        {
+            const alias = p.decls.get(try p.declName(annotation[0].toRef())) orelse return error.UnsupportedSignature;
+            if (alias.kind == .@"const" and alias.linkage == .normal and alias.type_body == null) {
+                if (try p.callbackType(annotation[0], alias.value_body)) |sig| {
+                    try p.checkDecl(alias);
+                    return .{ .ty = .{ .callback = sig }, .storage = .direct, .operand = try p.scalarBody(body), .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+                }
+            }
+        }
         if (decl.kind == .@"var" and body.len == 1 and operand == .null_value and
             declared == last.toRef() and p.tag(last) == .optional_type)
         {
@@ -5015,11 +5027,11 @@ pub const Signature = struct {
         return field.ty.scalar;
     }
 
-    fn checkCScalars(sig: *const Signature) !void {
+    pub fn checkCScalars(sig: *const Signature) !void {
         for (0..sig.count) |i| {
             if (sig.record_slots.isSet(i)) continue;
-            // A nullable single pointer uses the address itself as its tag.
-            if (sig.optional_pointers.isSet(i) and !sig.nested_optional_pointers.isSet(i) and
+            // A single pointer, nullable or not, occupies one address slot.
+            if (!sig.nested_optional_pointers.isSet(i) and
                 (sig.passing[i] == .read_only or sig.passing[i] == .writable)) continue;
             try checkCSlot(try sig.callbackScalarParameter(i));
         }
@@ -7048,7 +7060,8 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         _ = try sig.place(&layout, i);
     }
     if (result_type.indirectLayout() != null) _ = try layout.hiddenReturn();
-    if (proto.c_convention) try sig.checkCScalars();
+    // Sema checks named parameters once it resolves their ABI carriers.
+    if (proto.c_convention and sig.named_params.count() == 0) try sig.checkCScalars();
     const saved = try arena.create(Signature);
     saved.* = sig;
     return saved;
