@@ -65,6 +65,33 @@ test "slice peers retain const and drop an unshared generic sentinel" {
     , "start", 42);
 }
 
+test "optional pointer aliases keep the selected pointee across field copies" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { n: u32 };
+        \\const Other = struct { n: u32 };
+        \\const Ptr = if (R == noreturn) noreturn else *const R;
+        \\const Input = struct { p: ?Ptr = null };
+        \\const Target =
+    ;
+    const tail =
+        \\;
+        \\const Output = struct { p: ?Target = null };
+        \\fn check(o: Output) u8 { return if (o.p != null) 11 else 5; }
+        \\fn forward(o: Input) u8 { return check(.{ .p = o.p }); }
+        \\fn send(r: *const R) u8 { return forward(.{ .p = r }); }
+        \\export fn start() u8 {
+        \\    const r: R = .{ .n = 7 };
+        \\    return send(&r) * 3 + forward(.{});
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*const R" ++ tail, "start", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Other" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*R" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "Ptr" ++ tail, "start", 38);
+}
+
 test "optional record captures pass the checked pointer without strengthening it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

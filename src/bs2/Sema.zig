@@ -23676,6 +23676,12 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         // Only the return slot transfers the borrow to the caller. A store
         // through an unrelated destination could outlive the input owner.
         const p = &s.file.program;
+        if (field.optional and p.tag(operand.toIndex() orelse return error.TypeMismatch) == .field_ptr_load) {
+            const owner: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
+            const value = try s.optionalSingleValue(try s.optionalRecordPointerType(owner, field), operand, depth);
+            local = value.local_storage;
+            break :blk value.ptr;
+        }
         if (ptr == s.return_ptr and s.body_result != null and s.body_result.?.recordPayload() == record and
             field.target != null and field.writable and !field.optional and field.alignment == null and
             operand.toIndex() != null and p.tag(operand.toIndex().?) == .field_ptr)
@@ -26643,6 +26649,7 @@ const PointerLayout = struct {
     const Field = struct {
         raw: *const aggregate.Field,
         value: Program.Record.FieldType = .layout_only,
+        pointer_alias: ?pointer.Type = null,
         aligned_bytes: ?AlignedBytes = null,
         nested: ?Files.Namespace = null,
         factory: ?*const Program.Record = null,
@@ -26762,6 +26769,12 @@ const PointerLayout = struct {
                     };
                 };
             }
+            if (mode != .global and ty == .optional_storage) if (f.pointer_alias) |ptr| {
+                if (p.namedPointerField(arena, ns.container, ptr)) |named| {
+                    ty = named;
+                    ty.record_pointer.optional = true;
+                } else |err| if (err == error.OutOfMemory) return err;
+            };
             field.* = .{
                 .name = f.raw.name,
                 .offset = layout.offsets[i],
@@ -27079,8 +27092,10 @@ const PointerLayout = struct {
                     };
                     return optionalStorage(integerLayout(s, e.tag), field);
                 }
-                if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr|
+                if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr| {
+                    if (field != null and member.file == file and member.parent == .main_struct_inst) field.?.pointer_alias = ptr;
                     return optionalPointer(ptr, field) orelse error.UnsupportedSignature;
+                }
                 const payload: Program.Payload = switch (member.ref) {
                     .void_type => .void_value,
                     .noreturn_type => .never,
@@ -27593,7 +27608,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     } };
 }
 
-fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
+fn optionalRecordPointerType(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer")) !Program.Result.OptionalSingle {
     const file = s.files.by_path.values()[owner.file];
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
     const ns = if (field.target) |target| blk: {
@@ -27603,9 +27618,13 @@ fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType
         try s.visit(reached.items);
         break :blk ns;
     } else owner;
+    return .{ .child = try params.incompleteType(ns), .passing = .forSingle(field.writable, false), .nested = false };
+}
+
+fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
     return .{ .optional_single = .{
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } }),
-        .ty = .{ .child = try params.incompleteType(ns), .passing = .forSingle(field.writable, false), .nested = false },
+        .ty = try s.optionalRecordPointerType(owner, field),
         .local_storage = local,
     } };
 }
