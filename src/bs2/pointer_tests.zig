@@ -2482,6 +2482,44 @@ test "incomplete pointer scalar fields follow imported aliases and explicit alig
     }
 }
 
+test "incomplete pointer reads retain the declared packed field type" {
+    const head =
+        \\const api = @import("api.zig");
+        \\const State = extern struct { prefix: u8, mask: api.Flags, tail: u32 };
+        \\const Ops = struct { f: *const fn (*const State) u32 };
+        \\export fn start() u8 { const o = Ops{ .f = read }; _ = o; return 0; }
+        \\fn bits(x: api.Flags) u32 { return @bitCast(x); }
+        \\fn read(p: *const State) u32 { return
+    ;
+    const flags = "pub const Flags = packed struct(u32) { low: u7, active: bool, high: u24 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head },
+        .{ .path = "api.zig", .bytes = flags },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ " @bitCast(p.mask); }", " bits(p.mask); }" }) |body| {
+        files[0].bytes = head ++ body;
+        try s.beginFiles(&files, "start");
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+        const ptr = try mem.alloc(12, 4);
+        try mem.store(ptr + 4, 4, 0x812345ab);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try testing.expectEqual(0x812345ab, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+        s.cancel();
+    }
+    files[0].bytes = head ++ " other(p.mask); } const Other = packed struct(u32) { bits: u32 }; fn other(x: Other) u32 { return @bitCast(x); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ " @bitCast(p.mask); }";
+    files[1].bytes = "pub const Flags = packed struct(u16) { low: u7, high: u9 };";
+    try testing.expectError(error.InvalidBitCast, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const Flags = packed struct(u32) { low: u7, high: u24 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "incomplete pointer field addresses retain identity and constness" {
     const head =
         \\const R = @import("state.zig");

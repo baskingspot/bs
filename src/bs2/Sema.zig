@@ -22695,6 +22695,13 @@ fn packedChild(s: *Sema, child: @FieldType(Program.Record.FieldType, "packed_rec
     return s.packedType(.{ .file = s.files.by_path.get(child.file).?, .ref = child.inst.toRef() }, &walk);
 }
 
+fn loadPackedField(s: *Sema, ptr: ir.Ref, offset: u32, child: @FieldType(Program.Record.FieldType, "packed_record")) !Local {
+    return .{ .packed_value = .{
+        .ty = try s.packedChild(child),
+        .ref = (try s.loadScalarAt(ptr, offset, .{ .integer = child.int }, false)).integer.value.ref,
+    } };
+}
+
 fn packedType(s: *Sema, def: TypeDefinition, walk: *ScalarWalk) !PackedType {
     const layout = try s.packedLayout(def, walk, 0);
     try s.visit(walk.reached.items);
@@ -27257,6 +27264,9 @@ const PointerLayout = struct {
                 if (decl.backing_int_type_body == null) return error.UnsupportedUnionType;
                 const ty = try s.packedLayout(.{ .file = member.file, .ref = member.ref }, walk, depth + 1);
                 try checkExternInt(ty.carrier);
+                if (field) |f| if (ty.carrier.bits() > 0 and ty.carrier.bits() <= 64) {
+                    f.value = .{ .packed_record = .{ .file = member.file.path, .inst = i, .int = ty.carrier } };
+                };
                 return integerLayout(s, ty.carrier);
             }
             if (decl.layout != .@"extern") return error.UnsupportedUnionType;
@@ -42488,6 +42498,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             } };
         }
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
+        if (f.value == .packed_record) return s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
         const field_type = try f.valueType();
         if (field_type == .tagged) return s.snapshotVariant(ptr.ptr, f.offset, field_type.tagged, ptr.local);
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);
@@ -42757,10 +42768,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     return switch (f.ty) {
         .layout_only, .optional_storage, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
-        .packed_record => |r| .{ .packed_value = .{
-            .ty = try s.packedChild(r),
-            .ref = (try s.loadScalarAt(record.ptr, f.offset, .{ .integer = r.int }, false)).integer.value.ref,
-        } },
+        .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
         .tagged => |ty| blk: {
             if (ty.captured) {
                 const slot = try s.unionSlot(try s.localUnionDecl(ty.inst), try s.fieldPtr(record.ptr, f.offset));
