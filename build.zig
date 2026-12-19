@@ -192,6 +192,7 @@ pub fn build(b: *std.Build) void {
         if (comptime std.mem.eql(u8, name, "backend") or std.mem.eql(u8, name, "error_flow") or std.mem.eql(u8, name, "generic") or std.mem.eql(u8, name, "local_namespace")) module.addImport("names", names);
         bs2.addImport(name, module);
     }
+    bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     const ir = domains.add("compiler/ir");
     ir.addImport("word_math", word_math);
     ir.addImport("half", domains.add("compiler/half"));

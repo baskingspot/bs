@@ -269,16 +269,20 @@ pub const Stores = struct {
         return .{ .ty = alloc.data.un_node.operand, .ref = rest[0].toRef() };
     }
 
+    /// Only the outer validation names the write. A field or element pointer
+    /// produced by AstGen for the initializer belongs to that same write.
+    pub fn isComponent(tag: Inst.Tag) bool {
+        return tag == .array_init_elem_ptr or tag == .struct_init_field_ptr;
+    }
+
     pub fn collect(s: *Stores, arena: Allocator, zir: *const Zir, i: Inst.Index) !bool {
         const inst = zir.instructions.get(@backingInt(i));
         const payload = inst.data.pl_node.payload_index;
         if (inst.tag == .store_node) {
             const bin = zir.extraData(Inst.Bin, payload).data;
             const ptr = bin.lhs.toIndex() orelse return false;
-            switch (zir.instructions.items(.tag)[@backingInt(ptr)]) {
-                .array_init_elem_ptr, .struct_init_field_ptr => try s.values.putNoClobber(arena, bin.lhs, bin.rhs),
-                else => return false,
-            }
+            if (!isComponent(zir.instructions.items(.tag)[@backingInt(ptr)])) return false;
+            try s.values.putNoClobber(arena, bin.lhs, bin.rhs);
         } else {
             try s.values.putNoClobber(arena, destination(zir, i), i.toRef());
         }

@@ -5,6 +5,7 @@ const std = @import("std");
 const print = std.debug.print;
 const testing = std.testing;
 
+const Stores = @import("aggregate").Stores;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Node = Ast.Node.Index;
@@ -414,10 +415,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             },
             .store_node => if (scope == .runtime_body) {
                 const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
-                if (z.tag(ptr) == .array_init_elem_ptr or z.tag(ptr) == .struct_init_field_ptr) continue;
+                if (Stores.isComponent(z.tag(ptr))) continue;
             },
             .validate_ptr_array_init, .validate_ptr_struct_init => {
                 if (scope != .runtime_body or n == statements.len) return error.UnsupportedBody;
+                if (Stores.isComponent(z.tag(Stores.destination(&zir, inst).toIndex().?))) continue;
                 if (tag == .validate_ptr_array_init and tree.nodeTag(statements[n]) == .simple_var_decl) {
                     const local = tree.simpleVarDecl(statements[n]);
                     if (local.comptime_token != null or tree.tokenTag(local.ast.mut_token) != .keyword_const) return error.UnsupportedBody;

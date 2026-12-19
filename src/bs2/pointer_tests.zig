@@ -7966,6 +7966,51 @@ test "fixed mutable borrows store signed bytes through a checked subslice" {
     try testing.expectError(error.InvalidBitCast, s.begin("fn set(p: *[2]u8, x: u32) void { p.* = @bitCast(x); } export fn start() u8 { var a = [_]u8{1,2}; set(&a, 0); return 0; }", "start"));
 }
 
+test "loop writes check the enclosing destination of nested record initializers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Node = struct { next: u32 };
+        \\const Entry = struct { node: Node, result: u32 };
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn fill(p: *Entry, n: u32) void {
+        \\    var i: u32 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        p.* = .{ .node = .{ .next = i + 2 }, .result = 37 };
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var out: Entry = undefined;
+        \\    fill(&out, 4);
+        \\    return out.node.next + out.result;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\export fn start() u32 {
+        \\    var a = [_]Entry{ .{ .node = .{ .next = 1 }, .result = 3 }, .{ .node = .{ .next = 2 }, .result = 5 } };
+        \\    const p = &a[1];
+        \\    var sum: u32 = 0;
+        \\    for (a) |item| {
+        \\        sum += item.result;
+        \\        p.* = .{ .node = .{ .next = 0 }, .result = 9 };
+        \\    }
+        \\    return sum;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\export fn start() u32 {
+        \\    var a = [_]Node{ .{ .next = 3 }, .{ .next = 5 } };
+        \\    var sum: u32 = 0;
+        \\    for (a) |item| {
+        \\        sum += item.next;
+        \\        a = .{ .{ .next = 7 }, .{ .next = 9 } };
+        \\    }
+        \\    return sum;
+        \\}
+    , "start"));
+}
+
 test "by-value iteration cannot silently observe writes through an element alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

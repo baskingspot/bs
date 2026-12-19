@@ -27746,8 +27746,7 @@ fn collectComponents(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Ind
 fn collectNested(s: *Sema, stores: *aggregate.Stores, inst: Inst.Index) !bool {
     const p = &s.file.program;
     const dest = aggregate.Stores.destination(&p.zir, inst);
-    const tag = p.tag(dest.toIndex().?);
-    if (tag != .struct_init_field_ptr and tag != .array_init_elem_ptr) return false;
+    if (!aggregate.Stores.isComponent(p.tag(dest.toIndex().?))) return false;
     return stores.collect(s.arena, &p.zir, inst);
 }
 
@@ -33454,7 +33453,7 @@ pub fn loopBorrowedField(s: *const Sema, ref: Inst.Ref) bool {
 pub fn loopStore(s: *const Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Target {
     const p = &s.file.program;
     const tag = p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);
-    if (tag == .decl_ref or tag == .array_init_elem_ptr or tag == .struct_init_field_ptr or tag == .optional_payload_safe_ptr) return .ignore;
+    if (tag == .decl_ref or aggregate.Stores.isComponent(tag) or tag == .optional_payload_safe_ptr) return .ignore;
     if (s.elementTarget(s.fieldRoot(store.lhs))) |target| {
         if (target.lhs == snapshot) return .input;
         return .ignore;
