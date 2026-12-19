@@ -7167,6 +7167,8 @@ pub const Signature = struct {
             if (param.ty.slice.namedChild()) {
                 const elem = if (try pointer.decode(&p.zir, param.ty.slice.elem)) |inner|
                     try Element.sliceType(inner)
+                else if (generic.captureSlot(p.zir, param.ty.slice.elem.toIndex().?)) |slot|
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
                 else
                     Element{ .record = try p.resultRecord(param.ty.slice.elem, resolver, null) orelse return error.UnsupportedSignature };
                 if (param.is_comptime) {

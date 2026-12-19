@@ -16675,6 +16675,25 @@ const NamedParams = struct {
         return s.ordinaryUnionElement(def.file, owner);
     }
 
+    pub fn capturedSliceElement(params: *NamedParams, slot: u16) !Program.Element {
+        const scope = params.enclosing orelse return error.UnsupportedCapture;
+        const factory = scope.factory orelse return error.UnsupportedCapture;
+        const p = &params.file.program;
+        if (slot >= namespace.captures(&p.zir, scope.owner).len) return error.UnsupportedCapture;
+        const arg = try factory.capture(p, slot);
+        const ty = if (factory.nominal) |n| blk: {
+            const nominal = try params.sema.factoryNominal(n);
+            if (nominal != .enum_type) return error.UnsupportedSignature;
+            break :blk nominal.enum_type;
+        } else switch (arg) {
+            .inline_enum => |e| e,
+            .type_arg => |t| return .{ .scalar = try t.scalar() },
+            else => return error.UnsupportedSignature,
+        };
+        _ = try ty.runtimeTag();
+        return .{ .enumeration = ty };
+    }
+
     pub fn namedSliceParameter(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
         const p = &params.file.program;
         if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| if (params.enclosing) |scope| {

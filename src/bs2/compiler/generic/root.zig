@@ -871,7 +871,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 if (elem != end.toRef()) return error.UnsupportedSignature;
                 if (ptr.size == .slice and body.len == 2) {
                     const child = zir.instructions.get(@backingInt(end));
-                    if (child.tag != .decl_val and !(child.tag == .ptr_type and child.data.ptr_type.size == .slice)) return error.UnsupportedSignature;
+                    if (child.tag != .decl_val and captureSlot(zir, end) == null and !(child.tag == .ptr_type and child.data.ptr_type.size == .slice)) return error.UnsupportedSignature;
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
                 if (ptr.size != .one) return error.UnsupportedSignature;

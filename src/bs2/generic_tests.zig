@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic method takes a writable slice of its captured enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 5, b = 42 };
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn put(i: anytype, values: []T) void { values[i] = .b; }
+        \\    };
+        \\}
+        \\inline fn read() u8 {
+        \\    comptime {
+        \\        var values: [2]E = undefined;
+        \\        Table(E).put(@as(usize, 1), &values);
+        \\        return @backingInt(values[1]);
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(); }
+    , "start", 42);
+}
+
 test "fallible generic single pointers preserve errors and borrows" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
