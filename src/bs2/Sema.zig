@@ -2171,11 +2171,16 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     const in_value = std.mem.findScalar(Inst.Index, s.caller.decl.value_body orelse &.{}, root) != null;
     const initializer = in_value and (p.tag(root) == .block or p.tag(root) == .switch_block or error_flow.isCall(p.tag(root)));
     const field_owner = if (p.tag(root) == .break_inline) try p.exitTarget(root, .break_inline) else null;
-    const struct_field = if (field_owner) |owner| p.data(owner).extended.opcode == .struct_decl else false;
-    const enum_field = field_owner != null and !struct_field;
+    const field_kind = if (field_owner) |owner| p.data(owner).extended.opcode else null;
+    const enum_field = field_kind == .enum_decl;
+    const struct_field = field_kind == .struct_decl;
     const in_decl = in_value or std.mem.findScalar(Inst.Index, s.caller.decl.type_body orelse &.{}, root) != null;
     if (in_decl or field_owner != null or p.tag(root) == .declaration) {
-        s.baseline = if (struct_field) p.zir.getStructDecl(field_owner.?).fields_baseline_src_node else if (enum_field) blk: {
+        s.baseline = if (struct_field)
+            p.zir.getStructDecl(field_owner.?).fields_baseline_src_node
+        else if (field_kind == .union_decl)
+            p.zir.getUnionDecl(field_owner.?).fields_baseline_src_node
+        else if (enum_field) blk: {
             const decl = p.zir.getEnumDecl(field_owner.?);
             // A local enum can capture its enclosing function's integer type.
             // Copy the type, never the caller's IR refs, into this evaluation.
@@ -2327,7 +2332,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             block_value = try s.valueBlock(value, statements, .plain_void, 0) orelse return error.UnsupportedBody;
         }
     }
-    const call: CallResult = if (struct_field and block_value == null)
+    const call: CallResult = if ((struct_field or field_kind == .union_decl) and block_value == null)
         try s.callResult(p.data(root).@"break".operand.toIndex().?, 0, .{ .field_owner = .{ .inst = field_owner.?, .parent = parent } })
     else if (error_flow.isCall(p.tag(root)))
         try s.callResult(root, 0, .{ .names = parent.error_names })
@@ -4471,7 +4476,7 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
             const array = try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
             return array;
         }
-        if (scope != .local) return null;
+        if (scope != .local and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.splatArray(decl))) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
         const int = spec.elem.scalar.integer;
         const value = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
@@ -4479,7 +4484,11 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
         const layout = spec.elem.layout();
         const bytes = try s.symbols.alloc(u8, (try layout.array(spec.len)).size);
         for (0..spec.len) |index| constant_data.writeBits(bytes[index * layout.size ..][0..layout.size], @intCast(value & Program.storageWidth(int).mask()));
-        return .{ .elem = spec.elem, .storage = .{ .evaluated = bytes }, .sentinel = null };
+        const alignment = if (decl.align_body) |body| blk: {
+            if (s.replaying) return error.UnsupportedExpression;
+            break :blk try s.explicitAlignment(try p.scalarBody(body));
+        } else null;
+        return .{ .elem = spec.elem, .storage = .{ .evaluated = bytes }, .sentinel = null, .alignment = alignment };
     };
     if (scope != .local or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const source = try s.localMember(scope.local, try p.declName(ref));
@@ -4987,7 +4996,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 if (dest == &s.bindings and old.is_tls != current.dependency.is_tls) break;
                 switch (old.kind) {
                     .data => |array| {
-                        if (next != .data or array.len() != next.data.len() or !array.elem.same(next.data.elem)) break;
+                        if (next != .data or array.alignment != next.data.alignment or array.len() != next.data.len() or !array.elem.same(next.data.elem)) break;
                         // Ordinary indexing only observes presence and the zero guarantee.
                         if (array.sentinel != next.data.sentinel) {
                             if (old.observed == .sentinel or (array.sentinel orelse 0) == 0 or (next.data.sentinel orelse 0) == 0) break;
@@ -7429,7 +7438,7 @@ const LayoutQuery = struct {
                 _ = try overlay.place(try Int.init(.unsigned, std.math.cast(u16, bits) orelse return error.Overflow));
             }
             payload.size = @max(payload.size, child.layout.size);
-            const alignment = if (field.align_body) |body| (try p.fieldAlignment(owner, body, null)).toByteUnits() else child.layout.alignment;
+            const alignment = if (field.align_body) |body| (try q.sema.unionFieldAlignment(q.file, owner, body)).toByteUnits() else child.layout.alignment;
             payload.alignment = @max(payload.alignment, @as(u32, @intCast(alignment)));
         }
         if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape((try overlay.finish(backing)).bits()) };
@@ -14153,13 +14162,13 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     } else null;
     try ty.fields.ensureTotalCapacity(s.arena, count);
     if (p.zir.getUnionDecl(i).field_align_body_lens != null) {
-        if (ty.kind != .tagged) return error.UnsupportedUnionAlignment;
+        if (ty.kind == .@"extern") return error.UnsupportedUnionAlignment;
         ty.alignments = try s.arena.alloc(?std.mem.Alignment, count);
         @memset(ty.alignments, null);
     }
     while (try decl.next()) |field| {
         if (field.value != null and backing == null) return error.UnsupportedUnionTag;
-        if (field.align_body) |body| ty.alignments[ty.fields.count()] = try p.fieldAlignment(i, body, null);
+        if (field.align_body) |body| ty.alignments[ty.fields.count()] = try s.unionFieldAlignment(file, i, body);
         const payload = payload: {
             const inst = field.payload.toIndex();
             if (inst == null or p.tag(inst.?) != .call) break :payload try s.unionPayloadType(file, i, field.payload);
@@ -14707,6 +14716,16 @@ fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
     const u = try s.symbols.create(Program.Element.UnionStorage);
     u.* = .{ .inst = ty.owner, .tagged = field.tagged, .storage = storage };
     return .{ .union_storage = u };
+}
+
+fn unionFieldAlignment(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !std.mem.Alignment {
+    const p = &file.program;
+    const ref = try p.scalarBody(body);
+    if (file == s.file) if (ref.toIndex()) |i| if (p.tag(i) == .call) {
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = s.caller.enclosing };
+        return params.fieldAlignment(body, p.zir.getUnionDecl(owner).fields_baseline_src_node);
+    };
+    return p.fieldAlignment(owner, body, null);
 }
 
 fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
@@ -20656,6 +20675,7 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
         .len = len,
         .array = binding.dependency.sequence_form == .array or binding.dependency.sequence_form == .mutable_array,
         .array_ptr = binding.dependency.sequence_form == .pointer,
+        .alignment = if (kind == .data) kind.data.alignment else null,
         .sentinel = if (binding.dependency.sequence_form == .slice) null else if (kind == .string) 0 else kind.data.sentinel,
         .sentinel_binding = if (kind == .data and (kind.data.sentinel orelse 0) != 0) slot else null,
     } };
@@ -29207,6 +29227,13 @@ fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: D
     const p = &s.file.program;
     const alloc = field.lhs.toIndex() orelse return error.UnsupportedBody;
     const ref = field.binding;
+    if (scope == .function and extendedAlloc(p, alloc)) {
+        const a = try s.alignedLocal(alloc, false);
+        var stores: aggregate.Stores = .empty;
+        const value = try s.typedAggregate(a.ty orelse return error.UnsupportedBody, field.rhs, &stores) orelse return error.UnsupportedBody;
+        try s.bindMutableAggregate(ref, value);
+        return s.alignAggregate(s.locals.getPtr(ref) orelse return error.UnsupportedBody, a);
+    }
     const variable: Variable = switch (p.tag(alloc)) {
         .alloc_inferred, .alloc_inferred_comptime, .alloc_inferred_comptime_mut => {
             const value = try s.infer(field.rhs, depth + 1, null);
@@ -45318,8 +45345,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         break :builtin &.{};
     } else if (p.tag(i) == .call) direct: {
         const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
-        // A local struct captures its enclosing method's sibling by name.
-        // Its slot belongs to the struct, not the method's own captures.
+        // A local container captures its enclosing method's sibling by name.
+        // Its slot belongs to the container, not the method's own captures.
         if (call_context.field_owner) |owner| if (call.data.callee.toIndex()) |callee| {
             if (Program.generic.captureSlot(p.zir, callee)) |slot| {
                 const capture = namespace.captures(&p.zir, owner.inst)[slot].unwrap();
@@ -51510,8 +51537,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 if (try s.functionBinding(operand, null)) |binding| return Operand.typed(usize_type, try s.dataAddress(binding));
                 if (try s.packedTarget(operand, 0)) |ptr| return Operand.typed(usize_type, ptr.ptr);
                 if (s.localProjection(operand)) |projection| if (projection.obj == .union_value or projection.obj == .union_slot or TupleStorage.get(projection.obj) != null) {
-                    const address = try FieldAddress.fromLocal(try s.infer(operand, depth + 1, null));
-                    return Operand.typed(usize_type, address.ptr);
+                    const value = try s.infer(operand, depth + 1, null);
+                    if (value == .sequence and value.sequence.array_ptr) return Operand.typed(usize_type, value.sequence.ptr);
+                    return Operand.typed(usize_type, (try FieldAddress.fromLocal(value)).ptr);
                 };
                 // Reading a field's address does not require a writable record.
                 if (try s.recordProjection(operand)) |proj| {

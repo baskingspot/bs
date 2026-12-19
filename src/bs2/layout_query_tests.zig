@@ -52,6 +52,54 @@ test "layout query returns empty slice of recursive union" {
     , "start", 0);
 }
 
+test "layout query evaluates sibling calls for static array alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        fn alignment() usize { return 8; }
+        \\        var bytes: [3]u8 align(alignment()) = @splat(7);
+        \\        fn read() usize {
+        \\            const p: *align(8) [3]u8 = &bytes;
+        \\            return @intFromPtr(p) % 8 + p[2];
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    , "start", 7);
+}
+
+test "layout query aligns destructured arrays independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn alignment() usize { return 8; }
+        \\export fn start() usize {
+        \\    var a: [3]u8 align(4), var b: [3]u8 align(alignment()) = .{ @splat(2), @splat(5) };
+        \\    return @intFromPtr(&a) % 4 + @intFromPtr(&b) % 8 + a[0] + b[2];
+        \\}
+    , "start", 7);
+}
+
+test "layout query evaluates ordinary union field alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        fn alignment() usize { return 8; }
+        \\        fn check() usize {
+        \\            const U = union { x: [3]u8 align(alignment()) };
+        \\            var u: U = .{ .x = @splat(1) };
+        \\            return @intFromPtr(&u.x) % 8 + @sizeOf(U);
+        \\        }
+        \\    };
+        \\    return S.check();
+        \\}
+    , "start", 8);
+}
+
 test "array fields follow sibling scalar aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
