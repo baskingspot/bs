@@ -248,6 +248,16 @@ const Pointer = struct {
     field_alignment: ?std.mem.Alignment = null,
     remaining_bytes: u32 = 0,
 
+    fn enumStorage(slot: @FieldType(Local, "enum_slot")) !Pointer {
+        return .{
+            .ptr = slot.ptr,
+            .ty = try slot.ty.runtimeTag(),
+            .writable = slot.writable,
+            .field_alignment = slot.alignment,
+            .local_storage = true,
+        };
+    }
+
     fn element(self: Pointer) Program.Element {
         return .{ .scalar = .{ .integer = self.ty } };
     }
@@ -19451,6 +19461,8 @@ fn singleArgument(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Sing
 }
 
 fn coerceSingle(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !Local {
+    if (PointerCast.read(&s.file.program, ref)) |cast|
+        return cast.single(s, ref, try cast.operand(s, depth), dest.typeValue());
     if (dest.child.scalar == .integer) return .{ .pointer = try s.singleArgument(ref, depth, dest) };
     if (dest.child.scalar != .float and dest.child.scalar != .boolean and dest.child.scalar != .void_value) return error.UnsupportedSignature;
     return .{ .scalar_ptr = try ScalarPointer.coerce(try s.infer(ref, depth + 1, null), dest) };
@@ -19876,10 +19888,10 @@ const PointerCast = struct {
             }
             return .{ .pointer = .{ .ptr = view.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = view.local_storage, .is_volatile = is_volatile } };
         }
-        // Widen a scalar borrow only when the backing allocation proves the load fits.
-        if (alignment != null or (target == .array_pointer and target.array_pointer.ty.len != 1)) return error.UnsupportedExpression;
+        if (target == .array_pointer and (alignment != null or target.array_pointer.ty.len != 1)) return error.UnsupportedExpression;
         var ptr: Pointer = switch (source) {
             .pointer => |v| v,
+            .enum_slot => |slot| try .enumStorage(slot),
             .packed_ptr => |v| blk: {
                 if (v.slot.ty != .record or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64 or v.carrier.bits() != @backingInt(Program.storageWidth(v.carrier))) return error.UnsupportedExpression;
                 try v.checkInitialized();
@@ -19897,11 +19909,12 @@ const PointerCast = struct {
         if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
         if (writable and !ptr.writable and !cast.flags.const_cast) return error.TypeMismatch;
         if (ptr.is_volatile and !is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
-        if (child.layout().alignment > alignmentBytes(ptr.element(), ptr.field_alignment)) {
+        const required = alignmentBytes(.{ .scalar = child }, alignment);
+        if (required > alignmentBytes(ptr.element(), ptr.field_alignment)) {
             if (!cast.flags.align_cast) return error.TypeMismatch;
-            try s.requireAlignment(ptr.ptr, child.layout().alignment);
+            try s.requireAlignment(ptr.ptr, required);
         }
-        ptr.field_alignment = null;
+        ptr.field_alignment = alignment;
         ptr.is_volatile = is_volatile;
         const allow_zero = target == .single_pointer and target.single_pointer.allow_zero;
         if (ptr.allow_zero and !allow_zero) try s.rejectAddress(.eq, ptr.ptr);
@@ -25231,13 +25244,7 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
     };
     if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
         const slot = local.enum_slot;
-        return .{ .enumeration = slot.ty, .ptr = .{
-            .ptr = slot.ptr,
-            .ty = try slot.ty.runtimeTag(),
-            .writable = slot.writable,
-            .field_alignment = slot.alignment,
-            .local_storage = true,
-        } };
+        return .{ .enumeration = slot.ty, .ptr = try .enumStorage(slot) };
     };
     return .{ .ptr = try s.pointerValue(ref, depth, false) };
 }

@@ -566,6 +566,35 @@ test "scalar argument alignCast checks the address before strengthening alignmen
     try tests.checkSource(&s, head ++ "12)); }", "start", error.ReachedUnreachable);
 }
 
+test "pointer casts in callback arguments respect enum storage qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const state = "const State = enum(u32) { ready = 42 };";
+    const callback = state ++
+        \\fn read(p: *const u32) u32 { return p.*; }
+        \\fn run(comptime T: type, f: *const fn (*const u32) u32, ptr: *align(
+    ;
+    const mutable = state ++
+        \\fn read(p: *u32) u32 { return p.*; }
+        \\fn run(comptime T: type, f: *const fn (*u32) u32, ptr: *align(
+    ;
+    const call =
+        \\) const T) u32 { return f(@ptrCast(ptr)); }
+        \\export fn start() u32 { var b: State = .ready; return run(State, read, &b); }
+    ;
+    try tests.checkSource(&s, callback ++ "4" ++ call, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(callback ++ "1" ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(mutable ++ "4" ++ call, "start"));
+
+    const direct = state ++ "fn read(p: *align(";
+    const body =
+        \\) const u32) u32 { return p.*; }
+        \\export fn start() u32 { var b: State = .ready; return read(@ptrCast(&b)); }
+    ;
+    try tests.checkSource(&s, direct ++ "1" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(direct ++ "8" ++ body, "start"));
+}
+
 test "wrapped scalar pointer casts preserve the backing storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
