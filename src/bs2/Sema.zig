@@ -42245,7 +42245,18 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             else => return error.UnsupportedExpression,
         }
     }
-    return .{ .tuple = .{ .values = elements, .fields = try s.inferredTupleFields(elements), .inferred = true } };
+    const fields = try s.inferredTupleFields(elements);
+    // Keep the declared pointer shape for reflection, but resolve the value
+    // before tuple expansion leaves the caller's nominal scope.
+    for (elements) |*element| s.resolveSelfLink(element);
+    return .{ .tuple = .{ .values = elements, .fields = fields, .inferred = true } };
+}
+
+fn resolveSelfLink(s: *Sema, value: *Local) void {
+    if (value.* != .optional_single) return;
+    const ty = &value.optional_single.ty;
+    if (ty.child != .incomplete or ty.passing != .read_only or ty.nested or ty.alignment != null) return;
+    if (s.forwardedRecord(ty.child)) |r| ty.child = .{ .record = r.record };
 }
 
 fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *CallArguments, remaining: *usize, depth: u32) !bool {
@@ -45435,14 +45446,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (value == .type_address) break :blk .{ .type_address = value.type_address };
-                // A self link stops layout at the address. Recover its nominal
-                // specialization only when forwarding it across a call.
-                if (!param.is_comptime and value == .optional_single) {
-                    const ptr = value.optional_single;
-                    if (ptr.ty.child == .incomplete and ptr.ty.passing == .read_only and !ptr.ty.nested and ptr.ty.alignment == null) {
-                        if (s.forwardedRecord(ptr.ty.child)) |r| value.optional_single.ty.child = .{ .record = r.record };
-                    }
-                }
+                if (!param.is_comptime) s.resolveSelfLink(&value);
                 if (!param.is_comptime) if (IndirectType.of(s, value)) |ty| {
                     if (IndirectType.borrowsLocal(value)) frame.local.data = true;
                     if (ty.layer != .slot and ty.elem == .record) if (s.forwardedRecord(ty.elem)) |r| {

@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tuple expansion keeps a generic record's optional self link" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u8 { return p.*.n; }
+        \\fn visit(link: anytype) u8 {
+        \\    if (link) |p| return read(p);
+        \\    return 3;
+        \\}
+        \\fn forward(args: anytype) u8 { return visit(args[0]); }
+        \\fn start(x: anytype) u8 { return forward(.{x.next}); }
+        \\export fn main() u8 {
+        \\    const Node = struct { next: ?*const @This(), n: u8 };
+        \\    const a: Node = .{ .next = &.{ .next = null, .n = 39 }, .n = 2 };
+        \\    const b: Node = .{ .next = null, .n = 12 };
+        \\    return start(a) + start(b);
+        \\}
+    , "main", 42);
+}
+
 test "forwarding a comptime string choice observes the selected bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
