@@ -104,6 +104,8 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
         // instructions before the call, never another call, store or branch.
         for (body[0 .. body.len - tail]) |i| switch (tags[@backingInt(i)]) {
             .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .decl_literal_no_coerce => {},
+            // AstGen supplies the destination field's type for an in-place initializer.
+            .typeof, .elem_type => {},
             .extended => if (zir.instructions.get(@backingInt(i)).data.extended.opcode != .closure_get) return error.UnsupportedBody,
             else => return error.UnsupportedBody,
         };

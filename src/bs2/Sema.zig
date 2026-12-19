@@ -24970,6 +24970,23 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     };
     switch (p.tag(i)) {
         .decl_literal => return if (!s.locals.contains(rhs)) s.declLiteral(ty, i, 0) else null,
+        .block_comptime => {
+            const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+            if (block.data.reason != .comptime_keyword or s.locals.contains(rhs)) return null;
+            const body = p.zir.bodySlice(block.end, block.data.body_len);
+            if (body.len < 2 or p.tag(body[body.len - 1]) != .break_inline) return null;
+            const root = body[body.len - 2];
+            if (p.tag(root) != .struct_init or try p.result(body) != root.toRef() or (try s.readStruct(p, root)).ty != ty) return null;
+            for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+                .validate_struct_init_result_ty, .struct_init_field_type, .validate_array_init_result_ty, .array_init_elem_type, .array_init, .int => {},
+                else => return null,
+            };
+            const elem = try s.recordElement(ty);
+            if (elem != .record or elem.record.hasBorrow(.any)) return null;
+            const value = try s.evaluation.evaluate(s, s.caller, root, .{ .ty = elem.record, .local = true });
+            const output = value.result.record;
+            return .{ .record = .{ .ty = elem.record, .ptr = try s.materializeRecord(output), .frozen = output } };
+        },
         .from_backing_int, .bitcast, .extended => |tag| {
             if (tag == .extended and p.data(i).extended.opcode != .@"asm") return null;
             const record = try s.localPackedType(ty) orelse return if (tag == .bitcast) s.arrayBitCast(ty, i) else null;
@@ -26808,11 +26825,19 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     const borrows_local = try s.initRecord(ptr, 0, elem.record, fields, stores, depth);
     var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local };
     var word_count = elem.record.fields.len;
+    var arrays = false;
     for (elem.record.fields) |field| {
         if (field.fixed) return .{ .record = record };
+        if (field.ty == .array) {
+            const a = field.ty.array;
+            if (a.elem != .scalar or a.elem.scalar == .optional or a.elem.scalar.zeroBit()) return .{ .record = record };
+            word_count = word_count - 1 + a.count();
+            arrays = true;
+            continue;
+        }
         if (field.ty == .slice) {
             const slice = field.ty.slice;
-            if (!slice.optional and (slice.writable or !slice.elem.same(.byte))) return .{ .record = record };
+            if (!slice.optional and (slice.writable or slice.elem != .scalar)) return .{ .record = record };
             word_count += 1;
             continue;
         }
@@ -26821,27 +26846,45 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     // Reuse the checked, coerced stores rather than evaluating any input twice.
     const values = s.values.items;
     var words: std.ArrayList(Comptime.RecordOutput.Word) = .empty;
+    var storage: ?constant_data.Table = null;
     for (values[ptr + 1 ..], ptr + 1..) |v, pos| {
-        if (v.kind != .store or v.kind.store.ptr != ptr) continue;
+        if (v.kind != .store) continue;
+        var offset = v.kind.store.offset;
+        if (v.kind.store.ptr != ptr) {
+            if (!arrays) continue;
+            const address = try s.baseAddress(v.kind.store.ptr) orelse continue;
+            if (address.base != ptr) continue;
+            offset += @intCast(address.offset);
+        }
         const input = values[v.kind.store.value];
         // storePair emits the length immediately after the slice address.
         if (input.kind == .data) {
             const dep = s.bindings.items[input.kind.data].dependency;
-            if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return .{ .record = record };
-            for (elem.record.fields) |field| {
-                if (field.offset == v.kind.store.offset and field.ty == .slice and !field.ty.slice.optional) break;
+            if (dep.target != null) return .{ .record = record };
+            const child = for (elem.record.fields) |field| {
+                if (field.offset == offset and field.ty == .slice and !field.ty.slice.optional) break field.ty.slice.elem;
             } else return .{ .record = record };
             const len = values[values[pos + 1].kind.store.value].kind;
+            if (len != .constant) return .{ .record = record };
+            if (dep.kind == .literal_aggregate) {
+                const table = dep.kind.literal_aggregate;
+                if (storage != null or table.symbol != null or table.slots.len != 0 or table.bytes.len != (try child.layout().array(len.constant)).size) return .{ .record = record };
+                storage = table;
+                try words.append(s.arena, .{ .offset = offset, .width = .qword, .bits = 0, .bytes = null, .interior = 0 });
+                continue;
+            }
+            if (!child.same(.byte) or dep.kind != .string or dep.kind.string != .literal) return .{ .record = record };
             const bytes = dep.kind.string.literal;
-            if (len != .constant or len.constant != bytes.len) return .{ .record = record };
-            try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = .qword, .bits = 0, .bytes = bytes });
+            if (len.constant != bytes.len) return .{ .record = record };
+            try words.append(s.arena, .{ .offset = offset, .width = .qword, .bits = 0, .bytes = bytes });
             continue;
         }
         if (input.kind != .constant) return .{ .record = record };
-        try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
+        try words.append(s.arena, .{ .offset = offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
     }
+    if (arrays and words.items.len != word_count) return .{ .record = record };
     const output = try s.arena.create(Comptime.RecordOutput);
-    output.* = .{ .ty = elem.record, .words = words };
+    output.* = .{ .ty = elem.record, .words = words, .storage = storage };
     if (words.items.len == word_count) record.frozen = output else record.backing = output;
     return .{ .record = record };
 }
@@ -27945,7 +27988,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
                 if (a.elem != .row and p.tag(rhs) == .array_init and !s.locals.contains(init_field.operand)) {
                     const literal = try aggregate.arrayInit(&p.zir, rhs);
-                    if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) == .struct_init_field_type) {
+                    const tag = p.tag(literal.ty.toIndex() orelse return error.TypeMismatch);
+                    const exact = if (tag == .array_type and a.elem == .scalar and a.sentinel == null) blk: {
+                        const spec = try p.arrayType(literal.ty);
+                        if (s.staticInteger(spec.len) == null or spec.elem_type.toIndex() != null) break :blk false;
+                        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                        const source = try query.arrayValue(literal.ty, literal.operands);
+                        break :blk source.elem.same(a.elem);
+                    } else false;
+                    if (tag == .struct_init_field_type or exact) {
                         if (literal.operands.len != a.len) return error.ArrayLengthMismatch;
                         const scratch = try s.arena.alloc(aggregate.InitField, if (a.elem == .record) a.elem.record.fields.len else 0);
                         for (literal.operands, 0..) |operand, j| {
@@ -47750,6 +47801,34 @@ fn isAddress(p: *const Program, i: Inst.Index) bool {
     };
 }
 
+// A reference to a constant splat can use immutable storage, just like an
+// array literal. Never promote a named local or evaluate a runtime lane twice.
+fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
+    const p = &s.file.program;
+    const base = referenceBase(p, arg);
+    const i = base.toIndex() orelse return null;
+    if (p.tag(i) != .as_node or s.locals.contains(base)) return null;
+    const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    const op = cast.operand.toIndex() orelse return null;
+    if (p.tag(op) != .splat or s.locals.contains(cast.operand) or p.storeOperands(op).lhs != cast.dest_type) return null;
+    if (p.tag(cast.dest_type.toIndex() orelse return null) != .array_type) return null;
+    const lane = s.splatOperand(p.storeOperands(op).rhs);
+    if (s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const a = try query.arraySpec(cast.dest_type);
+    if (a.elem != .scalar or a.elem.scalar != .integer or a.len == 0) return null;
+    const stride = a.elem.layout().size;
+    const layout = try a.elem.layout().array(a.len);
+    if (stride == 0 or stride > 8 or layout.size > Comptime.max_values) return null;
+    const value = try s.scalarValue(a.elem.scalar, lane, depth + 1);
+    const fill = s.values.items[value].kind;
+    if (fill != .constant) return error.RuntimeArgument;
+    const bytes = try s.arena.alloc(u8, layout.size);
+    for (0..a.len) |j| constant_data.writeBits(bytes[j * stride ..][0..stride], fill.constant);
+    const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+    return arrayAddress(.{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true });
+}
+
 fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
@@ -47757,6 +47836,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (try s.guardPayload(block, s.body_result orelse return error.UnsupportedExpression, depth)) return error.UnsupportedBody;
     }
     const address = isAddress(p, i);
+    if (p.tag(i) == .ref and !s.locals.contains(arg)) if (try s.immutableSplat(arg, depth)) |value| return value;
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
         if (local == .tuple_ref and target.passing.isSlice()) return s.tupleSlice(arg, local.tuple_ref, target.elem);

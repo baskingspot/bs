@@ -187,6 +187,57 @@ test "a comptime copy of an inferred root record owns its field stores" {
     try tests.checkSource(&s, "const original = Info{ .version = 7 };" ++ body, "start", 81);
 }
 
+test "a constant record needs every array element known to fold its flag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn check(x: u8) u8 {
+        \\    const S = struct { a: bool, b: [2]u8 };
+        \\    const v: S = .{ .a = false, .b = .{ 4,
+    ;
+    const tail =
+        \\    } };
+        \\    if (v.a) @compileError("runtime flag");
+        \\    return v.b[1] + x;
+        \\}
+        \\export fn start() u8 { return check(5); }
+    ;
+    try tests.checkSource(&s, head ++ "7" ++ tail, "start", 12);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "x" ++ tail, "start"));
+}
+
+test "record constants preserve typed arrays and the backing of a splat slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u16 {
+        \\    const A = struct { x: [2]u16, flag: bool };
+        \\    const a: A = .{ .x = [2]u16{ 11, 13 }, .flag = false };
+        \\    const b: A = comptime .{ .x = .{ 5, 7 }, .flag = true };
+        \\    const S = struct { words: []const u16, flag: bool };
+        \\    const s: S = .{ .words = &@as([3]u16, @splat(257)), .flag = false };
+        \\    if (a.flag) @compileError("typed array");
+        \\    if (!b.flag) @compileError("comptime array");
+        \\    if (s.flag) @compileError("splat slice");
+        \\    return a.x[0] + b.x[1] + s.words[2];
+        \\}
+    , "start", 275);
+}
+
+test "comptime call takes the destination type of a union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn number() comptime_int { return 31; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { x: u8 };
+        \\    const u: U = .{ .x = comptime number() };
+        \\    if (u.x == 0) @compileError("wrong payload");
+        \\    return u.x;
+        \\}
+    , "start", 31);
+}
+
 test "array layout observes the executed field stores at the query across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
