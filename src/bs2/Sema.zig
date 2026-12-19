@@ -37623,8 +37623,12 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             if (s.scratch_tables.getPtr(dst)) |scratch| {
                 try scratch.write(src.table);
             } else if (!seq.local_storage) {
-                const scratch = s.scratch_tables.getPtr(src.table orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
-                try scratch.copyBack(dst);
+                if (s.scratch_tables.getPtr(src.table orelse return error.UnsupportedBody)) |scratch| {
+                    try scratch.copyBack(dst);
+                } else {
+                    if (src.local_storage) return error.UnsupportedBody;
+                    s.retention.stores_descriptor = true;
+                }
             }
         }
     }

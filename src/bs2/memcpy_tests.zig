@@ -309,6 +309,37 @@ test "descriptor copies preserve pointer and length across scratch and overlappi
     , "main", 141);
 }
 
+test "copies between borrowed tables publish the source slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const copy =
+        \\fn copy(dst: [][]const u8, src: []const []const u8) void {
+        \\    @memcpy(dst, src);
+        \\}
+    ;
+    try tests.checkSource(&s, copy ++
+        \\export fn main() u8 {
+        \\    var dst = [_][]const u8{ "abc", "x" };
+        \\    const src = [_][]const u8{ "", "x*" };
+        \\    copy(&dst, &src);
+        \\    if (dst[0].len != 0 or dst[1].len != 2) return 0;
+        \\    return dst[1][1];
+        \\}
+    , "main", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(copy ++
+        \\fn relay(out: [][]const u8) void {
+        \\    var buf = [_]u8{ 1, 42 };
+        \\    const rows = [_][]const u8{ "", &buf };
+        \\    copy(out, &rows);
+        \\}
+        \\export fn main() u8 {
+        \\    var dst = [_][]const u8{ "abc", "x" };
+        \\    relay(&dst);
+        \\    return dst[1][1];
+        \\}
+    , "main"));
+}
+
 test "generic copies share descriptor provenance only with the source of scratch" {
     var s = Session.init(gpa);
     defer s.deinit();
