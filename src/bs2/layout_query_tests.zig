@@ -33,6 +33,37 @@ test "a non-type sibling array element fails only when the layout is needed" {
     try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn start() usize { return @sizeOf(R); }", "start"));
 }
 
+test "extern union callback sentinels occupy the pointer word and follow edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Action = struct { pub const Handler = *align(";
+    const body =
+        \\) const fn (u8) callconv(.c) void;
+        \\    pub const Other = *const fn (u32, ?*anyopaque) callconv(.c) void;
+        \\    callback: extern union { one: ?Handler, two: ?Other, bits: usize },
+        \\    flags: u32,
+        \\};
+        \\const Codes = struct { pub const choice: ?Action.
+    ;
+    const suffix =
+        \\; };
+        \\fn read(a: Action) usize { return a.callback.bits + a.flags; }
+        \\export fn start() u8 {
+        \\    const a = read(.{ .callback = .{ .one = Codes.choice }, .flags = 4 });
+        \\    const b = read(.{ .callback = .{ .two = null }, .flags = 5 });
+        \\    return @intCast(a * 7 + b);
+        \\}
+    ;
+    const prefix = head ++ "1" ++ body;
+    try tests.checkSource(&s, prefix ++ "Handler = @ptrFromInt(0)" ++ suffix, "start", 33);
+    try tests.checkSource(&s, prefix ++ "Handler = @ptrFromInt(1)" ++ suffix, "start", 40);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other = @ptrFromInt(1)" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "Handler = @ptrFromInt(13)" ++ suffix, "start", 124);
+    const aligned = head ++ "8" ++ body;
+    try testing.expectError(error.TypeMismatch, s.begin(aligned ++ "Handler = @ptrFromInt(13)" ++ suffix, "start"));
+    try tests.checkSource(&s, aligned ++ "Handler = @ptrFromInt(8)" ++ suffix, "start", 89);
+}
+
 test "field alignment follows layout extrema across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
