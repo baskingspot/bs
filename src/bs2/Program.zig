@@ -482,6 +482,14 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     return .{ .vector = v };
 }
 
+fn capturedVectorField(p: *const Program, owner: Inst.Index, slot: u16) !?Record.FieldType {
+    const captures = namespace.captures(&p.zir, owner);
+    if (slot >= captures.len) return null;
+    const capture = captures[slot].unwrap();
+    if (capture != .instruction) return null;
+    return p.vectorField(capture.instruction.toRef());
+}
+
 fn siblingOpaque(p: *const Program, container: Inst.Index, ref: Inst.Ref) !?Inst.Index {
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const index = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(ref)) orelse return null;
@@ -715,6 +723,9 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     const fixed = try Signature.fixedArray(&.{}, p, array);
                     return .{ .array = .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len } };
                 };
+            }
+            if (capture == .nested and parent != null and f.default_body == null) {
+                if (try p.capturedVectorField(parent.?.owner, capture.nested)) |ty| return ty;
             }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
             if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
@@ -1033,9 +1044,15 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
             const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature;
             ref = (try p.recordDecl(p.zir.getDeclaration(member))).toRef();
         };
-        const elem = try p.plainElement(try p.typeOperand(ref));
+        const elem: Element = elem: {
+            if (owner) |container| if (ref.toIndex()) |idx| if (generic.captureSlot(p.zir, idx)) |slot| {
+                if (try p.capturedVectorField(container, slot)) |ty| break :elem .{ .vector = ty.vector };
+            };
+            break :elem try p.plainElement(try p.typeOperand(ref));
+        };
         const ty: Record.FieldType = switch (elem) {
             .scalar => |t| .{ .scalar = t },
+            .vector => |v| .{ .vector = v },
             .record => |r| if (r.layout.size == 0) .{ .record = r } else return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
@@ -2532,6 +2549,14 @@ pub fn slicePredicate(p: *const Program, arena: Allocator, owner: Inst.Index, va
         },
     };
     return error.UnsupportedExpression;
+}
+
+pub fn splatOperand(p: *const Program, operand: Inst.Ref) Inst.Ref {
+    if (operand.toIndex()) |inst| if (p.tag(inst) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
+        if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .splat_op_result_ty) return cast.operand;
+    };
+    return operand;
 }
 
 pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {

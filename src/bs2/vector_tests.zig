@@ -11,6 +11,31 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local container splat uses the captured vector type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const V = @Vector(8, i32);
+        \\    const S = struct {
+        \\        const three: V = @splat(3);
+        \\        const rows: [2]struct { v: V, b: bool } = .{
+        \\            .{ .v = @splat(7), .b = false },
+        \\            .{ .v = @splat(3), .b = true },
+        \\        };
+        \\        const pairs: [2]struct { bool, V } = .{ .{ true, @splat(3) }, .{ false, @splat(7) } };
+        \\        fn check() bool {
+        \\            var i: usize = 1;
+        \\            _ = &i;
+        \\            if (pairs[i][0] or !@reduce(.And, pairs[i][1] == rows[0].v)) return false;
+        \\            return @reduce(.And, rows[i].v == three) and rows[i].b and rows[0].v[7] == 7;
+        \\        }
+        \\    };
+        \\    return if (S.check() and comptime S.check()) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "computed shuffle mask reads signed indices in a comptime loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

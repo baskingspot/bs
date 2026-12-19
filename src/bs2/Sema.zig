@@ -966,6 +966,10 @@ const TupleStorage = struct {
 
     fn read(t: TupleStorage, s: *Sema, index: usize) !Local {
         const field = t.fields[index];
+        if (field.fixed == null and field.ty == .vector) {
+            const v = field.ty.vector;
+            return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
+        }
         if ((try field.layout()).size == 0) {
             if (t.initial.len != 0) return t.initial[index];
             if (field.fixed != null) return s.tupleDefault(field);
@@ -4480,7 +4484,7 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
         if (scope != .local and (query.file != s.file or query.scalar.?.owner.?.enclosing == null or !try p.splatArray(decl))) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
         const int = spec.elem.scalar.integer;
-        const value = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
+        const value = try p.integer(p.splatOperand(p.storeOperands(splat).rhs));
         if (!int.fits(value)) return error.OutOfRange;
         const layout = spec.elem.layout();
         const bytes = try s.symbols.alloc(u8, (try layout.array(spec.len)).size);
@@ -5059,6 +5063,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
     for (fields, record.fields) |*field, member| {
         field.* = .{ .ty = switch (member.ty) {
             .scalar => |scalar| try scalarTypeValue(scalar),
+            .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
             else => return error.UnsupportedSignature,
         } };
@@ -7069,6 +7074,12 @@ const LayoutQuery = struct {
             if (q.scalar) |ctx| if (ctx.walk.factory(q.file)) |f| if (Program.generic.captureSlot(p.zir, i)) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .inline_enum) return .{ .enumeration = arg.inline_enum };
+            };
+            if (q.scalar) |ctx| if (ctx.owner) |owner| if (owner.enclosing) |scope| {
+                if (q.file == q.sema.file and q.sema.caller.enclosing != null and scope.owner == q.sema.caller.enclosing.?.owner) {
+                    if (p.isTupleDecl(i)) return .{ .record = try p.tupleRecord(i, scope.owner) };
+                    if (namespace.structIndex(&p.zir, ref) != null) return q.sema.recordElement(ref);
+                }
             };
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load) {
                 if (try q.sema.tryImportRecord(ref)) |record| return .{ .record = record };
@@ -17536,7 +17547,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             const found = try s.caller.lookup(name);
             if (found == .sibling) {
                 if (try s.memberType(p, s.caller.enclosing.?, found.sibling)) |ty| return ty;
-                if (try s.addressConstant(null, p.zir.getDeclaration(found.sibling))) |value| return value;
+                const decl = p.zir.getDeclaration(found.sibling);
+                if (try s.addressConstant(null, decl)) |value| return value;
+                if (decl.type_body) |body| if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null) {
+                    if (try constantSplat(p, decl)) |root| {
+                        const captured = try s.boundType(try p.result(body));
+                        if (captured == .vector) return s.vectorSplat(captured.vector, p.storeOperands(root).rhs, depth + 1);
+                    }
+                };
             } else if (found == .file) {
                 const decl = p.decls.values()[found.file];
                 if (try s.externalData(found.file, false)) |v| return v;
@@ -17551,17 +17569,9 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (try s.targetCpu(ref, .value)) return .target_cpu;
                 if (try s.rootContainer(name)) |ty| return ty;
                 if (try PointerCast.rootConstant(types, found.file, decl, depth)) |value| return value;
-                if (decl.kind == .@"const" and decl.type_body != null and decl.value_body != null) {
-                    const body = decl.value_body.?;
-                    if ((try p.result(body)).toIndex()) |root| if (p.tag(root) == .splat) {
-                        try p.checkDecl(decl);
-                        for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
-                            .splat_op_result_ty, .int, .as_node, .splat => {},
-                            else => return error.UnsupportedExpression,
-                        };
-                        try s.reads.append(s.arena, .declSource(p, found.file));
-                        if (try s.arraySplat(try p.result(decl.type_body.?), root, depth + 1)) |array| return array;
-                    };
+                if (try constantSplat(p, decl)) |root| {
+                    try s.reads.append(s.arena, .declSource(p, found.file));
+                    if (try s.arraySplat(try p.result(decl.type_body.?), root, depth + 1)) |array| return array;
                 }
             }
             if (try s.bindData(.decl(name), s.next_order)) |binding| {
@@ -18938,9 +18948,22 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
     return indices;
 }
 
+fn constantSplat(p: *const Program, decl: Program.Decl) !?Inst.Index {
+    if (decl.kind != .@"const" or decl.type_body == null) return null;
+    const body = decl.value_body orelse return null;
+    const root = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(root) != .splat) return null;
+    try p.checkDecl(decl);
+    for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+        .splat_op_result_ty, .int, .as_node, .splat => {},
+        else => return error.UnsupportedExpression,
+    };
+    return root;
+}
+
 fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
     if (v.lane.child().extendedFloat()) {
-        const scalar = try s.extendedOperand(v.lane.ref, try s.infer(s.splatOperand(rhs), depth + 1, null));
+        const scalar = try s.extendedOperand(v.lane.ref, try s.infer(s.file.program.splatOperand(rhs), depth + 1, null));
         if (s.knownWide(scalar)) |bits| {
             if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
             const lanes = try s.arena.alloc(Number, v.len);
@@ -18959,7 +18982,7 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
     }
     if (v.lane == .layout_int or v.lane.isPointer()) {
         const out = try IndirectVector.init(s, v);
-        const operand = s.splatOperand(rhs);
+        const operand = s.file.program.splatOperand(rhs);
         if (v.lane.isPointer()) {
             try s.pointerLaneOperand(out, 0, operand, depth);
         } else try out.write(s, 0, try s.infer(operand, depth + 1, null));
@@ -18968,7 +18991,7 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
         return .{ .indirect_vector = out };
     }
     const lane = try vectorScalar(v);
-    const scalar = try s.scalarValue(lane, s.splatOperand(rhs), depth + 1);
+    const scalar = try s.scalarValue(lane, s.file.program.splatOperand(rhs), depth + 1);
     if (lane == .integer and lane.integer.bits() <= 8 and (v.len == 8 or v.len == 16)) {
         return .{ .byte_vector = .{ .mask_width = try maskWidth(v.len), .lane = lane.integer, .operand = .{ .kind = .splat, .ref = scalar } } };
     }
@@ -19523,7 +19546,7 @@ fn declaredUnionValue(s: *Sema, ref: Inst.Ref, owner: Inst.Index) !UnionValue {
         if (nested.fields.len != 1) return error.TypeMismatch;
         operand = nested.fields[0].operand;
     }
-    const scalar = if (operand.toIndex()) |i| if (p.tag(i) == .splat) s.splatOperand(p.storeOperands(i).rhs) else operand else operand;
+    const scalar = if (operand.toIndex()) |i| if (p.tag(i) == .splat) p.splatOperand(p.storeOperands(i).rhs) else operand else operand;
     _ = try p.integer(scalar);
     try s.reads.append(s.arena, .declSource(p, index));
     const ty = try s.namedUnion(s.file, owner);
@@ -24724,16 +24747,6 @@ fn initSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) !void {
     if (seq.sentinel) |bits| try s.storeSentinel(seq.ptr, seq.elem, try seq.fixedLen(s), bits);
 }
 
-// Array and vector destinations already supply the lane type for AstGen's implicit cast.
-fn splatOperand(s: *const Sema, operand: Inst.Ref) Inst.Ref {
-    const p = &s.file.program;
-    if (operand.toIndex()) |inst| if (p.tag(inst) == .as_node) {
-        const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
-        if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .splat_op_result_ty) return cast.operand;
-    };
-    return operand;
-}
-
 // An empty splat needs the operand's type but doesn't consume an undefined
 // value. Only elide a direct local load, never a call or other computation.
 fn emptySplatLoad(s: *Sema, operand: Inst.Ref, elem: Program.Scalar) !bool {
@@ -24752,7 +24765,7 @@ fn emptySplatLoad(s: *Sema, operand: Inst.Ref, elem: Program.Scalar) !bool {
 
 fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     const p = &s.file.program;
-    const operand = s.splatOperand(p.storeOperands(i).rhs);
+    const operand = p.splatOperand(p.storeOperands(i).rhs);
     if (operand == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
     if (seq.elem == .optional_record_address and operand == .null_value) {
         var words = seq;
@@ -30528,7 +30541,7 @@ const ComptimeArray = struct {
     fn splat(cell: *ComptimeArray, s: *Sema, value: Inst.Index) !void {
         const p = &s.file.program;
         _ = try cell.spec.elem.layout().array(try Program.Array.storageCount(cell.spec.len, cell.spec.sentinel));
-        const n = try p.integer(s.splatOperand(p.storeOperands(value).rhs));
+        const n = try p.integer(p.splatOperand(p.storeOperands(value).rhs));
         cell.contents = .{ .fill = std.math.cast(u8, n) orelse return error.Overflow };
     }
 };
@@ -30554,7 +30567,7 @@ fn bindComptimeVector(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) 
     if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
     if (!v.lane.child().extendedFloat() and (try vectorScalar(v)) != .float) return false;
     const lanes = try s.arena.alloc(Number, v.len);
-    @memset(lanes, try s.constantLaneBits(v, s.splatOperand(p.storeOperands(splat).rhs), 0));
+    @memset(lanes, try s.constantLaneBits(v, p.splatOperand(p.storeOperands(splat).rhs), 0));
     try s.locals.put(s.arena, ref, .{ .comptime_vector = .{ .ty = v, .lanes = lanes, .runtime_depth = s.runtime_depth } });
     return true;
 }
@@ -48611,7 +48624,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
     const op = cast.operand.toIndex() orelse return null;
     if (p.tag(op) != .splat or s.locals.contains(cast.operand) or p.storeOperands(op).lhs != cast.dest_type) return null;
     if (p.tag(cast.dest_type.toIndex() orelse return null) != .array_type) return null;
-    const lane = s.splatOperand(p.storeOperands(op).rhs);
+    const lane = p.splatOperand(p.storeOperands(op).rhs);
     if (s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const a = try query.arraySpec(cast.dest_type);
@@ -49756,7 +49769,7 @@ fn reifiedSplat(s: *Sema, i: Inst.Index, count: usize) ![]const Inst.Ref {
     const splat = referenceBase(p, i.toRef()).toIndex() orelse return error.TypeMismatch;
     if (p.tag(splat) != .splat) return error.TypeMismatch;
     const repeated = try s.arena.alloc(Inst.Ref, count);
-    @memset(repeated, s.splatOperand(p.storeOperands(splat).rhs));
+    @memset(repeated, p.splatOperand(p.storeOperands(splat).rhs));
     return repeated;
 }
 

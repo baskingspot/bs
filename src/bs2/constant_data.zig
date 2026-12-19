@@ -987,7 +987,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         switch (field.ty) {
             .scalar => |ty| if (ty != .integer and ty != .boolean and ty != .float and ty != .void_value) return error.UnsupportedSignature,
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
-            .wide => {},
+            .wide, .vector => {},
             .array, .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
@@ -1032,6 +1032,16 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try writeVariant(p, row, field, item.operand, null);
         } else if (field.ty == .scalar) {
             try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
+        } else if (field.ty == .vector) {
+            const v = field.ty.vector;
+            const lane = try v.storageLane();
+            const stride = lane.layout().size;
+            const splat = item.operand.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(splat) != .splat) return error.UnsupportedExpression;
+            const operand = p.splatOperand(p.storeOperands(splat).rhs);
+            const bytes = row[field.offset..];
+            try write(p, bytes, lane, operand);
+            for (1..v.len) |i| @memcpy(bytes[i * stride ..][0..stride], bytes[0..stride]);
         } else if (field.ty == .many) {
             const operand = try p.globalOperand(item.operand);
             if (operand != .null_value) try write(p, row[field.offset..], .{ .integer = .usize }, operand);
