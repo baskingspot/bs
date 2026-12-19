@@ -109,6 +109,58 @@ test "tagged union field orelse tries recovery only on absence" {
     try testing.expectEqual(2, try mem.load(calls, 1));
 }
 
+test "erased contexts cast to aligned many pointers to imported records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Ops = struct { probe: *const fn (?*anyopaque) i32 };
+        \\fn ops() Ops { return .{ .probe = probe }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn probe(ctx: ?*anyopaque) i32 {
+        \\    const p = ctx orelse return -1;
+        \\    const rows: [*]types.Row = @ptrCast(@alignCast(p));
+        \\    rows[1].event = 19;
+        \\    return rows[1].id;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Row = extern struct { id: i32, flags: i16, event: i16 = undefined };" },
+    };
+    try s.beginFiles(&files, "start");
+    const replay = try s.state.building.units.get("root.zig:probe").?.state.ready.prepareReplay();
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const ptr = try mem.alloc(24, 8) + 4;
+    try mem.store(ptr + 8, 4, 73);
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(73, try replay.executeMemory(&.{ptr}, &.{}, &scratch, 32, &mem, &.{}));
+    try testing.expectEqual(19, try mem.load(ptr + 14, 2));
+    try testing.expectError(error.ReachedUnreachable, replay.executeMemory(&.{ptr + 2}, &.{}, &scratch, 32, &mem, &.{}));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+
+    const head =
+        \\const Row = extern struct { id: i32 };
+        \\export fn start() i32 { return read(null); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn read(ctx: ?*const anyopaque) i32 {
+        \\    const p = ctx orelse return -1;
+        \\    const rows: [*]Row = @ptrCast(@alignCast(p));
+        \\    return rows[0].id;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn read(ctx: ?*anyopaque) i32 {
+        \\    const p = ctx orelse return -1;
+        \\    const rows: [*]const Row = @ptrCast(@alignCast(p));
+        \\    rows[0].id = 1;
+        \\    return rows[0].id;
+        \\}
+    , "start"));
+}
+
 test "an empty callback error set widens to anyerror at runtime and comptime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

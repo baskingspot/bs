@@ -35674,6 +35674,14 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     const ctx = obj.incomplete_pointer;
     if (ctx.optional) return error.TypeMismatch;
     const ptr = try pointer.decode(&p.zir, dest) orelse return error.TypeMismatch;
+    if (ptr.passing == .many or ptr.passing == .mutable_many) {
+        if (ctx.identity != null or ctx.base != null or (ptr.passing == .mutable_many and !ctx.writable)) return error.TypeMismatch;
+        const elem = try s.recordElement(ptr.elem);
+        if (elem != .record or elem.record.hasBorrow(.any)) return error.UnsupportedSignature;
+        try s.observeElement(elem);
+        try s.requireAlignment(ctx.ptr, elem.record.layout.alignment);
+        return .{ .slice_ptr = .{ .elem = elem, .ptr = ctx.ptr, .writable = ptr.passing == .mutable_many, .local_storage = ctx.local } };
+    }
     if (ptr.passing != .read_only and !(ptr.passing == .writable and ctx.writable)) return error.TypeMismatch;
     if (try s.emptyTupleType(ptr.elem)) {
         if (ptr.passing != .read_only) return error.UnsupportedSignature;
