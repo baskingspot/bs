@@ -30074,7 +30074,27 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
             return .{ .factory = scope };
         }
     };
-    return s.containerMethodScope(record.file, record.inst);
+    return s.containerMethodScope(record.file, record.inst) catch |err| {
+        if (err != error.UnknownNamespace) return err;
+        // A selector arm has no direct declaration path. Only its enclosing
+        // alias can name it, and that alias must select this exact struct.
+        const p = &file.program;
+        if (namespace.structIndex(&p.zir, record.inst.toRef()) == null) return err;
+        const token = p.tree.nodeMainToken(p.zir.getStructDecl(record.inst).src_node);
+        for (p.decls.keys(), p.decls.values()) |name, decl| {
+            if (decl.kind != .@"const" or p.tree.nodeMainToken(decl.src_node) > token or p.tree.lastToken(decl.src_node) < token) continue;
+            const body = decl.value_body orelse return err;
+            const root = (try p.result(body)).toIndex() orelse return err;
+            if (p.tag(root) != .switch_block and p.tag(root) != .block and p.tag(root) != .block_inline) return err;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var origin: Files.Origin = .empty;
+            const ns = try s.files.bind(.alias, s.arena, file, .decl(name), &reached, &origin) orelse return err;
+            if (!ns.identifies(s.files, record)) return err;
+            try s.visit(reached.items);
+            return .{ .file_namespace = ns };
+        }
+        return err;
+    };
 }
 
 fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope {
@@ -53171,7 +53191,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
     const p = &s.file.program;
     const inst = arg.toIndex() orelse return error.TypeMismatch;
     if (p.tag(inst) == .make_ptr_const or p.tag(inst) == .alloc_mut) return error.TypeMismatch;
-    const obj = try s.findLocal(s.recordSource(arg)) orelse switch (p.tag(inst)) {
+    var obj = try s.findLocal(s.recordSource(arg)) orelse switch (p.tag(inst)) {
         .decl_literal => blk: {
             const factory = ty.factory orelse break :blk try s.recordLiteral(p, ty, try literalName(p, arg));
             const e = try s.factoryScope(s.files.by_path.get(ty.file).?, factory.*);
@@ -53186,6 +53206,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
     };
+    if (obj == .process and (obj.process.field == .args or obj.process.field == .environ)) obj = try s.processRecord(obj);
     if (obj != .record or obj.record.borrow != .none) return error.TypeMismatch;
     const source = obj.record;
     if (ty.sameType(source.ty)) return source;
@@ -57784,7 +57805,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             scope = .{ .local = try s.localOrdinal(owner) };
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
-            const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else try s.projectionBase(call.data.obj_ptr, local);
+            const obj = if (local == .process and local.process.field == .args) try s.processRecord(local) else try s.projectionBase(call.data.obj_ptr, local);
             if (try obj.namespaceRef(s)) |ref| {
                 target = try names.readLexical(&p.zir, ref, member, &fields);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
@@ -63231,9 +63252,9 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     };
 }
 
-// Startup passes the table in two words. Only a method call needs its
-// nominal record type, resolved from the field in the entry declaration.
-fn processReceiver(s: *Sema, obj: Local) !Local {
+// Startup passes the table in two words. Resolve its nominal type from
+// the entry declaration when a receiver or value argument needs a record.
+fn processRecord(s: *Sema, obj: Local) !Local {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const decl = try s.files.minimalDecl(s.arena, &reached);
     const p = &decl.file.program;
@@ -63250,8 +63271,18 @@ fn processReceiver(s: *Sema, obj: Local) !Local {
         const ns = try s.files.bind(.alias, s.arena, decl.file, path, &reached, &origin) orelse return error.UnsupportedSignature;
         if (ns.container != .main_struct_inst) return error.UnsupportedSignature;
         const file = s.files.by_path.values()[ns.file];
-        const record = try file.program.recordType(ns.container) orelse return error.UnsupportedSignature;
-        if (record.fields.len != 1 or record.fields[0].ty != .slice_string) return error.TypeMismatch;
+        const record = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedSignature;
+        if (record.fields.len != 1) return error.TypeMismatch;
+        const table = record.fields[0].ty;
+        switch (obj.process.field) {
+            .args => if (table != .slice_string) return error.TypeMismatch,
+            .environ => {
+                if (table != .record) return error.TypeMismatch;
+                const block = table.record;
+                if (block.fields.len != 1 or !nullableStrings(block.fields[0].ty)) return error.TypeMismatch;
+            },
+            else => unreachable,
+        }
         try s.visit(reached.items);
         const ptr = try s.stackSpace(record.layout);
         try s.storePair(ptr, 0, obj.process.ptr, obj.process.len);

@@ -234,6 +234,53 @@ test "startup table methods follow the declared field type and read both words" 
     try testing.expectEqual('K', try graph.execute(&.{ argv, 2, 0, 0 }, &stack, &scratch, .{ .blocks = 16 }, &mem));
 }
 
+test "contextual constructor and options take both startup tables by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestMain("tool.zig");
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(
+        \\const process = @import("std").process;
+        \\pub fn main(ctx: process.Init.Minimal) u8 {
+        \\    return process.read(.{ .item = .make(ctx.args), .env = ctx.environ });
+        \\}
+    )).?);
+    try testing.expectEqualStrings("std:platform.zig", (try s.supply("pub const process = @import(\"platform.zig\");")).?);
+    try testing.expectEqualStrings("std:env.zig", (try s.supply(
+        \\const Table = @import("table.zig");
+        \\const Env = @import("env.zig");
+        \\pub const Init = struct { pub const Minimal = struct { args: Table, environ: Env }; };
+        \\const Item = switch (@import("builtin").os.tag) {
+        \\    .windows => void,
+        \\    else => struct {
+        \\        n: u8,
+        \\        pub fn make(t: Table) Item { return .{ .n = @intCast(t.items.len) }; }
+        \\    },
+        \\};
+        \\pub const Options = struct { env: Env, item: Item };
+        \\pub fn read(opts: Options) u8 {
+        \\    const entries = opts.env.block.slice;
+        \\    if (entries.len != 1) return 1;
+        \\    return entries[0].?[2] + opts.item.n;
+        \\}
+    )).?);
+    try testing.expectEqualStrings("std:table.zig", (try s.supply(
+        \\block: Block,
+        \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\items: []const [*:0]const u8,
+    ));
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const env = try mem.alloc(16, 8);
+    try mem.store(env, 8, try mem.input("A=%\x00", 1));
+    try mem.store(env + 8, 8, 0);
+    const graph = try tests.prepareGraph(&s, "tool.zig:main", &mem);
+    var stack: [3]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ 0, 5, env, 1 }, &stack, &scratch, .{ .blocks = 32 }, &mem));
+}
+
 test "named pointer receivers advance a target-selected string table without mutating copies" {
     var s = Session.init(gpa);
     defer s.deinit();
