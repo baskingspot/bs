@@ -762,6 +762,11 @@ fn aliasValue(files: *Files, scratch: Allocator, p: *const Program, decl: Progra
     const body = if (typed) try files.typeBody(scratch, p, init, reached) else try files.selectedBody(scratch, p, init, reached);
     const raw = try p.result(body);
     const steps = body[0 .. body.len - 1];
+    if (p.targetTypeBody(files.abi, steps, raw)) |arm| {
+        const path = arm.body[0 .. arm.body.len - 2];
+        try checkAlias(p, path, arm.ref);
+        return .{ .body = arm.body, .steps = path, .ref = arm.ref };
+    }
     // AstGen pushes the declaration coercion into each value exit.
     if (typed and steps.len != 0 and raw == steps[steps.len - 1].toRef() and p.tag(steps[steps.len - 1]) == .as_node) {
         const ref = try p.scalarBody(body);

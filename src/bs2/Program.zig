@@ -8296,6 +8296,88 @@ pub fn targetArm(p: *const Program, abi: ?std.Target.Abi, i: Inst.Index) ![]cons
     return (try switch_cases.selectEnumField(p.zir, block, operand.field)).body;
 }
 
+fn stdPath(p: *const Program, ref: Inst.Ref, expected: []const []const u8) bool {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&p.zir, ref, null, &fields) catch return false;
+    if (!p.stdNamespace(path.start) or path.fields.len != expected.len) return false;
+    for (path.fields, expected) |field, name| if (!std.mem.eql(u8, field, name)) return false;
+    return true;
+}
+
+fn targetFormat(p: *const Program, subject: Inst.Index, params: []const Inst.Index, args: [2]backend.Operand) ?std.Target.ObjectFormat {
+    if (p.tag(subject) != .field_call or args[0].field != .os or args[1].field != .arch) return null;
+    const method = p.zir.extraData(Inst.FieldCall, p.data(subject).pl_node.payload_index);
+    const name = p.zir.nullTerminatedString(method.data.field_name_start);
+    if (method.data.flags.args_len != 2 or !std.mem.eql(u8, name, "default") or
+        !p.stdPath(method.data.obj_ptr, &.{ "Target", "ObjectFormat" })) return null;
+    const inner: generic.Call = .{ .inst = subject, .name = name, .start = method.end, .count = 2, .params = params };
+    for (params, 0..) |param, n| {
+        const arg = inner.argument(p.zir, n);
+        if (arg.len != 1 or (generic.operand(p.zir, subject, arg[0]) catch return null) != param.toRef()) return null;
+    }
+    return .default(args[0].field.os, args[1].field.arch);
+}
+
+// A type function can select a namespace before Sema has a signature.
+// Bind target arguments by parameter identity and inspect only the chosen arm.
+pub fn targetTypeBody(p: *const Program, abi: std.Target.Abi, steps: []const Inst.Index, result_ref: Inst.Ref) ?struct { body: []const Inst.Index, ref: Inst.Ref } {
+    const call = generic.directCall(p.zir, steps, result_ref, &.{}) catch return null;
+    if (call.count != 2) return null;
+    const decl = p.decls.get(call.name) orelse return null;
+    if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
+    p.checkDecl(decl) catch return null;
+    const func = (p.result(decl.value_body.?) catch return null).toIndex() orelse return null;
+    const info = p.zir.getFnInfo(func);
+    if (info.total_params_len != 2 or info.ret_ty_ref != .type_type) return null;
+    const params = info.param_body[0..2];
+    var args: [2]backend.Operand = undefined;
+    for (params, 0..) |param, n| {
+        if (p.tag(param) != .param and p.tag(param) != .param_comptime) return null;
+        const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+        const ref = p.scalarBody(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch return null;
+        const arg = call.argument(p.zir, n);
+        const value = generic.operand(p.zir, call.inst, arg[arg.len - 1]) catch return null;
+        p.checkSelector(arg, call.inst) catch return null;
+        args[n] = (p.platformOperand(abi, value, null) catch return null) orelse return null;
+        switch (args[n].field) {
+            .os => if (!p.stdPath(ref, &.{ "Target", "Os", "Tag" })) return null,
+            .arch => if (!p.stdPath(ref, &.{ "Target", "Cpu", "Arch" })) return null,
+            else => return null,
+        }
+    }
+    const end = info.body.len;
+    if (end < 3 or p.tag(info.body[end - 1]) != .ret_node or p.tag(info.body[end - 2]) != .restore_err_ret_index_fn_entry) return null;
+    var value = p.data(info.body[end - 1]).un_node.operand;
+    var body = info.body[0 .. end - 2];
+    for (0..64) |_| {
+        const i = value.toIndex() orelse return null;
+        if (p.tag(i) != .switch_block) return null;
+        const block = p.zir.getSwitchBlock(i);
+        const subject = block.main_operand.toIndex() orelse return null;
+        for (body) |step| switch (p.tag(step)) {
+            .dbg_stmt, .decl_ref, .field_ptr, .import => {},
+            .field_call => if (step != subject) return null,
+            .switch_block => if (step != i) return null,
+            else => return null,
+        };
+        const selection = if (std.mem.findScalar(Inst.Index, params, subject)) |n|
+            switch_cases.selectEnumField(p.zir, block, args[n].field) catch return null
+        else
+            switch_cases.selectEnum(p.zir, block, p.targetFormat(subject, params, args) orelse return null) catch return null;
+        const arm = selection.body;
+        if ((p.breakTarget(arm[arm.len - 1]) catch return null) != i) return null;
+        value = p.result(arm) catch return null;
+        body = arm[0 .. arm.len - 1];
+        const exit = value.toIndex() orelse return null;
+        if (p.tag(exit) == .switch_block) continue;
+        if (body.len == 0 or body[body.len - 1] != exit or p.tag(exit) != .as_node) return null;
+        const cast = p.zir.extraData(Inst.As, p.data(exit).pl_node.payload_index).data;
+        if (cast.dest_type != .type_type) return null;
+        return .{ .body = arm, .ref = cast.operand };
+    }
+    return null;
+}
+
 pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst.Index) !void {
     for (body[0 .. body.len - 1]) |inst| {
         if (inst == selected) continue;

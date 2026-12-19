@@ -13,6 +13,33 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "target type functions select the nominal pointee across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const std = @import("std");
+        \\const b = @import("builtin");
+        \\const os = b.os.tag;
+        \\const arch = b.cpu.arch;
+        \\const Selected = choose(os, arch);
+        \\fn read(p: *const Selected) u8 { return p.n; }
+        \\export fn start() u8 { const x: Selected = .{}; return read(&x); }
+        \\fn choose(system: std.Target.Os.Tag, cpu: std.Target.Cpu.Arch) type {
+        \\    return switch (std.Target.ObjectFormat.default(system, cpu)) {
+        \\        .elf => switch (system) { .windows => void, else =>
+    ;
+    const suffix = " }, else => void }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ "@import(\"a.zig\")" ++ suffix },
+        .{ .path = "std:std.zig", .bytes = "" },
+        .{ .path = "a.zig", .bytes = "n: u8 = 42," },
+        .{ .path = "b.zig", .bytes = "n: u8 = 17," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = prefix ++ "@import(\"b.zig\")" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "type info switches reflect the bound record's declaring file across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
