@@ -11,6 +11,90 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "wide vector lane borrows stay live while loaded words are snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn probe(comptime init: anytype) bool {
+        \\    var v: @TypeOf(init) = undefined;
+        \\    v = init;
+        \\    const p = &v[1];
+        \\    if (p != &v[0] or p.* != init[1]) return false;
+        \\    const old = p.*;
+        \\    v[1] = init[0];
+        \\    if (p.* == old or p.* != init[0] or old != init[1]) return false;
+        \\    p.* = 13;
+        \\    return v[0] == init[0] and v[1] == 13 and old != v[1];
+        \\}
+        \\export fn start() u8 { return if (probe(
+    ;
+    const suffix = ")) 42 else 0; }";
+    // Equal low words make truncation visible only after the first store.
+    try tests.checkSource(&s, prefix ++ "@Vector(2, u128){ 0x80000000000000000000000000000005, 0x123456789abcdef00000000000000005 }" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "@Vector(2, u256){ 0x8000000000000000000000000000000080000000000000000000000000000005, 0x23456789765432105555555555555555123456789abcdef00000000000000005 }" ++ suffix, "start", 42);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(
+        \\export fn start() u8 {
+        \\    var v: @Vector(2, u128) = undefined;
+        \\    const p = &v[2];
+        \\    p.* = 1;
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "comptime vector inputs retain independent mutable storage and checked lane aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(comptime init: anytype) bool {
+        \\    const V = @TypeOf(init);
+        \\    const Elem = @typeInfo(V).vector.child;
+        \\    const ct: [2]Elem = switch (Elem) {
+        \\        bool => .{ false, true },
+        \\        else => unreachable,
+        \\    };
+        \\    var rt: [2]Elem = undefined;
+        \\    rt = ct;
+        \\    var v: V = undefined;
+        \\    v = init;
+        \\    const p = &v[1];
+        \\    if (p.* or &v[0] != p) return false;
+        \\    v[1] = rt[1];
+        \\    if (!p.* or init[1]) return false;
+        \\    rt[1] = false;
+        \\    if (!ct[1] or !p.*) return false;
+        \\    p.* = rt[1];
+        \\    return v[0] and !v[1] and v[2];
+        \\}
+        \\export fn start() u8 {
+        \\    return if (probe(@Vector(3, bool){ true, false, true })) 42 else 0;
+        \\}
+    , "start", 42);
+    const prefix =
+        \\fn probe(comptime init: anytype, i: usize) u8 {
+        \\    var v = init;
+        \\    const p = &v[2];
+        \\    v[2] = 31;
+        \\    return p.* + init[i];
+        \\}
+        \\export fn start() u8 { return probe(@Vector(3, u8){ 5, 29, 11 },
+    ;
+    try tests.checkSource(&s, prefix ++ "2); }", "start", 42);
+    try tests.checkSource(&s, prefix ++ "3); }", "start", error.OutOfBounds);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(
+        \\fn probe(comptime init: anytype) u8 {
+        \\    var v = init;
+        \\    return (&v[3]).*;
+        \\}
+        \\export fn start() u8 { return probe(@Vector(3, u8){ 5, 29, 11 }); }
+    , "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn probe(comptime init: anytype) u8 { return init[0]; }
+        \\fn runtime(x: u8) u8 { return probe(@Vector(3, u8){ 5, 29, x }); }
+        \\export fn start() u8 { return runtime(11); }
+    , "start"));
+}
+
 test "packed lane pointers compare vector addresses and dereference live slots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -161,6 +245,23 @@ test "anytype borrows the selected vector lane at runtime and comptime" {
         \\}
         \\export fn start() i32 { return probe() + comptime probe(); }
     , "start", 84);
+}
+
+test "vector stores and lane borrows require a comptime index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 { return write(1); }
+        \\fn write(i: usize) u8 {
+        \\    var v = @Vector(3, u8){ 3, 5, 7 };
+    ;
+    const suffix = " return v[1] + @as(u8, @intCast(i)); }";
+    inline for (.{ "v[i] = 9;", "(&v)[i] = 9;", "v[i] += 1;", "const p = &v[i]; p.* = 9;" }) |write| {
+        try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ write ++ suffix, "start"));
+    }
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "v[3] = 9;" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "v[1] = 9;" ++ suffix, "start", 10);
+    try tests.checkSource(&s, prefix ++ "var a = [3]u8{ 1, 2, 3 }; a[i] = 9; v[1] = a[1];" ++ suffix, "start", 10);
 }
 
 test "lane borrows require a comptime index and cannot become plain pointers" {
