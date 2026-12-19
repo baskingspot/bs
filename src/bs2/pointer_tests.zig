@@ -211,6 +211,26 @@ test "a call through an optional capture cannot return a field of an expired rec
     , "start"));
 }
 
+test "a call borrows the indexed record from a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u32 };
+        \\fn write(item: *Item) void { item.n = 40; }
+        \\fn edit(items: []
+    ;
+    const tail =
+        \\Item, i: usize) void { write(&items[i]); }
+        \\export fn start() u32 {
+        \\    var items = [_]Item{ .{ .n = 2 }, .{ .n = 7 } };
+        \\    edit(&items, 1);
+        \\    return items[0].n + items[1].n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "many pointer parameters follow imported record aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

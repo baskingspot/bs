@@ -40390,10 +40390,22 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         try checkAlignment(elem, value.record.field_alignment, alignment);
         return .{ .ptr = value.record.ptr, .local = true };
     };
-    if (elem == .record and (p.tag(address) == .decl_ref or p.tag(address) == .field_ptr or p.tag(address) == .elem_ptr_node or p.tag(address) == .as_node or (p.tag(address) == .extended and !extendedAlloc(p, address)))) {
+    const projected = switch (p.tag(address)) {
+        .elem_ptr_node => true,
+        .decl_ref, .field_ptr, .as_node => elem == .record,
+        .extended => elem == .record and !extendedAlloc(p, address),
+        else => false,
+    };
+    if (projected) {
         const obj = try s.infer(arg, depth + 1, null);
-        if (obj != .record or obj.record.borrow == .none or !obj.record.ty.sameType(elem.record)) return error.TypeMismatch;
-        try checkAlignment(elem, obj.record.field_alignment, alignment);
+        if (obj != .record or obj.record.borrow == .none) return error.TypeMismatch;
+        if (elem == .record) {
+            if (!obj.record.ty.sameType(elem.record)) return error.TypeMismatch;
+        } else if (elem.incomplete) |identity| {
+            const ns = s.incomplete_types.get(identity) orelse return error.TypeMismatch;
+            if (!ns.identifies(s.files, obj.record.ty)) return error.TypeMismatch;
+        }
+        try checkAlignment(.{ .record = obj.record.ty }, obj.record.field_alignment, alignment);
         if (writable and obj.record.borrow != .writable) return error.TypeMismatch;
         return .{ .ptr = obj.record.ptr, .base = obj.record.writer, .local = obj.record.local_projection or obj.record.borrows_local };
     }
