@@ -16970,7 +16970,7 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    if (builtinExtern(p, ref) != null or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    if (error_flow.isCall(p.tag(i)) or builtinExtern(p, ref) != null or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -31825,7 +31825,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     // AstGen materializes the function return coercion on each branch.
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex()) |dest| {
@@ -32244,6 +32244,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (result == .single) return s.endReturn(address);
         return s.returnIndirectWord(address);
     }
+    if (result == .callback) return s.endReturn(try s.callbackArgument(ref, result.callback, depth));
     if (result == .optional_callback) {
         const ptr = if (ref == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(ref, result.optional_callback, depth);
         return s.endReturn(ptr);
@@ -35278,6 +35279,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .record) return .{ .record = call.recordValue() };
     if (call.ty == .const_record_ptr) return .{ .record = .{ .ty = call.ty.const_record_ptr, .ptr = call.value, .borrow = .immutable_data } };
     if (call.ty == .optional_record) return .{ .optional_record = call.recordValue() };
+    if (call.ty == .callback) return .{ .function_pointer = .{ .ptr = call.value, .signature = call.ty.callback } };
     if (call.ty == .optional_callback) return .{ .optional_callback = .{ .ptr = call.value, .signature = call.ty.optional_callback } };
     if (call.ty == .slice or call.ty == .optional_slice) return s.sliceResult(i.toRef(), call);
     if (call.ty == .single or call.ty == .optional_single) return s.singleResult(i.toRef(), call);
@@ -38959,6 +38961,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     // An inline body runs in the caller. Only its result must be known.
     const inline_result = declared_inline and (kind == .type_value or kind == .null_value or kind == .undefined_value or kind == .literal or kind == .float_literal);
+    const returns_type_function = kind == .function and spec.?.result == .prototype and callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type;
     if (kind != .emitted) {
         if (inline_result) sig.result = .plain_void;
         if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
@@ -38969,7 +38972,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         expansion = callee.zir.getFnInfo(func);
         decl.instance = instance;
-    } else if (spec != null) {
+    }
+    // A returned method takes its identity from the enclosing specialization,
+    // even when neither function has a runtime signature.
+    if (returns_type_function) try checkFactoryArgs(instance);
+    if ((kind == .emitted and spec != null) or returns_type_function) {
         if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => return err,
@@ -38992,7 +38999,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
-        if (kind == .function and spec.?.result == .prototype) {
+        if (kind == .function and spec.?.result == .prototype and !returns_type_function) {
             if (decl.enclosing != null or instance.len == 0 or instance[0] != .type_arg) return error.UnsupportedSignature;
             for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
             const key = try s.symbols.create(Program.Argument.Callback);
@@ -39416,6 +39423,19 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         var operand = p.data(last).un_node.operand;
         if (kind == .function) {
+            if (payload.?.result == .prototype) {
+                const method = namespace.projection(&p.zir, operand) orelse return error.ExpectedFunction;
+                const ordinal = child.localOrdinal(method.owner) catch blk: {
+                    const ns = p.zir.getStructDecl(method.owner);
+                    try child.registerLocal(.{ .name = "", .owner = method.owner, .decls = ns.decls, .captures = ns.captures });
+                    break :blk child.namespaces.items.len - 1;
+                };
+                const value = try child.localFunction(ordinal, try child.localMember(ordinal, method.name));
+                const expected = try child.prototype(payload.?.result.prototype.func);
+                const actual = try child.functionType(value.function);
+                if (!try expected.same(actual.*, &child, last)) return error.TypeMismatch;
+                return .{ .function = try child.callbackKey(value.function) };
+            }
             const arg = decl.instance[payload.?.result.pointer.child.type_of].function;
             const value = try child.functionAddress(operand) orelse return error.TypeMismatch;
             const expected = try child.functionType(.{ .returned = arg });

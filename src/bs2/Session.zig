@@ -366,7 +366,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_array, .error_tagged => return error.UnsupportedEntry,
+            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_array, .error_tagged => return error.UnsupportedEntry,
             .bare_status => unreachable,
             .never, .plain_void => {}, // Only void reaches startup again, with zero.
             .error_void, .error_never => s.startup.result = .error_void,

@@ -2981,6 +2981,7 @@ pub const Result = union(enum) {
     optional_slice: Slice,
     single: Single,
     optional_single: OptionalSingle,
+    callback: *const Signature,
     optional_callback: *const Signature,
     descriptor_ptr: Element.Slice,
     error_single: struct { payload: Single, errors: ?ErrorSet },
@@ -3181,6 +3182,7 @@ pub const Result = union(enum) {
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
         if (a == .const_record_ptr) return a.const_record_ptr.same(b.const_record_ptr);
         if (a == .optional_single) return std.meta.eql(a.optional_single, b.optional_single);
+        if (a == .callback) return a.callback.eql(b.callback);
         if (a == .optional_callback) return a.optional_callback.eql(b.optional_callback);
         if (a == .error_optional_single and !std.meta.eql(a.error_optional_single.payload, b.error_optional_single.payload)) return false;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
@@ -3237,7 +3239,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
+            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -4035,6 +4037,13 @@ pub fn comptimeRecord(p: *const Program, ref: Inst.Ref) bool {
     return false;
 }
 
+fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
+    const block = ref.toIndex() orelse return false;
+    if (p.tag(block) != .block_inline) return false;
+    const proto = (p.result(p.blockBody(block)) catch return false).toIndex() orelse return false;
+    return (p.tag(proto) == .func or p.tag(proto) == .func_fancy) and p.zir.getFnInfo(proto).body.len == 0;
+}
+
 pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter, resolver: anytype, context: ?Context, site: *generic.Site) !?generic.Signature {
     if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
@@ -4043,7 +4052,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
     // A comptime-only return forces expansion even without generic parameters.
     const result_ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
     const comptime_result = generic.comptimeOnly(p.zir, result_ref);
-    const folded = comptime_result or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref));
+    const folded = comptime_result or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref));
     if (folded or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const signature = try generic.decodeAt(p.zir, func, buf, site);
         if (folded and !(comptime_result and generic.isInline(p.zir, func))) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
@@ -4058,12 +4067,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
             const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
             if (!ty.data.type.is_generic) {
                 const ref = p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch continue;
-                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref)) {
-                    const block = ref.toIndex() orelse continue;
-                    if (p.tag(block) != .block_inline) continue;
-                    const proto = (p.result(p.blockBody(block)) catch continue).toIndex() orelse continue;
-                    if (p.tag(proto) != .func and p.tag(proto) != .func_fancy) continue;
-                }
+                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref)) continue;
             }
         }
         var signature = try generic.decodeAt(p.zir, func, buf, site);
@@ -5821,9 +5825,10 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
-        if (spec.wrapper == .optional and spec.result == .callback) {
+        if (spec.wrapper != .fallible and spec.result == .callback) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-            sig.result = .{ .optional_callback = try sig.specializeCallback(p, spec.result, resolver) };
+            const callback = try sig.specializeCallback(p, spec.result, resolver);
+            sig.result = if (spec.wrapper == .optional) .{ .optional_callback = callback } else .{ .callback = callback };
             return;
         }
         if (spec.result == .struct_decl) {
@@ -6642,6 +6647,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     };
     // AstGen emits a type instruction and a break for ?T and non-builtin integers.
     const body = info.ret_ty_body;
+    if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and body.len == 3 and p.tag(body[1]) == .ptr_type) {
+        if (try p.resolveCallback(body[0], body, resolver, resolver.sema.symbols, null)) |callback| return .{ .callback = callback };
+    }
     if (context) |c| if (!info.inferred_error_set) if (try c.factory.memberSlice(p, body)) |slice| {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         return .{ .slice = slice };

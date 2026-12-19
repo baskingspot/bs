@@ -40,6 +40,42 @@ test "nested array defaults resolve a later sibling on repeated calls" {
     try testing.expectError(error.UnsupportedDeclaration, s.begin(head ++ "C" ++ middle ++ "255" ++ tail, "start"));
 }
 
+test "returned function pointers retain the enclosing specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) *const fn (u8) u8 {
+        \\    const S = struct {
+        \\        fn get(x: u8) u8 { return x + @sizeOf(T); }
+        \\    };
+        \\    return S.get;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(u16);
+        \\    const b = make(u64);
+        \\    return a(1) * 10 + b(4);
+        \\}
+    , "start", 42);
+}
+
+test "returned type functions retain the enclosing specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    fn make(comptime T: type) fn () type {
+        \\        return (struct { fn get() type { return T; } }).get;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const a = S.make(u16);
+        \\    const b = S.make(u64);
+        \\    if (a() != u16 or b() != u64) @compileError("wrong capture");
+        \\    return @sizeOf(S.make(u32)());
+        \\}
+    , "start", 4);
+}
+
 test "saved member functions keep their namespace and explicit argument order" {
     var s = Session.init(gpa);
     defer s.deinit();
