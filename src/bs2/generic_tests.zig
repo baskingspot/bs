@@ -952,6 +952,37 @@ test "a factory check demands the nested record in its specialization" {
     try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
 }
 
+test "factory many-pointer defaults address the sibling array across returns and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        blank: [*]const u32 = &empty,
+    ;
+    const suffix =
+        \\        const empty = [0]u32{};
+        \\        fn make() @This() { return .{}; }
+        \\        fn read() T {
+        \\            const a = make();
+        \\            const b: @This() = .{};
+        \\            const source: [*]const u32 = &ids;
+        \\            if (a.indexes != b.indexes or a.indexes != source) return 1;
+        \\            if (a.indexes[0] != 513) return 2;
+        \\            return @intCast(a.indexes[1]);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box(u8).read(); }
+    ;
+    const field = "indexes: [*]const u32 = &ids,";
+    const ids = "const ids = [2]u32{ 513, 42 };";
+    try tests.checkSource(&s, prefix ++ field ++ ids ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ field ++ "const ids = [2]u32{ 513, 79 };" ++ suffix, "start", 79);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "indexes: [*]u32 = &ids," ++ ids ++ suffix, "start"));
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(prefix ++ field ++ "const ids = [3]u32{ 513, 42 };" ++ suffix, "start"));
+}
+
 test "default pointers share a factory constant after return and follow edits to its bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

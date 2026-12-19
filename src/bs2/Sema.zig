@@ -25207,6 +25207,22 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
+    // Two constructors must point at the same constant, even in different functions.
+    const prefix = (try s.recordTypeArgument(record)).symbol;
+    if (field.ty == .many) {
+        const many = field.ty.many;
+        const literal = try p.constantArray(decl) orelse return error.UnsupportedBody;
+        if (literal.pointer) return error.TypeMismatch;
+        const query: LayoutQuery = .{ .sema = s, .file = file };
+        const array = try query.array(literal.init, null);
+        const empty = many.passing.emptyView(true, array.len(), array.sentinel);
+        try checkSlice(array.elem, empty, many.pointee(), many.passing.isMutableMany());
+        if (many.passing.terminated() and array.sentinel != 0) return error.TypeMismatch;
+        // Use the sibling's own symbol, as a direct &array in a method does.
+        const symbol = try s.symbols.print("{s}:{s}", .{ prefix, name });
+        const data = try constant_data.encode(s.arena, s.arena, p, symbol, .rodata, array);
+        return s.inlineData(.{ .literal_aggregate = .{ .bytes = data.bytes, .alignment = @intCast(data.alignment), .slots = &.{}, .symbol = symbol } });
+    }
     if (field.ty.record_pointer.writable) return error.TypeMismatch;
     const body = decl.value_body orelse return error.UnsupportedBody;
     const value = (try p.scalarBody(body)).toIndex() orelse return error.TypeMismatch;
@@ -25215,8 +25231,6 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     if (!std.mem.eql(u8, child.name, try p.declName(literal.ty))) return error.TypeMismatch;
     for (child.fields) |member| if (member.ty != .scalar) return error.UnsupportedBody;
     var binding = try s.recordTable(p, child, literal);
-    // Two constructors must point at the same constant, even in different functions.
-    const prefix = (try s.recordTypeArgument(record)).symbol;
     binding.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":member:{d}:{s}:{s}", .{ prefix.len, prefix, name });
     return binding;
 }
@@ -25330,7 +25344,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) initialized += 1;
             continue;
         }
-        if (record.factory != null and field.ty == .record_pointer and !field.ty.record_pointer.optional) {
+        if (record.factory != null and (field.ty == .many or (field.ty == .record_pointer and !field.ty.record_pointer.optional))) {
             const binding = try s.factoryPointerDefault(record, field);
             if (overridden) continue;
             const value = try s.dataAddress(binding);

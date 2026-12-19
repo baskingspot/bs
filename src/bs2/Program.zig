@@ -1097,7 +1097,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (f.default_body != null) return null;
             break :blk ptr;
         } else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
-            if (f.default_body != null) return null;
+            if (f.default_body != null and (context == null or slice != .many)) return null;
             break :blk slice;
         } else if (f.type_body.len == 1 and f.ty == .void_type) blk: {
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .void_value) return null;
@@ -1220,7 +1220,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) {
-            if (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null) return null;
+            if (ty != .many and (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
             if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
             const ref = body[body.len - 2];
