@@ -1,0 +1,917 @@
+//! A caller may lend one address while a helper saves another. Retain the
+//! address transfers, not the IR or the callees that happened to be present
+//! when we lowered the body. Resolve the calls again on each revision.
+
+const std = @import("std");
+
+const ir = @import("ir");
+
+const Guard = @import("Guard.zig");
+const borrow = @import("root.zig");
+
+const Frame = @This();
+const Allocator = std.mem.Allocator;
+const Ref = ir.Ref;
+
+test {
+    _ = Guard;
+}
+
+count: u32,
+steps: []const Step,
+args: []const Ref,
+calls: []const Call,
+
+const Call = struct {
+    binding: ?u32,
+    shape: ?borrow.Callbacks.Shape,
+    start: u32,
+    len: u8,
+    requires: ?Guard,
+    known: ?Guard,
+    guarded: bool,
+    expanded: bool,
+    allocator: ?borrow.Callbacks.AllocatorMethod,
+};
+
+const Step = struct {
+    op: enum { argument, stack, external, move, load, store, copy, call, result },
+    refinement: enum { none, numeric_field, checked_byte, in_place } = .none,
+    variant: ?u8 = null,
+    dst: Ref,
+    src: Ref,
+    offset: Offset = .zero,
+    bytes: u32 = 0,
+};
+
+// An indexed element moves by whole strides. Keep the residue so that a
+// store to the link in any element cannot overwrite a neighboring pointer.
+const Offset = enum(u32) {
+    zero = 0,
+    any = 0xffff0000,
+    direct,
+    deep,
+    deeper,
+    _,
+
+    fn from(n: u64) Offset {
+        const small = std.math.cast(i16, @as(i64, @bitCast(n))) orelse return .any;
+        return @fromBackingInt(@intCast(@as(u16, @bitCast(small))));
+    }
+
+    fn residue(a: Offset) i32 {
+        const low: u16 = @truncate(@backingInt(a));
+        return if (@backingInt(a) < 0x10000) @as(i16, @bitCast(low)) else low;
+    }
+
+    fn stride(a: Offset, b: Offset) u32 {
+        const x = @backingInt(a) >> 16;
+        const y = @backingInt(b) >> 16;
+        if (x == 0) return y;
+        if (y == 0 or x == y) return x;
+        return std.math.gcd(x, y);
+    }
+
+    fn plus(a: Offset, b: Offset) Offset {
+        if (a == .any or b == .any) return .any;
+        const step = a.stride(b);
+        const sum = a.residue() + b.residue();
+        if (step == 0) return from(@bitCast(@as(i64, sum)));
+        if (step <= 8) return .any;
+        const bias: u32 = @intCast(@mod(sum, @as(i32, @intCast(step))));
+        return @fromBackingInt(@intCast((step << 16) | bias));
+    }
+
+    fn overlaps(a: Offset, b: Offset) bool {
+        if (a == .any or b == .any) return true;
+        const x = a.residue();
+        const y = b.residue();
+        const delta = @abs(x - y);
+        const step = a.stride(b);
+        if (step == 0) return delta < 8;
+        const remainder = delta % step;
+        return remainder < 8 or step - remainder < 8;
+    }
+
+    fn increment(values: []const ir.Value, ref: Ref) Offset {
+        const k = values[ref].kind;
+        if (k == .constant) return from(k.constant);
+        if (k == .binary and k.binary.op == .mul) {
+            const scale = values[k.binary.rhs].kind;
+            if (scale == .constant and scale.constant > 8 and scale.constant < 0xffff) return @fromBackingInt(@intCast(scale.constant << 16));
+        }
+        return .any;
+    }
+};
+
+// null means unknown. A body with no observable transfers is known empty.
+const empty: Frame = .{ .count = 0, .steps = &.{}, .args = &.{}, .calls = &.{} };
+
+pub fn clone(f: Frame, a: Allocator) !*const Frame {
+    if (f.steps.len == 0) return &empty;
+    const body = try a.create(Frame);
+    body.* = .{
+        .count = f.count,
+        .steps = try a.dupe(Step, f.steps),
+        .args = try a.dupe(Ref, f.args),
+        .calls = try a.dupe(Call, f.calls),
+    };
+    return body;
+}
+
+pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anytype, indirect: []const borrow.Callbacks.Call) !?*const Frame {
+    if (f.naked != null or f.values.len > loan - local) return null;
+    var steps: std.ArrayList(Step) = .empty;
+    var calls: std.ArrayList(Call) = .empty;
+    var args: std.ArrayList(Ref) = .empty;
+    var cb: usize = 0;
+    const conditions = try Guard.conditions(scratch, f);
+    // A branch that always traps cannot leave a dangling address after
+    // this frame returns. A repeat (including a break) can resume at the
+    // loop header. Revisit back edges until their headers agree.
+    const returns = try scratch.alloc(bool, f.blocks.len);
+    @memset(returns, false);
+    var bi: usize = 0;
+    for (0..128) |_| {
+        bi = f.blocks.len;
+        var changed = false;
+        var back = false;
+        while (bi != 0) {
+            bi -= 1;
+            if (returns[bi]) continue;
+            returns[bi] = switch (f.blocks[bi].exit) {
+                .trap => false,
+                .ret => true,
+                .branch => |b| returns[b.yes] or returns[b.no],
+                inline .jump, .enter => |j| returns[j.target],
+                .repeat => |j| blk: {
+                    back = true;
+                    break :blk returns[j.target];
+                },
+            };
+            changed = changed or returns[bi];
+        }
+        if (!back or !changed) break;
+    } else return null;
+    for (f.values, 0..) |v, index| {
+        while (index >= f.blocks[bi].end) bi += 1;
+        if (!returns[bi]) {
+            if (v.kind == .call and v.kind.call.target != null) cb += 1;
+            continue;
+        }
+        const i: Ref = @intCast(index);
+        const next: Step = switch (v.kind) {
+            .parameter => |slot| .{ .op = .argument, .dst = i, .src = slot },
+            .alloc => .{ .op = .stack, .dst = i, .src = i },
+            .data, .tls_address, .return_address, .thread_pointer, .error_trace, .syscall => .{ .op = .external, .dst = i, .src = 0 },
+            .register_stores => |r| .{ .op = .move, .dst = i, .src = r.ptr },
+            .constant, .loop_param, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
+            .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
+            .atomic_load => |ptr| if (v.width == .qword) .{ .op = .load, .dst = i, .src = ptr } else continue,
+            .store => |st| blk: {
+                if (v.width != .qword and f.values[st.value].kind == .load and st.offset == 0 and f.values[st.ptr].kind == .binary) {
+                    const l = f.values[st.value].kind.load;
+                    if (l.offset == 0 and f.values[l.ptr].kind == .binary) try steps.append(scratch, .{ .op = .load, .dst = st.value, .src = l.ptr });
+                }
+                try steps.append(scratch, .{ .op = .move, .dst = i, .src = st.value });
+                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant };
+            },
+            .atomic_store => |st| .{ .op = .store, .dst = st.ptr, .src = st.value },
+            inline .cmpxchg, .atomic_rmw => |st| blk: {
+                if (v.width != .qword) continue;
+                try steps.append(scratch, .{ .op = .load, .dst = i, .src = st.ptr });
+                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value };
+            },
+            inline .copy_bytes, .comptime_move, .snapshot_bytes => |c| blk: {
+                const len = if (@hasField(@TypeOf(c), "bytes")) c.bytes else @backingInt(c.mask_width);
+                if (len != 0) try steps.append(scratch, .{ .op = .copy, .dst = c.dst, .src = c.src, .bytes = len });
+                break :blk .{ .op = .move, .dst = i, .src = c.dst };
+            },
+            .copy, .check_exact, .nonnegative, .widen, .widen_signed => |src| .{ .op = .move, .dst = i, .src = src },
+            .narrow => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any, .refinement = if (op.checked and op.bits <= 8) .checked_byte else .none },
+            inline .narrow_signed, .unary, .shift => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
+            .bounds => |b| .{ .op = .move, .dst = i, .src = b.index },
+            .poison => |op| .{ .op = .move, .dst = i, .src = op.dst },
+            .binary => |op| blk: {
+                if (op.pointer_check == .distance) continue;
+                if (op.op != .add and op.op != .sub_wrap and op.op != .sub and op.op != .add_wrap and op.op != .bit_or and op.op != .bit_and and op.op != .xor) continue;
+                if (op.pointer_check != .offset and f.values[op.rhs].kind != .constant) try steps.append(scratch, .{ .op = .move, .dst = i, .src = op.rhs, .offset = .any });
+                const offset: Offset = switch (op.op) {
+                    .add, .add_wrap => .increment(f.values, op.rhs),
+                    .sub, .sub_wrap => if (f.values[op.rhs].kind == .constant) .from(0 -% f.values[op.rhs].kind.constant) else .any,
+                    else => .any,
+                };
+                break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = offset };
+            },
+            .call => |c| blk: {
+                if (c.variadic or c.abi.extended_result != null) return null;
+                const binding = if (c.target == null) borrow.bindingIndex(bindings, i) orelse return null else null;
+                const shape = if (binding == null) shape: {
+                    if (cb >= indirect.len) return null;
+                    defer cb += 1;
+                    break :shape indirect[cb].shape;
+                } else null;
+                const known = for (0..c.len) |slot| {
+                    if (Guard.known(f, i, @intCast(slot))) |g| break g;
+                } else null;
+                var expanded = false;
+                const guarded = if (binding) |b| check: {
+                    if (!@hasField(@TypeOf(bindings[b]), "dependency")) break :check true;
+                    const dep = bindings[b].dependency;
+                    expanded = dep.check_expanded != null;
+                    break :check dep.check_retention != null or expanded or dep.expanded_borrow != null;
+                } else indirect[cb - 1].guarded;
+                const method = if (binding == null) indirect[cb - 1].allocator else null;
+                const allocator: ?borrow.Callbacks.AllocatorMethod = check: {
+                    const op = method orelse break :check null;
+                    const m = borrow.Handles.methodCall(f, i) orelse break :check null;
+                    break :check switch (op) {
+                        .alloc => if (m.offset == @offsetOf(Allocator.VTable, "alloc") and c.len == 4) op else null,
+                        .remap => if (m.offset == @offsetOf(Allocator.VTable, "remap") and c.len == 6) op else null,
+                        .free => if (m.offset == @offsetOf(Allocator.VTable, "free") and c.len == 5) op else null,
+                        .resize => if (m.offset == @offsetOf(Allocator.VTable, "resize") and c.len == 6) op else null,
+                    };
+                };
+                try calls.append(scratch, .{ .binding = binding, .shape = shape, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded = expanded, .allocator = allocator });
+                try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);
+                break :blk .{ .op = .call, .dst = i, .src = @intCast(calls.items.len - 1) };
+            },
+            .word_math => |m| {
+                // Any input limb can affect any output limb. Only the contents
+                // flow into dst; the helper returns a numeric status.
+                for (m.args[1..]) |src| try steps.append(scratch, .{
+                    .op = .copy,
+                    .dst = m.args[0],
+                    .src = src,
+                    .offset = .any,
+                    .bytes = @intCast(m.plan.bytes()),
+                });
+                continue;
+            },
+            .divmod, .client_request, .binary_dwords => continue,
+            else => return null,
+        };
+        try steps.append(scratch, next);
+    }
+    if (cb != indirect.len) return null;
+    const exits = steps.items.len;
+    for (f.blocks) |block| switch (block.exit) {
+        .ret => |ref| try steps.append(scratch, .{ .op = .result, .dst = 0, .src = ref }),
+        .jump => |j| {
+            const first = f.blocks[j.target - 1].end;
+            for (0..j.len) |k| try steps.append(scratch, .{
+                .op = .move,
+                .dst = first + @as(Ref, @intCast(k)),
+                .src = if (j.len == 1) j.value else f.arguments[j.value + k],
+            });
+        },
+        .enter, .repeat => |j| {
+            const first = f.blocks[j.target - 1].end;
+            for (f.arguments[j.start..][0..j.len], 0..) |src, k| try steps.append(scratch, .{ .op = .move, .dst = first + @as(Ref, @intCast(k)), .src = src });
+        },
+        .branch, .trap => {},
+    };
+    // Moves follow definition order except at joins and loop headers.
+    // Assume every incoming block value and load can carry an address
+    // (a byte-copy load can be emitted late, at its store). Never use
+    // the width of an integer operation to rule out an address.
+    const possible = try scratch.alloc(bool, f.values.len);
+    @memset(possible, false);
+    for (steps.items[exits..]) |step| if (step.op == .move) {
+        possible[step.dst] = true;
+    };
+    for (steps.items) |step| switch (step.op) {
+        .argument, .stack, .external, .load, .call => possible[step.dst] = true,
+        .move, .store, .copy, .result => {},
+    };
+    var kept: usize = 0;
+    var observable = false;
+    for (steps.items) |step| {
+        switch (step.op) {
+            .move => {
+                if (!possible[step.src]) continue;
+                possible[step.dst] = true;
+            },
+            .store, .copy, .result => {
+                if (!possible[step.src]) continue;
+                observable = true;
+            },
+            .call => observable = true,
+            .argument, .stack, .external, .load => {},
+        }
+        steps.items[kept] = step;
+        kept += 1;
+    }
+    if (!observable) return &empty;
+    const body: Frame = .{ .count = @intCast(f.values.len), .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
+    const owned = try body.clone(a);
+    return owned;
+}
+
+// A summary never mentions a stack object. Input words and their contents
+// remain distinct until the caller supplies the actual arguments.
+const outside = ir.max_arguments;
+const result = outside + 1;
+const local = result + 1;
+// Only stack addresses can receive the mark. It travels with the copy
+// exposed by a checked call, not the original owner or unrelated stores.
+const loan: u32 = 1 << 31;
+const Address = struct {
+    base: Ref,
+    via: Offset = .direct,
+    offset: Offset = .zero,
+    first: Offset = .direct,
+    numeric_field: bool = false,
+    fragment_only: bool = false,
+
+    inline fn eql(p: Address, q: Address) bool {
+        return p.base == q.base and p.via == q.via and p.offset == q.offset and p.first == q.first and p.numeric_field == q.numeric_field and p.fragment_only == q.fragment_only;
+    }
+
+    // A checked byte cast traps on a whole stack address. A symbolic
+    // input may already be masked or truncated in its caller, so defer
+    // the test until substitution, before applying any later arithmetic.
+    fn transfer(p: Address, off: Offset, checked_byte: bool) ?Address {
+        var value = p.shift(off);
+        if (checked_byte and p.offset == .zero) {
+            if (p.base >= local) return null;
+            value.fragment_only = true;
+        }
+        return value;
+    }
+
+    fn shift(p: Address, off: Offset) Address {
+        if (off == .zero or p.base == outside) return p;
+        var shifted = p;
+        shifted.offset = p.offset.plus(off);
+        return shifted;
+    }
+
+    fn checked(p: Address, guard: bool) Address {
+        var copy = p;
+        if (guard and p.base >= local) copy.base |= loan;
+        return copy;
+    }
+
+    fn allocation(p: Address) Ref {
+        return (p.base & ~loan) - local;
+    }
+};
+const Effect = struct { to: Address, from: Address, requires: ?Guard = null, address_store: bool };
+
+const Set = std.ArrayList(Address);
+const Relations = std.ArrayList(Effect);
+const Error = Allocator.Error || error{TooComplex};
+
+// One source address can reach many words of the same allocation. Keep
+// bits 3..8 of each concrete destination as a bitmap index. The remaining
+// bits identify its 512-byte block and byte alignment. Symbolic offsets
+// stay singleton writes so their stride and residue survive unchanged.
+const Write = struct {
+    from: Address,
+    block: Offset,
+    words: u64,
+    variant: ?u8 = null,
+
+    fn init(to: Offset, from: Address) Write {
+        const raw = @backingInt(to);
+        const word: u6 = if (raw < 0x10000) @truncate(raw >> 3) else 0;
+        return .{ .from = from, .block = @fromBackingInt(@intCast(raw - @as(u32, word) * 8)), .words = @as(u64, 1) << word };
+    }
+
+    // Recover an indexed input read through a field-for-field local copy.
+    // Mere byte overlap is insufficient: the stride must include the
+    // original word's start, or the caller could miss a pointer fragment.
+    fn loaded(w: *const Write, offset: Offset) Address {
+        const stride: i32 = @intCast(offset.stride(.zero));
+        if (stride == 0 or offset == .any or @backingInt(w.from.via) >= 0x10000) return w.from;
+        const field = init(w.from.via, w.from);
+        if (field.block != w.block or field.words != w.words) return w.from;
+        if (@mod(w.from.via.residue(), stride) != offset.residue()) return w.from;
+        var value = w.from;
+        value.via = offset;
+        return value;
+    }
+
+    fn overlaps(w: *const Write, offset: Offset) bool {
+        if (offset == .any or w.block == .any) return true;
+        // With matching alignment a concrete read can hit just one bit.
+        const raw = @backingInt(offset);
+        const block = @backingInt(w.block);
+        if (raw < 0x10000 and block < 0x10000 and raw & 7 == block & 7) {
+            const delta = raw -% block;
+            return delta < 512 and w.words & (@as(u64, 1) << @intCast(delta / 8)) != 0;
+        }
+        var bits = w.words;
+        while (bits != 0) : (bits &= bits - 1) {
+            const delta = @as(u32, @ctz(bits)) * 8;
+            if (offset.overlaps(@fromBackingInt(@intCast(block + delta)))) return true;
+        }
+        return false;
+    }
+};
+const Memory = std.ArrayList(Write);
+
+fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u8) Error!bool {
+    var entry: Write = .init(offset, from);
+    entry.variant = variant;
+    var siblings: usize = 0;
+    for (list.items) |*old| {
+        if (old.variant != variant) continue;
+        if (old.from.base != from.base or old.from.numeric_field != from.numeric_field or old.from.fragment_only != from.fragment_only) continue;
+        // Every load sees a write at an unknown destination. Bound the
+        // resulting cross product as in insert, retaining four fields
+        // before reading any field at the same depth of the same input.
+        if (offset == .any and old.block == .any and from.base < outside and
+            (from.first == .direct) == (old.from.first == .direct) and from.via != .direct and old.from.via != .direct)
+        {
+            siblings += 1;
+            if ((old.from.via != from.via or old.from.first != from.first) and siblings <= 4) continue;
+            const before = old.from;
+            if (before.first != from.first) old.from.first = .any;
+            if (before.via != from.via) old.from.via = .any;
+            if (before.offset != from.offset) old.from.offset = .any;
+            return !old.from.eql(before);
+        }
+        if (!old.from.eql(from)) continue;
+        if (old.block == .any) return false;
+        if (old.block != entry.block) continue;
+        if (old.words & entry.words != 0) return false;
+        old.words |= entry.words;
+        return true;
+    }
+    if (list.items.len >= 256) return error.TooComplex;
+    try list.append(a, entry);
+    return true;
+}
+
+fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
+    var item = value;
+    var siblings: usize = 0;
+    for (list.items) |*old| {
+        if (old.base != item.base or old.via != item.via or old.first != item.first or old.numeric_field != item.numeric_field or old.fragment_only != item.fragment_only) continue;
+        if (old.offset == .any or old.offset == item.offset) return false;
+        siblings += 1;
+        if (siblings >= 4) item.offset = .any;
+    }
+    if (list.items.len >= 256) return error.TooComplex;
+    try list.append(a, item);
+    return true;
+}
+
+pub const Node = struct {
+    body: ?*const Frame,
+    library: bool,
+    // An empty target list denotes an unresolved call, not a no-op.
+    targets: []const []const usize,
+
+    pub fn init(body: ?*const Frame, targets: []const []const usize) Node {
+        return .{ .body = body, .library = false, .targets = targets };
+    }
+};
+
+pub const Summary = struct {
+    effects: Relations,
+    unknown: bool,
+    escapes: bool,
+    guarded_escape: bool,
+    store_escape: bool,
+    expanded_copy: bool,
+
+    const empty: Summary = .{
+        .effects = .empty,
+        .unknown = false,
+        .escapes = false,
+        .guarded_escape = false,
+        .store_escape = false,
+        .expanded_copy = false,
+    };
+
+    pub fn closed(s: Summary) bool {
+        return !s.unknown and !s.escapes;
+    }
+
+    pub fn consumes(s: Summary, expanded: bool) bool {
+        return !s.unknown and !s.guarded_escape and !(expanded and s.store_escape) and !(s.escapes and s.expanded_copy);
+    }
+
+    // Updating an input from itself does not publish it to another owner.
+    // Sema tracks returned borrows separately, including indirect results.
+    pub fn published(s: Summary, hidden_result: ?u8) borrow.Inputs {
+        if (s.unknown) return .full;
+        var inputs: borrow.Inputs = .empty;
+        for (s.effects.items) |e| {
+            if (e.from.base >= outside or e.to.base == e.from.base or e.to.base == result) continue;
+            if (e.from.fragment_only) continue;
+            if (hidden_result) |slot| if (e.to.base == slot and e.to.via == .direct) continue;
+            // Parent recovery exposes the owner's own address and the
+            // pointer fields it contains. The objects past those pointers
+            // have separate owners. Keep their effects for substitution
+            // when a caller supplies the actual storage.
+            if (e.from.first != .direct) continue;
+            if (e.from.numeric_field) {
+                for (s.effects.items) |write_effect| {
+                    if (write_effect.to.base != e.from.base or write_effect.from.base != e.from.base) continue;
+                    if (write_effect.from.numeric_field or write_effect.from.first != .direct) continue;
+                    if (write_effect.to.via == .direct and write_effect.to.offset.overlaps(e.from.via)) break;
+                } else continue;
+            }
+            inputs.set(e.from.base);
+        }
+        return inputs;
+    }
+};
+
+const Scan = struct {
+    // Index the ordered effects by the fields that never widen. Slots hold
+    // index + 1 so zero is empty. At most half are occupied, even at the cap.
+    const max_effects = 512;
+    const Slot = std.math.IntFittingRange(0, 2 * max_effects - 1);
+    effect_slots: [2 * max_effects]u16 = @splat(0),
+    current: Step = undefined,
+    scratch: Allocator,
+    arena: Allocator,
+    values: []Set,
+    memory: []Memory,
+    lent: []bool,
+    summary: *Summary,
+    guarded: bool = false,
+    changed: bool = false,
+    progress: bool = false,
+    requires: ?Guard = null,
+    inputs: Set = .empty,
+    outputs: Set = .empty,
+    intermediate: Set = .empty,
+    children: Set = .empty,
+    copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
+
+    fn add(s: *Scan, dst: Ref, p: Address) !void {
+        if (try insert(s.scratch, &s.values[dst], p.checked(s.guarded))) s.progress = true;
+    }
+
+    fn read(s: *Scan, into: *Set, p: Address, numeric_field: bool) !void {
+        if (p.base < local) {
+            _ = try insert(s.scratch, into, if (p.base == outside) .{ .base = outside } else .{
+                .base = p.base,
+                .first = if (p.first == .direct) p.via else p.first,
+                .via = if (p.via == .direct) p.offset else if (p.first == .direct) .deep else .deeper,
+                .numeric_field = numeric_field,
+            });
+            return;
+        }
+        try s.readLocal(p, .{ .load = into });
+    }
+
+    // A load collects values. A local copy also needs their positions,
+    // before any destination write can change the source allocation.
+    fn readLocal(s: *Scan, p: Address, request: union(enum) { load: *Set, copy: u32 }) !void {
+        const checked = p.base & loan != 0 or s.lent[p.allocation()];
+        for (s.memory[p.allocation()].items) |*e| {
+            switch (request) {
+                .load => |set| if (e.overlaps(p.offset)) {
+                    if (s.current.variant != null and e.variant != null and s.current.variant != e.variant) continue;
+                    _ = try insert(s.scratch, set, e.loaded(p.offset).checked(checked));
+                },
+                .copy => |bytes| {
+                    const from = e.from.checked(checked);
+                    var bits = e.words;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const field: Offset = @fromBackingInt(@intCast(@backingInt(e.block) + @as(u32, @ctz(bits)) * 8));
+                        const off = copyOffset(p.offset, field, bytes) orelse continue;
+                        try s.copied.append(s.scratch, .{ .offset = off, .from = from });
+                    }
+                },
+            }
+        }
+    }
+
+    fn copyOffset(start: Offset, field: Offset, bytes: u32) ?Offset {
+        if (start == .any or field == .any) return .any;
+        const delta = field.residue() - start.residue();
+        const stride: i32 = @intCast(start.stride(field));
+        // A pointer may start up to seven bytes before the copied span.
+        const first = if (stride == 0) delta else @mod(delta + 7, stride) - 7;
+        if (first < -7 or first >= bytes) return null;
+        if (stride != 0 and first + stride < bytes) {
+            if (stride <= 8) return .any;
+            const bias: u32 = @intCast(@mod(first, stride));
+            return @fromBackingInt(@intCast((@as(u32, @intCast(stride)) << 16) | bias));
+        }
+        // Memory tracks whole words. Keep a partial word inside the span
+        // when possible, without losing any of the bytes that did move.
+        return .from(@min(@max(first, 0), bytes -| 8));
+    }
+
+    fn copy(s: *Scan, step: Step) !void {
+        for (s.values[step.src].items) |p| {
+            if (p.base >= local) {
+                s.copied.clearRetainingCapacity();
+                try s.readLocal(p, .{ .copy = step.bytes });
+                for (s.values[step.dst].items) |to| for (s.copied.items) |item| {
+                    try s.store(to.shift(item.offset).shift(step.offset), item.from.shift(step.offset));
+                };
+                continue;
+            }
+            // Symbolic inputs have no writes to enumerate. Bound their
+            // paths by the set budget and widen enormous spans instead.
+            const words = (step.bytes - 1) / 8 + 1;
+            const widen = words > 256;
+            for (0..if (widen) 1 else words) |i| {
+                const off: Offset = if (widen) .any else .from(@min(i * 8, step.bytes -| 8));
+                s.inputs.clearRetainingCapacity();
+                try s.read(&s.inputs, p.shift(off), false);
+                for (s.values[step.dst].items) |to| for (s.inputs.items) |from| {
+                    try s.store(to.shift(off).shift(step.offset), from.shift(step.offset));
+                };
+            }
+        }
+    }
+
+    fn descendants(s: *Scan, into: *Set, p: Address, numeric_field: bool) !void {
+        const first = into.items.len;
+        try s.read(into, p.shift(.any), numeric_field);
+        var i = first;
+        while (i < into.items.len) : (i += 1) try s.read(into, into.items[i].shift(.any), numeric_field);
+    }
+
+    inline fn effectSlot(s: *Scan, e: Effect) *u16 {
+        // Use the high bits of both products: field offsets are often aligned.
+        const dst = e.to.base ^ @backingInt(e.to.via);
+        const src = e.from.base ^ @backingInt(e.from.via);
+        const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77;
+        var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
+        while (s.effect_slots[i] != 0) : (i +%= 1) {
+            const old = &s.summary.effects.items[s.effect_slots[i] - 1];
+            if (old.to.base == e.to.base and old.from.base == e.from.base and old.to.via == e.to.via and old.from.via == e.from.via and std.meta.eql(old.requires, e.requires)) break;
+        }
+        return &s.effect_slots[i];
+    }
+
+    inline fn widenOffset(s: *Scan, old: *Offset, value: Offset) void {
+        if (old.* == .any or old.* == value) return;
+        old.* = .any;
+        s.changed = true;
+    }
+
+    fn expose(s: *Scan, to: Address, from: Address) !void {
+        if (to.base == outside and from.base == outside) return;
+        // Advancing a descriptor in place creates no second copy. Decide
+        // while both fields are known, before a caller widens their offsets.
+        const in_place = to.base == from.base and to.via == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
+        const e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
+        const slot = s.effectSlot(e);
+        if (slot.* != 0) {
+            const old = &s.summary.effects.items[slot.* - 1];
+            if (!old.address_store and e.address_store) {
+                old.address_store = true;
+                s.changed = true;
+            }
+            if (old.from.fragment_only and !e.from.fragment_only) {
+                old.from.fragment_only = false;
+                s.changed = true;
+            }
+            if (old.from.numeric_field and !e.from.numeric_field) {
+                old.from.numeric_field = false;
+                s.changed = true;
+            }
+            s.widenOffset(&old.to.first, to.first);
+            s.widenOffset(&old.from.first, from.first);
+            s.widenOffset(&old.to.offset, to.offset);
+            s.widenOffset(&old.from.offset, from.offset);
+            return;
+        }
+        if (s.summary.effects.items.len == max_effects) return error.TooComplex;
+        try s.summary.effects.append(s.arena, e);
+        slot.* = @intCast(s.summary.effects.items.len);
+        s.changed = true;
+    }
+
+    fn store(s: *Scan, to: Address, from: Address) !void {
+        if (to.base >= local) {
+            if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant)) {
+                s.progress = true;
+            }
+        } else if (from.base < local) {
+            try s.expose(to, from);
+        } else {
+            s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
+            s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
+            s.summary.escapes = true;
+            // Saving a local address is a problem for this frame. It does
+            // not write the values inside the object to that same slot.
+            try s.expose(to, .{ .base = outside });
+        }
+    }
+
+    fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
+        into.clearRetainingCapacity();
+        if (p.base >= outside) {
+            try into.append(s.scratch, p);
+            return;
+        }
+        if (p.base >= args.len) return error.TooComplex;
+        for (s.values[args[p.base]].items) |actual| {
+            if (p.first != .direct) {
+                s.intermediate.clearRetainingCapacity();
+                try s.read(&s.intermediate, actual.shift(p.first), false);
+                var children = s.intermediate.items;
+                if (p.via == .deeper) {
+                    s.children.clearRetainingCapacity();
+                    for (children) |child| try s.read(&s.children, child.shift(.any), false);
+                    children = s.children.items;
+                }
+                for (children) |child| try s.descendants(into, child, p.numeric_field);
+            } else if (p.via == .direct) {
+                try into.append(s.scratch, actual);
+            } else try s.read(into, actual.shift(p.via), p.numeric_field);
+        }
+        var kept: usize = 0;
+        for (into.items) |actual| {
+            into.items[kept] = actual.transfer(p.offset, p.fragment_only) orelse continue;
+            kept += 1;
+        }
+        into.items.len = kept;
+    }
+
+    // An unknown call may save any argument, including what it points at,
+    // or return it. Apply the same rule across unresolved callback edges.
+    fn unknownCall(s: *Scan, dst: Ref, args: []const Ref) !void {
+        try s.add(dst, .{ .base = outside });
+        s.inputs.clearRetainingCapacity();
+        for (args) |arg| for (s.values[arg].items) |p| {
+            _ = try insert(s.scratch, &s.inputs, p);
+            try s.descendants(&s.inputs, p, false);
+        };
+        for (s.inputs.items) |p| {
+            try s.store(.{ .base = outside }, p);
+            try s.add(dst, p);
+        }
+    }
+
+    fn run(s: *Scan, node: Node, nodes: []const Node, summaries: []const Summary) !void {
+        const f = node.body.?;
+        for (s.summary.effects.items, 1..) |e, index| s.effectSlot(e).* = @intCast(index);
+        for (0..128) |_| {
+            s.progress = false;
+            for (f.steps) |step| {
+                s.current = step;
+                switch (step.op) {
+                    .stack => try s.add(step.dst, .{ .base = local + step.src }),
+                    .external => try s.add(step.dst, .{ .base = outside }),
+                    .argument => try s.add(step.dst, .{ .base = step.src }),
+                    .move => for (0..s.values[step.src].items.len) |idx| {
+                        const p = s.values[step.src].items[idx];
+                        try s.add(step.dst, p.transfer(step.offset, step.refinement == .checked_byte) orelse continue);
+                    },
+                    .load => {
+                        s.inputs.clearRetainingCapacity();
+                        for (s.values[step.src].items) |p| try s.read(&s.inputs, p.shift(step.offset), step.refinement == .numeric_field);
+                        for (s.inputs.items) |p| try s.add(step.dst, p);
+                    },
+                    .store => for (s.values[step.dst].items) |to| for (s.values[step.src].items) |from| {
+                        try s.store(to.shift(step.offset), from);
+                    },
+                    .copy => try s.copy(step),
+                    .result => for (s.values[step.src].items) |p| try s.store(.{ .base = result }, p),
+                    .call => {
+                        const c = f.calls[step.src];
+                        s.guarded = c.guarded;
+                        defer s.guarded = false;
+                        s.requires = c.requires;
+                        defer s.requires = null;
+                        const args = f.args[c.start..][0..c.len];
+                        // Another call can reload a pointer from the same
+                        // lent storage without using this call's result.
+                        if (c.guarded) for (args) |arg| for (s.values[arg].items) |p| {
+                            if (p.base < local or s.lent[p.allocation()]) continue;
+                            s.lent[p.allocation()] = true;
+                            s.progress = true;
+                        };
+                        const targets = node.targets[step.src];
+                        if (targets.len == 0) try s.unknownCall(step.dst, args);
+                        if (c.allocator) |op| {
+                            if (op == .alloc or op == .remap) {
+                                try s.add(step.dst, .{ .base = outside });
+                                s.inputs.clearRetainingCapacity();
+                                for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false);
+                                for (s.inputs.items) |p| try s.add(step.dst, p.shift(.any));
+                                if (op == .remap) for (s.values[args[1]].items) |p| try s.add(step.dst, p.shift(.any));
+                            }
+                        }
+                        for (targets) |target| {
+                            if (c.allocator != null and nodes[target].library) continue;
+                            const callee = &summaries[target];
+                            if (callee.unknown) {
+                                try s.unknownCall(step.dst, args);
+                                continue;
+                            }
+                            // Recursive calls can grow this very summary during substitution.
+                            for (0..callee.effects.items.len) |index| {
+                                const e = callee.effects.items[index];
+                                if (c.known) |fact| if (e.requires) |g| {
+                                    if (g.slot == fact.slot and g.offset == fact.offset and g.value != fact.value) continue;
+                                };
+                                try s.resolve(&s.inputs, e.from, args);
+                                if (s.inputs.items.len == 0) continue;
+                                try s.resolve(&s.outputs, e.to, args);
+                                for (s.outputs.items) |to| for (s.inputs.items) |from| {
+                                    // A temporary loan through external storage loses its
+                                    // stack identity on reload. Clearing the original slot
+                                    // cannot revoke a copy saved by an expanded helper.
+                                    if (c.expanded and e.address_store and e.from.first == .direct and e.from.via != .direct and
+                                        e.to.via == .direct and from.base == outside and to.base <= outside)
+                                    {
+                                        s.summary.expanded_copy = true;
+                                    }
+                                    s.current.refinement = if (e.address_store) .none else .in_place;
+                                    if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);
+                                };
+                            }
+                        }
+                    },
+                }
+            }
+            if (!s.progress) return;
+        }
+        return error.TooComplex;
+    }
+};
+
+/// A recursive group starts with its direct writes. Revisit callers when a
+/// transfer is discovered. Exhausting either bound loses the proof.
+pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary {
+    const summaries = try a.alloc(Summary, nodes.len);
+    @memset(summaries, .empty);
+    const users = try a.alloc(std.ArrayList(usize), nodes.len);
+    @memset(users, .empty);
+    const pending = try a.alloc(bool, nodes.len);
+    @memset(pending, false);
+    var work: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
+    for (nodes, 0..) |node, i| {
+        const body = node.body orelse {
+            summaries[i].unknown = true;
+            continue;
+        };
+        if (body.steps.len == 0) continue;
+        for (node.targets) |targets| for (targets) |target| {
+            const callee = nodes[target].body orelse continue;
+            if (callee.steps.len != 0) try users[target].append(a, i);
+        };
+    }
+    var temp = std.heap.ArenaAllocator.init(gpa);
+    defer temp.deinit();
+    const scratch = temp.allocator();
+    var next: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
+    // Finish callers first so popping work visits their callees first.
+    // Back edges still use the ordinary change queue.
+    const cursor = try scratch.alloc(usize, nodes.len);
+    @memset(cursor, 0);
+    for (nodes, 0..) |node, root| {
+        if (pending[root] or node.body == null or node.body.?.steps.len == 0) continue;
+        pending[root] = true;
+        next.appendAssumeCapacity(root);
+        while (next.getLastOrNull()) |i| {
+            if (cursor[i] == users[i].items.len) {
+                work.appendAssumeCapacity(next.pop().?);
+                continue;
+            }
+            const caller = users[i].items[cursor[i]];
+            cursor[i] += 1;
+            if (pending[caller]) continue;
+            pending[caller] = true;
+            next.appendAssumeCapacity(caller);
+        }
+    }
+    while (work.items.len != 0) {
+        const i = work.pop().?;
+        defer if (work.items.len == 0) {
+            std.mem.swap(std.ArrayList(usize), &work, &next);
+        };
+        pending[i] = false;
+        const summary = &summaries[i];
+        if (summary.unknown) continue;
+        defer _ = temp.reset(.retain_capacity);
+        const n = nodes[i].body.?.count;
+        var scan: Scan = .{
+            .scratch = scratch,
+            .arena = a,
+            .values = try scratch.alloc(Set, n),
+            .memory = try scratch.alloc(Memory, n),
+            .lent = try scratch.alloc(bool, n),
+            .summary = summary,
+        };
+        @memset(scan.lent, false);
+        @memset(scan.values, .empty);
+        @memset(scan.memory, .empty);
+        scan.run(nodes[i], nodes, summaries) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooComplex => summary.unknown = true,
+        };
+        if (scan.changed or summary.unknown) for (users[i].items) |caller| {
+            if (pending[caller]) continue;
+            pending[caller] = true;
+            next.appendAssumeCapacity(caller);
+        };
+    }
+    return summaries;
+}

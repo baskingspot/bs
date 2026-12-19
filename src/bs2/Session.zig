@@ -106,6 +106,7 @@ const Unit = struct {
     relocations: []TextReloc,
     aliases: std.ArrayList(Atom.Alias) = .empty,
     retention: Sema.Retention,
+    frame: ?*const call_borrow.Frame,
     evaluated: bool,
     reads_error_codes: bool,
     reads_output_mode: bool,
@@ -548,6 +549,8 @@ const Snapshot = struct {
                 unit.state = .{ .done = try a.dupe(u8, unit.state.done) };
                 unit.rows = try a.dupe(Atom.Row, unit.rows);
                 unit.retention.calls_indirect = try unit.retention.calls_indirect.clone(a);
+                unit.retention.callback_casts = try unit.retention.callback_casts.clone(a);
+                if (unit.frame) |frame| unit.frame = try frame.clone(a);
                 try s.units.put(queue.gpa, key, unit);
                 s.reused += 1;
                 continue;
@@ -744,6 +747,10 @@ const Snapshot = struct {
                 .dependencies = deps,
                 .relocations = relocations,
                 .retention = if (reuse) old.?.retention else sema.retention,
+                .frame = if (reuse)
+                    if (old.?.frame) |frame| try frame.clone(a) else null
+                else
+                    try call_borrow.Frame.analyze(scratch, a, lowered, sema.bindings.items, sema.retention.calls_indirect.items),
                 .evaluated = sema.evaluations.items.len != 0,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
@@ -751,6 +758,7 @@ const Snapshot = struct {
             };
             if (reuse) {
                 unit.retention.calls_indirect = try unit.retention.calls_indirect.clone(a);
+                unit.retention.callback_casts = try unit.retention.callback_casts.clone(a);
                 const handles = &unit.retention.handles;
                 handles.edges = try a.dupe(call_borrow.Handles.Edge, handles.edges);
                 if (handles.private_copy) |*copy| copy.edges = try a.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
@@ -1065,10 +1073,10 @@ const Snapshot = struct {
         return s.consumesLoans(scratch, &reads, .exact);
     }
 
-    fn consumesTable(s: *const Snapshot, caller: *const Unit, dep: *const Sema.Dependency, callee: *const Unit) bool {
+    fn consumesTable(s: *const Snapshot, dep: *const Sema.Dependency, callee: *const Unit) bool {
         const loan = dep.table_loan orelse return false;
         if (dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
-        if (loan.writer) |binding| return callee.retention.dispatch_table == loan.slot and s.scratchWriter(caller, binding) != null;
+        if (loan.writer != null) return callee.retention.dispatch_table == loan.slot;
         const edge = callee.retention.gather orelse return false;
         if (edge.from != loan.slot) return false;
         const writer = s.scratchWriter(callee, edge.binding) orelse return false;
@@ -1195,21 +1203,63 @@ const Snapshot = struct {
     // calls, including tables reached through other tables.
     fn runtimeSymbols(s: *const Snapshot, scratch: Allocator, queue: *const Queue) !Symbols {
         var live: Symbols = .empty;
+        // An in-body @export queues a global name for a normal declaration.
+        // Use the object writer's symbol boundary for both code and data.
+        for (s.units.keys(), s.units.values()) |name, *unit| {
+            if (unit.aliases.items.len != 0 or (std.mem.findScalar(u8, name, ':') == null and
+                (s.entry == null or !std.mem.eql(u8, name, s.entry.?)))) try live.put(scratch, name, {});
+        }
+        for (s.data.keys(), s.data.values()) |name, *cell| {
+            if (cell.public != null or cell.aliases.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
+        }
+        try s.followSymbols(scratch, &live);
         if (s.entry) |entry| try live.put(scratch, entry, {});
         for (queue.symbols.items) |test_symbol| try live.put(scratch, test_symbol, {});
         if (s.test_allocator) |hooks| {
             try live.put(scratch, hooks.setup, {});
             try live.put(scratch, hooks.teardown, {});
         }
-        // An in-body @export queues a global name for a normal declaration.
-        // Use the object writer's symbol boundary for both code and data.
-        for (s.units.keys(), s.units.values()) |name, *unit| {
-            if (unit.aliases.items.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
+        if (s.output == .object or s.output == .library) {
+            try s.followSymbols(scratch, &live);
+            return live;
         }
-        for (s.data.keys(), s.data.values()) |name, *cell| {
-            if (cell.public != null or cell.aliases.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
+        // A private Zig table can hold many methods while its users call
+        // only one. Keep both halves of each edge until the reachable code
+        // and its reachable tables agree on which methods may be invoked.
+        var calls = call_borrow.Callbacks.init(0);
+        for (s.units.values()) |*unit| for (unit.retention.callback_casts.items) |cast| {
+            if (!cast.direct) try calls.casts.append(scratch, cast);
+        };
+        var pending: std.array_hash_map.String(call_borrow.Callbacks.Shape) = .empty;
+        var any = false;
+        var i: usize = 0;
+        while (i < live.count()) {
+            while (i < live.count()) : (i += 1) {
+                const name = live.keys()[i];
+                if (s.units.getPtr(name)) |unit| {
+                    for (unit.relocations) |r| try live.put(scratch, r.target, {});
+                    for (unit.retention.calls_indirect.items) |call| {
+                        if (!call.auto) continue;
+                        if (calls.erased(call.shape)) {
+                            any = true;
+                        } else try calls.matched.put(scratch, call.shape.?, true);
+                    }
+                } else if (s.data.getPtr(name)) |cell| {
+                    for (cell.pointers) |ptr| {
+                        if (cell.kind == .rodata and ptr.encoding == .callback64) {
+                            if (s.units.getPtr(ptr.target)) |u| if (u.retention.callback_shape) |shape| {
+                                try pending.put(scratch, ptr.target, shape);
+                                continue;
+                            };
+                        }
+                        try live.put(scratch, ptr.target, {});
+                    }
+                }
+            }
+            for (pending.keys(), pending.values()) |name, shape| {
+                if (any or calls.matched.contains(shape)) try live.put(scratch, name, {});
+            }
         }
-        try s.followSymbols(scratch, &live);
         return live;
     }
 
@@ -1245,6 +1295,70 @@ const Snapshot = struct {
         }
     }
 
+    fn frameProofs(s: *const Snapshot, scratch: Allocator) ![]const call_borrow.Frame.Summary {
+        const Frame = call_borrow.Frame;
+        const units = s.units.values();
+        const nodes = try scratch.alloc(Frame.Node, units.len);
+        var taken: std.array_hash_map.Auto(usize, void) = .empty;
+        var aliases: std.StringHashMapUnmanaged(usize) = .empty;
+        var uncertain = false;
+        var callbacks = call_borrow.Callbacks.init(units.len);
+        for (units, 0..) |*u, i| {
+            try callbacks.casts.appendSlice(scratch, u.retention.callback_casts.items);
+            for (u.aliases.items) |alias| try aliases.put(scratch, alias.name, i);
+        }
+        for (units) |*u| for (u.bindings(), u.relocations) |*dep, r| {
+            if (r.kind != .code_address) continue;
+            // Only Zig calls have a shape. An extern uses the C ABI and
+            // needs a cast to reach one; erased calls stay unresolved below.
+            if (dep.kind == .extern_address or dep.kind.call.c_abi) continue;
+            const target = s.units.getIndex(r.target) orelse aliases.get(r.target) orelse {
+                uncertain = true;
+                continue;
+            };
+            try taken.put(scratch, target, {});
+        };
+        for (s.data.values()) |data| for (data.pointers) |ptr| {
+            if (ptr.encoding != .callback64) continue;
+            const target = s.units.getIndex(ptr.target) orelse aliases.get(ptr.target) orelse {
+                uncertain = true;
+                continue;
+            };
+            try taken.put(scratch, target, {});
+        };
+        for (units, nodes) |*u, *node| {
+            node.* = .{
+                .body = u.frame,
+                .targets = &.{},
+                .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
+                    std.mem.eql(u8, u.file, import_path.std_prefix ++ "mem/Allocator.zig"),
+            };
+            const frame = u.frame orelse continue;
+            const calls = try scratch.alloc([]const usize, frame.calls.len);
+            for (frame.calls, calls) |call, *targets| {
+                targets.* = &.{};
+                if (call.binding) |binding| {
+                    const reloc = u.relocations[binding];
+                    const target = s.units.getIndex(reloc.target) orelse continue;
+                    targets.* = try scratch.dupe(usize, &.{target});
+                } else if (!uncertain and !callbacks.erased(call.shape)) {
+                    var choices: std.ArrayList(usize) = .empty;
+                    for (taken.keys()) |target| {
+                        if (!units[target].retention.auto_callback) continue;
+                        if (units[target].retention.callback_shape == null) {
+                            choices.clearRetainingCapacity();
+                            break;
+                        }
+                        if (std.meta.eql(call.shape, units[target].retention.callback_shape)) try choices.append(scratch, target);
+                    }
+                    targets.* = choices.items;
+                }
+            }
+            node.targets = calls;
+        }
+        return Frame.solve(scratch, s.arena.child_allocator, nodes);
+    }
+
     // Recheck the resolved graph, including reused callers. A body edit
     // can turn a consumer into a setter without changing its signature.
     fn checkRetention(s: *Snapshot, session: *Session, scratch: Allocator, queue: *const Queue) !void {
@@ -1255,14 +1369,27 @@ const Snapshot = struct {
         var expanded_calls = false;
         var outputs = false;
         var live: ?Symbols = null;
+        var frames: ?[]const call_borrow.Frame.Summary = null;
         var receivers: std.AutoHashMapUnmanaged(*const Sema.Dependency, bool) = .empty;
-        for (units, s.units.keys()) |*u, name| {
+        for (units, s.units.keys(), 0..) |*u, name, index| {
             if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
                 try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                 return error.Uninitialized;
             };
             if (u.retention.privateOutput() != null) outputs = true;
+            if (u.retention.check_frame) |site| {
+                if (frames == null) frames = try s.frameProofs(scratch);
+                if (!frames.?[index].closed()) {
+                    if (live == null) live = try s.runtimeSymbols(scratch, queue);
+                    if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                    _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
+                }
+            }
             if (u.retention.check_indirect != null or u.retention.check_expanded != null) guarded = true;
+            // A gather can feed a local read without a subsequent table loan.
+            if (u.retention.gather) |edge| if (u.bindings()[edge.binding].check_retention) |site| {
+                if (s.scratchWriter(u, edge.binding) == null) return s.rejectRetention(session, name, site);
+            };
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
@@ -1297,6 +1424,29 @@ const Snapshot = struct {
                 }
                 const site = dep.check_retention orelse continue;
                 guarded = true;
+                // An incoming parent predates this frame. Closing the caller's
+                // stack cannot discharge the callee's obligation to its owner.
+                if (dep.recovered_inputs.count() != 0) {
+                    if (frames == null) frames = try s.frameProofs(scratch);
+                    const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
+                    const published = if (target) |j| frames.?[j].published(units[j].retention.hidden_result) else call_borrow.Inputs.full;
+                    if (published.intersectWith(dep.recovered_inputs).count() != 0) {
+                        if (live == null) live = try s.runtimeSymbols(scratch, queue);
+                        if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                        _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
+                        continue;
+                    }
+                }
+                // A private frame can discard a leaked address. A Linux
+                // descriptor loan still requires the exact syscall helper.
+                if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| switch (callee.retention.linux_body) {
+                    .recvmsg, .sendmsg, .sendmmsg, .futex => if (!s.borrowsDescriptor(callee)) return s.rejectRetention(session, name, site),
+                    else => {},
+                };
+                // Even a closed frame needs its scratch writer on every revision.
+                if (dep.table_loan) |loan| if (loan.writer) |binding| {
+                    if (s.scratchWriter(u, binding) == null) return s.rejectRetention(session, name, site);
+                };
                 if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
                 if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                     const callee = &units[target];
@@ -1305,11 +1455,15 @@ const Snapshot = struct {
                         try receivers.put(scratch, dep, copies_only);
                         continue;
                     }
-                    if (s.consumesTable(u, dep, callee)) continue;
+                    if (s.consumesTable(dep, callee)) continue;
                     if ((!dep.require_view or callee.retention.returns_view) and
                         (!dep.require_control or callee.retention.unused_inputs.isSet(1) or (callee.retention.linux_body == .recvmsg and s.borrowsDescriptor(callee))) and
                         s.excludesDestinations(r, callee.retention.unused_inputs, dep.require_unused)) continue;
                 };
+                if (!dep.require_view and !dep.require_control) {
+                    if (frames == null) frames = try s.frameProofs(scratch);
+                    if (frames.?[index].consumes(u.retention.check_expanded != null)) continue;
+                }
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
                 if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                 _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
@@ -1323,7 +1477,7 @@ const Snapshot = struct {
         var callbacks = call_borrow.Callbacks.init(units.len);
         for (units) |*u| {
             // A cast can feed a reused caller through a different unit.
-            if (u.retention.casts_callback) callbacks.cast = true;
+            try callbacks.casts.appendSlice(scratch, u.retention.callback_casts.items);
             for (u.retention.calls_indirect.items) |call| if (call.shape) |key| try callbacks.matched.put(scratch, key, false);
         }
         var graph = try call_borrow.Retention.init(scratch, callbacks.end());
@@ -1386,7 +1540,11 @@ const Snapshot = struct {
                     }
                     const site = dep.check_retention orelse continue;
                     if (receivers.contains(dep)) continue;
-                    if (r.kind == .call and s.consumesTable(u, dep, &units[target])) continue;
+                    // The dispatcher can keep its own frame private while a
+                    // callback publishes the caller's scratch table.
+                    if (r.kind == .call and s.consumesTable(dep, &units[target])) {
+                        if (dep.table_loan.?.writer == null or !graph.retains(target)) continue;
+                    }
                     if (dep.receiver_loan) |loan| if (try s.consumesReceiver(scratch, u, .{ .address = loan })) continue;
                     // An opaque write need not be a typed descriptor store.
                     // Check even graphs without publishers on every replay.
@@ -1406,6 +1564,8 @@ const Snapshot = struct {
                 continue;
             };
             const name = s.units.keys()[i];
+            if (frames == null) frames = try s.frameProofs(scratch);
+            if (frames.?[i].consumes(u.retention.check_expanded != null)) continue;
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             if (live.?.contains(name)) return s.rejectRetention(session, name, site);
             _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
@@ -1416,13 +1576,15 @@ const Snapshot = struct {
         if (!expanded_calls) return;
         for (callbacks.all..callbacks.end()) |slot| graph.publish(slot);
         graph.propagate();
-        for (units) |*u| for (u.bindings(), u.relocations) |*dep, r| {
+        for (units, 0..) |*u, i| for (u.bindings(), u.relocations) |*dep, r| {
             const site = dep.expanded_borrow orelse continue;
             if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                 if (!graph.retains(target)) continue;
             };
-            try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-            return error.UnsupportedBody;
+            if (live == null) live = try s.runtimeSymbols(scratch, queue);
+            const name = s.units.keys()[i];
+            if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+            _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
         };
     }
 };

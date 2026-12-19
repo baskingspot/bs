@@ -916,7 +916,7 @@ test "a method on an unwrapped pointer field receives the pointee address" {
     const caller =
         \\    return p.next; }
         \\export fn start() u8 {
-        \\    var data: usize = 0;
+        \\    var data = Pool{ .next = null };
         \\    var address: usize = @intFromPtr(&data);
         \\    const t: *Thread = @ptrFromInt(@intFromPtr(&address));
         \\    if (get(t) != @intFromPtr(&data)) return 1;
@@ -927,7 +927,7 @@ test "a method on an unwrapped pointer field receives the pointee address" {
     const tail = methods ++ caller;
     try tests.checkSource(&s, head ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(p);" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "p.next = p;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "p.next = p;" ++ tail, "start", 2);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ methods ++ "saved = @intFromPtr(p);" ++ caller, "start"));
     try tests.checkSource(&s, head ++ tail, "start", 42);
 }

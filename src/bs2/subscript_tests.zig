@@ -3836,6 +3836,29 @@ test "empty array pointers initialize and reset writable slice descriptors" {
     , "main"));
 }
 
+test "a loop lends a temporary slice table beside a handle with opaque userdata" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = struct { userdata: ?*anyopaque };
+        \\fn write(h: Handle, rows: []const []const u8) error{Oops}!usize {
+        \\    if (h.userdata == null) return error.Oops;
+        \\    return rows[0].len;
+        \\}
+        \\fn all(h: Handle, bytes: []const u8) error{Oops}!usize {
+        \\    var index: usize = 1;
+        \\    while (index < bytes.len) {
+        \\        index += try write(h, &.{bytes[index..]});
+        \\    }
+        \\    return index;
+        \\}
+        \\export fn start() usize {
+        \\    var n: u8 = 7;
+        \\    return all(.{ .userdata = &n }, "hello") catch 0;
+        \\}
+    , "start", 5);
+}
+
 test "nested slice arguments capture runtime bytes and descriptors in order" {
     var s = Session.init(gpa);
     defer s.deinit();

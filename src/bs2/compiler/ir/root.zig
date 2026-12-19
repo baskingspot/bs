@@ -712,6 +712,8 @@ pub fn baseAddress(values: []const Value, ref: Ref) !?BaseAddress {
     }
 }
 
+pub const Load = @FieldType(@FieldType(Value, "kind"), "load");
+
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
     /// Relative to the declaration. Synthetic values inherit the last row.
@@ -764,10 +766,19 @@ pub const Value = struct {
         tls_address: u32,
         /// A volatile access executes exactly once in program order, even
         /// when its result is unused. It does not imply atomic ordering.
-        load: struct { ptr: Ref, offset: u32, is_volatile: bool = false },
+        load: struct {
+            ptr: Ref,
+            offset: u32,
+            is_volatile: bool = false,
+            /// A numeric field does not imply a borrow from its owner. Explicit
+            /// addresses stored as integers can still flow through this load.
+            numeric_field: bool = false,
+            /// A checked projection of a local union. Raw accesses overlap all arms.
+            variant: ?u8 = null,
+        },
         // Only a typed pointer store can certify a field independently of
         // other addresses stored in the same allocation.
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false },
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,

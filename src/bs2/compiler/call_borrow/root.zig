@@ -8,10 +8,14 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+pub const Frame = @import("Frame.zig");
 pub const PrivateCopy = @import("PrivateCopy.zig");
 pub const Storage = @import("Storage.zig");
 
 test {
+    _ = Frame;
+    _ = @import("FrameTests.zig");
+    _ = @import("FrameArithmeticTests.zig");
     _ = Storage;
 }
 
@@ -809,7 +813,7 @@ pub const Handles = struct {
 
     // Only transfer the context to a method loaded from this same handle.
     // Resolution still has to prove both the table and the selected body.
-    pub fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
+    pub fn methodCall(f: ir.Function, ref: ir.Ref) ?struct { handle: ir.Ref, offset: u32 } {
         const c = f.values[ref].kind.call;
         if (c.len == 0 or c.variadic or c.abi.extended_result != null) return null;
         const method = f.values[c.target orelse return null];
@@ -817,9 +821,14 @@ pub const Handles = struct {
         if (method.kind != .load or ctx.kind != .load or ctx.width != .qword or ctx.kind.load.offset != 0) return null;
         const table = f.values[method.kind.load.ptr];
         if (table.kind != .load or table.width != .qword or table.kind.load.offset != 8 or table.kind.load.ptr != ctx.kind.load.ptr) return null;
-        const base = f.values[ctx.kind.load.ptr].kind;
+        return .{ .handle = ctx.kind.load.ptr, .offset = method.kind.load.offset };
+    }
+
+    pub fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
+        const method = methodCall(f, ref) orelse return null;
+        const base = f.values[method.handle].kind;
         if (base != .parameter) return null;
-        return .{ .slot = base.parameter, .offset = method.kind.load.offset };
+        return .{ .slot = base.parameter, .offset = method.offset };
     }
 
     fn contextArg(values: []const ir.Value, arg: ir.Ref) bool {
@@ -1875,15 +1884,29 @@ pub const Retention = struct {
 // overlap every shape; a call without a matching body reaches all targets.
 pub const Callbacks = struct {
     pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8, pointers: Inputs };
-    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool };
+    pub const AllocatorMethod = enum { alloc, resize, remap, free };
+    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool, auto: bool, allocator: ?AllocatorMethod };
+    // A cast can supply any target, but only through the destination
+    // prototype. Its word count is not available until call lowering.
+    pub const Cast = struct { params: u8, shape: ?Callbacks.Shape, direct: bool };
 
     all: usize,
     matched: std.array_hash_map.Auto(Callbacks.Shape, bool),
     has_target: bool,
-    cast: bool,
+    casts: std.ArrayList(Cast),
 
     pub fn init(first: usize) Callbacks {
-        return .{ .all = first, .matched = .empty, .has_target = false, .cast = false };
+        return .{ .all = first, .matched = .empty, .has_target = false, .casts = .empty };
+    }
+
+    pub fn erased(c: *const Callbacks, shape: ?Callbacks.Shape) bool {
+        var key = shape orelse return true;
+        key.words = 0;
+        for (c.casts.items) |cast| {
+            if (cast.params != key.params) continue;
+            if (std.meta.eql(cast.shape orelse return true, key)) return true;
+        }
+        return false;
     }
 
     pub fn end(c: *const Callbacks) usize {
@@ -1915,7 +1938,7 @@ pub const Callbacks = struct {
     }
 
     pub fn node(c: *const Callbacks, shape: ?Callbacks.Shape) usize {
-        if (c.cast) return c.all;
+        if (c.erased(shape)) return c.all;
         return c.all + 2 + c.matched.getIndex(shape orelse return c.all).?;
     }
 
@@ -1958,11 +1981,15 @@ test "callback publication agrees with filtering the current address list" {
                 if (!use_all and shape != null and !std.meta.eql(call, shape)) continue;
                 retained = retained or writes & (@as(usize, 1) << @intCast(i)) != 0;
             }
-            const guarded = [_]Callbacks.Call{.{ .shape = call, .guarded = true }};
+            const guarded = [_]Callbacks.Call{.{ .shape = call, .guarded = true, .auto = true, .allocator = null }};
             try testing.expectEqual(retained, callbacks.retains(g, &guarded));
-            callbacks.cast = true;
+            if (call) |key| {
+                var cast = key;
+                cast.words = 0;
+                try callbacks.casts.append(scratch, .{ .params = key.params, .shape = cast, .direct = false });
+            }
             try testing.expectEqual(writes != 0, callbacks.retains(g, &guarded));
-            callbacks.cast = false;
+            callbacks.casts.clearRetainingCapacity();
         }
     };
 }

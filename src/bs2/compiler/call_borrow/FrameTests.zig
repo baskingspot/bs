@@ -1,0 +1,716 @@
+//! Inspect the words that survive concrete executions to decide frame privacy.
+
+const std = @import("std");
+const print = std.debug.print;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const ir = @import("ir");
+
+const Frame = @import("Frame.zig");
+const Callbacks = @import("root.zig").Callbacks;
+
+const Place = enum { caller, global, local };
+const Edit = struct { field: u1, use: enum { discard, store, return_pointer } };
+
+// Only the root allocates. Inspect the surviving words and the result,
+// without tracking any intermediate address relationships.
+fn closed(fields: [2]Place, destination: Place, edit: Edit) bool {
+    var caller: ?Place = null;
+    var global: ?Place = null;
+    var local: ?Place = null;
+    const out = switch (destination) {
+        .caller => &caller,
+        .global => &global,
+        .local => &local,
+    };
+    const result: ?Place = switch (edit.use) {
+        .discard => null,
+        .store => blk: {
+            out.* = fields[edit.field];
+            break :blk null;
+        },
+        .return_pointer => fields[edit.field],
+    };
+    return caller != .local and global != .local and result != .local;
+}
+
+fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result: ir.Ref) !*const Frame {
+    const end: ir.Ref = @intCast(values.len);
+    const f: ir.Function = .{
+        .values = values,
+        .arguments = args,
+        .blocks = &.{.{ .end = end, .exit = .{ .ret = result } }},
+        .result = .qword,
+    };
+    try f.validate();
+    const Binding = struct { call_ref: ?ir.Ref };
+    const bindings: []const Binding = if (args.len == 0) &.{} else &.{.{ .call_ref = end - 1 }};
+    return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
+}
+
+test "scalar transfers need no retained storage and differ from an unknown call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .constant = 7 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 1 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 2 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{.{ .end = 4, .exit = .{ .ret = 2 } }},
+        .result = .qword,
+    };
+    try f.validate();
+    const bindings: []const struct { call_ref: ?ir.Ref } = &.{};
+    const leaf = try Frame.analyze(a, testing.failing_allocator, f, bindings, &.{}) orelse return error.MissingFrame;
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{0}, 1);
+    const actual = try Frame.solve(a, testing.allocator, &.{
+        .init(try leaf.clone(testing.failing_allocator), &.{}),
+        .init(caller, &.{&.{0}}),
+        .init(caller, &.{&.{}}),
+        .init(caller, &.{&.{4}}),
+        .init(null, &.{}),
+    });
+    try testing.expect(actual[1].closed());
+    try testing.expect(!actual[2].closed());
+    try testing.expect(!actual[3].closed());
+}
+
+test "frame privacy ignores a trapping store but includes a store before repeat" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const leaf = try analyze(a, &.{.{ .width = .qword, .kind = .{ .constant = 0 } }}, &.{}, 0);
+    // One arm stores the local and traps. The other counts from zero to
+    // one, so the caller sees exactly the word stored before the repeat.
+    for ([_]bool{ false, true }) |save_local| {
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .parameter = 1 } },
+                .{ .width = .qword, .kind = .{ .constant = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = 1 } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+                .{ .width = .qword, .kind = .{ .data = 0 } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .target = 1, .start = 0, .len = 0 } } },
+                .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 2, .guard = 3, .back = 4 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = if (save_local) 4 else 2 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .target = 1, .start = 2, .len = 0 } } },
+            },
+            .arguments = &.{ 2, 3 },
+            .blocks = &.{
+                .{ .end = 6, .exit = .{ .branch = .{ .op = .eq, .lhs = 0, .rhs = 2, .signed = false, .yes = 1, .no = 2 } } },
+                .{ .end = 8, .exit = .trap },
+                .{ .end = 8, .exit = .{ .enter = .carry(3, 0, 1) } },
+                .{ .end = 9, .exit = .{ .branch = .{ .op = .lt, .lhs = 8, .rhs = 3, .signed = false, .yes = 4, .no = 5 } } },
+                .{ .end = 10, .exit = .{ .repeat = .carry(3, 1, 1) } },
+                .{ .end = 11, .exit = .{ .ret = 2 } },
+            },
+            .result = .qword,
+        };
+        try f.validate();
+        const bindings: []const struct { call_ref: ?ir.Ref } = &.{};
+        const body = try Frame.analyze(a, a, f, bindings, &.{
+            .{ .shape = null, .guarded = false, .auto = true, .allocator = null },
+            .{ .shape = null, .guarded = true, .auto = true, .allocator = null },
+        }) orelse return error.MissingFrame;
+        try testing.expectEqual(1, body.calls.len);
+        try testing.expect(body.calls[0].guarded);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(leaf, &.{}),
+            .init(body, &.{&.{0}}),
+        });
+        try testing.expectEqual(!save_local, actual[1].closed());
+    }
+}
+
+fn check(fields: [2]Place, destination: Place, swap: bool) !void {
+    errdefer print("fields={any} destination={t} swap={}\n", .{ fields, destination, swap });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The local pointee and the local output slot are distinct objects.
+    const pointers = [3]ir.Ref{ 0, 1, 2 };
+    const slots = [3]ir.Ref{ 0, 1, 3 };
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = pointers[@backingInt(fields[0])] } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 16, .value = pointers[@backingInt(fields[1])] } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+    }, &.{ 4, slots[@backingInt(destination)] }, 7);
+    const relay = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+    }, if (swap) &.{ 1, 0 } else &.{ 0, 1 }, 2);
+
+    // Reuse both callers. Number them last so the initial worklist sees
+    // the root before either callee has a summary.
+    const record: ir.Ref = @intFromBool(swap);
+    const edits = [_]Edit{
+        .{ .field = 0, .use = .discard },
+        .{ .field = 0, .use = .store },
+        .{ .field = 1, .use = .store },
+        .{ .field = 0, .use = .store },
+        .{ .field = 0, .use = .return_pointer },
+        .{ .field = 1, .use = .return_pointer },
+        .{ .field = 1, .use = .discard },
+    };
+    for (edits, 0..) |edit, revision| {
+        errdefer print("revision={d} edit={any}\n", .{ revision, edit });
+        const leaf = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = record, .offset = @as(u32, edit.field) * 16 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1 - record, .offset = 0, .value = if (edit.use == .store) 2 else 3 } } },
+        }, &.{}, if (edit.use == .return_pointer) 2 else 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(leaf, &.{}),
+            .init(relay, &.{&.{0}}),
+            .init(root, &.{&.{1}}),
+        });
+        try testing.expect(actual[0].closed() and actual[1].closed());
+        try testing.expectEqual(closed(fields, destination, edit), actual[2].closed());
+        try testing.expectEqual(edit.use == .store, actual[0].published(null).isSet(record));
+        try testing.expectEqual(edit.use == .store, actual[1].published(null).isSet(0));
+        try testing.expect(!actual[1].published(null).isSet(1));
+        try testing.expect(!actual[1].published(1).isSet(0));
+    }
+}
+
+test "frame privacy agrees with the surviving words after each direct call edit" {
+    const places = [_]Place{ .caller, .global, .local };
+    for (places) |first| for (places) |second| for (places) |destination| {
+        try check(.{ first, second }, destination, false);
+        try check(.{ first, second }, destination, true);
+    };
+}
+
+test "mutual calls carry returns and publications around the back edge" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A returns its first input or calls B. B can publish the first input
+    // and swap the pair on the way back to A.
+    const f: ir.Function = .{
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0, .is_volatile = true } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        },
+        .arguments = &.{ 0, 1 },
+        .blocks = &.{
+            .{ .end = 5, .exit = .{ .branch = .{ .op = .eq, .lhs = 3, .rhs = 4, .signed = false, .yes = 1, .no = 2 } } },
+            .{ .end = 5, .exit = .{ .ret = 0 } },
+            .{ .end = 6, .exit = .{ .ret = 5 } },
+        },
+        .result = .qword,
+    };
+    try f.validate();
+    const bindings = [_]struct { call_ref: ?ir.Ref }{.{ .call_ref = 5 }};
+    const first = try Frame.analyze(a, a, f, &bindings, &.{}) orelse return error.MissingFrame;
+    const choices = [_]bool{ false, true };
+    for (choices) |swap| for (choices) |publish| {
+        const second = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .data = 1 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = if (publish) 0 else 2 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, if (swap) &.{ 1, 0 } else &.{ 0, 1 }, 4);
+        // Walk concrete argument orders until one repeats. Every visit to
+        // A can terminate, or continue to B with that same first argument.
+        var reachable = [2]bool{ false, false };
+        var slot: usize = 0;
+        while (!reachable[slot]) {
+            reachable[slot] = true;
+            if (swap) slot = 1 - slot;
+        }
+        for (choices) |keep| {
+            const root = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .data = 2 } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            }, &.{ 0, 1 }, if (keep) 2 else 0);
+            const actual = try Frame.solve(a, testing.allocator, &.{
+                .init(first, &.{&.{1}}),
+                .init(second, &.{&.{0}}),
+                .init(root, &.{&.{0}}),
+            });
+            for (actual[0..2]) |helper| {
+                try testing.expect(helper.closed());
+                for (reachable, 0..) |seen, i| try testing.expectEqual(publish and seen, helper.published(null).isSet(i));
+            }
+            try testing.expectEqual(reachable[1] and (publish or keep), actual[2].escapes);
+        }
+    };
+}
+
+test "repeated pointer fields preserve the last local escape and its caller-owned neighbor" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const words = 258;
+    var values: [words + 4]ir.Value = undefined;
+    values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+    values[1] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    values[2] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = words * 8, .alignment = 8 } } };
+    for (0..words) |i| values[3 + i] = .{ .width = .qword, .kind = .{ .store = .{
+        .ptr = 2,
+        .offset = @intCast(i * 8),
+        .value = @intCast(i % 2),
+    } } };
+    for ([_]u32{ words - 2, words - 1 }) |word| {
+        values[words + 3] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = word * 8 } } };
+        const body = try analyze(a, &values, &.{}, words + 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(word == words - 2, actual[0].closed());
+    }
+}
+
+test "dense copies preserve a local pointer in the last word and leave its neighbor private" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const words = 64;
+    const paths = 17;
+    const record: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = words * 8, .alignment = 8 } } };
+    var values: [paths + 3 + paths * words + 3]ir.Value = undefined;
+    for (0..paths) |i| values[i] = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    @memset(values[paths..][0..3], record);
+    for (0..words * paths) |i| values[paths + 3 + i] = .{ .width = .qword, .kind = .{ .store = .{
+        .ptr = paths,
+        .offset = @intCast(i / paths * 8),
+        .value = @intCast(i % paths),
+    } } };
+    values[values.len - 3] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = paths, .offset = 504, .value = paths + 1 } } };
+    values[values.len - 2] = .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = paths + 2, .src = paths, .bytes = words * 8 } } };
+    for ([_]u32{ 496, 497, 504 }) |offset| {
+        values[values.len - 1] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = paths + 2, .offset = offset } } };
+        const body = try analyze(a, &values, &.{}, values.len - 1);
+        const actual = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expect(!actual[0].unknown);
+        try testing.expectEqual(offset == 496, actual[0].closed());
+    }
+}
+
+test "a caller's last local survives both field widening and memory exhaustion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fields = 257;
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = fields * 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = (fields - 1) * 8, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{0}, 3);
+    // The same last store wins in both executions. Only the large slot
+    // offset falls outside the exact range and joins the input fields.
+    for ([_]u32{ 32768, 0 }) |offset| {
+        var values: [fields * 2 + 3]ir.Value = undefined;
+        values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+        values[1] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = offset + 8, .alignment = 8 } } };
+        for (0..fields) |i| {
+            const load = 2 + 2 * i;
+            values[load] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = @intCast(i * 8) } } };
+            values[load + 1] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = offset, .value = @intCast(load) } } };
+        }
+        values[values.len - 1] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } };
+        const leaf = try analyze(a, &values, &.{}, values.len - 1);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(leaf, &.{}),
+            .init(root, &.{&.{0}}),
+        });
+        try testing.expectEqual(offset == 0, actual[0].unknown);
+        try testing.expectEqual(offset != 0, actual[0].closed());
+        try testing.expect(actual[1].escapes);
+    }
+}
+
+const Use = enum { return_pointer, store_through };
+
+fn nestedClosed(alias: bool, use: Use) bool {
+    var global: ?*u8 = null;
+    var local: ?*u8 = null;
+    var other = &global;
+    var slot: *?*u8 = undefined;
+    const link = if (alias) &slot else &other;
+    const arg = &link;
+    var payload: u8 = 0;
+
+    slot = &local;
+    const loaded = arg.*.*;
+    switch (use) {
+        .return_pointer => return loaded != &local,
+        .store_through => loaded.* = &payload,
+    }
+    return global == null;
+}
+
+fn checkNested(alias: bool, use: Use) !void {
+    errdefer print("alias={} use={t}\n", .{ alias, use });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const word: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        word, // local
+        word, // other
+        word, // slot
+        word, // link
+        word, // payload
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = if (alias) 3 else 2 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 4 } } },
+    }, &.{ 4, 3, 1, 5 }, 8);
+    // *slot = local; loaded = **link; return loaded or *loaded = payload.
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .parameter = 3 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 5, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 6, .offset = 0, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    };
+    const leaf = switch (use) {
+        .return_pointer => try analyze(a, values[0..7], &.{}, 6),
+        .store_through => try analyze(a, &values, &.{}, 8),
+    };
+    const actual = try Frame.solve(a, testing.allocator, &.{
+        .init(leaf, &.{}),
+        .init(root, &.{&.{0}}),
+    });
+    try testing.expect(actual[0].closed());
+    try testing.expectEqual(nestedClosed(alias, use), actual[1].closed());
+}
+
+test "returning a nested pointer observes a store through an aliased argument" {
+    try checkNested(false, .return_pointer);
+    try checkNested(true, .return_pointer);
+}
+
+test "storing through a nested pointer observes a store through an aliased argument" {
+    try checkNested(false, .store_through);
+    try checkNested(true, .store_through);
+}
+
+fn checkChain(depth: ir.Ref, cycle: bool, publish: bool) !void {
+    errdefer print("depth={d} cycle={} publish={}\n", .{ depth, cycle, publish });
+    // Execute the walk on concrete words. Only the payload and the caller's
+    // output slot outlive the three links in the root frame.
+    const Word = struct {
+        const Self = @This();
+        next: *Self,
+    };
+    var payload: Word = undefined;
+    var tail: Word = undefined;
+    var middle: Word = .{ .next = &tail };
+    var head: Word = .{ .next = &middle };
+    tail.next = if (cycle) &head else &payload;
+    var loaded = &head;
+    for (0..depth) |_| loaded = loaded.next;
+    const out = if (publish) loaded else &payload;
+    const result = if (publish) &payload else loaded;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const word: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } }, // payload
+        .{ .width = .qword, .kind = .{ .parameter = 1 } }, // out
+        word, // head
+        word, // middle
+        word, // tail
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 4 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = if (cycle) 2 else 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 3 } } },
+    }, &.{ 2, 1, 0 }, 8);
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = 0 } } },
+        undefined,
+    };
+    const last = 2 + depth;
+    values[last + 1] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = if (publish) last else 2 } } };
+    const leaf = try analyze(a, values[0 .. last + 2], &.{}, if (publish) 2 else last);
+    const actual = try Frame.solve(a, testing.allocator, &.{
+        .init(leaf, &.{}),
+        .init(root, &.{&.{0}}),
+    });
+    try testing.expect(actual[0].closed());
+    try testing.expect(!actual[1].unknown);
+    try testing.expectEqual(out == &payload and result == &payload, actual[1].closed());
+}
+
+test "a third load can return the payload or publish a link back into the frame" {
+    for ([_]ir.Ref{ 2, 3 }) |depth| {
+        for ([_]bool{ false, true }) |cycle| {
+            try checkChain(depth, cycle, false);
+            try checkChain(depth, cycle, true);
+        }
+    }
+}
+
+fn checkCopy(bytes: u32, field: u32, load: u32) !void {
+    errdefer print("copy {d}, pointer +{d}, load +{d}\n", .{ bytes, field, load });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = @max(bytes, 880), .alignment = 8 } } };
+    const body = try analyze(a, &.{
+        buffer,
+        buffer,
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = field, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 1, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = load } } },
+    }, &.{}, 4);
+    const actual = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+    // Inspect each returned byte for a copied byte of the local pointer.
+    const escapes = for (load..load + 8) |i| {
+        if (i < bytes and i >= field and i < field + 8) break true;
+    } else false;
+    try testing.expect(!actual[0].unknown);
+    try testing.expectEqual(!escapes, actual[0].closed());
+}
+
+test "a large copy keeps neighboring pointers separate" {
+    try checkCopy(880, 0, 16);
+    try checkCopy(880, 872, 872);
+    try checkCopy(880, 7, 15);
+    try checkCopy(880, 7, 14);
+    try checkCopy(std.math.maxInt(u32), 0, 0);
+}
+
+test "a copy includes pointer fragments up to its last byte" {
+    try checkCopy(0, 0, 0);
+    try checkCopy(7, 6, 6);
+    try checkCopy(7, 7, 6);
+    try checkCopy(9, 8, 8);
+    try checkCopy(9, 7, 9);
+}
+
+test "word math moves operand contents across limbs without publishing storage or status" {
+    const word: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32, .alignment = 8 } } };
+    for ([_]bool{ false, true }) |swap| for ([_]bool{ false, true }) |address| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        // Multiply a low word by 2^128. The third limb must reproduce
+        // that word, while the overflow flag is always zero.
+        const values = [_]ir.Value{
+            word,
+            word,
+            word,
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = if (address) 0 else 3 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 8, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 16, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 24, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 16, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 24, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .word_math = .{
+                .args = if (swap) .{ 2, 1, 0 } else .{ 2, 0, 1 },
+                .plan = .{ .bits = 256, .signed = false, .op = .mul_overflow },
+            } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 16 } } },
+        };
+        const status = try analyze(a, &values, &.{}, values.len - 2);
+        const product = try analyze(a, &values, &.{}, values.len - 1);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(status, &.{}),
+            .init(product, &.{}),
+        });
+        try testing.expect(actual[0].closed());
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(!address, actual[1].closed());
+    };
+}
+
+test "an indexed pointer in a copied array escapes only from the selected field" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const count = 24;
+    const stride = 16;
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = count * stride, .alignment = 8 } } };
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        buffer,
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 2, .bytes = count * stride } } },
+        .{ .width = .qword, .kind = .{ .constant = stride } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .mul, .lhs = 1, .rhs = 4 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 5 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 6, .offset = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 7 } } },
+    }, &.{}, 7);
+    // The helper returns the second pointer of any element. Move the
+    // caller's only local pointer between the two fields of the last one.
+    for ([_]u32{ 0, 8 }) |field| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            buffer,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = (count - 1) * stride + field, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 1, 0 }, 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(helper, &.{}),
+            .init(caller, &.{&.{0}}),
+        });
+        try testing.expect(actual[0].closed());
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(field == 0, actual[1].closed());
+    }
+}
+
+test "a helper copies the caller's pointer only into the corresponding field" {
+    for ([_]u32{ 880, 880, 7, std.math.maxInt(u32) }, [_]u32{ 16, 0, 0, 0 }) |bytes, load| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = @max(bytes, 880), .alignment = 8 } } };
+        const caller = try analyze(a, &.{
+            buffer,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{0}, 2);
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            buffer,
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 1, .bytes = bytes } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = load } } },
+        }, &.{}, 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .init(helper, &.{}),
+            .init(caller, &.{&.{0}}),
+        });
+        try testing.expect(actual[0].closed());
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(load == 16, actual[1].closed());
+    }
+}
+
+fn allocatorCall(a: Allocator, method: Callbacks.AllocatorMethod, values: []const ir.Value, args: []const ir.Ref, result: ir.Ref) !*const Frame {
+    const f: ir.Function = .{
+        .values = values,
+        .arguments = args,
+        .blocks = &.{.{ .end = @intCast(values.len), .exit = .{ .ret = result } }},
+        .result = .qword,
+    };
+    try f.validate();
+    const bindings: []const struct { call_ref: ?ir.Ref } = &.{};
+    return try Frame.analyze(a, a, f, bindings, &.{.{ .shape = null, .guarded = true, .auto = true, .allocator = method }}) orelse error.MissingFrame;
+}
+
+test "Allocator.free requires one handle, the free slot and five arguments, and only trusts library targets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const save = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 3);
+    const Case = enum { standard, other_handle, other_slot, short, custom, unresolved, missing_body };
+    for (std.enums.values(Case)) |case| for ([_]Place{ .local, .caller }) |buffer| {
+        errdefer print("case={t} buffer={t}\n", .{ case, buffer });
+        const slot: u32 = if (case == .other_slot) @offsetOf(Allocator.VTable, "resize") else @offsetOf(Allocator.VTable, "free");
+        const len: u8 = if (case == .short) 4 else 5;
+        const args = [_]ir.Ref{ 3, if (buffer == .local) 6 else 2, 7, 7, 7 };
+        const root = try allocatorCall(a, .free, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .parameter = 2 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = if (case == .other_handle) 1 else 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 4, .offset = slot } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 5, .start = 0, .len = len } } },
+        }, args[0..len], 7);
+        const targets: []const usize = switch (case) {
+            .custom => &.{ 0, 1 },
+            .unresolved => &.{},
+            .missing_body => &.{2},
+            else => &.{0},
+        };
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .init(save, &.{}),
+            .init(null, &.{}),
+            .init(root, &.{targets}),
+        });
+        // Without the library contract, *ctx = buffer is a possible execution.
+        var caller: ?Place = null;
+        if (case != .standard) caller = buffer;
+        try testing.expect(!actual[3].unknown);
+        try testing.expectEqual(caller != .local, actual[3].closed());
+    };
+}
+
+test "Allocator.alloc can return a pointer into the buffer supplied by its caller" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The handle and context die here. Only the backing buffer outlives them.
+    const helper = try allocatorCall(a, .alloc, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 8, .value = 6 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 8 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 8, .offset = @offsetOf(Allocator.VTable, "alloc") } } },
+        .{ .width = .qword, .kind = .{ .constant = 1 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .target = 9, .start = 0, .len = 4 } } },
+    }, &.{ 5, 10, 10, 10 }, 11);
+    for ([_]Place{ .local, .caller }) |buffer| {
+        const root = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{if (buffer == .local) 1 else 0}, 2);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .init(helper, &.{&.{0}}),
+            .init(root, &.{&.{1}}),
+        });
+        try testing.expect(actual[1].closed());
+        try testing.expectEqual(buffer != .local, actual[2].closed());
+    }
+}

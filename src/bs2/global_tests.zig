@@ -4626,9 +4626,9 @@ test "a recovered method receiver cannot publish sibling storage" {
 
 test "a recovered writer can forward its sibling table only to a non-retaining body" {
     const source =
-        \\const View = struct { bytes: []u8 };
+        \\const View = struct { bytes: []u8, pos: usize };
         \\const Writer = @This();
-        \\io: @import("types.zig").Handle, context: ?*anyopaque, view: View,
+        \\io: @import("types.zig").Handle, context: ?*anyopaque, view: View, pos: usize,
         \\export fn start() u32 { const cb: *const fn (*View, *View) u32 = send; _ = cb; return 42; }
         \\fn send(view: *View, reader: *View) u32 {
         \\    const w: *Writer = @alignCast(@fieldParentPtr("view", view));
@@ -4647,14 +4647,22 @@ test "a recovered writer can forward its sibling table only to a non-retaining b
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = source ++ "reader.pos = w.pos; return 0; }";
+    try tests.checkFiles(&s, &files, "start", 42);
     inline for (.{
         "reader.bytes = w.view.bytes; return 0; }",
+        "reader.pos = @intFromPtr(w.view.bytes.ptr); return 0; }",
+        "reader.pos = @intFromPtr(&w.pos); return 0; }",
+        "w.pos = @intFromPtr(w.view.bytes.ptr); reader.pos = w.pos; return 0; }",
         "_ = reader; save(&w.view.bytes[0]); return 0; } extern fn save(p: *u8) void;",
     }) |body| {
         files[0].bytes = source ++ body;
         try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
         try testing.expectEqual(7, s.diagnostic.?.location.line);
     }
+    files[0].bytes = source ++ "reader.bytes = reader.bytes[1..]; return w.io.vtable.read(); }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expect(s.committed.?.reused > 0);
     files[0].bytes = read;
     try tests.checkFiles(&s, &files, "start", 42);
 }
