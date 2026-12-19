@@ -19378,6 +19378,11 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         const zero = try s.coerce(.{ .literal = 0 }, usize_type);
         return .{ .ty = ty, .ptr = zero, .present = if (ty.tagged()) zero else null };
     }
+    if (ty.child == .row) {
+        const seq = try s.optionalSliceValue(.{ .elem = ty.child.row.element(), .passing = if (ty.writable()) .mutable_array else .const_array }, ref, depth);
+        if (try seq.fixedLen(s) != ty.child.row.len()) return error.TypeMismatch;
+        return .{ .ty = ty, .ptr = seq.ptr, .local_storage = seq.local_storage };
+    }
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int) {
         if (ty.nested or ty.child != .scalar) return error.UnsupportedSignature;
         const ptr = try s.addressFromInt(i, alignmentBytes(ty.child, ty.alignment), depth, true);
@@ -28171,7 +28176,7 @@ const PointerLayout = struct {
                     .record => if (body.len != 2 or p.tag(body[0]) != .struct_init_empty_result or try p.result(body) != body[0].toRef()) {
                         ty = .layout_only;
                     },
-                    .optional_error, .optional_storage => if (body.len != 1 or try p.result(body) != .null_value) {
+                    .optional_error, .optional_storage, .optional_single => if (body.len != 1 or try p.result(body) != .null_value) {
                         ty = .layout_only;
                     },
                     else => ty = .layout_only,
@@ -28389,6 +28394,21 @@ const PointerLayout = struct {
         return word;
     }
 
+    fn fieldDimension(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, depth: u32, reached: *std.ArrayList(Files.Namespace)) !u64 {
+        const p = &file.program;
+        const owner = if (scope) |ns| ns.owner else Inst.Index.main_struct_inst;
+        const baseline = switch (p.data(owner).extended.opcode) {
+            .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
+            .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
+            else => return error.UnsupportedSignature,
+        };
+        var walk: ScalarWalk = .{ .container = scope };
+        const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
+        const value = try q.length(ref, depth + 1);
+        try reached.appendSlice(s.arena, walk.reached.items);
+        return value;
+    }
+
     fn storage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         var scope = enclosing;
         const p = &file.program;
@@ -28414,25 +28434,28 @@ const PointerLayout = struct {
                 const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);
                 // Validate the pointee alignment in the field's namespace. The
                 // slice itself still occupies two naturally aligned words.
-                const owner = if (scope) |ns| ns.owner else Inst.Index.main_struct_inst;
-                const baseline = switch (p.data(owner).extended.opcode) {
-                    .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
-                    .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
-                    else => return error.UnsupportedSignature,
-                };
-                var walk: ScalarWalk = .{ .container = scope };
-                const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
-                const alignment = try pointer.byteAlignment(try q.length(ptr.alignment, depth + 1));
+                const alignment = try pointer.byteAlignment(try fieldDimension(s, file, scope, ptr.alignment, depth, reached));
                 if (field != null and child == ref and ptr.child == .u8_type) {
                     field.?.aligned_bytes = .{ .alignment = alignment, .passing = ptr.passing() };
                 }
-                try reached.appendSlice(s.arena, walk.reached.items);
                 break :blk ptr.passing();
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
             if (field != null and ptr.passing == .slice_z)
                 field.?.value = try globalSlice(p, field.?.raw.*);
-            if (child != ref) if (optionalPointer(ptr, field)) |layout| return layout;
+            if (child != ref) if (optionalPointer(ptr, field)) |layout| {
+                if (field) |f| if (ptr.elem.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+                    const array = try p.arrayType(ptr.elem);
+                    const scalar = Program.Scalar.fromRef(array.elem_type) catch return layout;
+                    const len = try fieldDimension(s, file, scope, array.len, depth, reached);
+                    if (std.math.cast(u32, len)) |n| f.value = .{ .optional_single = .{
+                        .child = .{ .row = .{ .leaf = .{ .elem = scalar, .len = n }, .rows = null } },
+                        .passing = ptr.passing,
+                        .nested = false,
+                    } };
+                };
+                return layout;
+            };
             break :blk ptr.passing;
         };
         if (passing) |mode| {
@@ -45206,7 +45229,19 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .base = if (writable) record.contextOwner() else null,
         } },
         .optional_many => error.UnsupportedBody,
-        .optional_single => |ty| s.loadOptionalSingle(.{ .ty = ty, .ptr = try s.fieldPtr(record.ptr, f.offset), .local_storage = record.borrows_local }),
+        .optional_single => |ty| blk: {
+            const value = try s.loadOptionalSingle(.{ .ty = ty, .ptr = try s.fieldPtr(record.ptr, f.offset), .local_storage = record.borrows_local });
+            if (ty.child != .row) break :blk value;
+            break :blk .{ .optional_slice = .{
+                .elem = ty.child.row.element(),
+                .ptr = value.optional_single.ptr,
+                .len = try s.coerce(.{ .literal = ty.child.row.len() }, usize_type),
+                .array = false,
+                .array_ptr = true,
+                .writer = if (ty.writable()) owner else .none,
+                .local_storage = record.borrows_local,
+            } };
+        },
         .many => |many| s.loadCursor(owner, &.element(try s.fieldPtr(record.ptr, f.offset), many, record.borrows_local)),
         .record_pointer => |field| blk: {
             if (field.array_len) |len| return .{ .optional_slice = .{

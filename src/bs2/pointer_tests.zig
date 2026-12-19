@@ -4159,6 +4159,42 @@ test "callback snapshots follow imported union payload layouts across edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "optional array pointer parameters preserve the bound and the caller's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Name = struct { bytes: []const u8, pub const max_len = 7; };
+        \\const Options = struct { buffer: ?*[Name.max_len]u8 = null };
+        \\fn copy(buffer: ?*[Name.max_len]u8, name: []const u8) ?Name {
+        \\    const buf = buffer orelse return null;
+        \\    const dest = buf[0..name.len];
+        \\    @memcpy(dest, name);
+        \\    return .{ .bytes = dest };
+        \\}
+        \\fn forward(options: Options, name: []const u8) u8 {
+        \\    if (copy(options.buffer, name)) |out| {
+        \\        if (out.bytes.len != 3) return 1;
+        \\        return out.bytes[1];
+        \\    }
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var buf: [7]u8 = undefined;
+        \\    if (forward(.{ .buffer = &buf }, "abc") != 'b' or buf[2] != 'c') return 1;
+        \\    if (copy(null, "abc") != null) return 2;
+        \\    return forward(.{}, "xyz");
+        \\}
+    , "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\export fn start() u8 { var buf: [6]u8 = undefined; _ = copy(&buf, "abc"); return 0; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\export fn start() u8 { const buf = [7]u8{1,2,3,4,5,6,7}; _ = copy(&buf, "abc"); return 0; }
+    , "start"));
+}
+
 test "fallible tagged unions carry named records through try" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
