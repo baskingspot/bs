@@ -20545,9 +20545,12 @@ const PointerCast = struct {
 
     fn record(cast: PointerCast, q: LayoutQuery, one: LayoutQuery.Single, source: Local) !?Local {
         const s = q.sema;
-        const p = &q.file.program;
         const i = (try s.localTypeOperand(one.child)).toIndex() orelse return null;
-        const inst = try q.containerInst(i) orelse return null;
+        const local = try q.containerInst(i);
+        const imported = if (local == null) try s.tryImportRecord(i.toRef()) orelse return null else null;
+        if (imported) |ty| if (ty.kind != .@"extern") return null;
+        const p = if (imported) |ty| &s.files.by_path.get(ty.file).?.program else &q.file.program;
+        const inst = local orelse imported.?.inst;
         const is_union = p.data(inst).extended.opcode == .union_decl;
         if (!is_union and p.data(inst).extended.opcode != .struct_decl) return null;
         if (one.is_volatile or cast.flags.const_cast) return error.UnsupportedExpression;
@@ -20562,7 +20565,7 @@ const PointerCast = struct {
                     view.child = .{ .overlay = ty };
                     break :blk (try s.unionStorage(ty)).layout;
                 }
-                const ty = try p.recordType(inst) orelse return error.UnsupportedSignature;
+                const ty = imported orelse try p.recordType(inst) orelse return error.UnsupportedSignature;
                 view.child = .{ .record = ty };
                 break :blk (try q.recordLayout(ty)).layout;
             },
@@ -20598,7 +20601,11 @@ const PointerCast = struct {
                 if (required > alignmentBytes(ptr.elem, ptr.alignment)) return error.TypeMismatch;
                 view.ptr = ptr.ptr;
             },
-            else => view.ptr = try cast.recordStorage(q, source, layout.size, required, one.writable, false),
+            else => {
+                if (source == .pointer and source.pointer.allow_zero and !one.allow_zero) return error.TypeMismatch;
+                const indexed = kind == .@"extern" and !is_union and s.elementTarget(cast.source) != null;
+                view.ptr = try cast.recordStorage(q, source, layout.size, required, one.writable, if (indexed) .indexed else .cell);
+            },
         }
         return .{ .cast_record = view };
     }
@@ -20608,10 +20615,10 @@ const PointerCast = struct {
         if (dest.carrier.bits() == 0 or dest.carrier.bits() > 64) return error.UnsupportedSignature;
         const layout = q.integerShape(dest.carrier.bits()).layout;
         const required = if (dest.alignment) |a| a.toByteUnits() else layout.alignment;
-        return cast.recordStorage(q, source, layout.size, required, dest.writable, true);
+        return cast.recordStorage(q, source, layout.size, required, dest.writable, .packed_host);
     }
 
-    fn recordStorage(cast: PointerCast, q: LayoutQuery, source: Local, size: usize, required: usize, writable: bool, packed_host: bool) !ir.Ref {
+    fn recordStorage(cast: PointerCast, q: LayoutQuery, source: Local, size: usize, required: usize, writable: bool, span: enum { cell, packed_host, indexed }) !ir.Ref {
         const address, const alignment = switch (source) {
             .sequence => |seq| blk: {
                 if (!seq.array_ptr or !seq.elem.same(.byte)) return error.UnsupportedExpression;
@@ -20623,7 +20630,13 @@ const PointerCast = struct {
                 if (writable and !ptr.writable) return error.TypeMismatch;
                 if (ptr.is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
                 const cell = q.integerShape(ptr.ty.bits()).layout;
-                if (size > cell.size and (!packed_host or size > ptr.remaining_bytes)) return error.TypeMismatch;
+                if (size > cell.size) switch (span) {
+                    .cell => return error.TypeMismatch,
+                    .packed_host => if (size > ptr.remaining_bytes) return error.TypeMismatch,
+                    // An extern record can start inside a byte slice. Alignment
+                    // belongs to the indexed element, not the slice base.
+                    .indexed => if (ptr.ty != byte) return error.TypeMismatch,
+                };
                 break :blk .{ ptr.ptr, if (ptr.field_alignment) |a| a.toByteUnits() else cell.alignment };
             },
             else => return error.UnsupportedExpression,

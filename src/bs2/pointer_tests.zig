@@ -1316,6 +1316,33 @@ test "cast field reads use the borrowed bytes at the time of access" {
     , "start", 42);
 }
 
+test "a byte element can start an unaligned imported extern record" {
+    const head = "const abi = @import(\"abi.zig\"); fn read(buf: []align(8) ";
+    const mid = "u8, index: usize) u16 { const entry: *";
+    const tail =
+        \\abi.Entry = @ptrCast(&buf[index]);
+        \\    return entry.len;
+        \\}
+        \\export fn start() u16 {
+        \\    var buf: [16]u8 align(8) = .{ 0, 0, 0, 0, 0, 12, 34, 56, 0, 0, 0, 0, 0, 0, 0, 0 };
+        \\    return read(&buf, 1);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ mid ++ "align(1) " ++ tail },
+        .{ .path = "abi.zig", .bytes = "pub const Entry = extern struct { inode: u32, len: u16, kind: u8, name: [0]u8 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 0x220c);
+    files[0].bytes = head ++ "const " ++ mid ++ "align(1) const " ++ tail;
+    try tests.checkFiles(&s, &files, "start", 0x220c);
+    files[0].bytes = head ++ "const " ++ mid ++ "align(1) " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ mid ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "record casts cannot increase alignment or discard const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
