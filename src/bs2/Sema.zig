@@ -11520,6 +11520,12 @@ fn extendedInteger(s: *Sema, target: Inst.Ref, input: Local, ty: Int, explicit: 
     }
 }
 
+fn extendedFromInt(s: *Sema, target: Inst.Ref, input: Local) !Local {
+    if (s.runtimeInteger(input)) |ty| return s.extendedInteger(target, input, ty, true);
+    const n = try s.comptimeInteger(input);
+    return .{ .extended_float = try s.extendedCast(target, .{ .float_literal = try n.toFloat(f128, true) }, true) };
+}
+
 fn coerceExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
     if (input == .extended_pair) {
         if (input.extended_pair.bits.ty != extendedCarrier(target)) return error.TypeMismatch;
@@ -16432,9 +16438,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (target != .ref) break :blk false;
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
-                if (tag == .float_from_int and target.extendedFloat()) {
-                    if (s.runtimeInteger(operand)) |ty| return s.extendedInteger(target.ref, operand, ty, true);
-                }
+                if (tag == .float_from_int and target.extendedFloat()) return s.extendedFromInt(target.ref, operand);
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
                 if (tag == .bitcast) return s.extendedBits(target.ref, input);
@@ -18157,6 +18161,7 @@ fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Loca
 }
 
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
+    if (tag == .float_from_int) return s.floatFromIntVector(dest, value);
     const elem = try vectorScalar(dest);
     if (tag == .truncate and elem == .integer and (value == .vector_arg or value == .indirect_vector)) {
         const src = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
@@ -18183,14 +18188,6 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
                 r.* = try s.intCast(lane, elem.integer, tag == .int_cast);
             }
         },
-        .float_from_int => {
-            if (elem != .float or !value.integerVector()) return error.TypeMismatch;
-            if (try s.packedCast(value, elem, refs)) |result| return result;
-            for (refs, 0..) |*r, n| {
-                const lane: Operand = .typed(vectorInt(value), try s.vectorLane(value, @intCast(n)));
-                r.* = try s.floatFromInteger(.{ .integer = lane }, elem.float, true);
-            }
-        },
         .float_cast => {
             if (elem != .float or value != .float_vector) return error.TypeMismatch;
             if (try s.packedCast(value, elem, refs)) |result| return result;
@@ -18199,6 +18196,42 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
         else => unreachable,
     }
     return .lanes(elem, refs);
+}
+
+fn integerLane(s: *Sema, value: Local, j: usize) !Local {
+    return switch (value) {
+        .vector_arg => |v| numberLocal(v.lanes[j]),
+        .indirect_vector => |v| v.read(s, j),
+        .wide_vector => |v| .{ .wide = v.lanes[if (v.lanes.len == 1) 0 else j] },
+        else => .{ .integer = .typed(vectorInt(value), try s.vectorLane(value, @intCast(j))) },
+    };
+}
+
+fn floatFromIntVector(s: *Sema, dest: Program.Vector, input: Local) !Local {
+    const value = if (input == .vector_arg and !input.vector_arg.ty.indirect()) try s.argumentLanes(input.vector_arg) else input;
+    if (value.integerVector()) {
+        if (vectorLen(value) != dest.len) return error.TypeMismatch;
+    } else if (value == .wide_vector) {
+        if (value.wide_vector.len != dest.len) return error.TypeMismatch;
+    } else {
+        const src = switch (value) {
+            .vector_arg => |v| v.ty,
+            .indirect_vector => |v| v.ty,
+            else => return error.TypeMismatch,
+        };
+        if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
+    }
+    if (dest.lane.child().extendedFloat()) {
+        const out = try IndirectVector.init(s, dest);
+        for (0..dest.len) |j| try out.write(s, j, try s.extendedFromInt(dest.lane.ref, try s.integerLane(value, j)));
+        return .{ .indirect_vector = out };
+    }
+    const elem = try vectorScalar(dest);
+    if (elem != .float) return error.TypeMismatch;
+    const refs = try s.arena.alloc(ir.Ref, dest.len);
+    if (try s.packedCast(value, elem, refs)) |result| return result;
+    for (refs, 0..) |*r, j| r.* = try s.floatFromInteger(try s.integerLane(value, j), elem.float, true);
+    return .{ .float_vector = refs };
 }
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
@@ -46023,9 +46056,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // Bind immutable lanes directly in expanded calls. Passing an
             // address would lose the numbers before a comptime reduction.
             const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
+            const fold_vector = folding and switch (g.result) {
+                .type_call => true,
+                .parameter => |n| n < index and instance[n] == .type_arg and instance[n].type_arg == .vector,
+                else => false,
+            };
             if (folding and !sig.discarded.isSet(index)) {
                 if (sig.indirect_vectors[index]) |source| if (instance[source] == .type_arg) {
-                    if (g.result == .type_call or (g.result == .vector_child and g.result.vector_child == source) or (g.result == .parameter and g.result.parameter == source)) {
+                    if (fold_vector or (g.result == .vector_child and g.result.vector_child == source)) {
                         if (try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector)) |known| {
                             instance[index] = known;
                             if (g.result != .parameter) inline_only = true;
@@ -46034,7 +46072,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     }
                 };
             }
-            const fold_vector = folding and (g.result == .type_call or (g.result == .parameter and std.meta.eql(g.result, param.ty)));
             if ((returns_vector or fold_vector) and instance[index] == .fixed and sig.vector_lens[index] != 0 and
                 (sig.scalars[index] == .integer or (folding and sig.scalars[index] == .float)))
             {

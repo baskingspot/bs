@@ -533,6 +533,60 @@ test "runtime integer conversion preserves sticky bits, even ties and signed min
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "comptime conversions keep integer lanes when the result type changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn convert(comptime R: type, comptime T: type, v: T) R { return @floatFromInt(v); }
+        \\fn check(comptime T: type, comptime v: T) bool {
+        \\    const f = comptime convert(@Vector(2, f32), T, v);
+        \\    return f[0] == -16777216 and f[1] == 16777220;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(@Vector(2, i256), .{ -16777217, 16777219 })) return 1;
+        \\    if (!check(@Vector(2, i32), .{ -16777217, 16777219 })) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "wide integer vectors round each binary128 lane independently" {
+    // At 2^190 one ulp is 2^78. The first three inputs are an even tie,
+    // a sticky bit above that tie and an odd tie. The fourth carries into 2^256.
+    const source =
+        \\noinline fn unsigned(comptime T: type, x: T) bool {
+        \\    const f: @Vector(5, f128) = @floatFromInt(x);
+        \\    const bits: @Vector(5, u128) = @bitCast(f);
+        \\    return bits[0] == 0x40bd0000000000000000000000000000 and
+        \\        bits[1] == 0x40bd0000000000000000000000000001 and
+        \\        bits[2] == 0x40bd0000000000000000000000000002 and
+        \\        bits[3] == 0x40ff0000000000000000000000000000 and bits[4] == 0;
+        \\}
+        \\noinline fn signed(comptime T: type, x: T) bool {
+        \\    const f: @Vector(3, f128) = @floatFromInt(x);
+        \\    const bits: @Vector(3, u128) = @bitCast(f);
+        \\    return bits[0] == 0xc0fe0000000000000000000000000000 and
+        \\        bits[1] == 0xc0bd0000000000000000000000000001 and bits[2] == 0x3fff0000000000000000000000000000;
+        \\}
+        \\fn passU(comptime T: type, comptime v: T) bool { return unsigned(T, v); }
+        \\fn passS(comptime T: type, comptime v: T) bool { return signed(T, v); }
+        \\export fn start() u8 {
+        \\    if (!passU(@Vector(5, u256), .{ (1 << 190) + (1 << 77), (1 << 190) + (1 << 77) + 1, (1 << 190) + (3 << 77), (1 << 256) - 1, 0 })) return 1;
+        \\    if (!passS(@Vector(3, i256), .{ -1 << 255, -((1 << 190) + (1 << 77) + 1), 1 })) return 2;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    var cells: [4096]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [4096]u64 = undefined;
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
 test "private extended float calls keep both words through comparisons and integer casts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
