@@ -67,6 +67,57 @@ test "switch prongs initialize the return slot before leaving the arm" {
     , "start", 41);
 }
 
+test "union pointer captures meet the alignments of all prong labels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { low: u8 align(2), high: u8 align(8), plain: u8 };
+        \\    const S = struct {
+        \\        fn read() u8 {
+        \\            const u = U{ .high = 37 };
+        \\            switch (u) {
+        \\                .high => |*p| if (@TypeOf(p) != *align(8) const u8) unreachable,
+        \\                else => unreachable,
+        \\            }
+        \\            switch (u) {
+        \\                .low, .high => |*p| if (@TypeOf(p) != *align(2) const u8) unreachable,
+        \\                else => unreachable,
+        \\            }
+        \\            switch (u) {
+        \\                .high, .plain => |*p| return if (@TypeOf(p) == *align(1) const u8) p.* else 0,
+        \\                else => unreachable,
+        \\            }
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    , "start", 37);
+}
+
+test "inline union pointer captures respect the incoming pointer alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const U = union(enum) {
+        \\    left: u32, right: u32,
+        \\    fn read(u: *align(2) const @This()) u32 {
+        \\        switch (u.*) {
+        \\            inline .left, .right => |*p| return
+    ;
+    const suffix =
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    const right = U{ .right = 71 };
+        \\    return U.read(&.{ .left = 13 }) + U.read(&right);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " if (@TypeOf(p) == *align(2) const u32) p.* else 0," ++ suffix, "start", 84);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ " @as(*const u32, p).*," ++ suffix, "start"));
+}
+
 test "wide switch items call integer limit functions with the generic type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

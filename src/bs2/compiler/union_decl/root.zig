@@ -49,6 +49,7 @@ pub const Declaration = struct {
         name: []const u8,
         payload: Inst.Ref,
         value: ?Inst.Ref,
+        align_body: ?[]const Inst.Index,
     };
 
     pub fn next(d: *Declaration) !?Field {
@@ -58,11 +59,17 @@ pub const Declaration = struct {
             .name = d.zir.nullTerminatedString(f.name),
             .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .type) else .void_type,
             .value = if (f.value_body) |body| try result(d.zir, d.owner, body, .value) else null,
+            .align_body = f.align_body,
         };
     }
 };
 
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
+    if (zir.getUnionDecl(owner).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
+    return readWithAlignment(zir, owner);
+}
+
+pub fn readWithAlignment(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getUnionDecl(owner);
     const tag: Declaration.Tag = switch (decl.kind) {
         .auto => .ordinary,
@@ -74,7 +81,6 @@ pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     };
     // Captures can belong solely to lazy namespace declarations. Reject
     // a capture only when a field or tag actually reads it.
-    if (decl.field_align_body_lens != null) return error.UnsupportedUnionAlignment;
     if (decl.field_names.len == 0) return error.EmptyUnion;
     return .{
         .zir = zir,
