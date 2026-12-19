@@ -68,7 +68,7 @@ pub const Vector = union(enum) {
         }
     }
 };
-pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null };
+pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null, returned: bool = false };
 
 gpa: Allocator,
 scratch: Allocator,
@@ -199,6 +199,7 @@ fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) 
 }
 
 pub const Outputs = struct {
+    returned: bool = false,
     result: union(enum) {
         direct: Result,
         words: Int,
@@ -307,7 +308,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     // Even an empty evaluation prevents replay without re-evaluating it.
     try parent.visit(reached);
     // Freeze the wrapper's result before committing any scalar writes.
-    const result: Value = switch (graph.outputs.result) {
+    var result: Value = switch (graph.outputs.result) {
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
                 .single, .optional_single, .descriptor_ptr, .slice, .optional_slice => {
@@ -384,6 +385,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         // Existing field aliases point into this array.
         @memcpy(r.state.words.items, next.words.items);
     }
+    result.returned = graph.outputs.returned;
     return result;
 }
 

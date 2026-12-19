@@ -218,7 +218,7 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
     const nodes = tree.blockStatements(buf, node) orelse return error.UnsupportedBody;
     if (nodes.len == 0 or !tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return error.UnsupportedBody;
     const explicit = tree.nodeTag(nodes[nodes.len - 1]) == .@"break";
-    const body = try checkedBody(tree, zir, node, block, tree.nodeMainToken(node) - 2);
+    const body = try checkedBody(tree, zir, node, block, tree.nodeMainToken(node) - 2, null);
     const fallback = breakOperand(zir, body);
     if (!explicit and fallback != .void_value) {
         // AstGen coerces implicit void to the enclosing result type. Leave
@@ -232,18 +232,18 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
 /// An unbraced comptime if or catch yields the conditional directly instead of
 /// wrapping it in ensure_result_used like a statement inside braces.
 pub fn ifStatement(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) !Inst.Index {
-    const body = try checkedBody(tree, zir, node, block, null);
+    const body = try checkedBody(tree, zir, node, block, null, null);
     if (body.len != 2 or breakOperand(zir, body) != body[0].toRef() or zir.instructions.items(.tag)[@backingInt(body[0])] != .block) return error.UnsupportedBody;
     return body[0];
 }
 
-pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}![]const Inst.Index {
-    const body = try checkedBody(tree, zir, node, block, null);
+pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, returns: ?*bool) error{UnsupportedBody}![]const Inst.Index {
+    const body = try checkedBody(tree, zir, node, block, null, returns);
     if (zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand != .void_value) return error.UnsupportedBody;
     return body[0 .. body.len - 1];
 }
 
-fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, label: ?Ast.TokenIndex) error{UnsupportedBody}![]const Inst.Index {
+fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, label: ?Ast.TokenIndex, returns: ?*bool) error{UnsupportedBody}![]const Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
     if (tree.language != .zig_0_17 or inst.tag != .block_comptime) return error.UnsupportedBody;
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
@@ -252,8 +252,9 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
-    // Even a folded guard or an expression buried in an argument must
-    // never transfer control out of the isolated wrapper.
+    // Only a statement wrapper with a return destination may select a
+    // function exit. Its result cannot also encode a try failure site.
+    var has_try = false;
     var continues: usize = 0;
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
         .keyword_break => {
@@ -261,9 +262,7 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
             const colon: Ast.TokenIndex = @intCast(token + 1);
             if (tree.tokenTag(colon) != .colon or !std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) return error.UnsupportedBody;
         },
-        // Statement wrappers reserve their result for a try failure site.
-        // A value wrapper has no such status channel.
-        .keyword_try => if (label != null) return error.UnsupportedBody,
+        .keyword_try => has_try = true,
         .keyword_continue => continues += 1,
         .keyword_return, .keyword_defer, .keyword_errdefer => {
             // A local method has its own control flow, outside the wrapper.
@@ -272,10 +271,14 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
                 const method = tree.nodeData(@fromBackingInt(@intCast(index))).node_and_node[1];
                 const first = tree.firstToken(method);
                 if (first > tree.firstToken(node) and first < token and token < tree.lastToken(method)) break;
-            } else return error.UnsupportedBody;
+            } else {
+                if (tree.tokenTag(@intCast(token)) != .keyword_return) return error.UnsupportedBody;
+                (returns orelse return error.UnsupportedBody).* = true;
+            }
         },
         else => {},
     };
+    if (has_try and (label != null or (returns != null and returns.?.*))) return error.UnsupportedBody;
     // AstGen reserves the wrapper before its contents. Only redispatches
     // to switches inside that wrapper can stay in the isolated evaluation.
     if (continues != 0) {

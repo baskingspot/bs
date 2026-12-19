@@ -1923,7 +1923,13 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
 }
 
 fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Index, result: ?Program.Result) !bool {
-    const bits = (try s.evaluate(owner, block, node)).bits;
+    const value = try s.evaluate(owner, block, node);
+    if (value.returned) {
+        if (s.evaluation.depth == 0 and owner.file.program.inlineBody(owner.decl) == null) return error.RuntimeArgument;
+        try s.endReturn((try s.materializeWord(value)).value);
+        return true;
+    }
+    const bits = value.bits;
     if (bits == 0) return false;
     if (s.evaluation.depth != 0 and result != null and result.?.fallible()) {
         try s.endReturn(try s.coerce(.{ .literal = bits & 255 }, result.?.storage().integer()));
@@ -2119,8 +2125,22 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                 if (ended) return s.finish(.qword);
                 return s.wrapBlock(&.{}, &.{});
             }
-            const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
+            var returns = false;
+            const body = try comptime_call.blockBody(p.tree, p.zir, node, root, &returns);
             const statements = p.tree.blockStatements(&buf, inner) orelse return error.UnsupportedBody;
+            if (returns) {
+                const exit = try s.comptimeExit(statements, body);
+                if (exit.ret) |ret| {
+                    const ty = parent.body_result orelse return error.UnsupportedBody;
+                    if ((ty != .scalar and ty != .plain_void) or ty.indirectLayout() != null) return error.UnsupportedBody;
+                    try s.lowerReturn(ret.toIndex().?, ty);
+                    outputs.returned = true;
+                    result.* = .{ .direct = .{ .word = ty } };
+                    return s.finish(ty.storage());
+                }
+                if (exit.ended) return s.finish(.qword);
+                return s.wrapBlock(&.{}, &.{});
+            }
             return s.wrapBlock(statements, body);
         },
         .field_call, .block => |tag| receiver: {
@@ -2438,6 +2458,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         // AstGen suppresses dbg_var_* in a comptime scope. Match each
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
+            .ret_node => {
+                const dest = s.folded_return orelse return error.UnsupportedBody;
+                if (count >= statements.len or tree.nodeTag(statements[count]) != .@"return") return error.UnsupportedBody;
+                dest.* = i.toRef();
+                return true;
+            },
             .call, .field_call, .builtin_call => if (!p.callStatement(i)) continue,
             .validate_destructure => {},
             .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove, .atomic_store => {},
@@ -26928,7 +26954,7 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
     var items = body;
     if (ds.comptime_token != null) {
-        items = try comptime_call.blockBody(p.tree, p.zir, stmt, body[0]);
+        items = try comptime_call.blockBody(p.tree, p.zir, stmt, body[0], null);
         // Only fold pure operands here. A call needs the comptime interpreter.
         for (items) |i| switch (p.tag(i)) {
             .int, .float, .as_node, .load, .store_node, .store_to_inferred_ptr => {},
@@ -48102,25 +48128,28 @@ fn platformSwitch(s: *Sema, block: frontend.Zir.UnwrappedSwitchBlock) !?switch_c
     return selected;
 }
 
+// Select the exit before lowering its operand. A trap also ends the block,
+// but has no return operand and must run in the interpreter.
+fn comptimeExit(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Index) !struct { ended: bool, ret: ?Inst.Ref } {
+    const outer = s.folded_return;
+    var ret: ?Inst.Ref = null;
+    s.folded_return = &ret;
+    defer s.folded_return = outer;
+    const ended = try s.wrapStatements(nodes, body, 0);
+    return .{ .ended = ended, .ret = ret };
+}
+
 fn comptimeReturn(s: *Sema, block: Inst.Index) !Inst.Index {
     const p = &s.file.program;
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var buf: [2]Ast.Node.Index = undefined;
     if (p.tree.nodeTag(node) != .@"comptime") return error.UnsupportedBody;
     const nodes = p.tree.blockStatements(&buf, p.tree.nodeData(node).node) orelse return error.UnsupportedBody;
-    const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
-    if (extra.data.reason != .comptime_keyword) return error.UnsupportedBody;
-    const body = p.zir.bodySlice(extra.end, extra.data.body_len);
-    if (nodes.len == 0 or p.tree.nodeTag(nodes[nodes.len - 1]) != .@"return" or body.len < 2) return error.UnsupportedBody;
-    const ret = body[body.len - 2];
-    if (p.tag(ret) != .ret_node or try p.exitTarget(body[body.len - 1], .break_inline) != block) return error.UnsupportedBody;
-    // wrapStatements has no return destination. Never skip an earlier exit.
-    for (p.tree.firstToken(node)..p.tree.firstToken(nodes[nodes.len - 1])) |token| switch (p.tree.tokenTag(@intCast(token))) {
-        .keyword_return, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
-        else => {},
-    };
-    if (try s.wrapStatements(nodes[0 .. nodes.len - 1], body[0 .. body.len - 2], 0)) return error.UnsupportedBody;
-    return ret;
+    var returns = false;
+    const body = try comptime_call.blockBody(p.tree, p.zir, node, block, &returns);
+    if (!returns) return error.UnsupportedBody;
+    const exit = try s.comptimeExit(nodes, body);
+    return (exit.ret orelse return error.UnsupportedBody).toIndex().?;
 }
 
 fn switchSource(s: *const Sema, i: Inst.Index) Inst.Ref {

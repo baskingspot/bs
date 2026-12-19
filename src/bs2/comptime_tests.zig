@@ -1656,13 +1656,42 @@ test "only the executed failure escapes a comptime block" {
     try testing.expectError(error.ReachedUnreachable, s.supply("test { comptime { unreachable; } }"));
 }
 
-test "comptime blocks cannot replay runtime values or return from the caller" {
+test "a comptime block exits its function at the first selected return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get() u8 { comptime { return 42; } }
+        \\export fn start() u8 { return comptime get(); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\inline fn get(comptime flag: bool) u8 {
+        \\    comptime {
+        \\        if (flag) return 0;
+        \\        if (flag) @compileError("dead");
+        \\        return 7;
+        \\    }
+        \\}
+        \\export fn start() u8 { return get(true) + get(false); }
+    , "start", 7);
+    try tests.checkSource(&s,
+        \\fn T(comptime flag: bool) type { comptime { if (flag) return u8; return u16; } }
+        \\export fn start() u8 { return @sizeOf(T(true)) + @sizeOf(T(false)); }
+    , "start", 3);
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\inline fn get() u8 { comptime { if (false) return 0; @compileError("active"); } }
+        \\export fn start() u8 { return get(); }
+    , "start"));
+    try testing.expectEqualStrings("active", s.diagnostic.?.reason.lowering);
+}
+
+test "comptime blocks cannot replay runtime values or exit runtime functions" {
     const prefix = "fn n() u8 { return 7; } export fn start() u8 { ";
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "const x = n(); comptime { if (x != 7) unreachable; } return 1; }", "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "var x: u8 = 6; x += 1; comptime { if (x != 7) unreachable; } return 1; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "comptime { if (false) return 9; } return 1; }", "start"));
+    try tests.checkSource(&s, prefix ++ "comptime { if (false) return 9; } return 1; }", "start", 1);
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "comptime { if (true) return 9; } return 1; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var x: u8 = 6; comptime { x = 1; } return x; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "comptime { if (n() == 7) { _ = n(); unreachable; } } return 1; }", "start"));
 }
