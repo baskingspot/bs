@@ -5530,7 +5530,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 }
                 var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
                 var site: Program.generic.Site = .declaration;
-                var current = decl.file.program.resolveFunction(decl.decl, instance, null, &named, decl.context(s.symbols), &site) catch |err| switch (err) {
+                var current = decl.file.program.resolveFunction(s.symbols, decl.decl, instance, null, &named, decl.context(s.symbols), &site) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
                 };
@@ -5655,7 +5655,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const inline_body = if (known != null) p.inlineBody(decl) else null;
     var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     var site: Program.generic.Site = .declaration;
-    const info = p.resolveFunction(decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
+    const info = p.resolveFunction(s.arena, decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
     s.return_enum = named.result;
     if (named.packed_result) |*ty| s.return_packed = ty;
     if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
@@ -24049,7 +24049,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     const bound = try s.resolve(target, scope, &reached, &origin, null);
     var named: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = bound.enclosing, .call = &reached };
     var site: Program.generic.Site = .declaration;
-    var info = bound.file.program.resolveFunction(bound.decl, &.{}, null, &named, bound.context(s.symbols), &site) catch |err| return s.signatureFailure(bound, site, err);
+    var info = bound.file.program.resolveFunction(s.symbols, bound.decl, &.{}, null, &named, bound.context(s.symbols), &site) catch |err| return s.signatureFailure(bound, site, err);
     if (info.signature.variadic) return error.UnsupportedSignature;
     info.signature.discarded = .empty;
     if (use == .infer) {
@@ -30221,6 +30221,9 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     var value: Program.Factory = .init(.{ .local = .{ .prefix = prefix, .source = scope.source.? } }, owner, params, s.caller.instance);
     try s.freezeCaptures(&value);
     if (value.args.len == 0) return scope;
+    // An expanded caller's arguments are temporary unless freezeCaptures
+    // already copied them along with the additional locals.
+    if (s.inline_parent != null and value.args.ptr == s.caller.instance.ptr) value.args = try s.symbols.dupe(Program.Argument, value.args);
     const factory = try s.symbols.create(Program.Factory);
     factory.* = value;
     if (s.caller.enclosing) |outer| if (outer.factory != null) for (captures) |capture| {
@@ -54886,7 +54889,7 @@ fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
 fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.Signature, result_enum: ?*const Enum } {
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
     var site: Program.generic.Site = .declaration;
-    const actual = decl.file.program.resolveFunction(decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
+    const actual = decl.file.program.resolveFunction(s.symbols, decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
     return .{ .signature = actual.signature, .result_enum = named.result };
 }
 
@@ -59166,13 +59169,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (count == 0 or count > Program.max_parameters) return error.UnsupportedSignature;
         spec = try Program.generic.decodeAt(callee.zir, func, try s.arena.alloc(Program.generic.Parameter, count), &site, &.{});
     }
-    const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
+    // Expansion leaves no call dependency. Build the argument list and
+    // parameter columns in scratch; their referenced types keep their owners.
+    var instance = try s.arena.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     if (scope == .local and expansion != null and spec == null) named.inline_namespace = scope.local;
     const function = if (spec == null)
-        callee.resolveFunction(decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)
+        callee.resolveFunction(s.symbols, decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)
     else
         null;
-    var sig: Program.Signature = if (function) |f| f.signature else try .init(s.symbols, instance.len, undefined, instance);
+    var sig: Program.Signature = if (function) |f| f.signature else try .init(s.arena, instance.len, undefined, instance);
     if (sig.naked) return error.UnsupportedCallConv;
     // Inferred sets normally collect names during expansion. A noinline
     // call needs the specialized body before we can interpret its status.
@@ -60011,6 +60016,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
     }
     if (action == .keep_frame and (expansion != null or kind != .emitted)) return error.UnsupportedSignature;
+    // Returned namespaces and callbacks can keep the factory arguments.
+    if (kind == .type_value or kind == .function) {
+        instance = try s.symbols.dupe(Program.Argument, instance);
+        sig.instance = instance;
+    }
     if (kind == .type_value and decl.enclosing == null and slots == 0) factory_call: {
         if (inline_only and !call_context.name_only and !borrowsEnum(instance)) break :factory_call;
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
@@ -60252,6 +60262,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
     }
     sig.discarded = frame.placeholders;
+    if (spec != null) {
+        sig = try sig.mutableCopy(s.symbols);
+        sig.instance = try s.symbols.dupe(Program.Argument, instance);
+        decl.instance = sig.instance;
+    }
     const prove_reads = copy_reads != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
     try s.bindings.append(s.arena, .{
         .dependency = .{

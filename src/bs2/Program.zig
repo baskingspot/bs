@@ -6419,8 +6419,8 @@ pub const Signature = struct {
         sig.floats.result = sig.result == .scalar and sig.result.scalar == .float;
     }
 
-    // Parameter columns live with the signature's symbols (or the file for
-    // cached prototypes). Copies share them after resolution.
+    // Copies share the parameter columns after resolution. Use mutableCopy
+    // to move them from lowering scratch to a retained call signature.
     pub fn init(arena: Allocator, count: usize, result_type: Result, instance: []const Argument) !Signature {
         if (count > max_parameters) return error.UnsupportedSignature;
         const sig: Signature = .{
@@ -8152,7 +8152,7 @@ pub fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
 
 pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Function {
     var site: generic.Site = .declaration;
-    return p.resolveFunction(decl, instance, null, null, null, &site);
+    return p.resolveFunction(p.local_records.arena, decl, instance, null, null, null, &site);
 }
 
 pub fn externRecord(p: *const Program, name: []const u8) !*const Record {
@@ -8191,7 +8191,9 @@ fn externType(p: *const Program, operand: Inst.Ref, passing: pointer.Passing) !E
 
 pub const Context = struct { arena: Allocator, factory: *Factory };
 
-pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
+// The caller owns the parameter columns. Resolving the body needs them only
+// during lowering, while a call dependency keeps them through replay.
+pub fn resolveFunction(p: *const Program, columns: Allocator, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits: u32 = 0;
     var variadic = false;
@@ -8223,7 +8225,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         const scratch = if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.arena;
         const spec = try p.genericSignature(decl, scratch, resolver, context, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
-        var sig: Signature = try .init(if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols, params.len, undefined, instance);
+        var sig: Signature = try .init(columns, params.len, undefined, instance);
         sig.code_alignment = try p.declAlignment(decl);
         var layout: CallLayout = .empty;
         for (spec.params, instance, 0..) |param, arg, index| {
@@ -8239,7 +8241,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         return .{ .body = info.body, .params = params, .signature = sig };
     }
     if (naked and info.total_params_len != 0) return error.UnsupportedSignature;
-    var function_info = try p.parameters(decl, info, noalias_bits, variadic, c_convention, resolver, context, site);
+    var function_info = try p.parameters(columns, decl, info, noalias_bits, variadic, c_convention, resolver, context, site);
     if (naked) {
         switch (function_info.signature.result) {
             .never, .plain_void => {},
@@ -9354,7 +9356,7 @@ fn indirectRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: 
     return .{ .record = record, .depth = depth - 1 };
 }
 
-fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, c_abi: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
+fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, c_abi: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
@@ -9362,7 +9364,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         site.* = .result;
         return err;
     };
-    var sig: Signature = try .init(if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols, info.total_params_len, result_type, &.{});
+    var sig: Signature = try .init(columns, info.total_params_len, result_type, &.{});
     sig.code_alignment = try p.declAlignment(decl);
     if (variadic) {
         errdefer site.* = .result;

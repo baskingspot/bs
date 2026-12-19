@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a local method retains its inline caller's type and value after lowering" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(comptime T: type, x: struct { n: T }) struct { sum: T } {
+        \\    return .{ .sum = x.n + 1 };
+        \\}
+        \\inline fn inner(comptime T: type, comptime bias: u8, x: T) u8 {
+        \\    const Local = struct {
+        \\        fn run(n: T) u8 { return @as(u8, @intCast(read(T, .{ .n = n }).sum)) + bias; }
+        \\    };
+        \\    return Local.run(x);
+        \\}
+        \\inline fn outer(comptime T: type, comptime bias: u8, x: T) u8 { return inner(T, bias, x); }
+        \\export fn start() u8 { return outer(u8, 3, 10) + outer(W, B, 20); }
+    ;
+    const first = "const W = u32; const B = 7;\n" ++ body;
+    try tests.checkSource(&s, first, "start", 42);
+    try tests.checkSource(&s, "const shift = 123;\n" ++ first, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, "const W = u16; const B = 9;\n" ++ body, "start", 44);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, first, "start", 42);
+}
+
 test "a sibling factory specializes slice types, a context and a boolean for a by-value receiver" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
