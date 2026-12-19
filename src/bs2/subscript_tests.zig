@@ -10,6 +10,82 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "borrowed record slice fields keep their declaring type and access across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Item = struct { pad: u64, n: u32 };
+        \\pub const Group = struct {
+        \\    pub const Entry = Item;
+        \\    pub const Other = struct { pad: u64, n: u32 };
+        \\};
+        \\pub fn check(i: usize) u32 {
+        \\    var data: [2]Item = undefined;
+        \\    data[0].n = 5;
+        \\    data[1].n = 30;
+        \\    const raw = Raw{ .items = &data };
+        \\    run(&raw, i);
+        \\    return data[0].n * 2 + data[1].n;
+        \\}
+        \\const Raw = struct { items: []Item };
+        \\fn update(p: *Item) void { p.n += 7; }
+        \\fn run(raw: *const anyopaque, i: usize) void {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    const item = &v.items[i];
+        \\    update(item);
+        \\}
+        \\pub const View = struct { items: []
+    ;
+    const root = "export fn start() u32 { return @import(\"api.zig\").check(";
+    const tail = "); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "1" ++ tail },
+        .{ .path = "api.zig", .bytes = api ++ "Group.Entry };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 47);
+    files[0].bytes = root ++ "2" ++ tail;
+    try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+    files[0].bytes = root ++ "0" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 54);
+    files[1].bytes = api ++ "align(8) Group.Entry };";
+    try tests.checkFiles(&s, &files, "start", 54);
+    files[1].bytes = api ++ "align(1) Group.Entry };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "const Group.Entry };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "Group.Other };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "indexed union slice field uses the descriptor length and the whole union stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Raw = struct { items: []u64 };
+        \\const View = @import("view.zig").View;
+        \\fn run(raw: *const anyopaque, i: usize) u32 {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    const p = &v.items[i].small;
+        \\    p.* += 3;
+        \\    return p.*;
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [_]u64{ 10, 39 };
+        \\    const raw = Raw{ .items = &data };
+        \\    return run(&raw,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ "1); }" },
+        .{ .path = "view.zig", .bytes =
+        \\const Group = struct { const Slot = extern union { wide: u64, small: u32 }; };
+        \\pub const View = struct { items: []Group.Slot };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = source ++ "2); }";
+    try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+}
+
 test "inferred arrays of record slices keep separate lengths and access" {
     var s = Session.init(gpa);
     defer s.deinit();

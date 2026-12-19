@@ -925,7 +925,7 @@ const Local = union(enum) {
     union_slot: UnionSlot,
     optional_union_slot: UnionSlot,
     union_pointer: UnionValue,
-    union_array: struct { first: UnionSlot, len: u64 },
+    union_array: struct { first: UnionSlot, len: ir.Ref },
     tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool },
     union_value: UnionValue,
     enum_literal: []const u8,
@@ -17238,8 +17238,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 const f = try s.pointerField(ptr.identity, name);
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
-                if (try pointer.decode(&f.file.program.zir, f.ty)) |child|
-                    return s.loadRecordPointer(f.file, child, ptr.ptr, f.offset, ptr.local);
+                if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
             if (obj == .record) {
@@ -17255,9 +17254,10 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 } };
                 if (member.ty == .layout_only) {
                     const f = try PointerLayout.recordMember(s, ty, index);
-                    const owner = s.files.by_path.get(ty.file).?;
-                    if (try pointer.decode(&owner.program.zir, f.raw.ty)) |ptr|
-                        return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
+                    const file = s.files.by_path.getIndex(ty.file).?;
+                    const owner = s.files.by_path.values()[file];
+                    const ns: Files.Namespace = .init(file, ty.inst, ty.name);
+                    if (try s.loadRecordPointer(ns, f.raw.ty, obj.record.ptr, member.offset, obj.record.borrows_local, base)) |value| return value;
                     if (obj.record.field_alignment != null) return null;
                     const elem = try f.embeddedElement(s, owner) orelse return null;
                     return recordBorrow(elem, try s.fieldPtr(obj.record.ptr, member.offset), obj.record.writable(field.lhs), obj.record.borrow == .none or obj.record.local_projection);
@@ -17288,7 +17288,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (binding.dependency.kind != .global) {
                 if (binding.dependency.kind == .data and binding.dependency.kind.data.elem == .union_storage) {
                     const array = binding.dependency.kind.data;
-                    return .{ .union_array = .{ .first = try s.staticUnionSlot(array.elem, try s.dataAddress(binding)), .len = array.len() } };
+                    return .{ .union_array = .{ .first = try s.staticUnionSlot(array.elem, try s.dataAddress(binding)), .len = try s.coerce(.{ .literal = array.len() }, usize_type) } };
                 }
                 var value = try s.dataLocal(binding);
                 if (binding.dependency.sequence_form == .mutable_array) value.sequence.writer = base;
@@ -18704,7 +18704,7 @@ const ElementUse = enum { store, borrow };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
-    try s.checkBound(index, .lt, try s.coerce(.{ .literal = array.len }, usize_type));
+    try s.checkBound(index, .lt, array.len);
     var slot = array.first;
     slot.ptr = try s.indexPtr(slot.ptr, index, slot.storage.layout.size);
     return slot;
@@ -19531,7 +19531,7 @@ fn undefinedVector(s: *Sema, v: Program.Vector) !Local {
 fn unionArray(s: *Sema, u: *const UnionType, len: u64) !Local {
     const storage = try s.unionStorage(u);
     const ptr = try s.stackSpace(try storage.layout.array(len));
-    return .{ .union_array = .{ .first = .{ .ty = u, .storage = storage, .ptr = ptr }, .len = len } };
+    return .{ .union_array = .{ .first = .{ .ty = u, .storage = storage, .ptr = ptr }, .len = try s.coerce(.{ .literal = len }, usize_type) } };
 }
 
 fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
@@ -24224,6 +24224,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             };
             return if (op == .elem_ptr_load) s.arrayCopy(row) else .{ .sequence = row };
         }
+        if (seq.elem == .record and !seq.array and op == .elem_ptr_node)
+            return (try s.recordElementAddress(seq, lhs, start)).value();
         return s.elementValue(seq, start, i.toRef());
     }
     const many = base == .slice_ptr;
@@ -24814,10 +24816,11 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         const source = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
         if (p.tag(source) != .array_init_ref) return error.UnsupportedExpression;
         const literal = try aggregate.arrayInit(&p.zir, source);
-        if (literal.operands.len != array.len) return error.ArrayLengthMismatch;
+        const len = s.knownInt(.typed(usize_type, array.len)) orelse return error.UnsupportedBody;
+        if (literal.operands.len != len) return error.ArrayLengthMismatch;
         const src = try p.arrayType(literal.ty);
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
-        if (src.sentinel != .none or try query.length(src.len, 0) != array.len) return error.ArrayLengthMismatch;
+        if (src.sentinel != .none or try query.length(src.len, 0) != len) return error.ArrayLengthMismatch;
         if (try s.localUnion(src.elem_type) != array.first.ty) return error.TypeMismatch;
         // Evaluate every element before writing any destination bytes.
         const values = try s.arena.alloc(Local, literal.operands.len);
@@ -26467,12 +26470,55 @@ const PointerLayout = struct {
 
 // A pointer field borrows the pointee, not the slot holding its address.
 // In particular, a const result can still point at a writable record.
-fn loadRecordPointer(s: *Sema, file: *const Files.File, ptr: pointer.Type, base: ir.Ref, offset: u32, local: bool) !?Local {
-    if (ptr.passing != .writable and ptr.passing != .read_only) return null;
-    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-    const elem = try params.fileRecord(ptr.elem, .field) orelse return null;
+fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, offset: u32, local: bool, owner: Inst.Ref) !?Local {
+    const file = s.files.by_path.values()[ns.file];
+    const p = &file.program;
+    const inst = ty.toIndex() orelse return null;
+    var alignment: ?std.mem.Alignment = null;
+    const ptr: pointer.Type = if (LayoutQuery.alignedSlice(p, inst)) blk: {
+        const a = try pointer.aligned(&p.zir, p.data(inst).ptr_type);
+        alignment = try pointer.byteAlignment(try p.integer(a.alignment));
+        break :blk .{ .elem = a.child, .passing = a.passing() };
+    } else try pointer.decode(&p.zir, ty) orelse return null;
+    if (ptr.passing == .writable or ptr.passing == .read_only) {
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        const elem = try params.fileRecord(ptr.elem, .field) orelse return null;
+        const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
+        return recordBorrow(elem, addr, ptr.passing == .writable, local);
+    }
+    if (ptr.passing != .slice and ptr.passing != .mutable_slice) return null;
+    if (ptr.elem.toIndex() == null) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&p.zir, ptr.elem, null, &fields);
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const member = try s.files.memberType(s.arena, file, .{ .owner = ns.container, .scope = .file }, path, &reached, &origin);
+    const child = &member.file.program;
+    const index = namespace.ownerIndex(&child.zir, member.ref) orelse return null;
+    if (isPacked(child, member.ref)) return error.UnsupportedSignature;
+    const writable = ptr.passing == .mutable_slice;
     const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
-    return recordBorrow(elem, addr, ptr.passing == .writable, local);
+    const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset + 8 } } });
+    if (child.data(index).extended.opcode == .union_decl) {
+        try s.visit(reached.items);
+        var slot = try s.unionSlot(try s.namedUnion(member.file, index), addr);
+        if (alignment) |a| if (a.toByteUnits() < slot.storage.layout.alignment) return error.TypeMismatch;
+        slot.writable = writable;
+        return .{ .union_array = .{ .first = slot, .len = len } };
+    }
+    const record = try child.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return error.UnsupportedSignature;
+    try s.visit(reached.items);
+    const elem: Program.Element = .{ .record = record };
+    if (underaligned(elem, alignment)) return error.TypeMismatch;
+    return .{ .sequence = .{
+        .elem = elem,
+        .ptr = addr,
+        .len = len,
+        .array = false,
+        .alignment = alignment,
+        .writer = if (writable) owner else .none,
+        .local_storage = local,
+    } };
 }
 
 fn loadOptionalRecordPointer(s: *Sema, owner: Files.Namespace, field: @FieldType(Program.Record.FieldType, "record_pointer"), base: ir.Ref, offset: u32, local: bool) !Local {
@@ -36137,7 +36183,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         try checkAlignment(elem, value.record.field_alignment, alignment);
         return .{ .ptr = value.record.ptr, .local = true };
     };
-    if (elem == .record and (p.tag(address) == .decl_ref or p.tag(address) == .field_ptr or p.tag(address) == .as_node or (p.tag(address) == .extended and !extendedAlloc(p, address)))) {
+    if (elem == .record and (p.tag(address) == .decl_ref or p.tag(address) == .field_ptr or p.tag(address) == .elem_ptr_node or p.tag(address) == .as_node or (p.tag(address) == .extended and !extendedAlloc(p, address)))) {
         const obj = try s.infer(arg, depth + 1, null);
         if (obj != .record or obj.record.borrow == .none or !obj.record.ty.sameType(elem.record)) return error.TypeMismatch;
         try checkAlignment(elem, obj.record.field_alignment, alignment);
@@ -40947,9 +40993,9 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     if (ty == .void_type) return .{ .scalar = .void_value };
     if (try owner.payloadRecord(s, ty)) |record| return .{ .record = record };
     if (try owner.slicePayload(ty)) |elem| return .{ .slice = .{ .elem = elem, .writable = false } };
-    const p = &s.file.program;
+    const p = &owner.file.program;
     if (owner.arrayPayload(ty)) {
-        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const query: LayoutQuery = .{ .sema = s, .file = owner.file };
         const spec = try query.arraySpec(ty);
         if (spec.elem != .scalar) return error.UnsupportedUnionType;
         return .{ .array = .{ .elem = spec.elem, .len = std.math.cast(u32, spec.len) orelse return error.Overflow } };
