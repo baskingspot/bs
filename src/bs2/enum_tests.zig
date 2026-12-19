@@ -1950,7 +1950,8 @@ test "record copies preserve a returned union with an opaque record alternative"
     const body =
         \\const Address = union(enum) { long: Long, short: u16 };
         \\const Socket = struct { handle: Handle, address: Address, const Handle = u32; };
-        \\fn make(n: u16) Socket { return .{ .handle = 7, .address = .{ .short = n } }; }
+        \\fn address(n: u16) Address { return .{ .short = n }; }
+        \\fn make(n: u16) Socket { return .{ .handle = 7, .address = address(n) }; }
         \\export fn start() u32 {
         \\    const item = make(513);
         \\    var copy = item;

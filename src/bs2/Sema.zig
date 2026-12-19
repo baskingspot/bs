@@ -4843,7 +4843,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
-    const aggregate_return = s.return_union != null or s.return_tuple != null or result.recordPayload() != null or result == .error_tagged or result.arrayPayload() != null;
+    const aggregate_return = s.return_union != null or s.return_tuple != null or result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null;
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
@@ -5161,10 +5161,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const ptrs = if (validation) |v| aggregate.Stores.components(&p.zir, v) else &.{};
                     if (ptrs.len != array.len) return error.ArrayLengthMismatch;
                     if (try s.storeArrayElements(s.return_ptr.?, array.elem, ptrs, &components, depth)) return error.UnsupportedBody;
-                } else if (result == .error_tagged) {
+                } else if (result.taggedPayload()) |tagged| {
                     const v = validation orelse return error.TypeMismatch;
                     if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
-                    if (try s.initVariant(s.return_ptr.?, 0, result.error_tagged.payload, v.toRef(), &components, depth)) return error.UnsupportedBody;
+                    if (try s.initVariant(s.return_ptr.?, 0, tagged, v.toRef(), &components, depth)) return error.UnsupportedBody;
                 } else {
                     const ty = result.recordPayload().?;
                     const fields = if (validation) |v| switch (p.tag(v)) {
@@ -5433,7 +5433,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (try s.lowerLoop(stmt, block, result, null)) return true;
                 continue;
             }
-            if (s.deferred.items.len != 0 or result == .record or result == .error_tagged or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
+            if (s.deferred.items.len != 0 or result == .record or result.taggedPayload() != null or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
                 if (try s.statementIf(block, stmt, result, depth)) return true;
                 continue;
             }
@@ -10543,11 +10543,7 @@ const NamedParams = struct {
         }
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
-            var storage: PointerLayout.Field = .{ .raw = &field };
-            _ = try PointerLayout.taggedStorage(s, def.file, def.extended().?, name, &storage, 0, &reached);
-            if (storage.value != .tagged) return error.UnsupportedSignature;
-            try s.visit(reached.items);
-            return storage.value;
+            return .{ .tagged = try params.taggedStorage(def.file, def.extended().?, name, &reached) };
         }
         const name = def.enum_name orelse return error.UnsupportedSignature;
         const i = def.extended().?;
@@ -10935,6 +10931,14 @@ const NamedParams = struct {
         return if (builder.open) null else try builder.finish(params.sema.symbols);
     }
 
+    fn taggedStorage(params: *NamedParams, file: *const Files.File, owner: Inst.Index, name: []const u8, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record.Tagged {
+        var value: Program.Record.FieldType = .layout_only;
+        _ = try PointerLayout.taggedStorage(params.sema, file, owner, name, &value, 0, reached);
+        if (value != .tagged) return error.UnsupportedSignature;
+        try params.sema.visit(reached.items);
+        return value.tagged;
+    }
+
     pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, wrapper: @FieldType(Program.generic.Signature, "wrapper")) !Program.Result {
         const optional = wrapper == .optional;
         if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets)
@@ -10946,6 +10950,11 @@ const NamedParams = struct {
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
+        if (value == .union_type and !optional) {
+            const u = value.union_type;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            return .{ .tagged = try params.taggedStorage(u.file, u.owner, try fileContainerName(u.file, u.owner), &reached) };
+        }
         const int = if (value == .integer) value.integer else blk: {
             if (value != .enum_type) return error.UnsupportedSignature;
             const tag = try value.enum_type.runtimeTag();
@@ -26969,7 +26978,7 @@ const PointerLayout = struct {
             return info.layout;
         };
         if (def.extended()) |i| {
-            if (def.union_name) |name| return taggedStorage(s, def.file, i, name, field, depth, reached);
+            if (def.union_name) |name| return taggedStorage(s, def.file, i, name, if (field) |f| &f.value else null, depth, reached);
             // A nested record such as net.Stream.ReadResult resolves through
             // its parent namespace, not as a file-level record alias.
             if (field == null and def.file.program.data(i).extended.opcode == .struct_decl) {
@@ -27030,7 +27039,7 @@ const PointerLayout = struct {
 
     // A result slot needs every variant's storage, even when no code reads
     // the union. A noreturn payload still contributes a tag, but no bytes.
-    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
+    fn taggedStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Program.Record.FieldType, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const p = &file.program;
         var decl = try union_decl.read(&p.zir, owner);
         if (decl.tag != .inferred) return error.UnsupportedSignature;
@@ -27101,7 +27110,7 @@ const PointerLayout = struct {
                 .tag_offset = shape.tag_offset.?,
                 .layout = shape.layout,
             };
-            field.?.value = .{ .tagged = tagged };
+            field.?.* = .{ .tagged = tagged };
         }
         return shape.layout;
     }
@@ -32910,9 +32919,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endAggregateReturn(result);
     }
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
-    if (result == .error_tagged) {
-        if (try s.initVariant(s.return_ptr.?, 0, result.error_tagged.payload, ref, null, depth)) return error.UnsupportedBody;
-        return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
+    if (result.taggedPayload()) |tagged| {
+        if (try s.initVariant(s.return_ptr.?, 0, tagged, ref, null, depth)) return error.UnsupportedBody;
+        return s.endAggregateReturn(result);
     }
     if (result.recordPayload()) |ty| {
         if (result == .error_record and result.error_record.wrapper != .plain and ref == .null_value) return s.endReturn(try s.packPayload(try s.coerce(.{ .literal = 1 }, byte)));
@@ -35952,6 +35961,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
+    if (call.ty == .tagged) return .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = call.ty.tagged, .borrows_local = call.ty.tagged.has_slice and call.borrows_local } };
     if (call.ty == .record) return .{ .record = call.recordValue() };
     if (call.ty == .const_record_ptr) return .{ .record = .{ .ty = call.ty.const_record_ptr, .ptr = call.value, .borrow = .immutable_data } };
     if (call.ty == .optional_record) return .{ .optional_record = call.recordValue() };

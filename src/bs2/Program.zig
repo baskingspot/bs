@@ -2988,6 +2988,7 @@ pub const Result = union(enum) {
     wide: Int,
     extended: Inst.Ref,
     record: *const Record,
+    tagged: *const Record.Tagged,
     optional_record: *const Record,
     const_record_ptr: *const Record,
     array: FixedArray,
@@ -3171,6 +3172,14 @@ pub const Result = union(enum) {
         };
     }
 
+    pub fn taggedPayload(r: Result) ?*const Record.Tagged {
+        return switch (r) {
+            .tagged => |t| t,
+            .error_tagged => |t| t.payload,
+            else => null,
+        };
+    }
+
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_scalar, .optional_union => |ty| ty.errors,
@@ -3212,7 +3221,7 @@ pub const Result = union(enum) {
         }
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         if (a == .optional_union and !std.meta.eql(a.optional_union.payload, b.optional_union.payload)) return false;
-        if (a == .error_tagged and !Record.FieldType.same(.{ .tagged = a.error_tagged.payload }, .{ .tagged = b.error_tagged.payload })) return false;
+        if (a.taggedPayload()) |t| if (!Record.FieldType.same(.{ .tagged = t }, .{ .tagged = b.taggedPayload().? })) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
         return x.members.len == y.members.len and x.missing(y) == null;
@@ -3239,6 +3248,7 @@ pub const Result = union(enum) {
             .error_array, .error_vector => r.arrayPayload().?.layout(),
             .slice, .optional_slice => |ty| if (ty.passing.isMany()) null else .{ .size = 8, .alignment = 8 }, // length
             .error_slice => |ty| .{ .size = if (ty.payload.passing.isMany()) 8 else 16, .alignment = 8 },
+            .tagged => |ty| ty.layout,
             .error_tagged => |ty| ty.payload.layout,
             .error_scalar => |ty| if (ty.payload.wideOptional()) .{ .size = 16, .alignment = 8 } else if (ty.payload.storage() == .qword) ty.payload.layout() else null,
             else => null,
@@ -3261,9 +3271,9 @@ pub const Result = union(enum) {
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
             .error_array => |a| if (a.optional) .qword else .byte,
             .scalar => |ty| ty.storage(),
-            // Records and arrays return the caller's address, slices the borrowed pointer.
+            // Records, unions and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
+            .wide, .extended, .record, .tagged, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
