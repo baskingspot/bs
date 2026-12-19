@@ -451,6 +451,36 @@ test "type queries on an aligned array do not read undefined slice bounds" {
     try testing.expectError(error.Uninitialized, s.begin(head ++ "return buf[first..end].len; }", "start"));
 }
 
+test "dereferencing the address of an array pointer's ptr field keeps the many pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *const [3]u32) u32 { return (&p.ptr).*[2]; }
+        \\export fn start() u32 { const a: [3]u32 = .{ 11, 22, 43 }; return read(&a); }
+    , "start", 43);
+    const head = "export fn start() u8 { const a: [2:7]u8 = .{ 10, 40 }; const p: *const [2:7]u8 = &a; ";
+    try tests.checkSource(&s, head ++ "return (&p.ptr).*[2]; }", "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const q: *u8 = &(&p.ptr).*[1]; return q.*; }", "start"));
+}
+
+test "a C pointer to an array borrows the entire array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: [2]u8 = .{ 10, 40 };
+        \\    const p: [*c][2]u8 = &a;
+        \\    const elem = &p.*[1];
+        \\    if (@TypeOf(elem) != *u8) return 1;
+        \\    elem.* += 2;
+        \\    return a[1];
+        \\}
+    , "start", 42);
+    const head = "export fn start() u8 { var a: [2]u8 = .{ 10, 40 }; ";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const p: [*c][3]u8 = &a; return p.*[1]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const p: [*c]const [2]u8 = &a; const q: *u8 = &p.*[1]; return q.*; }", "start"));
+}
+
 test "singleton array coercion preserves alignment only at a known zero slice offset" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

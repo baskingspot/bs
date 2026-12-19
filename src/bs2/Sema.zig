@@ -17310,9 +17310,16 @@ fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     const local = try s.localAt(ref, depth) orelse return null;
     if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
     if (local == .sequence and !local.sequence.array and try local.sequence.knownExtent(s)) return arrayAddress(local.sequence);
-    if (local.isC() and local.slice_ptr.elem == .record) {
+    if (local.isC() and (local.slice_ptr.elem == .record or local.slice_ptr.elem == .row)) {
         const ptr = local.slice_ptr;
         if (s.query_depth == 0) try s.rejectAddress(.eq, ptr.ptr);
+        if (ptr.elem == .row) {
+            const row = ptr.elem.row;
+            var seq = ptr.view(ref, try s.coerce(.{ .literal = row.len() }, usize_type));
+            seq.elem = row.element();
+            seq.allow_zero = false;
+            return arrayAddress(seq);
+        }
         return .{ .record = .{ .ty = ptr.elem.record, .ptr = ptr.ptr, .borrow = if (ptr.writable) .writable else .read_only, .local_projection = ptr.local_storage } };
     }
     if (local.isC()) return .{ .pointer = try s.cSingle(local.slice_ptr, false) };
@@ -17409,8 +17416,12 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .call, .field_call, .builtin_call => try s.lowerCall(inst, depth),
         .ref_deref => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
-            if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return .{ .slice_address = addr };
-            const local = try s.derefBase(p.data(inst).un_node.operand, depth + 1) orelse return null;
+            const operand = p.data(inst).un_node.operand;
+            if (s.sliceAliasAddress(operand)) |addr| return .{ .slice_address = addr };
+            const local = try s.derefBase(operand, depth + 1) orelse return null;
+            // The field projection already produced the many pointer. The
+            // dereference cancels & in (&p.ptr).*, not the pointer itself.
+            if (local == .slice_ptr and p.tag(operand.toIndex().?) == .field_ptr) return local;
             if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr or local == .pointer_word) break :blk local;
             if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
                 var slots = local.vector_ptr.slots;
@@ -39879,7 +39890,7 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if (PointerCast.read(p, arg)) |cast| return cast.contextual(s, arg, elem, passing, alignment, depth);
     const required = alignmentBytes(elem, alignment);
     if (passing.isC()) {
-        if (elem != .record and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedSignature;
+        if (elem != .record and elem != .row and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedSignature;
         if (try s.cInteger(arg, depth)) |n| {
             const address = try s.cAddress(n);
             return .{ .slice_ptr = .{ .elem = elem, .ptr = address, .writable = writable, .is_c = true, .alignment = alignment } };
@@ -39904,6 +39915,12 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             // destination many pointer requires its sentinel.
             if (!terminated and !seq.array_ptr) return error.TypeMismatch;
             var many = seq.many(s);
+            // *[N]T borrows one whole row for [*c][N]T, rather than N elements.
+            if (passing.isC() and elem == .row and seq.elem.same(elem.row.element())) {
+                if (try seq.fixedLen(s) != elem.row.len()) return error.TypeMismatch;
+                many.elem = elem;
+                break :blk many;
+            }
             if (passing.emptyView(seq.array_ptr, s.knownInt(.typed(usize_type, seq.len)), seq.sentinel)) {
                 many.writable = writable;
                 many.alignment = alignment;
