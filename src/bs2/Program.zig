@@ -1789,6 +1789,10 @@ pub const Element = union(enum) {
         return sliceType(ptr);
     }
 
+    pub fn isOpaque(e: Element) bool {
+        return e == .incomplete and (e.incomplete == null or e.incomplete.?.extended.opcode == .opaque_decl);
+    }
+
     pub fn same(a: Element, b: Element) bool {
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .union_storage and b == .union_storage) {
@@ -6544,6 +6548,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 const ref = try generic.Callback.checkType(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.resolveResult(ref, false);
             }
+            if (p.tag(last) == .ptr_type) if (try pointer.decode(&p.zir, last.toRef())) |ptr| {
+                const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
+                if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or (body.len == 2 and ptr.elem == .anyopaque_type))) {
+                    const child = try p.optionalChild(ptr.elem, resolver);
+                    if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };
+                }
+            };
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
                 const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.computedResult(decl, call, &.{});

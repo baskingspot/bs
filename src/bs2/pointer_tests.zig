@@ -1302,6 +1302,40 @@ test "slice length writes update the borrowed descriptor without replacing its d
     , "start"));
 }
 
+test "opaque pointer locals retain identity, access and declared alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = opaque {};
+        \\const B = opaque {};
+        \\fn keep(p: *A) *A { var q = p; _ = &q; return q; }
+        \\export fn start() u32 {
+        \\    var x: u32 = 37;
+        \\    const a: *A = @ptrCast(&x);
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const saved: *const A = keep(a);
+        \\    const view: *const u32 = @ptrCast(@alignCast(saved));
+        \\    const erased: ?*align(@alignOf(u32)) anyopaque = &x;
+        \\    var current: *align(4) anyopaque = &x;
+        \\    current = erased.?;
+        \\    const write: *u32 = @ptrCast(current);
+        \\    write.* += 5;
+        \\    return view.*;
+        \\}
+    , "start", 42);
+    inline for (.{
+        "const b: *B = a; _ = b;",
+        "const b: *A = &x; _ = b;",
+        "const b: *const A = a; _ = keep(b);",
+        "const b: *const A = a; const c: *u32 = @ptrCast(@alignCast(b)); _ = c;",
+        "const b: *const u32 = &x; const c: *anyopaque = b; _ = c;",
+        "const b: *align(8) anyopaque = &x; _ = b;",
+        "const b: ?*align(8) anyopaque = &x; _ = b;",
+        "const b: *anyopaque = &x; const c: *u32 = @ptrCast(b); _ = c;",
+    }) |body| try testing.expectError(error.TypeMismatch, s.begin(head ++ "_ = keep(a); " ++ body ++ " return 0; }", "start"));
+}
+
 test "opaque contexts borrow the caller's record across direct and indirect calls" {
     const source =
         \\const R = struct { n: usize };
