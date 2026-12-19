@@ -33642,11 +33642,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .record_slice => return error.UnsupportedBody,
             .sentinel_slice => {
-                if (!nullableStrings(field.ty)) return error.UnsupportedBody;
-                const seq = try s.sequenceAs(init_field.operand, .{
-                    .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
-                    .passing = .slice_z,
-                }, depth + 1);
+                const seq = if (optionalSentinelBytes(field.ty))
+                    try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
+                else if (nullableStrings(field.ty))
+                    try s.sequenceAs(init_field.operand, .{
+                        .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
+                        .passing = .slice_z,
+                    }, depth + 1)
+                else
+                    return error.UnsupportedBody;
                 try s.writeSliceField(ptr, offset + field.offset, seq);
                 borrows_local = borrows_local or seq.local_storage;
             },
@@ -34398,6 +34402,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         // Field decoding checks that these defaults are null.
+        if (optionalSentinelBytes(field.ty)) {
+            if (overridden) continue;
+            const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+            try s.storePair(ptr, offset + field.offset, zero, zero);
+            initialized += 1;
+            continue;
+        }
         if (field.ty == .slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
             if (!overridden) {
                 if (field.ty == .optional_context) {
@@ -38839,6 +38850,9 @@ const PointerLayout = struct {
                         ty = .layout_only;
                     },
                     .slice => |slice| if (slice.optional and !try nullDefault(p, f.raw.*, body)) {
+                        ty = .layout_only;
+                    },
+                    .sentinel_slice => if (!optionalSentinelBytes(ty) or !try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
                     .array => |a| if (a.sentinel != null) {
@@ -64614,6 +64628,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional_error => |codes| .{ .optional_error = try s.loadFieldError(record.ptr, f.offset, codes) },
         .scalar => |ty| s.loadScalarAt(record.ptr, f.offset, ty, false),
         .slice_string, .slice, .sentinel_slice => blk: {
+            if (optionalSentinelBytes(f.ty)) return s.loadOptionalSentinelBytes(record.ptr, f.offset, record.borrows_local);
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });
             if (f.ty == .slice_string) break :blk .strings(ptr, len, false);

@@ -9,6 +9,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional sentinel slice fields distinguish the null default from an empty string" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Paths = struct { path: ?[:0]const u8 = null };
+        \\fn read(paths: Paths) u8 {
+        \\    if (paths.path) |path| return @intCast(path.len);
+        \\    return 37;
+        \\}
+        \\export fn start() u8 { return read(.{}) + read(.{ .path = "hello" }) + read(.{ .path = "" }); }
+    , "start", 42);
+}
+
 test "optional enum fields preserve full-width tags across orelse and error capture" {
     var s = Session.init(gpa);
     defer s.deinit();
