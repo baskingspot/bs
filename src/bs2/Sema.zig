@@ -53800,7 +53800,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                     field.* = .{ .ty = .{ .array = .{ .ty = array, .sentinel = null } } };
                     continue;
                 }
-                if (!seq.array and !seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) {
+                if (!seq.array and !seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) {
                     field.* = .{ .ty = .{ .pointer = try seq.sliceInfo(s) } };
                     continue;
                 }
@@ -53867,7 +53867,8 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             }
             if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
-            if ((try seq.sliceInfo(s)).child == byte) continue;
+            _ = try seq.sliceInfo(s);
+            continue;
         }
         switch (element.*) {
             .undefined_value, .undef => {},

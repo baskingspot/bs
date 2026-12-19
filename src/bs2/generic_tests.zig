@@ -8470,6 +8470,20 @@ test "forwarded tuples preserve pointer types, nulls and caller borrows" {
     , "start"));
 }
 
+test "inferred tuple arguments preserve integer slice width and signedness" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(args: anytype) i16 { return args[0][1] + args[1]; }
+        \\export fn start() u8 {
+        \\    const words = [_]i16{ 7, -300 };
+        \\    const view: []const i16 = &words;
+        \\    return @intCast(read(.{ view, @as(i16, 342) }));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "tuple slices count both words and preserve caller borrows through forwarding" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
