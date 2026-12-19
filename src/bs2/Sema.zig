@@ -10485,12 +10485,15 @@ const NamedParams = struct {
         }
     }
 
+    pub fn mergedSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
+        var builder: Program.SetBuilder = .empty;
+        try params.mergeResult(&builder, ref, 0);
+        return if (builder.open) null else try builder.finish(params.sema.symbols);
+    }
+
     pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, optional: bool) !Program.Result {
-        if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets) {
-            var builder: Program.SetBuilder = .empty;
-            try params.mergeResult(&builder, ref, 0);
-            return .{ .bare_error = if (builder.open) null else try builder.finish(params.sema.symbols) };
-        }
+        if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets)
+            return .{ .bare_error = try params.mergedSet(ref) };
         const value = params.signatureType(ref) catch |err| {
             if (err != error.UnsupportedSignature) return err;
             const set = try params.file.program.errorSet(ref, params);

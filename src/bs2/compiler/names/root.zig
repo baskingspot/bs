@@ -111,6 +111,14 @@ pub fn setPrefix(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) error
     if (ref == .anyerror_type) return body;
     const index = ref.toIndex() orelse return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(index)] == .merge_error_sets) {
+        const pos = std.mem.findScalar(Inst.Index, body, index) orelse return error.UnsupportedSignature;
+        for (body[0..pos]) |step| switch (tags[@backingInt(step)]) {
+            .import, .ref, .decl_ref, .field_ptr, .field_ptr_load, .decl_val, .error_set_decl, .merge_error_sets => {},
+            else => return error.UnsupportedSignature,
+        };
+        return body[pos + 1 ..];
+    }
     if (tags[@backingInt(index)] == .call or tags[@backingInt(index)] == .field_call) {
         const pos = std.mem.findScalar(Inst.Index, body, index) orelse return error.UnsupportedSignature;
         if (pos < 2 or tags[@backingInt(body[pos - 1])] != .dbg_stmt) return error.UnsupportedSignature;

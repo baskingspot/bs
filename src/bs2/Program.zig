@@ -2894,6 +2894,7 @@ pub fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet 
         const set = try ErrorSet.literal(p, index);
         return set;
     }
+    if (@TypeOf(resolver) != @TypeOf(null) and p.tag(index) == .merge_error_sets) return resolver.mergedSet(ref);
     if (@TypeOf(resolver) != @TypeOf(null) and (p.tag(index) == .field_ptr_load or p.tag(index) == .call or p.tag(index) == .field_call)) {
         const set = try resolver.resolveSet(ref);
         return set;

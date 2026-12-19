@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline error set merges preserve both sides of a fallible result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Left = error{First, Shared};
+        \\const Other = struct { pub const Right = error{Shared, Last}; };
+        \\fn read(n: u8) (Left || Other.Right)!u8 {
+        \\    if (n == 0) return error.First;
+        \\    if (n == 1) return error.Last;
+        \\    return n;
+        \\}
+        \\fn value(n: u8) u8 {
+        \\    return read(n) catch |err| switch (err) {
+        \\        error.First => 10,
+        \\        error.Last => 30,
+        \\        error.Shared => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return value(0) + value(1) + value(2); }
+    , "start", 42);
+}
+
 test "zero-bit error payload keeps calls and failures" {
     var s = Session.init(gpa);
     defer s.deinit();
