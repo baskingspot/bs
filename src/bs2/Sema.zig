@@ -21397,10 +21397,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 };
                 // Lower statements only in the selected arm. A lone break
                 // stays on the expression path with its expected type.
-                if (sel.body.len == 2 and p.tag(sel.body[0]) == .block and p.tag(sel.body[1]) == .@"break" and
-                    try p.breakTarget(sel.body[1]) == i and p.data(sel.body[1]).@"break".operand == sel.body[0].toRef())
-                {
-                    const block = sel.body[0];
+                if (try selectedBlock(p, i, sel)) |block| {
                     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
                     var buf: [2]Ast.Node.Index = undefined;
                     if (p.tree.blockStatements(&buf, node)) |stmts| if (stmts.len > 1) {
@@ -35976,9 +35973,9 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     };
     defer s.endSelection(sw, sel);
     const node = try switch_cases.statement(sel.index, p.tree, ds.value_expr);
-    if (sel.body.len != 2 or p.tag(sel.body[0]) != .block or try p.breakTarget(sel.body[1]) != sw or try p.result(sel.body) != sel.body[0].toRef()) return error.UnsupportedBody;
-    if (p.data(sel.body[0]).pl_node.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
-    const next = start + try s.destructureBlock(stmt, sel.body[0], body[start..], result, depth);
+    const selected = try selectedBlock(p, sw, sel) orelse return error.UnsupportedBody;
+    if (p.data(selected).pl_node.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
+    const next = start + try s.destructureBlock(stmt, selected, body[start..], result, depth);
     if (next <= index) return error.UnsupportedBody;
     return next - index - 1;
 }
@@ -50191,6 +50188,12 @@ fn taggedStatement(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, 
     return s.dispatchStatements(i, try s.taggedDispatch(i, &obj, node, depth), result, depth);
 }
 
+fn selectedBlock(p: *const Program, i: Inst.Index, sel: switch_cases.Selection) !?Inst.Index {
+    if (sel.body.len != 2 or p.tag(sel.body[0]) != .block or p.tag(sel.body[1]) != .@"break") return null;
+    if (try p.breakTarget(sel.body[1]) != i or try p.result(sel.body) != sel.body[0].toRef()) return null;
+    return sel.body[0];
+}
+
 fn returnSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection, result: Program.Result, node: Ast.Node.Index, depth: u32) anyerror!void {
     const p = &s.file.program;
     // An explicit return exits the function instead of breaking to the
@@ -50575,6 +50578,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             return s.endReturn(opt.optional_enum.ref);
         }
         if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
+            if (try s.typeSwitch(i)) |sel| {
+                defer s.endSelection(i, sel);
+                if (try selectedBlock(p, i, sel)) |block|
+                    return s.returnExpr(block.toRef(), result, try switch_cases.statement(sel.index, p.tree, node), depth + 1);
+                return s.returnSelection(i, sel, result, node, depth + 1);
+            }
             const tag = try s.enumFieldValue(ty, ref, depth);
             if (result == .scalar) return s.endReturn(tag);
             return s.endReturn(try s.successWord(s.return_ptr, tag, byte));
@@ -62641,9 +62650,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             const sel = try s.typeSwitch(literal) orelse return error.RuntimeArgument;
             defer s.endSelection(literal, sel);
             const source = arm: {
-                if (sel.body.len != 2 or p.tag(sel.body[0]) != .block) break :arm try sel.expression(p.zir, literal);
-                const inner = sel.body[0];
-                if (try p.breakTarget(sel.body[1]) != literal or try p.result(sel.body) != inner.toRef()) return error.UnsupportedExpression;
+                const inner = try selectedBlock(p, literal, sel) orelse break :arm try sel.expression(p.zir, literal);
                 const node = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
                 var buf: [2]Ast.Node.Index = undefined;
                 const stmts = p.tree.blockStatements(&buf, node) orelse break :arm inner.toRef();

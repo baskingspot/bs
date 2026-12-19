@@ -36,6 +36,23 @@ test "qualified enum slices preserve tag values during iteration" {
     , "start", 0);
 }
 
+test "a type switch returning an enum keeps the selected capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(T: type) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"enum" => |e| if (e.mode == .exhaustive) .yes else .no,
+        \\        else => @compileError("expected enum"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { no = 2, yes = 41 };
+        \\    return @intFromEnum(choose(E));
+        \\}
+    , "start", 41);
+}
+
 test "noinline specializations preserve anonymous enum identity across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
