@@ -4245,6 +4245,31 @@ test "indirect calls snapshot imported tagged unions and check nominal parameter
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "callback payloads resolve qualified slice elements in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn run(op: api.Op) usize { return op.send.messages.len + op.send.id; }
+        \\export fn start() usize {
+        \\    const table = api.Table{ .call = run };
+        \\    return table.call(.{ .send = .{ .id = 42, .messages = &.{} } });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const net = @import("net.zig");
+        \\pub const Op = union(enum) {
+        \\    none, send: Send,
+        \\    const Send = struct { id: usize, messages: []net.Message };
+        \\};
+        \\pub const Table = struct { call: *const fn (Op) usize };
+        },
+        .{ .path = "net.zig", .bytes = "pub const Message = struct { id: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "callback snapshots follow imported union payload layouts across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4453,7 +4478,7 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\    write: Write, other: Other,
             \\    pub const Write = struct { const Error = error{Short, Broken}; pub const Result = Error!
         ++ int ++ "; };" ++
-            \\    pub const Other = struct { pub const Result = u32; };
+            \\    pub const Other = struct { const Error = error{Closed}; pub const Result = struct { ?Error, usize }; };
             \\    pub const Result = result: {
             \\        const info = @typeInfo(Op).@"union";
             \\        var types: [info.field_names.len]type = undefined;
@@ -4474,6 +4499,7 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\    if (x == 1) return .{ .write = error.Short };
             \\    if (x == 2) return .{ .write = error.Broken };
             \\    if (x == 3) return error.Canceled;
+            \\    if (x == 4) return .{ .other = .{ error.Closed, 0x100000003 } };
             \\    return .{ .write =
         ++ " " ++ success ++ " };" ++
             \\}
@@ -4488,6 +4514,7 @@ test "a reified callback result distinguishes inner errors from outer cancellati
         ++ " " ++ success ++ ";" ++
             \\}
             \\fn call(x: u8) api.Cancel!Output {
+            \\    if (x == 4) return .{ .other = .{ error.Closed, 0x100000003 } };
             \\    return .{ .write = write(x) catch |err| switch (err) {
             \\        error.Canceled => |e| return e,
             \\        else => |e| e,
@@ -4509,6 +4536,9 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\    if (check(1) != 13) return 2;
             \\    if (check(2) != 11) return 3;
             \\    if (check(3) != 17) return 4;
+            \\    const table = api.Table{ .call = call };
+            \\    const r = api.dispatch(&table, 4) catch return 5;
+            \\    if (r != .other or r.other[1] != 0x100000003 or r.other[0].? != error.Closed) return 6;
             \\    return 42;
             \\}
         ;

@@ -546,7 +546,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     return .{ .slice = .{ .elem = .{ .record = child }, .writable = ptr.passing == .mutable_slice } };
                 // A recursive edge needs only the descriptor layout. Resolve
                 // the element in its declaring file when the slice is used.
-                var target: []const u8 = "";
+                var target: ?names.Path = null;
                 if (p.tag(elem) != .extended or p.data(elem).extended.opcode != .this) {
                     if (p.tag(elem) != .decl_val) return error.UnsupportedSignature;
                     const name = try p.declName(ptr.elem);
@@ -554,12 +554,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                         .sibling => |member| _ = try p.recordDecl(p.zir.getDeclaration(member)),
                         .file => |index| {
                             _ = try p.recordDecl(p.decls.values()[index]);
-                            target = name;
+                            target = .decl(name);
                         },
                         .missing => return error.UnsupportedSignature,
                     }
                 }
-                return .{ .record_slice = .{ .name = target, .writable = ptr.passing == .mutable_slice } };
+                return .{ .record_slice = .{ .target = target, .writable = ptr.passing == .mutable_slice } };
             }
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
             if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
@@ -1617,7 +1617,7 @@ pub const Record = struct {
         slice: struct { elem: Element, writable: bool, optional: bool = false, alignment: ?std.mem.Alignment = null },
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
-        record_slice: struct { name: []const u8, writable: bool },
+        record_slice: struct { target: ?names.Path, writable: bool },
         void_value,
         layout_only,
 
@@ -1652,6 +1652,17 @@ pub const Record = struct {
             return true;
         }
 
+        fn sameTarget(a: ?names.Path, b: ?names.Path) bool {
+            const x = a orelse return b == null;
+            const y = b orelse return false;
+            if (x.fields.len != y.fields.len) return false;
+            for (x.fields, y.fields) |left, right| if (!std.mem.eql(u8, left, right)) return false;
+            return switch (x.start) {
+                .decl => |name| y.start == .decl and std.mem.eql(u8, name, y.start.decl),
+                .import => |path| y.start == .import and std.mem.eql(u8, path, y.start.import),
+            };
+        }
+
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
@@ -1667,7 +1678,7 @@ pub const Record = struct {
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
-            if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and std.mem.eql(u8, a.record_slice.name, b.record_slice.name);
+            if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and sameTarget(a.record_slice.target, b.record_slice.target);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.alignment == b.slice.alignment and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
                 if (b != .error_union) return false;
@@ -1683,14 +1694,7 @@ pub const Record = struct {
                 if (a.record_pointer.optional_child != b.record_pointer.optional_child) return false;
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;
                 if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
-                const x = a.record_pointer.target orelse return b.record_pointer.target == null;
-                const y = b.record_pointer.target orelse return false;
-                if (x.fields.len != y.fields.len) return false;
-                for (x.fields, y.fields) |left, right| if (!std.mem.eql(u8, left, right)) return false;
-                return switch (x.start) {
-                    .decl => |name| y.start == .decl and std.mem.eql(u8, name, y.start.decl),
-                    .import => |path| y.start == .import and std.mem.eql(u8, path, y.start.import),
-                };
+                return sameTarget(a.record_pointer.target, b.record_pointer.target);
             }
             if (a == .callback) {
                 if (b != .callback) return false;

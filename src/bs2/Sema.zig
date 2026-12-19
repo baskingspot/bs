@@ -19377,7 +19377,9 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     .local_projection = obj.record.borrow == .none or obj.record.local_projection,
                     .field_alignment = ty.fieldPointer(obj.record.field_alignment, member),
                 } };
-                if (member.ty == .layout_only) {
+                // A qualified slice may point at a union or a nested alias.
+                // Project it in the owning namespace before assuming a record.
+                if (member.ty == .layout_only or (member.ty == .record_slice and member.ty.record_slice.target != null and member.ty.record_slice.target.?.fields.len != 0)) {
                     const f = try PointerLayout.recordMember(s, ty, index);
                     const file = s.files.by_path.getIndex(ty.file).?;
                     const owner = s.files.by_path.values()[file];
@@ -22224,8 +22226,7 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
     }
     if (ty != .record_slice) return ty;
     const slice = ty.record_slice;
-    if (slice.name.len == 0) return error.UnsupportedExpression;
-    const child = try s.fieldRecord(record, .decl(slice.name), .value);
+    const child = try s.fieldRecord(record, slice.target orelse return error.UnsupportedExpression, .value);
     return .{ .slice = .{ .elem = child, .writable = slice.writable } };
 }
 
@@ -27429,6 +27430,11 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return s.overflowField(base, n);
     }
     if (base == .tuple_ref and op == .elem_ptr_load) return base.tuple_ref[try s.tupleIndex(start_ref, depth, base.tuple_ref.len)];
+    if (base == .record and base.record.ty.kind == .tuple and op == .elem_ptr_load) {
+        const fields = base.record.ty.fields;
+        const index = try s.tupleIndex(start_ref, depth, fields.len);
+        return s.recordMember(base.record, fields[index].name, lhs, i.toRef());
+    }
     if ((base == .tuple or base == .tuple_storage) and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         return s.tupleElement(base, try s.tupleIndex(start_ref, depth, tupleLen(base)));
     }
@@ -29403,6 +29409,14 @@ const PointerLayout = struct {
                 };
                 return layout;
             };
+            // Keep the qualified path, not the element layout: the slice
+            // can lead back to this record through another module.
+            if (field != null and child == ref and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
+                var parts: [names.max_fields][]const u8 = undefined;
+                if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| if (path.fields.len != 0 and try siblingDecl(p, scope, path) == null) {
+                    field.?.value = .{ .record_slice = .{ .target = try path.clone(s.evaluation.symbols), .writable = ptr.passing == .mutable_slice } };
+                };
+            }
             break :blk ptr.passing;
         };
         if (passing) |mode| {
