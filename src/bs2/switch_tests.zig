@@ -536,6 +536,36 @@ test "loop initializes a nested field through a writable parameter" {
     , "probe"));
 }
 
+test "loop writes a reflected field through a nested borrow only on a match" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const State = struct { pair: Pair };
+    ;
+    const body =
+        \\State, key: u8) void {
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        inline for (@typeInfo(Pair).@"struct".field_names) |name| {
+        \\            if (name[0] == key) @field(p.pair, name) = i + 6;
+        \\        }
+        \\    }
+        \\}
+        \\fn run(key: u8) u8 {
+        \\    var state = State{ .pair = .{ .a = 3, .b = 5 } };
+        \\    update(&state, key);
+        \\    return state.pair.a * 10 + state.pair.b;
+        \\}
+        \\export fn probe() u8 {
+        \\    if (run('x') != 35) return 0;
+        \\    return run('b');
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn update(p: *" ++ body, "probe", 37);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn update(p: *const " ++ body, "probe"));
+}
+
 test "loop analysis rejects an untracked record replacement" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

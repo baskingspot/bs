@@ -27876,17 +27876,22 @@ fn targetFieldType(s: *Sema, owner: *const Program.Record, index: usize, interme
 fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null } {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    if (p.tag(i) != .field_ptr) return null;
+    if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_named) return null;
     // A saved pointer already names its storage and carries the access qualifiers.
     if (s.locals.get(ref)) |bound| if (bound == .pointer) return null;
-    const outer = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    const parent = outer.lhs.toIndex() orelse return error.UnsupportedBody;
-    const name = p.zir.nullTerminatedString(outer.field_name_start);
-    if (std.mem.eql(u8, name, "len")) if (s.cursorAt(outer.lhs)) |cursor| {
-        if (!cursor.passing.isSlice() or cursor.optional) return error.TypeMismatch;
-        return .{ .base = outer.lhs, .ptr = cursor.slot, .offset = 8, .record = null, .ty = .{ .scalar = .{ .integer = usize_type } } };
+    const lhs, const name = if (p.tag(i) == .field_ptr_named) blk: {
+        const field = try p.namedField(i);
+        break :blk .{ field.object, try s.stringArgument(field.name.toRef(), 0) };
+    } else blk: {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        break :blk .{ field.lhs, p.zir.nullTerminatedString(field.field_name_start) };
     };
-    const base = if (p.tag(parent) == .ref) p.data(parent).un_tok.operand else outer.lhs;
+    const parent = lhs.toIndex() orelse return error.UnsupportedBody;
+    if (std.mem.eql(u8, name, "len")) if (s.cursorAt(lhs)) |cursor| {
+        if (!cursor.passing.isSlice() or cursor.optional) return error.TypeMismatch;
+        return .{ .base = lhs, .ptr = cursor.slot, .offset = 8, .record = null, .ty = .{ .scalar = .{ .integer = usize_type } } };
+    };
+    const base = if (p.tag(parent) == .ref) p.data(parent).un_tok.operand else lhs;
     const obj = s.locals.get(base) orelse {
         var target = try s.fieldTarget(base, true) orelse return null;
         if (target.pointer_only) return error.TypeMismatch;
@@ -31124,7 +31129,7 @@ pub fn loopReceiver(s: *Sema, inst: Inst.Index) void {
     }
 }
 
-pub fn loopBorrowedField(s: *Sema, ref: Inst.Ref) bool {
+pub fn loopBorrowedField(s: *const Sema, ref: Inst.Ref) bool {
     const field = s.localProjection(ref) orelse return false;
     return switch (field.obj) {
         .record => |r| r.borrow == .writable,
@@ -31142,6 +31147,11 @@ pub fn loopStore(s: *const Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrite
         return .ignore;
     }
     if (tag == .field_ptr) return .ignore;
+    if (tag == .field_ptr_named and snapshot == .none) {
+        // The inline loop binds the name later. Prove the parent borrow now.
+        const field = try p.namedField(store.lhs.toIndex().?);
+        if (s.loopBorrowedField(field.object)) return .ignore;
+    }
     // A pointer capture isn't bound until the header defines its index.
     if (tag == .ref_deref or s.pointerAt(store.lhs) != null) {
         if (snapshot != .none) return error.UnsupportedBody;
@@ -37500,7 +37510,7 @@ const FieldAddress = struct {
 const AddressType = struct { elem: Program.Element, writable: bool, alignment: ?std.mem.Alignment = null, union_type: ?*const UnionType = null };
 
 // Inspect a direct projection without evaluating the operand of @TypeOf.
-fn localProjection(s: *Sema, ref: Inst.Ref) ?struct { obj: Local, base: Inst.Ref, name: []const u8 } {
+fn localProjection(s: *const Sema, ref: Inst.Ref) ?struct { obj: Local, base: Inst.Ref, name: []const u8 } {
     const p = &s.file.program;
     const arg = ref.toIndex() orelse return null;
     if (p.tag(arg) != .field_ptr and p.tag(arg) != .field_ptr_load) return null;
@@ -37568,7 +37578,7 @@ fn addressType(s: *Sema, ty: Inst.Ref) !?AddressType {
     return .{ .elem = elem, .writable = dest.passing == .writable };
 }
 
-fn addressLocal(s: *Sema, ref: Inst.Ref) ?Local {
+fn addressLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     return TupleStorage.address(s.locals.get(if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref) orelse return null);
