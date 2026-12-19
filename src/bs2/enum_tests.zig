@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an initially undefined enum field can be assigned later" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct { guard: u32, tag: Tag, const Tag = enum { empty, full }; };
+        \\export fn start() u8 {
+        \\    var packet: Packet = .{ .guard = 42, .tag = undefined };
+        \\    packet.tag = .full;
+        \\    return @intFromBool(packet.tag != .full or packet.guard != 42);
+        \\}
+    , "start", 0);
+}
+
+test "qualified enum slices preserve tag values during iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct { const Tag = enum(u16) { first = 513, last = 7 }; };
+        \\fn sum(tags: []const Packet.Tag) u16 {
+        \\    var result: u16 = 0;
+        \\    for (tags) |tag| result += @intFromEnum(tag);
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return @intFromBool(sum(&.{ .first, .last }) != 520); }
+    , "start", 0);
+}
+
 test "noinline specializations preserve anonymous enum identity across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

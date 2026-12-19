@@ -16360,6 +16360,10 @@ const NamedParams = struct {
             };
         };
         const ty = try params.signatureType(ref);
+        if (ty == .enum_type) {
+            _ = try ty.enum_type.runtimeTag();
+            return .{ .enumeration = ty.enum_type };
+        }
         if (ty != .union_type) return error.UnsupportedSignature;
         return params.unionParameter(index, ty.union_type, false);
     }
@@ -26870,7 +26874,6 @@ fn bindEnumSlot(s: *Sema, ref: Inst.Ref, ty: *const Enum, rhs: Inst.Ref, aligned
     if (alignment) |a| layout.alignment = @intCast(a.toByteUnits());
     const ptr = try s.stackSpace(layout);
     try s.locals.put(s.arena, ref, .{ .enum_slot = .{ .ty = ty, .ptr = ptr, .alignment = alignment, .writable = aligned == null or !aligned.?.is_const } });
-    if (rhs == .undef) return s.poisonElement(ptr, .{ .scalar = scalar });
     try s.storeTag(ptr, 0, ty, rhs, 0);
 }
 
@@ -32921,6 +32924,7 @@ fn loadTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum) !Local {
 }
 
 fn storeTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, operand: Inst.Ref, depth: u32) !void {
+    if (operand == .undef) return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .enumeration = e });
     const bits = try s.enumFieldValue(e, operand, depth);
     if (e.tag.bits() == 0) return;
     _ = try s.add(.{ .width = Program.storageWidth(e.tag), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });

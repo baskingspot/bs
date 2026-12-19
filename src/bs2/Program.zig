@@ -6349,7 +6349,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -6370,6 +6370,7 @@ pub const Signature = struct {
     optional_records: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
+    enum_slices: std.bit_set.Static(max_parameters),
     union_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
     optional_descriptors: std.bit_set.Static(max_parameters),
@@ -6467,6 +6468,7 @@ pub const Signature = struct {
             .optional_records = .empty,
             .discarded = .empty,
             .type_slices = .empty,
+            .enum_slices = .empty,
             .union_slices = .empty,
             .nested_slices = .empty,
             .optional_descriptors = .empty,
@@ -7790,6 +7792,11 @@ pub const Signature = struct {
             sig.aggregate_info[index] = .{ .incomplete = elem.incomplete };
             return;
         }
+        if (elem == .enumeration) {
+            sig.enum_slices.set(index);
+            sig.aggregate_info[index] = .{ .enumeration = elem.enumeration };
+            return;
+        }
         if (elem == .union_storage) {
             sig.union_slices.set(index);
             sig.aggregate_info[index] = .{ .union_storage = elem.union_storage };
@@ -7863,6 +7870,7 @@ pub const Signature = struct {
         assert(!sig.named_params.isSet(index));
         if (sig.passing[index].isSlice() and sig.extended[index] != .none) return .{ .elem = .{ .extended = sig.extended[index] }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
+        if (sig.enum_slices.isSet(index)) return .{ .elem = .{ .enumeration = sig.aggregate_info[index].enumeration }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{
