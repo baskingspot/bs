@@ -454,14 +454,15 @@ const Variable = struct {
             }
             const p = &s.file.program;
             if (rhs.toIndex()) |i| if (p.tag(i) == .error_value) {
-                const name = p.data(i).str_tok.get(p.zir);
+                const value = p.data(i).str_tok;
+                const name = value.get(p.zir);
                 const code = if (slot.ty.errors()) |set| blk: {
-                    if (!set.contains(name)) return error.TypeMismatch;
+                    if (!set.contains(name)) try s.missingError(p.tree.tokenToSpan(value.src_tok.toAbsolute(p.tree.firstToken(s.baseline))), name);
                     break :blk try set.status(name);
                 } else try slot.codes.code(s.arena, name);
                 return s.add(try s.constant(code, v.ty.integer));
             };
-            if (slot.ty == .error_record or slot.ty == .error_vector or v.enum_type != null) {
+            if (slot.ty == .error_record or slot.ty == .error_vector or slot.ty == .error_void or v.enum_type != null) {
                 if (try s.unionSource(rhs, slot)) |call| {
                     try checkStoredPayload(slot.ty, v.enum_type, call);
                     try s.checkPropagation(slot.ty, call, s.baseline);
@@ -472,6 +473,10 @@ const Variable = struct {
                     const set = slot.ty.errors() orelse return if (slot.ty == .error_vector) call.value else error.UnsupportedExpression;
                     return s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = set });
                 }
+            }
+            if (slot.ty == .error_void) {
+                try s.checkVoidPayload(rhs, 0);
+                return s.add(try s.constant(0, byte));
             }
             if (slot.ty == .error_vector) {
                 try s.assignVector(try s.vectorSlots(slot.payload_ptr.?, slot.ty.error_vector.payload), rhs, 0);
@@ -20625,7 +20630,7 @@ fn bindComptimeFailure(s: *Sema, ref: Inst.Ref) !bool {
 
 fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*aggregate.Stores) !void {
     const ty = target.ty;
-    if (ty != .error_scalar and ty != .error_vector and ty != .error_record and ty != .error_single and ty != .error_slice and ty != .bare_error) return error.UnsupportedSignature;
+    if (ty != .error_void and ty != .error_scalar and ty != .error_vector and ty != .error_record and ty != .error_single and ty != .error_slice and ty != .bare_error) return error.UnsupportedSignature;
     const slot = try s.arena.create(ErrorLocal);
     slot.* = .{ .ty = ty };
     // Keep a closed set in declaration order for switches, without
@@ -20648,7 +20653,7 @@ fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*
         };
     } else if (ty.indirectLayout()) |layout| {
         slot.payload_ptr = try s.stackSpace(layout);
-    } else if (s.file.program.addresses.contains(store.lhs)) {
+    } else if (ty == .error_scalar and s.file.program.addresses.contains(store.lhs)) {
         slot.payload_ptr = try s.stackSpace(ty.error_scalar.payload.layout());
     }
     try s.variables.put(s.arena, store.lhs, .{ .ty = .{ .integer = width.integer() }, .error_type = slot, .enum_type = target.payload_enum, .ref = null });

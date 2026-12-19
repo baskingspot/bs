@@ -578,6 +578,23 @@ test "continue and break discard only the current iteration's frames" {
     ), "start", 42);
 }
 
+test "catch reads a mutable void error union without an errorable call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(fail: bool) u8 {
+        \\    var x: error{Foo,Bar}!void = {};
+        \\    if (fail) x = error.Bar;
+        \\    x catch |e| return if (e == error.Bar) 4 else 0;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return run(true) * 10 + run(false); }
+    , "start", 42);
+    inline for (.{ "error.Bar", "3" }) |bad| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var x: error{Foo}!void = " ++ bad ++ "; _ = &x; x catch {}; return 0; }", "start"));
+    }
+}
+
 test "a nested catch break restores the trace after the label's cleanup" {
     var s = Session.init(gpa);
     defer s.deinit();
