@@ -282,7 +282,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .@"struct" and key != .@"enum" and key != .@"union") or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .array and key != .float and key != .pointer and key != .optional and key != .@"struct" and key != .@"enum" and key != .@"union") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             // An inline group binds the active field alone, without peer resolution.

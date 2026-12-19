@@ -1045,6 +1045,7 @@ const Local = union(enum) {
     record_type: Program.Argument.RecordType,
     type_address: Program.Argument.RecordType,
     record_pointer_type: Program.Argument.InferredRecord,
+    indirect_type: IndirectType,
     optional_record_type: *const Program.Record,
     type_id: ir.Ref,
     void_value,
@@ -1425,6 +1426,7 @@ const Local = union(enum) {
             .function_pointer_type => |ptr| ptr.attrs(),
             .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
             .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false },
+            .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = true, .is_volatile = false, .allow_zero = false },
             else => return error.TypeMismatch,
         } };
     }
@@ -3083,7 +3085,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .reified_fields or local == .reified_attrs) return local;
     if (local == .record_fields or local == .record_attrs or local == .optional_literal_string or local == .default_ptr) return local;
     if (local == .union_fields or local == .union_attrs or local == .union_info or local == .container_layout) return local;
-    if (local == .record_pointer_type) return local;
+    if (local == .record_pointer_type or local == .indirect_type) return local;
     if (local == .function_type or local == .function_pointer_type or local == .convention or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
@@ -39759,6 +39761,16 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
+        if (IndirectType.of(local)) |ty| {
+            if (index != singletons or (ty.layer != .optional and nulls != 0)) return error.TypeMismatch;
+            for (args[index + 1 ..]) |other| {
+                const peer = try s.queryOperand(other);
+                if (peer == .undefined_value or (peer == .null_value and ty.layer == .optional)) continue;
+                if (!ty.matches(peer)) return error.TypeMismatch;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .indirect_type = ty };
+        }
         if (local == .optional_single and args.len > 1) {
             if (index != singletons) return error.TypeMismatch;
             for (args[index + 1 ..]) |other| {
@@ -40106,7 +40118,54 @@ fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
     } } };
 }
 
+// The record layout belongs to this analysis. Keep both *const ?*const T
+// and its optional child in the inline frame, never in a symbol key.
+const IndirectType = struct {
+    elem: Program.Element,
+    layer: enum { slot, optional, payload },
+
+    fn of(value: Local) ?IndirectType {
+        if (value == .record) {
+            const r = value.record;
+            // Local addresses need their nominal receiver and a fresh binding
+            // in the callee. The caller's writer is not a callee local.
+            if (r.writer != null or r.local_projection) return null;
+            if (r.borrow != .read_only or r.field_alignment != null or r.ty.fileOwned() or r.ty.factory != null or r.ty.reified != null) return null;
+            return .{ .elem = .{ .record = r.ty }, .layer = .payload };
+        }
+        if (value == .descriptor) {
+            const d = value.descriptor;
+            if (d.writable or d.alignment != null or d.child.child != .integer) return null;
+            return .{ .elem = .{ .slice = d.child }, .layer = .payload };
+        }
+        const child = if (value == .constant_pointer) value.constant_pointer.* else value;
+        if (child != .optional_single) return null;
+        const ty = child.optional_single.ty;
+        if (ty.nested or ty.passing != .read_only or ty.alignment != null) return null;
+        if (ty.child != .record and ty.child != .slice) return null;
+        return .{ .elem = ty.child, .layer = if (value == .optional_single) .optional else .slot };
+    }
+
+    fn borrowsLocal(value: Local) bool {
+        return switch (value) {
+            .optional_single => |v| v.local_storage,
+            .record => |r| r.local_projection or r.borrows_local,
+            .descriptor => |d| d.local_storage,
+            .constant_pointer => |p| p.optional_single.local_storage,
+            else => unreachable,
+        };
+    }
+
+    fn matches(ty: IndirectType, value: Local) bool {
+        const other = of(value) orelse return false;
+        if (ty.layer != other.layer) return false;
+        if (ty.elem == .record) return other.elem == .record and ty.elem.record.sameType(other.elem.record);
+        return ty.elem.same(other.elem);
+    }
+};
+
 fn localShape(s: *Sema, local: Local) !?Local {
+    if (IndirectType.of(local)) |ty| return .{ .indirect_type = ty };
     if (local == .literal_view and local.literal_view.pointer and local.literal_view.dims.len == 0)
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
@@ -40312,7 +40371,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // These types borrow the caller's analysis arena.
-        .nominal_type, .reflected_pointer, .record_pointer_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
+        .nominal_type, .reflected_pointer, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
             if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
@@ -44454,10 +44513,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (value == .type_address) break :blk .{ .type_address = value.type_address };
-                if (!param.is_comptime and value == .optional_single) {
-                    const ty = value.optional_single.ty;
-                    if (ty.nested or !ty.passing.isSingle() or ty.passing.isVolatile() or ty.child != .scalar) return error.UnsupportedSignature;
-                    if (value.optional_single.local_storage) frame.local.data = true;
+                if (!param.is_comptime and IndirectType.of(value) != null) {
+                    if (IndirectType.borrowsLocal(value)) frame.local.data = true;
                     break :blk try named.inlineLocal(index, value);
                 }
                 if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
@@ -44774,6 +44831,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (binding == .record_pointer_type) {
                     record_pointer = binding.record_pointer_type;
                     break :binding_type;
+                }
+                if (binding == .indirect_type) {
+                    const ty = binding.indirect_type;
+                    var value = try s.inferArgument(i, arg, depth + 1);
+                    if (ty.layer == .optional and value == .null_value) value = .{ .optional_single = try s.nullSingle(.{ .child = ty.elem, .passing = .read_only, .nested = false }) };
+                    if (!ty.matches(value)) return error.TypeMismatch;
+                    if (IndirectType.borrowsLocal(value)) frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, value);
+                    continue;
                 }
                 if (binding == .record_array_type) {
                     const value = try s.inferArgument(i, arg, depth + 1);
@@ -47479,7 +47545,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
     if (binding == .nominal_type and binding.nominal_type.isOpaque()) return .{ .opaque_info = binding.nominal_type };
     if (binding == .nominal_type and binding.nominal_type.pointer_mutable != null) return binding;
-    if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type) return binding;
+    if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type or binding == .indirect_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
     if (binding != .type_value) return error.UnsupportedExpression;
@@ -47764,7 +47830,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
         .nominal_type => if (value.nominal_type.pointer_mutable != null) value else null,
-        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .indirect_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -48100,6 +48166,23 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .optional_info) {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = info.optional_info };
+        }
+        if (info == .indirect_type) {
+            const ty = info.indirect_type;
+            if (std.mem.eql(u8, name, "child")) {
+                if (ty.layer == .slot) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .optional } };
+                if (ty.layer == .optional) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .payload } };
+                if (ty.elem == .record) return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(ty.elem.record.file).?, .ty = ty.elem.record } } };
+                const slice = ty.elem.slice;
+                if (slice.child != .integer) return error.UnsupportedSignature;
+                const ptr = try pointer.Info.init(slice.child.integer, .slice, .{ .is_const = !slice.writable, .is_volatile = false, .allow_zero = false }, slice.sentinel);
+                return .{ .type_value = .{ .pointer = ptr } };
+            }
+            if (ty.layer == .optional) return error.UnsupportedExpression;
+            if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (std.mem.eql(u8, name, "attrs")) return info.pointerAttrs();
+            return error.UnsupportedExpression;
         }
         if (info == .function_pointer_type or info == .record_pointer_type or info == .nominal_type) {
             if (info == .nominal_type and std.mem.eql(u8, name, "child")) return .{ .nominal_type = .{ .file = info.nominal_type.file, .index = info.nominal_type.index } };
@@ -50207,6 +50290,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             if (try s.infoOwner(field.lhs)) |info| {
                 const size: pointer.Size = switch (info) {
                     .pointer_info => |ptr| ptr.size,
+                    .indirect_type => |ty| if (ty.layer != .optional) .one else return error.TypeMismatch,
                     .function_pointer_type, .record_pointer_type, .nominal_type => .one,
                     else => return error.TypeMismatch,
                 };
@@ -50241,6 +50325,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
         .pair_array_type, .record_array_type => return .array,
         .function_type => return .@"fn",
+        .indirect_type => |ty| return if (ty.layer == .optional) .optional else .pointer,
         .pointer_info, .reflected_pointer, .function_pointer_type, .record_pointer_type => return .pointer,
         .error_set, .inferred_set => return .error_set,
         .error_union_type => return .error_union,

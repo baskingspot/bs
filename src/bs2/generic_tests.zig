@@ -246,6 +246,44 @@ test "a type switch returns the name and value selected by a computed enum param
     , "start", 'B' + 19);
 }
 
+test "inline generic reflection distinguishes an immutable slot from its optional pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, a: T, b: T) u8 {
+        \\    switch (@typeInfo(@TypeOf(a))) {
+        \\        .pointer => |ptr| switch (ptr.size) {
+        \\            .one => switch (@typeInfo(ptr.child)) {
+        \\                .optional => return pair(a.*, b.*),
+        \\                .@"struct" => return a.*.n,
+        \\                .pointer => return b.*[1],
+        \\                else => return 1,
+        \\            },
+        \\            else => return 2,
+        \\        },
+        \\        .optional => |opt| switch (@typeInfo(opt.child)) {
+        \\            .pointer => {
+        \\                if (a != null) return pair(a.?, a.?);
+        \\                if (b != null) return pair(b.?, b.?);
+        \\                return 7;
+        \\            },
+        \\            else => return 3,
+        \\        },
+        \\        else => return 4,
+        \\    }
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) u8 {
+        \\    return read(@TypeOf(a, b), a, b);
+        \\}
+        \\export fn main() u8 {
+        \\    const R = struct { n: u8 };
+        \\    const O = struct { x: *const ?*const R, y: *const ?*const R, z: *const ?*const []const u8 };
+        \\    const r: O = .{ .x = &&.{ .n = 11 }, .y = &null, .z = &&"bc" };
+        \\    return pair(r.y, r.x) + pair(r.y, r.y) + pair(r.z, r.z);
+        \\}
+    , "main", 117);
+}
+
 test "generic tuple forwarding preserves C and many pointer fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
