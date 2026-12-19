@@ -24,6 +24,39 @@ test "tagName reads the active type info field" {
     , "start", 53);
 }
 
+test "generic calls retain the reflected layout enum declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const std = @import("std");
+        \\fn layout(x: anytype) u8 {
+        \\    if (@TypeOf(x) != std.lang.Type.ContainerLayout) return 1;
+        \\    return if (x == .@"extern") 42 else 2;
+        \\}
+        \\export fn start() u8 {
+        \\    const S = @Struct(.@"extern", null, &.{"n"}, &.{u8}, &.{.{}});
+        \\    return layout(@typeInfo(S).@"struct".layout);
+        \\}
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = struct { pub const ContainerLayout = enum(u2) { auto, @\"extern\", @\"packed\" }; };" },
+    }, "start", 42);
+}
+
+test "null forwarded by an inline generic coerces to its optional pointer peer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn check(a: anytype, b: anytype) u8 { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    if (a != null or b != null) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@as(?*const anyopaque, null), null); }
+    , "start", 42);
+}
+
 test "reflected declarations pass as a slice of sentinel names" {
     var s = Session.init(gpa);
     defer s.deinit();

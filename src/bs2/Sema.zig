@@ -46004,10 +46004,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 var captured: ErrorNames = .empty;
                 const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
                 var value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
-                if (value == .enum_mode) {
-                    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "Type", "Enum", "Mode" }), null);
+                if (value == .enum_mode or value == .container_layout) {
+                    const path: []const []const u8 = if (value == .enum_mode) &.{ "lang", "Type", "Enum", "Mode" } else &.{ "lang", "Type", "ContainerLayout" };
+                    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, path), null);
                     if (ty != .enum_type) return error.TypeMismatch;
-                    value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(value.enum_mode) });
+                    value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout) });
                 }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (!param.is_comptime) if (UnionType.of(value)) |ty| break :blk try named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
