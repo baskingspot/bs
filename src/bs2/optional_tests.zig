@@ -9,6 +9,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional array parameters forward a nullable address with its record type and bound" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Stamp = extern struct { sec: u8, sub: u8 };
+        \\fn read(times: ?*const [2]Stamp) u8 {
+        \\    if (@intFromPtr(times) == 0) return 3;
+        \\    const pair = times orelse return 8;
+        \\    return pair[1].sec + pair[0].sub;
+        \\}
+        \\inline fn forward(times: ?*const [2]Stamp) u8 { return read(times); }
+        \\fn pick(skip: bool, n: u8) u8 {
+        \\    var buf = [2]Stamp{ .{ .sec = 1, .sub = 5 }, .{ .sec = n, .sub = 7 } };
+        \\    const times = if (skip) null else &buf;
+        \\    return forward(times);
+        \\}
+        \\export fn start() u8 { return pick(false, 31) + pick(true, 9) + read(null); }
+    , "start", 42);
+    const source =
+        \\const Stamp = extern struct { sec: u8 };
+        \\const Other = extern struct { sec: u8 };
+        \\fn read(times: ?*const [2]Stamp) u8 { return if (times == null) 0 else 1; }
+        \\export fn start() u8 {
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var buf: [3]Stamp = undefined; return read(&buf); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var buf: [2]Other = undefined; return read(&buf); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(p: ?*[2]u8) u8 { const a = p orelse return 0; a[0] = 7; return a[1]; }
+        \\export fn start() u8 { const a = [2]u8{ 1, 2 }; return write(&a); }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn unwrap(p: ?*[2]u8, fallback: *[2]u8) *[2]u8 { return p orelse fallback; }
+        \\fn escape(fallback: *[2]u8) *[2]u8 {
+        \\    var buf = [2]u8{ 1, 2 };
+        \\    return unwrap(&buf, fallback);
+        \\}
+        \\export fn start() u8 { var buf: [2]u8 = undefined; return escape(&buf)[0]; }
+    , "start"));
+}
+
 test "generic calls preserve optional scalar tags and full word payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

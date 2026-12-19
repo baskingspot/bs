@@ -4334,7 +4334,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             .{ .error_identity = try s.parameter(slot, .qword) }
         else if (info.signature.optional_records.isSet(index))
             .{ .optional_record = .{ .ty = ty.elem.record, .ptr = try s.parameter(slot, .qword) } }
-        else if (info.signature.optional_pointers.isSet(index))
+        else if (info.signature.optional_pointers.isSet(index) and !ty.passing.isArray())
             .optionalParameter(ty, param, try s.parameter(slot, .qword), if (span.len >= 2) try s.parameter(slot + 1, .qword) else null, if (span.len == 3) try s.parameter(slot + 2, .qword) else null)
         else if (ty.passing == .minimal)
             try s.minimalParameter(slot)
@@ -4417,7 +4417,12 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index], .fields = fields } });
         }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
-            s.locals.getPtr(param.toRef()).?.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
+            const local = s.locals.getPtr(param.toRef()).?;
+            local.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
+            if (info.signature.optional_pointers.isSet(index)) {
+                const seq = local.sequence;
+                local.* = .{ .optional_slice = seq };
+            }
         }
     }
     try s.bindInstance(info.params, &info.signature);
@@ -36826,11 +36831,16 @@ const CallArguments = struct {
             const record = try s.optionalRecordValue(ty.elem.record, arg, null);
             a.inputs[slot] = record.ptr;
         } else if (sig.optional_pointers.isSet(index) and !erased_record) {
-            if (ty.passing.isSlice()) {
-                const seq = try s.optionalSliceValue(.{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment }, arg, depth + 1);
+            if (ty.passing.isArray() and arg == .null_value) {
+                a.inputs[slot] = try s.coerce(.{ .literal = 0 }, usize_type);
+            } else if (ty.passing.isSlice() or ty.passing.isArray()) {
+                const seq = try s.optionalSliceValue(ty.sequenceType(), arg, depth + 1);
                 s.includeSequence(&a.local, arg, seq);
-                a.inputs[slot..][0..2].* = .{ seq.ptr, seq.len };
-                if (ty.tagged_optional) a.inputs[slot + 2] = seq.present orelse try s.coerce(.{ .literal = 1 }, usize_type);
+                a.inputs[slot] = seq.ptr;
+                if (ty.passing.isSlice()) {
+                    a.inputs[slot + 1] = seq.len;
+                    if (ty.tagged_optional) a.inputs[slot + 2] = seq.present orelse try s.coerce(.{ .literal = 1 }, usize_type);
+                } else if (try seq.fixedLen(s) != ty.array_len) return error.TypeMismatch;
             } else {
                 const ptr = try s.optionalSingleValue(ty.singleType(), arg, depth + 1);
                 a.local.data = a.local.data or ptr.local_storage;
@@ -38756,7 +38766,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             try child.locals.put(s.arena, param.toRef(), .{ .optional_record = .{ .ty = ty.elem.record, .ptr = inputs[slot] } });
             continue;
         }
-        if (sig.optional_pointers.isSet(index)) {
+        if (sig.optional_pointers.isSet(index) and !ty.passing.isArray()) {
             try child.locals.put(s.arena, param.toRef(), .optionalParameter(ty, param, inputs[slot], if (span.len >= 2) inputs[slot + 1] else null, if (span.len == 3) inputs[slot + 2] else null));
             continue;
         }
@@ -38767,7 +38777,8 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         if (ty.passing.isSlice() or ty.passing.isArray()) {
             const fixed = ty.passing.isArray();
             const len = if (fixed) try child.coerce(.{ .literal = ty.array_len }, usize_type) else inputs[slot + 1];
-            try child.locals.put(s.arena, param.toRef(), .sequenceParameter(ty, param, inputs[slot], len, sig.sharedTable(index)));
+            const seq: Local = .sequenceParameter(ty, param, inputs[slot], len, sig.sharedTable(index));
+            try child.locals.put(s.arena, param.toRef(), if (sig.optional_pointers.isSet(index)) .{ .optional_slice = seq.sequence } else seq);
             continue;
         }
         if (ty.elem == .record and ty.passing == .value) {
@@ -42336,7 +42347,7 @@ fn pointerInteger(s: *Sema, value: Local) !Operand {
         .vector_ptr => |address| address.slots.ptr,
         .packed_ptr => |ptr| ptr.ptr,
         .pointer => |ptr| ptr.ptr,
-        .sequence => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,
+        .sequence, .optional_slice => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     if (s.evaluation.depth != 0 and s.values.items[address].kind != .constant) return error.RuntimeArgument;

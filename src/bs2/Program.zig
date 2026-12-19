@@ -6107,7 +6107,7 @@ pub const Signature = struct {
         };
         if (sig.nested_arrays.isSet(index)) return .{
             .elem = info.nested_array.elem,
-            .passing = .array_value,
+            .passing = sig.passing[index],
             .tagged_optional = false,
             .array_len = info.nested_array.len,
         };
@@ -6912,16 +6912,18 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     return p.resultRecord(ref, resolver, null);
 }
 
-fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool) !Result {
-    const payload: Result.ArrayPayload = if (record) |r| blk: {
+fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record) !Result.ArrayPayload {
+    if (record) |r| {
         const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
         _ = try r.layout.array(len);
-        break :blk .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
-    } else blk: {
-        const fixed = try Signature.fixedArray(&.{}, p, array);
-        break :blk .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len };
-    };
-    return .{ .error_array = .{ .payload = payload, .errors = set, .optional = optional } };
+        return .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+    }
+    const fixed = try Signature.fixedArray(&.{}, p, array);
+    return .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len };
+}
+
+fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool) !Result {
+    return .{ .error_array = .{ .payload = try p.arrayPayload(array, record), .errors = set, .optional = optional } };
 }
 
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding, named: ?*?Signature.Named) !Result {
@@ -7228,6 +7230,24 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         }
         if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = try p.typeOperand(p.data(i).un_node.operand);
+            // Strip the optional and the final break. The pointer uses one
+            // address word; the signature owns the bound and element identity.
+            if (@TypeOf(resolver) != @TypeOf(null) and param_body.len >= 2) if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 2], child, &.{})) |array| {
+                if (array.mode == .value) return error.UnsupportedSignature;
+                if (try p.resultRecord(array.elem, resolver, context)) |record| {
+                    if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                    const payload = try p.arrayPayload(array, record);
+                    const shape = try resolver.sema.symbols.create(Signature.NestedArray);
+                    shape.* = .{ .elem = payload.elem, .len = payload.len };
+                    sig.nested_arrays.set(index);
+                    sig.aggregate_info[index] = .{ .nested_array = shape };
+                    sig.passing[index] = if (array.mode == .read_only) .const_array else .mutable_array;
+                } else try sig.fixedArrayParameter(index, p, array, resolver);
+                sig.optional_pointers.set(index);
+                if (ty.data.name == .empty) sig.discarded.set(index);
+                _ = try sig.place(&layout, index);
+                continue;
+            };
             if (try p.resultRecord(child, resolver, context)) |record| {
                 if (record.hasBorrow(.any)) return error.UnsupportedSignature;
                 sig.optional_records.set(index);
