@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tuple expansion forwards anyerror identity to an inferred parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(e: anytype) u8 {
+        \\    if (@TypeOf(e) != anyerror) return 0;
+        \\    return if (e == error.First) 4 else 2;
+        \\}
+        \\fn pair(args: anytype) u8 { return score(args[0]) * 10 + score(args[1]); }
+        \\fn forward(a: anyerror, b: anyerror) u8 { return pair(.{ a, b }); }
+        \\export fn start() u8 { return forward(error.First, error.Second); }
+    , "start", 42);
+}
+
 test "record recovery can continue the loop before evaluating the enclosing call" {
     var s = Session.init(gpa);
     defer s.deinit();

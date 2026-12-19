@@ -53944,7 +53944,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
-            .union_slot, .captured_error, .error_literal, .type_info => {},
+            .union_slot, .captured_error, .error_identity, .error_literal, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
@@ -54017,6 +54017,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         },
         inline .captured_error, .enum_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
+            needs_expansion = true;
+        },
+        .error_identity => {
+            if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
         },
         .tuple => |tuple| {
@@ -58445,6 +58449,7 @@ const ArgumentBinding = struct {
             };
             return named.inlineLocal(index, value);
         };
+        if (!param.is_comptime and value == .error_identity) return named.inlineLocal(index, value);
         if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
             return named.inlineLocal(index, value);
         }
