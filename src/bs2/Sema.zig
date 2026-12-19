@@ -32305,7 +32305,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const transfer = updates.outer_target;
     if (transfer) |target| {
         const parent = s.loop_continue orelse return error.UnsupportedBody;
-        if (s.folded_return != null or (target != parent.target and target != parent.exit)) return error.UnsupportedBody;
+        if (s.folded_return != null or (target != parent.target and (target != parent.exit or parent.value != null))) return error.UnsupportedBody;
     }
     if (value != null and updates.fallback != null) updates.exhaustion = &.{};
     const handler = if (updates.exhaustion.len == 0) null else if (syntax) |loop|

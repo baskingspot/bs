@@ -1814,6 +1814,30 @@ test "selected try propagates only the chosen failure and array literals write i
     try tests.checkSource(&s, source ++ "0, 40) catch return 9; }", "main", 9);
 }
 
+test "value loop runs the selected switch arm once before breaking with its local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(n: u8) u32 {
+        \\    var i = n;
+        \\    var count: u32 = 0;
+        \\    const result = while (true) {
+        \\        switch (i) {
+        \\            0 => { i += 1; continue; },
+        \\            1 => {
+        \\                count += 1;
+        \\                const fd = count + 17;
+        \\                break fd;
+        \\            },
+        \\            else => { count += 2; break count + 31; },
+        \\        }
+        \\    };
+        \\    return count * 100 + result;
+        \\}
+        \\export fn start() u32 { return run(0) * 1000 + run(2); }
+    , "start", 118233);
+}
+
 test "loop switch carries the last live prong and traps outside its cases" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
