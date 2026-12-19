@@ -943,6 +943,7 @@ fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tag
     if (operand) |ref| {
         switch (try tagged.payload(index)) {
             .scalar => |scalar| try write(p, bytes[tagged.payloadOffset()..], scalar, try p.globalOperand(ref)),
+            .vector => |v| try writeVectorSplat(p, bytes[tagged.payloadOffset()..], v, ref),
             .void_value => if (ref != .void_value and ref != .undef) return error.TypeMismatch,
             else => return error.UnsupportedSignature,
         }
@@ -1007,7 +1008,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             .scalar => |ty| if (ty != .integer and ty != .boolean and ty != .float and ty != .void_value) return error.UnsupportedSignature,
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide, .vector => {},
-            .array, .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
+            .record => if (global == null and field.default_body != null) return error.UnsupportedSignature,
+            .array, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         // A checked null default is already present in the zeroed row.
@@ -1053,6 +1055,11 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
         } else if (field.ty == .vector) {
             try writeVectorSplat(p, row[field.offset..], field.ty.vector, item.operand);
+        } else if (field.ty == .record and global == null) {
+            const child = field.ty.record;
+            const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
+            const items = try p.recordFields(.{ .record = child }, item.operand, fields, null);
+            try writeRecord(scratch, p, defaults, row[field.offset..][0..child.layout.size], child, items, null);
         } else if (field.ty == .many) {
             const operand = try p.globalOperand(item.operand);
             if (operand != .null_value) try write(p, row[field.offset..], .{ .integer = .usize }, operand);

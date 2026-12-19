@@ -7079,6 +7079,10 @@ const LayoutQuery = struct {
                 if (q.file == q.sema.file and q.sema.caller.enclosing != null and scope.owner == q.sema.caller.enclosing.?.owner) {
                     if (p.isTupleDecl(i)) return .{ .record = try p.tupleRecord(i, scope.owner) };
                     if (namespace.structIndex(&p.zir, ref) != null) return q.sema.recordElement(ref);
+                    if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl and owner.decl.kind == .@"const") {
+                        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = scope };
+                        return params.unionElementType(q.file, i);
+                    }
                     if (p.tag(i) == .error_union_type and owner.decl.kind == .@"const") {
                         const bin = p.storeOperands(i);
                         if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
@@ -13024,7 +13028,21 @@ const NamedParams = struct {
             return v.sema.unionPayloadType(v.file, owner, ref);
         }
 
-        pub fn variantType(v: Variants, arena: Allocator, ref: Inst.Ref) anyerror!Program.Record.FieldType {
+        pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, ref: Inst.Ref) anyerror!Program.Record.FieldType {
+            const p = &v.file.program;
+            if (v.slice_element and v.file == v.sema.file) {
+                if (p.tag(ref.toIndex().?) == .vector_type) {
+                    const vector = try p.literalVector(ref.toIndex().?);
+                    _ = try vector.storageLane();
+                    return .{ .vector = vector };
+                }
+                if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| {
+                    const capture = p.zir.getUnionDecl(owner).captures[slot].unwrap();
+                    if (capture == .nested) if (v.sema.caller.enclosing) |scope| {
+                        if (try p.capturedVectorField(scope.owner, capture.nested)) |ty| return ty;
+                    };
+                }
+            }
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&v.file.program.zir, ref, null, &fields);
             var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -21309,7 +21327,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 break :sibling try s.globalBinding(base) orelse return null;
             };
             if (binding.dependency.kind != .global) {
-                if (binding.dependency.kind == .data and binding.dependency.kind.data.elem == .union_storage) {
+                if (binding.dependency.kind == .data and binding.dependency.kind.data.elem == .union_storage and binding.dependency.sequence_form != .array) {
                     const array = binding.dependency.kind.data;
                     return .{ .union_array = .{ .first = try s.staticUnionSlot(array.elem, try s.dataAddress(binding)), .len = try s.coerce(.{ .literal = array.len() }, usize_type) } };
                 }
@@ -51309,6 +51327,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
     const payload = try s.variantType(tagged, index);
+    if (payload == .vector) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.loadLanes(try s.fieldPtr(field.ptr, pos), try payload.vector.storageLane(), payload.vector.len, false);
+    }
     if (payload == .tagged) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.snapshotVariant(field.ptr, pos, payload.tagged, field.borrows_local);

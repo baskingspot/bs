@@ -30,6 +30,30 @@ test "try on a vector array element forwards the selected error" {
     , "start", 42);
 }
 
+test "local container splat in tagged unions and nested records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const V = @Vector(8, i32);
+        \\    const S = struct {
+        \\        const variants: [2]union(enum) { a: V, b: @Vector(2, i32) } = .{
+        \\            .{ .b = @splat(9) }, .{ .a = @splat(3) },
+        \\        };
+        \\        const nested: [2]struct { b: bool, s: struct { v: V, b: bool } } = .{
+        \\            .{ .b = true, .s = .{ .v = @splat(6), .b = false } },
+        \\            .{ .b = false, .s = .{ .v = @splat(5), .b = true } },
+        \\        };
+        \\        fn check(i: usize) bool {
+        \\            if (nested[i].b or !nested[i].s.b or nested[i].s.v[6] != 5) return false;
+        \\            return variants[i].a[7] == 3 and variants[0].b[1] == 9;
+        \\        }
+        \\    };
+        \\    return if (S.check(1) and comptime S.check(1)) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "local container splat uses the captured vector type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

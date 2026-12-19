@@ -542,7 +542,7 @@ fn fieldRecordChild(p: *const Program, container: Inst.Index, child: Inst.Index,
     return p.capturedRecord(container, child.toRef(), parent);
 }
 
-fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
+fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) anyerror!Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (parent) |scope| if (f.default_body != null and f.type_body.len == 3 and f.ty == f.type_body[1].toRef()) {
         if (try pointer.decode(&p.zir, f.ty)) |ptr| if ((ptr.passing == .read_only or ptr.passing == .writable) and ptr.elem == f.type_body[0].toRef()) {
@@ -695,6 +695,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .enum_decl => return p.enumField("", inst),
         .struct_decl => {
             if (try p.packedRecordField(f, inst)) |ty| return ty;
+            if (@TypeOf(resolver) != @TypeOf(null) and parent != null and p.zir.getStructDecl(inst).captures.len != 0) {
+                var nested = resolver.*;
+                nested.enclosing.?.parent = parent.?.owner;
+                nested.enclosing.?.owner = container;
+                return .{ .record = try p.makeRecord(arena, "", inst, null, &nested) orelse return error.UnsupportedSignature };
+            }
             return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature };
         },
         .union_decl => {
@@ -728,6 +734,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             }
             if (capture == .nested and parent != null and f.default_body == null) {
                 if (try p.capturedVectorField(parent.?.owner, capture.nested)) |ty| return ty;
+                if (parent.?.parent) |outer| {
+                    const captures = namespace.captures(&p.zir, parent.?.owner);
+                    if (capture.nested >= captures.len) return error.UnsupportedSignature;
+                    const next = captures[capture.nested].unwrap();
+                    if (next == .nested) if (try p.capturedVectorField(outer, next.nested)) |ty| return ty;
+                }
             }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
             if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
@@ -837,7 +849,7 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
                 continue;
             }
             const resolved = try arena.create(Record.FieldType);
-            resolved.* = try resolver.variantType(arena, field.payload);
+            resolved.* = try resolver.variantType(arena, inst, field.payload);
             variant.resolved = resolved;
         }
     }
@@ -863,6 +875,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             break :blk .{ .size = 16, .alignment = 8 };
         } else if (variant.resolved) |ty| switch (ty.*) {
             .tag => |t| (Scalar{ .integer = t.ty }).layout(),
+            .vector => |v| try v.layout(),
             .record => |r| blk: {
                 has_slice = has_slice or r.hasBorrow(.any);
                 break :blk r.layout;
