@@ -8,6 +8,56 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory pointer arrays keep nested record types through collisions and zero-bit keys" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn List(comptime K: type, comptime bits: comptime_int, comptime V: type) type {
+        \\    const Index = @Int(.unsigned, bits);
+        \\    return struct {
+        \\        const Self = @This();
+        \\        heads: [1 << bits]?*Item,
+        \\        const Item = struct {
+        \\            key: K, value: V, next: ?*Item,
+        \\            fn init(it: *Item, k: K, v: V) void { it.key = k; it.value = v; it.next = null; }
+        \\        };
+        \\        fn empty() Self { return .{ .heads = @splat(null) }; }
+        \\        fn index(k: K) Index { return @intCast(k >> (@bitSizeOf(K) - bits)); }
+        \\        fn push(self: *Self, it: *Item) void {
+        \\            const i = Self.index(it.key);
+        \\            it.next = self.heads[i];
+        \\            self.heads[i] = it;
+        \\        }
+        \\        fn find(self: *Self, k: K) ?*Item {
+        \\            var current = self.heads[Self.index(k)];
+        \\            while (current) |it| : (current = it.next) {
+        \\                if (it.key == k) return it;
+        \\            }
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\fn run(comptime K: type, comptime bits: comptime_int, comptime n: comptime_int) u8 {
+        \\    const L = List(K, bits, void);
+        \\    var list = L.empty();
+        \\    var items: [n]L.Item = undefined;
+        \\    for (&items, 0..) |*it, i| {
+        \\        const key: K = @intCast(i);
+        \\        if (list.find(key) != null) return 1;
+        \\        it.init(key, {});
+        \\        list.push(it);
+        \\    }
+        \\    for (&items, 0..) |*it, i| {
+        \\        if (list.find(@intCast(i)) != it) return 2;
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 { return run(
+    ;
+    try tests.checkSource(&s, source ++ "u3, 2, 3); }", "answer", 42);
+    try tests.checkSource(&s, source ++ "u0, 0, 1); }", "answer", 42);
+}
+
 test "factory methods specialize on signed comptime_int arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

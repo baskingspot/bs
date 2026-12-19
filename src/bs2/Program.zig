@@ -1832,6 +1832,7 @@ pub const Record = struct {
                 (access == .any or access == .record_address or (access == .writable and ptr.writable))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
+                if (a.elem == .optional_record_address and (access == .any or access == .writable or access == .record_address)) return true;
                 if (a.elem == .record_address and (access == .any or access == .writable)) return true;
             },
             .context, .optional_context => |writable| if (switch (access) {
@@ -1947,6 +1948,7 @@ pub const Element = union(enum) {
     vector: Vector,
     record: *const Record,
     record_address: *const Record,
+    optional_record_address: *const Record,
     const_indirect: *const ConstIndirect,
     union_storage: *const UnionStorage,
     // For single-pointer parameters and results. The container instruction is
@@ -2059,6 +2061,7 @@ pub const Element = union(enum) {
         if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
+        if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
         if (a == .record_row and b == .record_row) return a.record_row.len == b.record_row.len and a.record_row.record.sameType(b.record_row.record);
         if (a == .union_storage and b == .union_storage) {
             const x = a.union_storage.tagged orelse return false;
@@ -2089,7 +2092,7 @@ pub const Element = union(enum) {
         if (e == .wide_integer) return e.wide_integer.layout;
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .const_indirect) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .optional_record_address or e == .const_indirect) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -3404,6 +3407,10 @@ pub const Result = union(enum) {
         passing: pointer.Passing,
         alignment: ?std.mem.Alignment = null,
         nested: bool,
+
+        pub fn recordPointer(record: *const Record, mutable: bool) OptionalSingle {
+            return .{ .child = .{ .record = record }, .passing = .forSingle(mutable, false), .nested = false };
+        }
 
         pub fn writable(ty: OptionalSingle) bool {
             return ty.passing.writableSingle() or ty.passing.isMutableMany();
@@ -4891,6 +4898,7 @@ pub const Factory = struct {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
+                    if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
                     if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
                         return .{ .single = try arg.type_arg.single_pointer.address() };
@@ -4937,9 +4945,11 @@ pub const Factory = struct {
         }
         if (body.len == 4 and p.tag(body[2]) == .optional_type and p.data(body[2]).un_node.operand == body[1].toRef()) {
             const ptr = try pointer.decode(&p.zir, body[1].toRef()) orelse return error.UnsupportedSignature;
+            if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
+            if ((ptr.passing == .writable or ptr.passing == .read_only) and ptr.elem == body[0].toRef() and try f.isSelf(p, ptr.elem))
+                return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
             if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
             _ = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
-            if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
             return .optional_many;
         }
         if (body.len == 3 and p.tag(body[0]) == .decl_val) {
@@ -5011,6 +5021,10 @@ pub const Factory = struct {
     pub fn isSelf(f: *const Factory, p: *const Program, operand: Inst.Ref) !bool {
         const ref = try p.typeOperand(operand);
         const i = ref.toIndex() orelse return false;
+        if (f.parent) |parent| if (generic.captureSlot(p.zir, i)) |slot| {
+            const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
+            return item == .decl_val and try parent.memberStruct(p, p.zir.nullTerminatedString(item.decl_val)) == f.owner;
+        };
         if (p.tag(i) == .decl_val) {
             const alias = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return false;
             return p.isThisAlias(alias);
@@ -7507,6 +7521,14 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
 
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
+    if (context) |c| if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
+        try p.result(info.ret_ty_body) == info.ret_ty_body[0].toRef())
+    {
+        if (generic.captureSlot(p.zir, info.ret_ty_body[0])) |slot| {
+            const arg = try c.factory.capture(p, slot);
+            if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+        }
+    };
     if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
         info.ret_ty_ref = ref;
         info.ret_ty_body = &.{};
