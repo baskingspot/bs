@@ -5264,12 +5264,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             const lane = bytes[index * stride ..][0..stride];
             if (array.elem == .record) {
                 const frozen = try s.frozenReceiver(bound, operand.toIndex() orelse return error.UnsupportedExpression, array.elem.record);
-                @memset(lane, 0);
-                for (frozen.words.items) |word| {
-                    if (word.global != null or word.bytes != null or word.interior != null) return error.UnsupportedSignature;
-                    const dest = lane[word.offset..][0 .. @backingInt(word.width) / 8];
-                    if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
-                }
+                try writeFrozenRecord(lane, frozen);
                 continue;
             }
             if (operand == .undef) {
@@ -32753,6 +32748,15 @@ fn immutableInteger(s: *Sema, operand: Inst.Ref, ty: Int, depth: u32) !?u64 {
     };
 }
 
+fn writeFrozenRecord(lane: []u8, frozen: *const Comptime.RecordOutput) !void {
+    @memset(lane, 0);
+    for (frozen.words.items) |word| {
+        if (word.global != null or word.bytes != null or word.interior != null) return error.UnsupportedSignature;
+        const dest = lane[word.offset..][0 .. @backingInt(word.width) / 8];
+        if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
+    }
+}
+
 // Mutable bindings take a private copy of a static pointer table. Only
 // literal strings can supply relocations without borrowing a stack slot.
 fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
@@ -32776,6 +32780,21 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
             }
         }
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = storage.alignment, .slots = &.{} } }));
+        return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
+    }
+    if (s.comptime_argument and elem == .record and array.sentinel == null and !elem.record.hasBorrow(.any)) {
+        // The element type supplies the namespace for .init(...) calls.
+        // Freeze each result into the array, not a temporary stack slot.
+        const layout = try array.layout();
+        const bytes = try s.symbols.alloc(u8, @max(1, layout.size));
+        const stride = elem.record.layout.size;
+        if (layout.size == 0) bytes[0] = 0;
+        for (array.storage.operands, 0..) |operand, index| {
+            const root = operand.toIndex() orelse return error.UnsupportedExpression;
+            const value = try s.evaluation.evaluate(s, s.caller, root, .{ .ty = elem.record, .local = true });
+            try writeFrozenRecord(bytes[index * stride ..][0..stride], value.result.record);
+        }
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
     if (s.evaluation.depth == 0 and elem.same(string_element) and array.sentinel == null and array.len() != 0) {
@@ -62221,7 +62240,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
     return arrayAddress(.{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true });
 }
 
-fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
+fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (s.returnGuard(arg)) |block| {
@@ -62256,6 +62275,44 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         const body = p.zir.bodySlice(block.end, block.data.body_len);
         if (block.data.reason != .comptime_keyword or body.len < 2) break :blk i;
         const literal = body[body.len - 2];
+        if (p.tag(literal) == .switch_block and target.passing.isSlice() and try p.result(body) == literal.toRef()) {
+            if (depth >= 64) return error.ExpressionTooDeep;
+            for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+                .dbg_stmt, .type_info, .decl_val => {},
+                else => return error.UnsupportedExpression,
+            };
+            // Keep the slice's allocation in this frame. The selected arm
+            // must produce a static address and length without runtime effects.
+            const start = s.values.items.len;
+            const blocks = s.blocks.items.len;
+            const previous = s.comptime_argument;
+            defer s.comptime_argument = previous;
+            s.comptime_argument = true;
+            const sel = try s.typeSwitch(literal) orelse return error.RuntimeArgument;
+            defer s.endSelection(literal, sel);
+            const source = arm: {
+                if (sel.body.len != 2 or p.tag(sel.body[0]) != .block) break :arm try sel.expression(p.zir, literal);
+                const inner = sel.body[0];
+                if (try p.breakTarget(sel.body[1]) != literal or try p.result(sel.body) != inner.toRef()) return error.UnsupportedExpression;
+                const node = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
+                var buf: [2]Ast.Node.Index = undefined;
+                const stmts = p.tree.blockStatements(&buf, node) orelse break :arm inner.toRef();
+                const steps = p.blockBody(inner);
+                if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or valueTarget(p, steps) != @backingInt(inner)) return error.UnsupportedBody;
+                const guards = stmts[0 .. stmts.len - 1];
+                for (guards) |stmt| if (p.tree.nodeTag(stmt) != .if_simple) return error.UnsupportedBody;
+                if (try s.statementsBeforeReturn(guards, steps, s.body_result orelse return error.UnsupportedBody, depth + 1, null)) return error.UnsupportedBody;
+                break :arm try p.result(steps);
+            };
+            const seq = try s.sequenceAs(returnOperand(p, source), target, depth + 1);
+            if (s.blocks.items.len != blocks or seq.local_storage or try s.staticAddress(seq.ptr) == null) return error.RuntimeArgument;
+            _ = try seq.fixedLen(s);
+            for (s.values.items[start..]) |v| switch (v.kind) {
+                .data, .constant, .binary => {},
+                else => return error.RuntimeArgument,
+            };
+            return .{ .sequence = seq };
+        }
         if (p.tag(literal) != .array_init_ref or try p.result(body) != literal.toRef()) break :blk i;
         for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
             .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type => {},

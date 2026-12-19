@@ -54,6 +54,46 @@ test "an else redispatch leaves only the then assignment live" {
     , "start", 42);
 }
 
+test "comptime type switch borrows only the selected slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\inline fn choose(T: type) []const u8 {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => bytes: {
+        \\            if (@bitSizeOf(T) > 8) @compileError("too large");
+        \\            break :bytes "abc";
+        \\        },
+        \\        .bool => "DE",
+        \\        else => @compileError("unexpected type"),
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return choose(u4)[2] + choose(bool)[0]; }", "start", 167);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "export fn start() u8 { return choose(u16)[0]; }", "start"));
+}
+
+test "comptime slice literals give constructor calls the record element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = extern struct {
+        \\    tag: u8, x: u32,
+        \\    pub inline fn make(n: u32) Row { return .{ .tag = 4, .x = n }; }
+        \\};
+        \\inline fn rows(T: type) []const Row {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => list: { break :list &.{.make(2), .make(513)}; },
+        \\        else => @compileError("not an integer"),
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const xs = rows(u4);
+        \\    return xs[0].tag + xs[1].x;
+        \\}
+    , "start", 517);
+}
+
 test "a selected type switch block can return a scalar from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
