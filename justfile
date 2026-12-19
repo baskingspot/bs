@@ -23,6 +23,12 @@ release-build TARGET DIR:
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
 
+# Give Maker enough jobs to start all three session shards together.
+[doc("Run only bs2's Debug tests and Linux smoke checks")]
+[group("test")]
+bs2-test jobs="64":
+    zig build test-bs2 --seed=0xb52 -j{{ quote(jobs) }} --summary all
+
 [doc("Keep bs2 Debug compilers live. Click Rebuild in Zig's web UI after edits")]
 [group("test")]
 bs2-live jobs="12":
