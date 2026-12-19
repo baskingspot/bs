@@ -895,6 +895,39 @@ test "boolean operators compose with comparison results across all four input pa
     , "main", 0);
 }
 
+test "generic boolean vector parameters compose with computed lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn either(comptime T: type, x: T, y: T) T { return x | y; }
+        \\fn probe(comptime T: type, x: T, y: T) u8 {
+        \\    const a = x & y;
+        \\    const b = either(T, x, y);
+        \\    const c = (x ^ a) | (a ^ y);
+        \\    if (a[0] or a[1] or a[2] or !a[3]) return 1;
+        \\    if (b[0] or !b[1] or !b[2] or !b[3]) return 2;
+        \\    if (c[0] or !c[1] or !c[2] or c[3]) return 3;
+        \\    return 42;
+        \\}
+        \\fn pass(comptime T: type, comptime x: T, comptime y: T) u8 { return probe(T, x, y); }
+        \\export fn start() u8 {
+        \\    return pass(@Vector(4, bool), .{ false, true, false, true }, .{ false, false, true, true });
+        \\}
+    , "start", 42);
+}
+
+test "comptime byte vector AND keeps constant lanes at packed widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn both(comptime T: type, x: T, y: T) T { return x & y; }
+        \\export fn start() u8 {
+        \\    const v = comptime both(@Vector(8, u8), .{ 0xab, 2, 3, 4, 5, 6, 7, 0x7e }, .{ 0x3c, 1, 2, 3, 4, 5, 6, 0x99 });
+        \\    return if (v[0] == 0x28 and v[7] == 0x18) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "boolean vector operators reject different lengths and integer lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

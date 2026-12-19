@@ -17835,6 +17835,8 @@ fn vectorSource(s: *const Sema, ref: Inst.Ref) ?Local {
 }
 
 fn packedOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
+    // Comptime evaluates individual lanes, not packed byte instructions.
+    if (s.evaluation.depth != 0) return s.infer(ref, depth, null);
     // Capture mutable bytes before the other operand runs, without unpacking
     // and repacking every lane for a single packed operation.
     if (s.vectorSource(ref)) |local| if (local == .vector_storage) {
@@ -17871,6 +17873,12 @@ fn distanceAddress(value: Local) ?struct { ptr: ir.Ref, elem: Program.Element } 
     };
 }
 
+fn booleanVectorOperand(s: *Sema, value: Local) !Local {
+    if (value == .vector_arg and value.vector_arg.ty.lane.child().is(.bool_type))
+        return s.argumentLanes(value.vector_arg);
+    return s.loadBooleanLanes(value);
+}
+
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
     if (lhs == .empty_vector and rhs == .empty_vector) {
         const peer = try Program.AggregatePeer.resolve(&.{ (try s.aggregatePeer(lhs)).?, (try s.aggregatePeer(rhs)).? }, s.evaluation.scratch);
@@ -17893,7 +17901,10 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         if (ty.lane != .layout_int) return error.TypeMismatch;
         return s.binaryValue(i, tag, lhs, try s.coerceVector(rhs, ty));
     }
-    if (lhs == .indirect_vector or rhs == .indirect_vector) {
+    if (lhs.booleanVector() or rhs.booleanVector() or lhs == .indirect_vector or rhs == .indirect_vector) {
+        const left = try s.booleanVectorOperand(lhs);
+        const right = try s.booleanVectorOperand(rhs);
+        if (left.booleanVector() or right.booleanVector()) return s.vectorBinary(left, right, try booleanOp(tag));
         const a = try s.runtimeVector(lhs);
         const b = try s.runtimeVector(rhs);
         var ty = a.ty;
@@ -38801,8 +38812,6 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
         if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
     };
-    // Packing byte literals into memory would hide the constant lanes from folding.
-    if (s.evaluation.depth != 0) return s.infer(ref, depth, null);
     return s.packedOperand(ref, depth);
 }
 
