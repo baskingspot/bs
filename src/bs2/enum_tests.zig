@@ -1079,6 +1079,28 @@ test "optional enum returns reject another declaration with the same tags" {
     try testing.expectError(error.TypeMismatch, s.begin(fallible ++ "fn forward() !?B { return pick(); }", "start"));
 }
 
+test "returned structs borrow enum identities through a forwarding factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn plus(x: u8) u8 { return x + 1; }
+        \\fn Box(comptime T: type, comptime f: fn (u8) u8) type {
+        \\    return struct {
+        \\        fn value() u8 { return f(@backingInt(T.ok)); }
+        \\    };
+        \\}
+        \\fn wrap(comptime T: type) type { return Box(T, plus); }
+        \\export fn start() u8 {
+        \\    const A = @Enum(u8, .exhaustive, &.{"ok"}, &.{41});
+        \\    const B = @Enum(u8, .exhaustive, &.{"ok"}, &.{41});
+        \\    if (wrap(A) == wrap(B)) return 1;
+        \\    if (wrap(A) != wrap(A)) return 2;
+        \\    return wrap(A).value();
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "generic optional enum returns keep the reification site" {
     var s = Session.init(gpa);
     defer s.deinit();

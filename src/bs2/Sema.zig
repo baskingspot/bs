@@ -3115,6 +3115,7 @@ fn localOrdinal(s: *Sema, owner: Inst.Index) !usize {
 // All returned namespaces and methods use the factory's specialized symbol.
 // The arguments and lazily computed record live in the current snapshot.
 fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !Files.Decl.Enclosing {
+    if (borrowsEnum(value.args)) return error.UnsupportedSignature;
     const factory = try s.symbols.create(Program.Factory);
     factory.* = value;
     factory.scope = .checked;
@@ -40329,6 +40330,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const tuples = try s.arena.alloc(TupleValue, instance.len);
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = named.union_result != null;
+    // A method must not outlive the enum its factory borrowed from this lowering.
+    if (decl.enclosing) |owner| if (owner.factory) |f| {
+        inline_only = inline_only or borrowsEnum(f.args);
+    };
     if (namespace_receiver) |obj| {
         if (obj == .union_value) {
             const u = named.unions[0] orelse return error.TypeMismatch;
@@ -41341,7 +41346,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         expansion = callee.zir.getFnInfo(func);
     }
     if (action == .keep_frame and (expansion != null or kind != .emitted)) return error.UnsupportedSignature;
-    if (kind == .type_value and decl.enclosing == null and slots == 0 and (!inline_only or call_context.name_only)) factory_call: {
+    if (kind == .type_value and decl.enclosing == null and slots == 0) factory_call: {
+        if (inline_only and !call_context.name_only and !borrowsEnum(instance)) break :factory_call;
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
         const returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
         if (s.query_depth == 0) try s.chargeBranch(i);
@@ -41350,7 +41356,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // These arguments borrow analysis state. Check the namespace
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
-                .type_arg, .record_type, .inline_enum => {},
+                .type_arg, .record_type, .inline_enum, .function => {},
                 .inline_local => {
                     const local = named.inline_locals[n].*;
                     if (local != .union_type) return error.UnsupportedSignature;
@@ -41651,6 +41657,11 @@ fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const word = s.values.items[ref];
     if (ty == .optional or word.kind != .constant) return .fixed;
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = word.kind.constant } } };
+}
+
+fn borrowsEnum(instance: []const Program.Argument) bool {
+    for (instance) |arg| if (arg == .inline_enum) return true;
+    return false;
 }
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {

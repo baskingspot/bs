@@ -4114,6 +4114,7 @@ pub const Argument = union(enum) {
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
+            if (arg.* == .inline_enum) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
                 // A queued query may borrow a local layout cached by this file,
