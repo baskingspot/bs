@@ -22644,11 +22644,12 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
     const slice: Program.Result.Slice = .{
         .elem = ty.slice.elem,
         .passing = if (ty.slice.writable) .mutable_slice else .slice,
+        .alignment = ty.slice.alignment,
     };
     const seq = if (ty.slice.optional)
         try s.optionalSliceValue(slice, operand, depth + 1)
     else
-        try s.sequenceArgument(operand, slice.elem, slice.passing, depth + 1);
+        try s.sequenceAs(operand, slice, depth + 1);
     // Field loads no longer identify the original scratch table.
     if (ty.slice.writable and slice.elem == .slice) {
         if (seq.descriptorTable()) |table| if (s.scratch_tables.getPtr(table)) |scratch| try scratch.write(null);
@@ -25745,6 +25746,12 @@ const PointerLayout = struct {
                     },
                     else => ty = .layout_only,
                 }
+            } else if (f.aligned_bytes) |bytes| {
+                if (!bytes.passing.allowZero()) ty = .{ .slice = .{
+                    .elem = .byte,
+                    .writable = bytes.passing.isMutableSlice(),
+                    .alignment = bytes.alignment,
+                } };
             } else if (ty == .layout_only) {
                 if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
@@ -27182,7 +27189,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (field.ty == .slice) {
             const local = if (field.pointer_only) blk: {
                 const slice = field.ty.slice;
-                const value = try s.manyArgument(store.rhs, .{ .elem = slice.elem, .passing = .forMany(!slice.writable, false) }, 0);
+                const value = try s.manyArgument(store.rhs, .{ .elem = slice.elem, .passing = .forMany(!slice.writable, false), .alignment = slice.alignment }, 0);
                 const ptr = value.slice_ptr;
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = ptr.ptr } } });
                 break :blk ptr.local_storage;
@@ -41298,6 +41305,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const slice = f.ty.slice;
             const seq: Sequence = .{
                 .elem = slice.elem,
+                .alignment = slice.alignment,
                 // Separate loads of the same immutable field share a table.
                 // High words 0 and 1 belong to IR bases and parameters.
                 .table = if (slice.elem == .slice and record.writer == null and record.borrow == .none) @fromBackingInt((@as(u64, f.offset) + 2) << 32 | record.ptr) else null,

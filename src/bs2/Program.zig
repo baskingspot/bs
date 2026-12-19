@@ -1522,7 +1522,7 @@ pub const Record = struct {
         error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32, integer: ?Int = null },
         tag: EnumTag,
         optional_tag: EnumTag,
-        slice: struct { elem: Element, writable: bool, optional: bool = false },
+        slice: struct { elem: Element, writable: bool, optional: bool = false, alignment: ?std.mem.Alignment = null },
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
         record_slice: struct { name: []const u8, writable: bool },
@@ -1576,7 +1576,7 @@ pub const Record = struct {
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
             if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and std.mem.eql(u8, a.record_slice.name, b.record_slice.name);
-            if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.elem.same(b.slice.elem);
+            if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.alignment == b.slice.alignment and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
                 if (b != .error_union) return false;
                 const x = a.error_union;

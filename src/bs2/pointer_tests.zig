@@ -1985,6 +1985,33 @@ test "an aligned slice loaded through a const record pointer retains its element
     }
 }
 
+test "a copied record retains the alignment and alias of its byte slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\fn read(r: R) usize {
+        \\    const copy = r;
+        \\    copy.memory[0] = 38;
+        \\    return @typeInfo(@TypeOf(copy.memory)).pointer.attrs.@"align".? + r.memory[0];
+        \\}
+        \\export fn start() usize {
+        \\    var words = [_]u32{ 1, 2 };
+        \\    const xs: []u32 = &words;
+        \\    const bytes: []align(4) u8 = @ptrCast(xs);
+        \\    return read(.{ .memory = bytes });
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = "memory: []align(4) u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "memory: []align(2) u8,";
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[1].bytes = "memory: []align(8) u8,";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "imported pointer loads and stores follow edits to embedded storage" {
     const root =
         \\const R = @import("state.zig");
