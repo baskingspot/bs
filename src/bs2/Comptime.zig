@@ -77,6 +77,7 @@ pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Bindi
 
 snapshots: std.ArrayList(Snapshot),
 gpa: Allocator,
+spare: ?*std.heap.ArenaAllocator = null,
 scratch: Allocator,
 symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
@@ -392,6 +393,23 @@ fn chargeLowering(ctx: *Comptime) !void {
     ctx.remaining -= 1;
 }
 
+// A nested evaluation must not reset its caller's live graph. Only the
+// outer invocation borrows the preparation pass's empty arena.
+fn takeArena(ctx: *Comptime, local: *std.heap.ArenaAllocator) *std.heap.ArenaAllocator {
+    if (ctx.spare) |arena| {
+        ctx.spare = null;
+        return arena;
+    }
+    local.* = .init(ctx.gpa);
+    return local;
+}
+
+fn returnArena(ctx: *Comptime, arena: *std.heap.ArenaAllocator, local: *std.heap.ArenaAllocator) void {
+    if (arena == local) return arena.deinit();
+    _ = arena.reset(.retain_capacity);
+    ctx.spare = arena;
+}
+
 // Layout queries and loops over comptime-only storage can need a word
 // before the wrapper returns. Only a closed prefix has a unique execution.
 pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
@@ -409,8 +427,9 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
         .loop_param => |p| if (p.back == 0) return error.RuntimeArgument,
         else => {},
     };
-    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer arena.deinit();
+    var local: std.heap.ArenaAllocator = undefined;
+    const arena = ctx.takeArena(&local);
+    defer ctx.returnArena(arena, &local);
     const a = arena.allocator();
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
@@ -461,8 +480,9 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     defer ctx.depth -= 1;
     const mark = ctx.overflow_sites.items.len;
     defer ctx.overflow_sites.shrinkRetainingCapacity(mark);
-    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
-    defer arena.deinit();
+    var local: std.heap.ArenaAllocator = undefined;
+    const arena = ctx.takeArena(&local);
+    defer ctx.returnArena(arena, &local);
     const a = arena.allocator();
     const outer_snapshots = ctx.snapshots;
     ctx.snapshots = .empty;
