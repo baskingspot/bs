@@ -29387,6 +29387,7 @@ const InlineArray = struct {
     const Type = union(enum) {
         operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
         optional_record: *const Program.Record,
+        value: Program.TypeValue,
     };
     runtime_depth: u32,
     slice: bool = false,
@@ -33097,8 +33098,9 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     if (store.rhs == .undef) return error.Uninitialized;
                     items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
-                        .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else return error.UnsupportedUnionType,
+                        .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .optional_record_type => |r| .{ .optional_record = r },
+                        .struct_type => |ty| if (ty == .declared) .{ .value = .tupleRecord(try ty.declared.file.program.recordType(ty.declared.inst) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
                         else => return error.TypeMismatch,
                     };
                 },
@@ -41542,6 +41544,19 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
     try name.writer.writeAll(":tuple:");
     for (fields, layouts, a.slots.types, 0..) |*field, *layout, slot, index| {
         const ty: Program.Record.FieldType = switch (slot orelse return error.Uninitialized) {
+            .value => {
+                // A reflected type without a ZIR operand keeps its nominal
+                // identity in the tuple schema used by @call.
+                const schema = try s.evaluation.scratch.alloc(TupleField, a.len());
+                for (a.slots.types, schema) |entry, *f| {
+                    f.* = .{ .ty = switch (entry orelse return error.Uninitialized) {
+                        .value => |value| value,
+                        .operand => |item| if (item.scope == null) .{ .ref = item.ref } else return error.UnsupportedSignature,
+                        .optional_record => return error.UnsupportedSignature,
+                    } };
+                }
+                return .{ .struct_type = .{ .tuple = .{ .count = schema.len, .fields = schema } } };
+            },
             .optional_record => |r| blk: {
                 const key = try s.recordTypeArgument(r) orelse return error.UnsupportedSignature;
                 try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
@@ -41624,6 +41639,10 @@ fn tupleType(s: *Sema, ty: Inst.Ref) !?[]const TupleField {
         }
     }
     if (!s.locals.contains(ref)) {
+        // A comptime invocation can reuse the caller's immutable tuple schema.
+        if (s.outer) |outer| if (outer.locals.get(ref)) |local| {
+            if (local == .struct_type and local.struct_type == .tuple) return local.struct_type.tuple.fields orelse error.UnsupportedExpression;
+        };
         // Other captured containers have their own resolution paths.
         const slot = Program.generic.captureSlot(p.zir, i) orelse return null;
         const enclosing = s.caller.enclosing orelse return null;
@@ -41722,8 +41741,16 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
     if (ty == .zero_enum) return .{ .enum_value = .{ .ty = ty.zero_enum, .ref = try s.enumFieldValue(ty.zero_enum, ref, depth) } };
     if (ty == .tuple_record) {
         const record = try s.tupleFieldRecord(ty);
-        if (ref.toIndex()) |i| if (s.file.program.tag(i) == .struct_init_empty_result)
-            return s.recordInit(.{ .record = record }, &.{}, null, depth);
+        const p = &s.file.program;
+        if (ref.toIndex()) |i| switch (p.tag(i)) {
+            .struct_init_empty_result => return s.recordInit(.{ .record = record }, &.{}, null, depth),
+            .struct_init => if (!s.locals.contains(ref)) {
+                const literal = try s.readStruct(p, i);
+                if (literal.ty.toIndex()) |dest| if (p.tag(dest) == .array_init_elem_type or p.tag(dest) == .struct_init_field_type)
+                    return s.recordInit(.{ .record = record }, literal.fields, null, depth);
+            },
+            else => {},
+        };
         return .{ .record = try s.recordOperand(ref, record, depth) };
     }
     if (ty == .single_pointer) {
@@ -43900,7 +43927,8 @@ const CallArguments = struct {
         }
         // Only these parameter forms consume a saved value. Never interpret
         // the enclosing tuple's reference as an individual argument.
-        if (op.value != null and (ty.elem != .scalar or sig.error_params.isSet(index) or
+        const by_value_record = ty.passing == .value and ty.elem == .record and !sig.optional_records.isSet(index) and !sig.error_params.isSet(index);
+        if (op.value != null and !by_value_record and (ty.elem != .scalar or sig.error_params.isSet(index) or
             sig.optional_pointers.isSet(index) or (ty.passing != .value and !ty.passing.isSlice()) or ty.elem.scalar.wideOptional())) return error.UnsupportedSignature;
         const record_borrow = ty.passing.isC() and ty.elem == .record and
             if (arg.toIndex()) |i| isAddress(&s.file.program, i) or (s.locals.get(arg) orelse .void_value) == .record else false;
@@ -44120,7 +44148,10 @@ const CallArguments = struct {
                 if (ty.elem == .slice) return seq.descriptorTable();
             } else if (s.knownInt(.typed(usize_type, seq.len)) != ty.array_len) return error.TypeMismatch;
         } else if (ty.elem == .record) {
-            const record = if (op.inferred != .none) op.inferred.record else try s.recordInput(op.call, arg, ty.elem, depth + 1);
+            const record = if (op.value) |v| blk: {
+                if (v.* != .record or v.record.borrow != .none or !ty.elem.record.sameType(v.record.ty)) return error.TypeMismatch;
+                break :blk v.record;
+            } else if (op.inferred != .none) op.inferred.record else try s.recordInput(op.call, arg, ty.elem, depth + 1);
             if (span.len != 0) {
                 try a.rememberRecord(s.arena, .snapshot(record));
                 a.inputs[slot] = try s.recordArgument(record);

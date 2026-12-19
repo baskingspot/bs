@@ -51,7 +51,7 @@ pub fn decodeDeclaration(tree: Ast, zir: Zir, i: Inst.Index, buf: *[2]Ast.Node.I
 }
 
 pub const Call = struct {
-    /// The original call or field_call, valid for the lifetime of this ZIR.
+    /// The original call, field_call or builtin_call in this ZIR.
     call: Inst.Index,
     /// `try comptime` propagates from the caller; `comptime try` includes
     /// the unwrap in the comptime region. Do not interchange them.
@@ -73,7 +73,9 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     if (outside and (inside or unwrap)) return error.UnsupportedBody;
     var buf: [1]Ast.Node.Index = undefined;
     const callee = if (inside) tree.nodeData(inner).node else if (unwrap) tree.nodeData(inner).node_and_token[0] else inner;
-    if (tree.fullCall(&buf, callee) == null) return error.UnsupportedBody;
+    var builtin_buf: [2]Ast.Node.Index = undefined;
+    const builtin = tree.builtinCallParams(&builtin_buf, callee) != null;
+    if (!builtin and tree.fullCall(&buf, callee) == null) return error.UnsupportedBody;
 
     var defers: []const Inst.Index = &.{};
     const block = if (outside) try tryOperand(zir, result, true, &defers) else result;
@@ -93,14 +95,19 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
         if (payload.tag != .optional_payload_safe or payload.data.un_node.operand != call.toRef()) return error.UnsupportedBody;
     }
     const tags = zir.instructions.items(.tag);
-    if (tags[@backingInt(call)] != .call and tags[@backingInt(call)] != .field_call) return error.UnsupportedBody;
-    // A local alias can have no lookup here at all. Only allow name path
-    // instructions before the call, never another call, store or branch.
-    for (body[0 .. body.len - tail]) |i| switch (tags[@backingInt(i)]) {
-        .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .decl_literal_no_coerce => {},
-        .extended => if (zir.instructions.get(@backingInt(i)).data.extended.opcode != .closure_get) return error.UnsupportedBody,
-        else => return error.UnsupportedBody,
-    };
+    if (builtin) {
+        if (tags[@backingInt(call)] != .builtin_call) return error.UnsupportedBody;
+        try checkOperands(zir, body[0 .. body.len - tail], .builtin_call);
+    } else {
+        if (tags[@backingInt(call)] != .call and tags[@backingInt(call)] != .field_call) return error.UnsupportedBody;
+        // A local alias can have no lookup here at all. Only allow name path
+        // instructions before the call, never another call, store or branch.
+        for (body[0 .. body.len - tail]) |i| switch (tags[@backingInt(i)]) {
+            .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .decl_literal_no_coerce => {},
+            .extended => if (zir.instructions.get(@backingInt(i)).data.extended.opcode != .closure_get) return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
+        };
+    }
     return .{
         .call = call,
         .propagation = if (outside) .outside else if (inside) .inside else .none,
@@ -160,10 +167,18 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     // Scalar roots were checked above. A shuffle mask still needs its root checked.
     const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
+    try checkOperands(zir, operands, if (mask) .mask else if (tags[@backingInt(root)] == .builtin_call) .builtin_call else .scalar);
+    return root;
+}
+
+fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { mask, builtin_call, scalar }) error{UnsupportedBody}!void {
+    const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
+        .validate_struct_init_result_ty => if (kind != .builtin_call) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
-        .array_type, .bit_not, .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
+        .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
+        .array_type, .bit_not, .vector_type, .splat_op_result_ty, .splat, .int_cast => if (kind != .mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
@@ -186,7 +201,6 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         },
         else => return error.UnsupportedBody,
     };
-    return root;
 }
 
 /// A labeled break can carry the enclosing call's result location.
@@ -351,6 +365,9 @@ test "try stays on its own side of comptime for aliases and local helpers" {
     const outer = try read("fn f() !void {} const alias = f; test { try comptime alias(); }", false);
     try testing.expectEqual(.call, outer[0]);
     try testing.expectEqual(.outside, outer[1]);
+    const builtin = try read("fn f(_: u8) !void {} test { const T = @Tuple(&.{u8}); try comptime @call(.always_inline, f, T{3}); }", false);
+    try testing.expectEqual(.builtin_call, builtin[0]);
+    try testing.expectEqual(.outside, builtin[1]);
     const inner = try read("test { const S = struct { fn run(_: u8) !void {} }; comptime try S.run(3); }", false);
     try testing.expectEqual(.field_call, inner[0]);
     try testing.expectEqual(.inside, inner[1]);

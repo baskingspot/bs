@@ -524,6 +524,30 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "a reflected argument tuple evaluates record fields once in source order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn next() u8 { n += 1; return n; }
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn pack(x: struct { a: u8, b: u8 }) u8 { return x.a * 10 + x.b; }
+        \\    };
+        \\    const T = Args(@TypeOf(S.pack));
+        \\    const x = @call(.always_inline, S.pack, T{.{ .b = next(), .a = next() }});
+        \\    const y = comptime @call(.always_inline, S.pack, T{.{ .a = 1, .b = 9 }});
+        \\    return x + y + n;
+        \\}
+    , "start", 42);
+}
+
 test "comptime unions preserve the declared type, active field and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
