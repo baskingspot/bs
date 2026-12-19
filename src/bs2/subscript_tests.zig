@@ -118,6 +118,31 @@ test "nested union slice field follows enclosing payload declarations across edi
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "many pointers preserve typed sentinels past the last element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const E = enum(u8) { item = 3, end = 91 };
+        \\    var tags: [*:.end]const E = &[_:.end]E{.item};
+        \\    _ = &tags;
+        \\    const opts: [*:null]const ?i32 = &[_:null]?i32{0};
+        \\    const nums: [*:2.5]const f32 = &[_:2.5]f32{1.25};
+        \\    const bytes: [*:7]const u8 = @ptrCast(&[_:7]u8{2});
+        \\    if (bytes[1] != 7) return 0;
+        \\    if (opts[0] == null or opts[1] != null or nums[1] != 2.5) return 0;
+        \\    return @backingInt(tags[1]);
+        \\}
+    , "main", 91);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    var p: [*:null]const ?i32 = &[_:0]?i32{1};
+        \\    _ = &p;
+        \\    return @intFromBool(p[1] == null);
+        \\}
+    , "main"));
+}
+
 test "inferred arrays of record slices keep separate lengths and access" {
     var s = Session.init(gpa);
     defer s.deinit();
