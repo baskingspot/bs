@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a named tagged union result distinguishes a record payload from absence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { id: u32 };
+        \\const Value = union(enum) { item: Item, other: u8 };
+        \\fn lookup(id: u32) ?Value {
+        \\    if (id != 0) return .{ .item = .{ .id = id } };
+        \\    return null;
+        \\}
+        \\export fn start() u32 {
+        \\    const v = lookup(39) orelse return 1;
+        \\    if (lookup(0) != null) return 2;
+        \\    return v.item.id;
+        \\}
+    , "start", 39);
+}
+
 test "optional sentinel slice fields distinguish the null default from an empty string" {
     var s = Session.init(gpa);
     defer s.deinit();

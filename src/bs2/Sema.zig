@@ -15795,10 +15795,11 @@ const NamedParams = struct {
             return .{ .scalar = .{ .integer = ty.carrier } };
         }
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
-        if (value == .union_type and !optional) {
+        if (value == .union_type) {
             const u = value.union_type;
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            return .{ .tagged = try params.taggedStorage(u.file, u.owner, try fileContainerName(u.file, u.owner), &reached) };
+            const tagged = try params.taggedStorage(u.file, u.owner, try fileContainerName(u.file, u.owner), &reached);
+            return if (optional) .{ .optional_tagged = tagged } else .{ .tagged = tagged };
         }
         if (value == .enum_type) return params.enumResult(value.enum_type, optional);
         if (value != .integer) return error.UnsupportedSignature;
