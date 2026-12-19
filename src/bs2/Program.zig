@@ -1864,6 +1864,7 @@ pub const Element = union(enum) {
     extended: Inst.Ref,
     row: Row,
     vector_row: VectorRow,
+    record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
     record: *const Record,
     record_address: *const Record,
@@ -1975,6 +1976,7 @@ pub const Element = union(enum) {
     pub fn same(a: Element, b: Element) bool {
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
+        if (a == .record_row and b == .record_row) return a.record_row.len == b.record_row.len and a.record_row.record.sameType(b.record_row.record);
         if (a == .union_storage and b == .union_storage) {
             const x = a.union_storage.tagged orelse return false;
             const y = b.union_storage.tagged orelse return false;
@@ -1983,11 +1985,21 @@ pub const Element = union(enum) {
         return std.meta.eql(a, b);
     }
 
+    pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32 } {
+        return switch (e) {
+            .row => |r| .{ .elem = r.element(), .len = r.len() },
+            .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
+            .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
+            else => null,
+        };
+    }
+
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
         if (e == .enumeration) return (Scalar{ .integer = e.enumeration.tag }).layout();
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
+        if (e == .record_row) return e.record_row.record.layout.array(e.record_row.len) catch unreachable;
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;

@@ -4913,7 +4913,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .union_storage, .enumeration => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .extended, .union_storage, .enumeration => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -5140,6 +5140,7 @@ fn parameter(s: *Sema, slot: u8, width: ir.Width) !ir.Ref {
 
 fn observeElement(s: *Sema, elem: Program.Element) !void {
     if (elem == .record) _ = try s.observeRecord(elem.record);
+    if (elem == .record_row) _ = try s.observeRecord(elem.record_row.record);
     if (elem == .slice and elem.slice.child == .record) _ = try s.observeRecord(elem.slice.child.record);
 }
 
@@ -6799,6 +6800,13 @@ const LayoutQuery = struct {
                     child = outer.elem_type;
                 }
                 const ty = try q.resolveType(child, 0);
+                if (ty == .record_array) {
+                    if (rows != null or q.scalar != null or q.file != q.sema.file or p.tag(i) != .array_type) return error.UnsupportedSignature;
+                    const elem = try q.sema.recordElement((try p.arrayType(child)).elem_type);
+                    if (elem != .record or elem.record.hasBorrow(.any)) return error.UnsupportedSignature;
+                    _ = try elem.record.layout.array(ty.record_array.len);
+                    return .{ .record_row = .{ .record = elem.record, .len = ty.record_array.len } };
+                }
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
                 if (ty == .single_pointer and !ty.single_pointer.optional) return .{ .address = try ty.single_pointer.address() };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
@@ -21497,7 +21505,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         const addr = try s.laneAddress(seq, target.lhs, index);
         return if (use == .borrow) .{ .lane = addr } else .{ .scalar = addr.slot };
     }
-    if (seq.elem == .row and use == .borrow) return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
+    if ((seq.elem == .row or seq.elem == .record_row) and use == .borrow) return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
     if (seq.elem == .type_value) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .type_id = try s.elementPtr(seq, index) };
@@ -23787,7 +23795,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const array = try query.arrayValue(ty, operands);
             const dest = aggregate.Stores.destination(&p.zir, i);
-            if (array.elem == .row or array.elem == .vector_row or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
+            if (array.elem.rowInfo() != null or array.elem == .vector) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
             if (p.tag(dest.toIndex().?) == .alloc) {
                 if (array.elem == .scalar or array.elem == .slice) try s.const_arrays.put(s.arena, dest, operands);
                 if (array.elem == .scalar or array.elem == .address) return try s.immutableArray(array, 0);
@@ -25741,12 +25749,8 @@ fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable
     const p = &s.file.program;
     var flat = array;
     dimensions: while (true) {
-        const ncols = switch (flat.elem) {
-            .row => |row| row.len(),
-            .vector_row => |row| row.len,
-            .vector => |v| v.len,
-            else => break,
-        };
+        const row = flat.elem.rowInfo();
+        const ncols = if (row) |r| r.len else if (flat.elem == .vector) flat.elem.vector.len else break;
         for (flat.storage.operands) |op| {
             const child = op.toIndex() orelse break :dimensions;
             if (p.tag(child) != .validate_ptr_array_init) break :dimensions;
@@ -25758,7 +25762,7 @@ fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable
             for (entries, 0..) |entry, j| children[n * ncols + j] = try stores.take(entry.toRef());
         }
         if (flat.elem == .vector) return s.initVectorRows(array, flat.elem.vector, children, immutable);
-        flat = .literal(if (flat.elem == .row) flat.elem.row.element() else .{ .vector = flat.elem.vector_row.vector }, children, null);
+        flat = .literal(row.?.elem, children, null);
     }
     var value = if (immutable and flat.elem == .scalar) try s.immutableArray(flat, 0) else try s.initArray(flat, stores, 0);
     value.sequence.elem = array.elem;
@@ -25819,8 +25823,10 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
             .record_address => return error.UnsupportedBody,
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
-            .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), null, operand, depth + 1),
-            .vector_row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), .{ .vector = row.vector }, row.len, null, operand, depth + 1),
+            .row, .record_row, .vector_row => {
+                const row = elem.rowInfo().?;
+                try s.copyArray(try s.fieldPtr(ptr, offset), row.elem, row.len, null, operand, depth + 1);
+            },
             .vector => |v| try s.assignVector(try s.vectorSlots(try s.fieldPtr(ptr, offset), v), operand, depth + 1),
             .address => |ty| {
                 var slot = Cursor.element(try s.fieldPtr(ptr, offset), ty, true);
@@ -27150,11 +27156,12 @@ fn offsetPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64, op: ir.Op) !ir.Ref
 
 fn rowElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref, owner: Inst.Ref) !Sequence {
     const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
+    const row = seq.elem.rowInfo().?;
     return .{
-        .elem = if (seq.elem == .row) seq.elem.row.element() else .{ .vector = seq.elem.vector_row.vector },
+        .elem = row.elem,
         .array = true,
         .ptr = try s.elementPtr(seq, index),
-        .len = try s.coerce(.{ .literal = if (seq.elem == .row) seq.elem.row.len() else seq.elem.vector_row.len }, usize_type),
+        .len = try s.coerce(.{ .literal = row.len }, usize_type),
         .alignment = proof.alignment,
         .allow_zero = proof.allow_zero,
         .writer = if (writableElement(seq, base)) owner else .none,
@@ -27231,7 +27238,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .incomplete => unreachable,
-        .row, .vector_row => return error.UnsupportedBody,
+        .row, .record_row, .vector_row => return error.UnsupportedBody,
         .union_storage => |u| s.snapshotVariant(ptr, 0, u.tagged orelse return error.UnsupportedBody, seq.local_storage),
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
@@ -28004,7 +28011,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (writableElement(seq, lhs)) lanes.writer = i.toRef();
             return .{ .vector_storage = lanes };
         }
-        if (seq.elem == .row or seq.elem == .vector_row) {
+        if (seq.elem.rowInfo() != null) {
             const row = try s.rowElement(seq, lhs, start, i.toRef());
             return if (op == .elem_ptr_load) s.arrayCopy(row) else .{ .sequence = row };
         }
@@ -29179,7 +29186,7 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
     switch (elem) {
         .scalar => |scalar| try s.snapshotArray(dst, src, scalar, len),
         .row => |row| try s.snapshotArray(dst, src, row.leaf.elem, len * row.count()),
-        .record, .record_address, .vector, .vector_row => {
+        .record, .record_row, .record_address, .vector, .vector_row => {
             const layout = try elem.layout().array(len);
             if (layout.size == 0) return;
             if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, layout.size);
@@ -29319,7 +29326,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     switch (seq.elem) {
-        .scalar, .enumeration, .slice, .row, .vector_row, .vector, .address => {},
+        .scalar, .enumeration, .slice, .row, .record_row, .vector_row, .vector, .address => {},
         .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }

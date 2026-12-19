@@ -10,6 +10,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record arrays copy rows at runtime and comptime across layout edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn probe() u8 { const Item = struct { a: ";
+    const body =
+        \\, b: u8 };
+        \\var grid = [_][2]Item{
+        \\    [_]Item{ .{ .a = 123, .b = 5 }, .{ .a = 9, .b = 13 } },
+        \\    [_]Item{ .{ .a = 7, .b = 19 }, .{ .a = 3, .b = 41 } },
+        \\};
+        \\const old = grid[1];
+        \\grid[1][0].b = 10;
+        \\return old[0].b + grid[1][0].b + grid[0][1].b;
+        \\}
+        \\export fn start() u8 { return probe() + (comptime probe()); }
+    ;
+    try tests.checkSource(&s, prefix ++ "u32" ++ body, "start", 84);
+    try tests.checkSource(&s, prefix ++ "u8" ++ body, "start", 84);
+}
+
 test "an indexed borrow passes a whole row or one scalar without repeating the index" {
     var s = Session.init(gpa);
     defer s.deinit();
