@@ -401,6 +401,36 @@ test "ZON const pointer chains preserve the optional layer across edits" {
     }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, none, arr, .{ .path = "a.zon", .bytes = bad[0] } }, "main"));
 }
 
+test "ZON recursive records follow immutable links across edits and failed revisions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 {
+        \\    const Node = struct { n: u8, next: ?*const @This() };
+        \\    const expected: Node = .{ .n = 3, .next = &.{ .n = 5, .next = null } };
+        \\    const r: Node = @import("tree.zon");
+        \\    if (r.n != expected.n or r.next.?.n != expected.next.?.n) return 1;
+        \\    if (r.next.?.next == null) return 2;
+        \\    const last = r.next.?.next.?;
+        \\    if (last.next != null) return 3;
+        \\    return last.n;
+        \\}
+        \\export fn main() u8 { return read(); }
+    };
+    const prefix = ".{ .n = 3, .next = .{ .n = 5, .next = ";
+    const suffix = " } }";
+    const full: Session.Source = .{ .path = "tree.zon", .bytes = prefix ++ ".{ .next = null, .n = 9 }" ++ suffix };
+    try helpers.checkFiles(&s, &.{ root, full }, "main", 9);
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "tree.zon", .bytes = prefix ++ "null" ++ suffix } }, "main", 2);
+    try testing.expectEqual(1, s.committed.?.reused);
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ prefix ++ "true" ++ suffix, error.TypeMismatch },
+        .{ prefix ++ ".{ .n = 9 }" ++ suffix, error.MissingMember },
+        .{ prefix ++ ".{ .n = 256, .next = null }" ++ suffix, error.OutOfRange },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "tree.zon", .bytes = bad[0] } }, "main"));
+    try helpers.checkFiles(&s, &.{ root, full }, "main", 9);
+}
+
 test "ZON unions distinguish void tags from payloads and recheck only the importer" {
     var s = Session.init(gpa);
     defer s.deinit();

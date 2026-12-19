@@ -8370,6 +8370,48 @@ fn zonPacked(s: *Sema, z: *const Zoir, node: Zoir.Node, record: PackedType) !Loc
     return .{ .packed_value = .{ .ty = record, .ref = try s.add(try s.constant(value.raw, record.carrier)) } };
 }
 
+// Put a finite tree of immutable pointees in one read-only atom. Offsets
+// survive buffer growth and become interior relocations at link time.
+const ZonTree = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    slots: std.ArrayList(constant_data.Table.Slot) = .empty,
+
+    fn append(tree: *ZonTree, s: *Sema, z: *const Zoir, node: Zoir.Node, record: *const Program.Record, depth: u32) anyerror!u32 {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const fields = try s.zonFields(z, node);
+        if (fields.len != record.fields.len) return error.MissingMember;
+        const start: u32 = @intCast(tree.bytes.items.len);
+        if (record.layout.size > std.math.maxInt(u32) - start) return error.OutOfRange;
+        try tree.bytes.appendNTimes(s.arena, 0, record.layout.size);
+        for (0..fields.len) |n| {
+            const field = try record.initField(fields, n);
+            if (field.fixed) return error.UnsupportedZonValue;
+            const child = node.struct_literal.vals.at(@intCast(n)).get(z);
+            const pos = start + field.offset;
+            switch (field.ty) {
+                .scalar => |ty| {
+                    const value = try s.zonBits(child, ty);
+                    const bits = s.values.items[value].kind;
+                    if (bits != .constant) return error.UnsupportedZonValue;
+                    constant_data.writeBits(tree.bytes.items[pos..][0..ty.layout().size], bits.constant);
+                },
+                .record_pointer => |link| {
+                    try checkLink(link);
+                    if (child == .null) continue;
+                    const target = try tree.append(s, z, child, record, depth + 1);
+                    try tree.slots.append(s.arena, .{ .offset = pos, .target = .{ .interior = target } });
+                },
+                else => return error.UnsupportedZonValue,
+            }
+        }
+        return start;
+    }
+
+    fn checkLink(link: @FieldType(Program.Record.FieldType, "record_pointer")) !void {
+        if (!link.optional or link.writable or link.target != null or link.local_child != null or link.array_len != null) return error.UnsupportedZonValue;
+    }
+};
+
 fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32, record: *const Program.Record) anyerror!void {
     const layout = try s.observeRecord(record);
     const fields = try s.zonFields(z, node);
@@ -8402,6 +8444,19 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
                 if (a.sentinel) |bits| try s.storeSentinel(try s.fieldPtr(ptr, pos), a.elem, a.len, bits);
             },
             .record => |r| try s.zonRecord(z, child, ptr, pos, r),
+            .record_pointer => |link| {
+                try ZonTree.checkLink(link);
+                const addr = if (child == .null) try s.coerce(.{ .literal = 0 }, usize_type) else blk: {
+                    var tree: ZonTree = .{};
+                    _ = try tree.append(s, z, child, record, 0);
+                    break :blk try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{
+                        .bytes = tree.bytes.items,
+                        .alignment = record.layout.alignment,
+                        .slots = tree.slots.items,
+                    } }));
+                };
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = addr } } });
+            },
             .tag => |tag| {
                 if (child != .enum_literal) return error.TypeMismatch;
                 const e = try s.fieldEnum(record, field.ty);
@@ -24307,7 +24362,7 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
     const p = &s.file.program;
     // Only literal fields can outlive this frame. Never publish a stack
     // address or keep initializer references across edits.
-    for (child.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .callback)) return error.UnsupportedSignature;
+    for (child.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .callback and field.ty != .record_pointer)) return error.UnsupportedSignature;
     const bytes = try s.arena.alloc(u8, child.layout.size);
     @memset(bytes, 0);
     const layout = try s.observeRecord(child);
@@ -24316,6 +24371,10 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
         const field = try child.initField(literal.fields, j);
         if (field.ty == .scalar) {
             try constant_data.write(p, bytes[field.offset..], field.ty.scalar, item.operand);
+            continue;
+        }
+        if (field.ty == .record_pointer) {
+            if (!field.ty.record_pointer.optional or item.operand != .null_value) return error.UnsupportedSignature;
             continue;
         }
         var operand = item.operand;
