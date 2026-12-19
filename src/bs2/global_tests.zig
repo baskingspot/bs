@@ -5034,6 +5034,28 @@ test "a copied file constant owns its callback table across edits" {
     try tests.checkFiles(&s, &files, "start", 3);
     files[1].bytes = prefix ++ "add } };";
     try tests.checkFiles(&s, &files, "start", 5);
+
+    const impl =
+        \\const Allocator = @import("alloc.zig");
+        \\fn add(n: usize) usize { return n + 8; }
+        \\fn triple(n: usize) usize { return n * 3; }
+        \\pub const table: Allocator.VTable = .{ .free = triple, .alloc =
+    ;
+    var named = [_]Session.Source{
+        files[0],
+        .{ .path = "alloc.zig", .bytes =
+        \\const Allocator = @This();
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\pub const VTable = struct { alloc: *const fn (usize) usize, free: *const fn (usize) usize };
+        \\const impl = @import("impl.zig");
+        \\pub const failing: Allocator = .{ .ptr = undefined, .vtable = &impl.table };
+        },
+        .{ .path = "impl.zig", .bytes = impl ++ "add };" },
+    };
+    try tests.checkFiles(&s, &named, "start", 9);
+    named[2].bytes = impl ++ "triple };";
+    try tests.checkFiles(&s, &named, "start", 3);
 }
 
 test "global record edges follow edits independently of text reuse" {

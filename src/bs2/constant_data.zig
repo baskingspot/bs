@@ -666,28 +666,34 @@ const GlobalWriter = struct {
         return cell;
     }
 
-    // Resolve the table's type in the result record, but its address and
-    // callback names in the method's file. Copies share the declaration symbol.
-    fn methodTable(w: GlobalWriter, scratch: Allocator, owner: *const Files.File, receiver: Inst.Index, child: *const Program.Record, field: Program.Record.Field, operand: Ref) !void {
-        const p = &owner.program;
+    // Resolve the pointer type in the result record, the address in the
+    // initializer and the callbacks in the table's declaring file.
+    fn namedTable(w: GlobalWriter, scratch: Allocator, owner: *const Files.File, receiver: Inst.Index, child: *const Program.Record, field: Program.Record.Field, operand: Ref) !void {
         const sema = w.sema orelse return error.UnsupportedSignature;
         if (field.ty != .record_pointer) return error.TypeMismatch;
         const link = field.ty.record_pointer;
         if (link.writable or link.optional_child != null or link.array_len != null or link.alignment != null) return error.UnsupportedSignature;
-        if (p.tag(operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
-        const name = try p.declName(operand);
+        switch (owner.program.tag(operand.toIndex() orelse return error.TypeMismatch)) {
+            .decl_ref, .field_ptr => {},
+            else => return error.TypeMismatch,
+        }
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&owner.program.zir, operand, null, &fields);
         const scope: ?names.Container = if (receiver == .main_struct_inst) null else .{ .owner = receiver, .scope = .file };
-        const binding = try names.lookup(&p.zir, &p.decls, scope, name);
-        const source = owner.declaration(if (binding == .file) binding.file else return error.UnsupportedSignature);
-        try p.checkDecl(source.decl);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const binding = try w.files.bindScoped(.scalar, sema.arena, owner, scope, path, &reached, &origin);
+        try sema.visit(reached.items);
+        const source = binding.file.declaration(binding.index orelse return error.UnsupportedSignature);
+        const p = &source.file.program;
         if (source.decl.kind != .@"const" or source.decl.linkage != .normal or source.decl.is_threadlocal or source.decl.align_body != null) return error.UnsupportedDeclaration;
         const result_scope: ?names.Container = if (child.inst == .main_struct_inst) null else .{ .owner = child.inst, .scope = .file };
         const table = try sema.globalTargetRecord(w.files.by_path.get(child.file).?, result_scope, link.target orelse return error.UnsupportedSignature);
-        try w.checkType(scratch, owner, null, try p.scalarBody(source.decl.type_body orelse return error.TypeMismatch), table);
+        try w.checkType(scratch, source.file, null, try p.scalarBody(source.decl.type_body orelse return error.TypeMismatch), table);
         const value = try p.scalarBody(source.decl.value_body orelse return error.UnsupportedDeclaration);
         const literal = value.toIndex() orelse return error.TypeMismatch;
         if (p.tag(literal) != .struct_init) return error.TypeMismatch;
-        try w.addresses.append(scratch, .{ .named = .{ .field = field, .name = name, .literal = .{ .source = source, .index = literal, .table = table, .named = true } } });
+        try w.addresses.append(scratch, .{ .named = .{ .field = field, .name = source.symbol, .literal = .{ .source = source, .index = literal, .table = table, .named = true } } });
     }
 
     const Argument = union(enum) { operand: Ref, receiver: *const Cell, empty_slice, none };
@@ -763,7 +769,7 @@ const GlobalWriter = struct {
                     used = true;
                     continue;
                 }
-                try w.methodTable(scratch, owner, record.inst, child, field, item.operand);
+                try w.namedTable(scratch, owner, record.inst, child, field, item.operand);
             }
             if (!used) return error.UnsupportedExpression;
             return;
@@ -1220,7 +1226,12 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
                 try addresses.append(scratch, .{ .named = .{ .field = slot, .name = path.start.decl, .literal = .{ .index = i, .table = table, .source = writer.decl } } });
                 continue;
             }
-            if (writer.source != .root) return error.UnsupportedSignature;
+            if (writer.source == .file_decl) {
+                var slot = field;
+                slot.offset += writer.offset;
+                try writer.namedTable(scratch, writer.decl.file, .main_struct_inst, record, slot, item.operand);
+                continue;
+            }
             if (p.tag(i) != .decl_ref) return error.TypeMismatch;
             const path = try names.read(&p.zir, item.operand, null, &.{});
             try addresses.append(scratch, .{ .named = .{ .field = field, .name = path.start.decl } });
