@@ -3233,6 +3233,12 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
             if (base == .data) literal: {
                 const dep = &outer.bindings.items[base.data].dependency;
                 const kind = dep.kind;
+                if (kind == .call and local == .pointer and addr.offset == 0) {
+                    var binding = outer.bindings.items[base.data];
+                    binding.dependency.order = s.next_order;
+                    ptr.* = try s.dataAddress(binding);
+                    return captured_view;
+                }
                 if (kind != .literal_aggregate and !(kind == .string and dep.target == null)) break :literal;
                 if (kind == .literal_aggregate and kind.literal_aggregate.slots.len != 0) return error.RuntimeArgument;
                 const address = try s.captureLiteral(addr.base, kind);
@@ -16989,7 +16995,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (base == .cast_record) return base.cast_record.load(s);
             if (base == .field_address and base.field_address.elem == .scalar and base.field_address.elem.scalar.zeroBit())
                 return s.loadScalar(base.field_address.ptr, base.field_address.elem.scalar);
-            if (base == .record and base.record.borrow != .none) return s.recordCopy(base.record);
+            if (base == .record and (base.record.borrow != .none or isAddress(p, operand.toIndex().?))) return s.recordCopy(base.record);
             if (base == .descriptor) return s.loadDescriptor(base.descriptor, ref);
             if (base != .sequence or !base.sequence.array_ptr or base.sequence.elem != .scalar) return error.TypeMismatch;
             const seq = base.sequence;

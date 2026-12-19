@@ -41,6 +41,40 @@ test "optional many pointers erase to opaque without losing null or access" {
     , "start", error.ReachedUnreachable);
 }
 
+test "an inferred record snapshots the pointee before either local changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { x: u8, y: u8 };
+        \\    var a: S = .{ .x = 7, .y = 11 };
+        \\    const p = &a;
+        \\    var b = p.*;
+        \\    const q = &b;
+        \\    q.x = 2;
+        \\    p.y = 3;
+        \\    return a.x + b.y + q.x;
+        \\}
+    , "start", 20);
+}
+
+test "comptime casts preserve function identity across declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f() void {}
+        \\fn g() void {}
+        \\const addr = @as(*const u8, @ptrCast(&f));
+        \\export fn start() u8 {
+        \\    const other = @as(*const u8, @ptrCast(&g));
+        \\    const same = @as(*const u8, @ptrCast(&f));
+        \\    if (comptime addr != same) return 1;
+        \\    if (comptime addr == other) return 2;
+        \\    return 3;
+        \\}
+    , "start", 3);
+}
+
 test "row pointer arithmetic uses the byte displacement for known and runtime offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
