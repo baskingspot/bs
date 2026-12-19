@@ -97,8 +97,9 @@ quota: u32,
 branches_left: u32,
 reads_error_codes: bool,
 
+pub const default_quota = 1000;
+
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
-    const quota = 1000;
     return .{
         .snapshots = .empty,
         .gpa = gpa,
@@ -113,8 +114,8 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .frame_errors = .empty,
         .depth = 0,
         .remaining = 1024,
-        .quota = quota,
-        .branches_left = quota,
+        .quota = default_quota,
+        .branches_left = default_quota,
         .reads_error_codes = false,
     };
 }

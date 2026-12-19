@@ -1546,6 +1546,19 @@ test "factory array lengths reflect the captured enum's declared names" {
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
     files[1].bytes = holder ++ " enum(u8) { a };";
     try tests.checkFiles(&s, &files, "start", 408);
+
+    files[2].bytes = lib ++
+        \\    const n = @typeInfo(T).@"enum".field_names.len;
+        \\    @setEvalBranchQuota(budget(n));
+        \\    inline for (0..1001) |_| {}
+        \\    return struct { pub const count: comptime_int = n; };
+        \\}
+        \\fn budget(n: usize) usize { return n * 500; }
+    ;
+    files[1].bytes = holder ++ " enum(u8) { a, b, c, d };";
+    try tests.checkFiles(&s, &files, "start", 1008);
+    files[1].bytes = holder ++ " enum(u8) { a };";
+    try testing.expectError(error.BranchQuotaExceeded, s.beginFiles(&files, "start"));
 }
 
 test "imported extern records place named packed fields, aliases and arrays in declaration order" {

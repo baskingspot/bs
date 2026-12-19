@@ -5606,9 +5606,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             .set_eval_branch_quota => {
                 if (store != null or count >= statements.len) return unsupported;
                 // Later directives must not fund earlier calls or untaken paths.
-                const delayed = s.evaluation.depth != 0 and (depth != 0 or count != 0 or s.query_depth != 0);
+                const delayed = !s.type_result and s.evaluation.depth != 0 and (depth != 0 or count != 0 or s.query_depth != 0);
                 const data = p.data(inst).un_node;
                 if (data.src_node.toAbsolute(s.baseline) != statements[count]) return unsupported;
+                // A type-producing call folds its selected statements here;
+                // no interpreter will execute a deferred quota instruction.
+                const previous = s.comptime_argument;
+                defer s.comptime_argument = previous;
+                if (s.type_result) s.comptime_argument = true;
                 try s.raiseQuota(data.operand, delayed);
                 count += 1;
                 continue;
@@ -30732,7 +30737,16 @@ const PointerLayout = struct {
             owner.instance = instance;
             var signature = try Program.Signature.init(s.arena, args.len, .plain_void, instance);
             const named: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+            // Field types and namespace constants are independent evaluations.
+            // Leave the failing budget in place for the diagnostic.
+            const ctx = s.evaluation;
+            const quota = ctx.quota;
+            const left = ctx.branches_left;
+            ctx.quota = Comptime.default_quota;
+            ctx.branches_left = Comptime.default_quota;
             const result = try s.expand(owner, info, &signature, &named, &.{}, .layout_factory, &.{}, null, null, false, false);
+            ctx.quota = quota;
+            ctx.branches_left = left;
             break :blk result.layout_factory.*;
         };
         try checkFactory(&callee.zir, factory.owner);
