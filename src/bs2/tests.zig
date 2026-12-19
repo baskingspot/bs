@@ -3597,6 +3597,34 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
     if (native) try execute(image, .{ .exited = 19 });
 }
 
+test "a nested defer restores the indexed slice before the loop advances" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn sum(data: [][]const u8) usize {
+        \\    var i: usize = 0;
+        \\    var result: usize = 0;
+        \\    while (i < data.len) {
+        \\        {
+        \\            const saved = data[i];
+        \\            data[i] = saved[1..];
+        \\            defer data[i] = saved;
+        \\            result += data[i].len;
+        \\        }
+        \\        result += data[i].len * 10;
+        \\        i += 1;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() usize {
+        \\    var data = [2][]const u8{ "a", "bcd" };
+        \\    const result = sum(&data);
+        \\    if (data[0].len != 1 or data[1].len != 3) return 0;
+        \\    return result;
+        \\}
+    , "start", 42);
+}
+
 test "for returns through the shortened buffer before restoring the slice" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

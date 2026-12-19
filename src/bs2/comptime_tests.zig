@@ -257,6 +257,14 @@ test "comptime expression: conditional selects the initializer in each instance"
         \\}
         \\export fn start() u8 { return choose(true) * 10 + choose(false); }
     , "start", 73);
+    try tests.checkSource(&s,
+        \\const other = "abc";
+        \\fn pick(comptime s: []const u8) u8 {
+        \\    const x = comptime if (s.len > 0 and s[0] == 33) "!" else if (s.len == 0) other else @compileError("invalid");
+        \\    return x[0];
+        \\}
+        \\export fn start() u8 { return pick("!") + pick(""); }
+    , "start", 130);
     try testing.expectError(error.RuntimeArgument, s.compile("fn run(a: bool) u8 { const x = comptime if (a) 7 else 3; return x; } export fn start() u8 { return run(true); }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin("fn fail() void { unreachable; } export fn start() u8 { const x = comptime if (true) b: { fail(); break :b 1; } else 2; return x; }", "start"));
 }

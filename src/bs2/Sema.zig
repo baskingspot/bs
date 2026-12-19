@@ -10380,6 +10380,49 @@ fn comptimeConcat(s: *Sema, body: []const Inst.Index, result: Inst.Ref) !Local {
     return local;
 }
 
+// A selected string keeps its allocation in this frame. Only follow pure
+// tests and bare values: calls and statement blocks need the interpreter.
+fn comptimeStringChoice(s: *Sema, root: Inst.Index) !?Local {
+    const p = &s.file.program;
+    var i = root;
+    for (0..64) |depth| {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const b = p.tree.fullIf(node) orelse return null;
+        if (b.payload_token != null or b.error_token != null or !pureTest(p.tree, b.ast.cond_expr, 0)) return null;
+        const cond = try p.conditional(i);
+        const edge = try s.conditionBranch(i, cond.condition, @intCast(depth));
+        if (edge != .known) return error.RuntimeArgument;
+        const arm = if (edge.known) cond.yes else cond.no;
+        if (p.tag(arm[arm.len - 1]) == .compile_error) return s.compileError(arm[arm.len - 1]);
+        if (arm.len != 2 or p.tag(arm[1]) != .@"break" or (try p.result(arm)) != arm[0].toRef()) return null;
+        i = arm[0];
+        switch (p.tag(i)) {
+            .block => continue,
+            .decl_val, .str => {
+                const value = try s.infer(i.toRef(), 0, null);
+                if (value != .sequence) return null;
+                _ = try s.knownStorage(value.sequence);
+                return value;
+            },
+            else => return null,
+        }
+    }
+    return error.ExpressionTooDeep;
+}
+
+fn pureTest(tree: Ast, node: Ast.Node.Index, depth: u32) bool {
+    if (depth >= 64) return false;
+    return switch (tree.nodeTag(node)) {
+        .identifier, .number_literal, .char_literal => true,
+        .field_access => pureTest(tree, tree.nodeData(node).node_and_token[0], depth + 1),
+        .array_access, .bool_and, .bool_or, .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            break :blk pureTest(tree, lhs, depth + 1) and pureTest(tree, rhs, depth + 1);
+        },
+        else => false,
+    };
+}
+
 fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(i) == .block_comptime) {
@@ -10388,6 +10431,9 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .block) {
+                if (try s.comptimeStringChoice(body[0])) |value| return value;
+            }
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .import) {
                 const imp = p.zir.extraData(Inst.Import, p.data(body[0]).pl_tok.payload_index).data;
                 if (try s.zonValue(body[0], imp.res_ty)) |value| return value;
@@ -34600,7 +34646,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     return back;
 }
 
-// Loop exits restore the caller's SSA bindings. Calls and field stores
+// Loop exits restore the caller's SSA bindings. Calls and memory stores
 // leave effects in memory that survive that restoration.
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     const action = tree.nodeData(stmt).node;
@@ -34612,7 +34658,7 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     if (discardRhs(tree, action)) |rhs| return unconditional and error_flow.callSyntax(tree, rhs);
     if (!iteration.assignment(tree, action)) return false;
     const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
-    return lhs == .field_access or (unconditional and publish_locals and lhs == .identifier);
+    return lhs == .field_access or (unconditional and (lhs == .array_access or (publish_locals and lhs == .identifier)));
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {
