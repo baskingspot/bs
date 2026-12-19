@@ -1061,6 +1061,7 @@ const Local = union(enum) {
     factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
     enum_array: struct { ty: *const Enum, storage: Sequence },
+    frozen_enums: struct { ty: *const Enum, values: []const Literal },
     optional_enum_type: *const Enum,
     union_type: *const UnionType,
     union_slot: UnionSlot,
@@ -2220,6 +2221,15 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                         }
                         s.return_ptr = try s.stackSpace(ty.record.layout);
                         result.* = .{ .record = ty.record };
+                    } else if (ty == .slice and ty.slice.elem == .enumeration and ty.slice.passing == .slice) {
+                        const inst = ret.toIndex() orelse return error.UnsupportedBody;
+                        if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
+                        const seq = try s.sequenceAs(p.data(inst).un_node.operand, ty.slice, 0);
+                        if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
+                        try outputs.setArray(.{ .integer = try ty.slice.elem.enumeration.runtimeTag() }, try seq.fixedLen(s));
+                        outputs.returned = true;
+                        try s.endReturn(seq.ptr);
+                        return s.finish(.qword);
                     } else {
                         if ((ty != .scalar and ty != .plain_void) or ty.indirectLayout() != null) return error.UnsupportedBody;
                         result.* = .{ .direct = .{ .word = ty } };
@@ -41030,6 +41040,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .union_slot) return .{ .union_slot = result.union_slot };
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
+    if (result == .frozen_enums) return .{ .frozen_enums = result.frozen_enums };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .inline_packed) return result.inline_packed;
     if (result == .comptime_record) return result.comptime_record;
@@ -42000,6 +42011,7 @@ const CallResult = union(enum) {
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
+    frozen_enums: @FieldType(Local, "frozen_enums"),
     enum_value: EnumValue,
     optional_enum: EnumValue,
     null_value,
@@ -45298,6 +45310,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (!ordinary and slots == 0) break :result .extended_float;
         }
         if (returns_names) break :result .field_names;
+        if (s.type_result and g.result == .slice and !g.result.slice.writable and g.result.slice.sentinel == null and g.result.slice.aligned == null) {
+            if (g.result.slice.parameter) |n| if (instance[n] == .inline_enum) {
+                sig.result = .{ .slice = .{ .elem = .{ .enumeration = instance[n].inline_enum }, .passing = .slice } };
+                break :result .frozen_enums;
+            };
+        }
         if (g.result == .prototype) break :result .function;
         if (g.result == .pointer) {
             if (g.result.pointer.child == .ref) break :result .descriptor_symbol;
@@ -45929,6 +45947,27 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     }
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
+    if (kind == .frozen_enums) {
+        // Run the block before its storage disappears. Only the sealed array's
+        // tags escape the interpreter, never the temporary slice address.
+        if (statements.len != 1 or p.tree.nodeTag(statements[0]) != .@"comptime") return error.UnsupportedBody;
+        const block = for (info.body) |step| {
+            if (p.tag(step) == .block_comptime and p.data(step).pl_node.src_node.toAbsolute(child.baseline) == statements[0]) break step;
+        } else return error.UnsupportedBody;
+        child.body_result = sig.result;
+        const output = try child.evaluate(decl, block, statements[0]);
+        if (!output.returned or output.result != .array) return error.UnsupportedBody;
+        const a = output.result.array;
+        const stride = (Program.Scalar{ .integer = a.lane }).layout().size;
+        const tags = try s.arena.alloc(Literal, a.bytes.len / stride);
+        for (tags, 0..) |*tag, index| {
+            var bytes: [8]u8 = @splat(0);
+            for (a.bytes[index * stride ..][0..stride], 0..) |b, j| bytes[j] = b orelse return error.Uninitialized;
+            tag.* = decode(a.lane, std.mem.readInt(u64, &bytes, .little));
+        }
+        try child.finishFold(s, body_start);
+        return .{ .frozen_enums = .{ .ty = sig.result.slice.elem.enumeration, .values = tags } };
+    }
     if (named.union_result) |ref| {
         const ty = try child.localUnion(ref) orelse return error.TypeMismatch;
         child.return_union = ty;
@@ -47796,6 +47835,7 @@ fn errorNames(s: *Sema, info: Local) !Local {
 const ReflectedList = union(enum) {
     field_names: Program.StructFields,
     enum_values: *const Enum,
+    frozen_enums: @FieldType(Local, "frozen_enums"),
     record_fields: @FieldType(Local, "record_fields"),
     reified_fields: @FieldType(Local, "reified_fields"),
     union_fields: @FieldType(Local, "union_fields"),
@@ -47804,7 +47844,7 @@ const ReflectedList = union(enum) {
 
     fn from(base: Local) ?ReflectedList {
         return switch (base) {
-            inline .field_names, .enum_values, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
+            inline .field_names, .enum_values, .frozen_enums, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
             else => null,
         };
     }
@@ -47813,6 +47853,7 @@ const ReflectedList = union(enum) {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
             .enum_values => |e| e.fields.count(),
+            .frozen_enums => |e| e.values.len,
             .record_fields => |r| r.owner.schema().field_names.len,
             .union_fields => |u| u.info.names.len,
             .function_params => |f| f.params.len,
@@ -47824,6 +47865,7 @@ const ReflectedList = union(enum) {
         switch (list) {
             .field_names => |fields| return s.fieldNameValue(fields, index),
             .enum_values => |e| return numberLocal(e.number(index)),
+            .frozen_enums => |e| return s.enumConstantValue(e.ty, e.values[index]),
             .record_fields => |r| {
                 const attrs: RecordAttributes = .{ .owner = r.owner, .index = index };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);

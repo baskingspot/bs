@@ -61,6 +61,37 @@ test "for reads signed comptime integers through a shared slice" {
     try tests.checkSource(&s, source, "start", 4);
 }
 
+test "a returned comptime enum slice keeps its signed tags after the helper exits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum(i16) { a = -513, b = 9, c = 1025 };
+        \\inline fn recover(comptime T: type, comptime tags: []const comptime_int) []const T {
+        \\    comptime {
+        \\        var tmp: [tags.len]T = undefined;
+        \\        for (&tmp, tags) |*out, tag| {
+        \\            out.* = @fromBackingInt(@intCast(tag));
+        \\        }
+        \\        const final = tmp;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    var tags = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    tags[1] =
+    ;
+    const tail =
+        \\;
+        \\    const keys = recover(T, &tags);
+        \\    if (keys.len != 3 or keys[0] != .a or keys[1] != .c) @compileError("wrong tags");
+        \\    return u32;
+        \\}
+        \\export fn start() usize { return @sizeOf(Select(E)); }
+    ;
+    try tests.checkSource(&s, head ++ "tags[2]" ++ tail, "start", 4);
+    try testing.expectError(error.InvalidEnumTag, s.begin(head ++ "10" ++ tail, "start"));
+}
+
 test "array layout observes the executed field stores at the query across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
