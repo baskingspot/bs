@@ -21,6 +21,60 @@ test "local namespace array loads snapshot the mutable storage across calls and 
     try tests.checkSource(&s, prefix ++ ".{ 3, 31 };" ++ body, "start", 42);
 }
 
+test "global error union captures snapshot both arms across stores and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    if (state) |n| {
+        \\        state = error.Changed;
+        \\        if (state) |_| return 1 else |e| {
+        \\            state = 17;
+        \\            if (e != error.Changed) return 2;
+        \\        }
+        \\        if (state) |m| return n + m else |_| return 3;
+        \\    } else |e| {
+        \\        if (e == error.Initial) return 41;
+        \\        return 4;
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, "var state: anyerror!u8 = 25;" ++ body, "start", 42);
+    try tests.checkSource(&s, "var state: anyerror!u8 = 26;" ++ body, "start", 43);
+    try testing.expect(s.committed.?.reused > 0);
+    try tests.checkSource(&s, "var state: anyerror!u8 = error.Initial;" ++ body, "start", 41);
+    try testing.expectError(error.OutOfRange, s.begin("var state: anyerror!u8 = 256;" ++ body, "start"));
+    try tests.checkSource(&s, "var state: anyerror!u8 = 0;" ++ body, "start", 17);
+    try tests.checkSource(&s,
+        \\var state: anyerror!u32 = 0x80000001;
+        \\export fn start() u8 {
+        \\    if (state) |n| {
+        \\        if (n == 0x80000001) return 42;
+        \\    } else |_| return 1;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "global pointer assignment takes the optional payload or the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\var first: i32 = 31;
+        \\var other: i32 = 42;
+        \\export fn start() u8 {
+        \\    selected = get() orelse &other;
+        \\    return @intCast(selected.*);
+        \\}
+    ;
+    const some = "fn get() ?*i32 { return &first; }" ++ body;
+    const slot = "var selected: *i32 = undefined;";
+    try tests.checkSource(&s, slot ++ some, "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin("var selected: *u32 = undefined;" ++ some, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(slot ++ "fn get() ?*const i32 { return &first; }" ++ body, "start"));
+    try tests.checkSource(&s, slot ++ "fn get() ?*i32 { return null; }" ++ body, "start", 42);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

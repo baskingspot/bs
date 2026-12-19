@@ -2145,7 +2145,7 @@ pub const Array = struct {
 pub const Global = struct {
     ty: Element,
     // ty describes the value, optional payload or pointer's pointee.
-    storage: union(enum) { direct, optional_record, pointer: struct { passing: pointer.Passing, optional: bool = false } },
+    storage: union(enum) { direct, optional_record, error_union: Layout.ErrorUnion, pointer: struct { passing: pointer.Passing, optional: bool = false } },
     operand: Inst.Ref,
     owner: ?Inst.Index,
     alignment: ?std.mem.Alignment,
@@ -2522,7 +2522,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         const declared = try p.result(annotation);
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
-                if (outer.passing.isSlice() and outer.elem.toIndex() == null) return p.undefinedStorage(decl, declared, owner);
+                if ((outer.passing.isSlice() or outer.passing.isSingle()) and outer.elem.toIndex() == null) return p.undefinedStorage(decl, declared, owner);
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
                     return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = .{ .passing = outer.passing } }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
                 };
@@ -2530,6 +2530,18 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         }
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         const last = annotation[annotation.len - 2];
+        if (decl.kind == .@"var" and annotation.len == 2 and last.toRef() == declared and p.tag(last) == .error_union_type) {
+            const bin = p.zir.extraData(Inst.Bin, p.data(last).pl_node.payload_index).data;
+            if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
+            const payload = try intType(bin.rhs);
+            if (payload == zero_bit or storageWidth(payload) == .qword) return error.UnsupportedSignature;
+            const elem: Element = .{ .scalar = .{ .integer = payload } };
+            for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+                .int, .negate, .error_value => {},
+                else => return error.UnsupportedExpression,
+            };
+            return .{ .ty = elem, .storage = .{ .error_union = try Layout.errorUnion(elem.layout(), ErrorSet.layout) }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+        }
         if (owner == null and decl.kind == .@"var" and try p.namedOptionalBody(annotation)) {
             if (try p.optionalCallbackAlias(declared)) |alias| {
                 return .{ .ty = .{ .callback = alias.signature }, .storage = .direct, .operand = try p.scalarBody(body), .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };

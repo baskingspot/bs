@@ -198,6 +198,18 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
 fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symbol: []const u8, kind: Data.Kind, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable)) !Data {
     const p = &cell.decl.file.program;
     const global = cell.global;
+    if (global.storage == .error_union) {
+        const eu = global.storage.error_union;
+        const bytes = try arena.alloc(u8, eu.layout.size);
+        @memset(bytes, if (global.operand == .undef) 0xaa else 0);
+        if (global.operand.toIndex()) |i| if (p.tag(i) == .error_value) {
+            const code = try (try files.errorCodes(arena)).encode(p.data(i).str_tok.get(p.zir));
+            writeBits(bytes[eu.error_offset..][0..2], code);
+            return .initialized(symbol, kind, bytes, eu.layout.alignment, &.{});
+        };
+        try write(p, bytes[eu.payload_offset..], global.ty.scalar, global.operand);
+        return .initialized(symbol, kind, bytes, eu.layout.alignment, &.{});
+    }
     const layout: Layout = if (global.storage == .pointer)
         .{ .size = if (global.storage.pointer.passing.isSlice()) 16 else 8, .alignment = 8 }
     else

@@ -4195,6 +4195,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         if (p.tag(i) == .field_ptr) {
             const g = binding.dependency.kind.global;
             if (g.ty == .vector) return s.globalLocal(binding, i.toRef());
+            if (g.storage == .error_union) return error.UnsupportedSignature;
             // A local constant has readable bytes in comptime memory, unlike
             // the opaque addresses of runtime globals. Preserve its symbol.
             if (s.evaluation.depth != 0) {
@@ -19413,7 +19414,7 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     var binding = try s.globalData(target, order, storage, walk.reached);
     const global = binding.dependency.kind.global;
     const ty = global.ty;
-    if (global.storage == .optional_record) return error.TypeMismatch;
+    if (global.storage == .optional_record or global.storage == .error_union) return error.TypeMismatch;
     if (ty == .union_storage or ty == .vector) return error.UnsupportedSignature;
     if (ty == .scalar and ty.scalar != .integer) return error.UnsupportedSignature;
     if (global.storage == .pointer or underaligned(ty, global.alignment)) return error.UnsupportedSignature;
@@ -19501,6 +19502,18 @@ fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
     const g = binding.dependency.kind.global;
     const ty = g.ty;
     const ptr = try s.dataAddress(binding);
+    if (g.storage == .error_union) {
+        const eu = g.storage.error_union;
+        const code = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = eu.error_offset } } });
+        const payload = try s.add(.{ .width = ty.scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = eu.payload_offset } } });
+        // The call ABI has only one status byte. Keep the full error identity
+        // separately so even a code divisible by 256 is a failure.
+        const base = try s.dataAddress(s.inlineData(.error_base));
+        const identity = try s.binary(.add_wrap, usize_type, .typed(usize_type, base), .typed(error_int, code));
+        const failed = try s.edgeValue(try s.compare(.neq, code, try s.coerce(.{ .literal = 0 }, error_int), error_int));
+        const word = try s.wordOp(.bit_or, try s.packPayload(payload), try s.coerce(.typed(byte, failed), usize_type));
+        return .{ .identity_union = .{ .call = .{ .ty = try .errorScalar(ty.scalar, null), .value = word }, .identity = identity.value.ref } };
+    }
     if (g.storage == .pointer) {
         var cursor: Cursor = .global(ptr, g);
         // Before any effects, a global can point into an older frame but
@@ -21651,7 +21664,7 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32, allow_zero: bool) anyerror!
         return s.globalPointer(binding);
     };
     if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
-        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended, .try_ptr => true,
+        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended, .try_ptr, .block => true,
         else => false,
     }) {
         const address = try s.infer(ref, depth + 1, null);
@@ -31730,6 +31743,22 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (ty == .address and slot.local_storage) return error.UnsupportedBody;
             return;
         }
+        if (g.storage == .error_union) {
+            const eu = g.storage.error_union;
+            if (store.rhs == .undef) return s.poison(ptr, try s.coerce(.{ .literal = eu.layout.size }, usize_type));
+            const value = try s.infer(store.rhs, 0, ty.scalar);
+            const code = switch (value) {
+                .error_literal, .error_identity, .captured_error => try s.coerce(try s.intFromError(value), error_int),
+                .integer => |operand| blk: {
+                    const payload = try s.coerce(operand, ty.scalar.integer);
+                    _ = try s.add(.{ .width = ty.scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = eu.payload_offset, .value = payload } } });
+                    break :blk try s.coerce(.{ .literal = 0 }, error_int);
+                },
+                else => return error.TypeMismatch,
+            };
+            _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = eu.error_offset, .value = code } } });
+            return;
+        }
         if (ty == .scalar) return s.storeScalar(ptr, 0, ty.scalar, store.rhs, 0);
         if (ty == .callback) {
             const value = try s.optionalCallbackArgument(store.rhs, ty.callback, 0);
@@ -35338,6 +35367,9 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
     cond.yes = try p.afterCapture(cond.yes);
     const capture = !std.mem.eql(u8, p.tree.tokenSlice(token), "_");
     var identity: ?ir.Ref = null;
+    if (!s.locals.contains(ref) and (p.tag(call_inst) == .decl_val or p.tag(call_inst) == .field_ptr_load)) {
+        try s.bindConst(ref, try s.infer(ref, depth + 1, null));
+    }
     const call, const codes = if (s.locals.contains(ref) or s.unionVariable(call_inst) != null) saved: {
         if (s.locals.get(ref)) |value| if (value == .identity_union) {
             identity = value.identity_union.identity;
