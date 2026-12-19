@@ -8564,15 +8564,17 @@ test "translated record edits rebind defaults, layout and pointer access" {
     }
 }
 
-test "extern signature edits recheck pointer access and identity at equal ABI width" {
+test "extern signature edits recheck pointer access and integer representation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const caller = "export fn read(p: *const u64) u64 { return f(p); }";
-    _ = try s.request("root.zig", null);
-    try testing.expectEqual(null, try s.supply("extern fn f(*const u64) u64;" ++ caller));
-    try s.generate();
-    testing.allocator.free(try s.finish());
-    inline for (.{ "*u64", "*const i64", "*const usize", "*const u32" }) |ty| {
+    inline for (.{ "*const u64", "*const usize" }) |ty| {
+        _ = try s.request("root.zig", null);
+        try testing.expectEqual(null, try s.supply("extern fn f(" ++ ty ++ ") u64;" ++ caller));
+        try s.generate();
+        testing.allocator.free(try s.finish());
+    }
+    inline for (.{ "*u64", "*const i64", "*const u32" }) |ty| {
         _ = try s.request("root.zig", null);
         try testing.expectError(error.TypeMismatch, s.supply("extern fn f(" ++ ty ++ ") u64;" ++ caller));
     }

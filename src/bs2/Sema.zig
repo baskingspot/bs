@@ -279,9 +279,13 @@ const Pointer = struct {
 
     fn coerceTo(self: Pointer, dest: Program.Result.Single) !Pointer {
         if (self.allow_zero and !dest.allow_zero) return error.TypeMismatch;
-        if (!self.element().same(dest.child) or (dest.writable and !self.writable) or (self.is_volatile and !dest.is_volatile)) return error.TypeMismatch;
+        if (dest.child != .scalar or dest.child.scalar != .integer) return error.TypeMismatch;
+        const child = dest.child.scalar.integer;
+        if (self.ty.bits() != child.bits() or self.ty.signedness() != child.signedness()) return error.TypeMismatch;
+        if ((dest.writable and !self.writable) or (self.is_volatile and !dest.is_volatile)) return error.TypeMismatch;
         try checkAlignment(self.element(), self.field_alignment, dest.alignment);
         var result = self;
+        result.ty = child;
         result.writable = dest.writable;
         result.is_volatile = dest.is_volatile;
         result.allow_zero = dest.allow_zero;
@@ -630,6 +634,13 @@ const UnionType = struct {
             } } else .{ .declared = ty.owner },
             .types = ty.fields.values(),
             .payload_scopes = ty.payload_scopes,
+        };
+    }
+
+    fn of(value: Local) ?*const UnionType {
+        return switch (value) {
+            inline .union_value, .union_slot => |u| u.ty,
+            else => null,
         };
     }
 
@@ -27669,6 +27680,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         else => try s.stringArgument(field.name.toRef(), depth + 1),
     };
     // A different record may declare the same fields in another order.
+    if (UnionType.of(obj) != null) return s.loadVariant(obj, name);
     if (obj == .packed_ptr) return (try obj.packed_ptr.member(name)).load(s);
     if (obj == .packed_value or obj == .packed_words) return s.packedMember(obj, name);
     if (obj == .record) return s.recordMember(obj.record, name, field.object, i.toRef());
@@ -39330,6 +39342,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return if (ty) |e| .{ .enum_type = e } else .{ .type_value = .{ .ref = .enum_literal_type } };
         }
+        if (UnionType.of(local)) |ty| {
+            if (index != 0) return error.TypeMismatch;
+            for (args[1..]) |other| {
+                if (UnionType.of(try s.queryOperand(other)) != ty) return error.TypeMismatch;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .union_type = ty };
+        }
         if (PackedType.of(local)) |ty| {
             if (index != 0) return error.TypeMismatch;
             for (args[1..]) |other| {
@@ -43971,6 +43991,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(value.enum_mode) });
                 }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
+                if (!param.is_comptime) if (UnionType.of(value)) |ty| break :blk try named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
                 if (value == .enum_literal) break :blk try named.inlineLocal(index, value);
                 if (param.is_comptime and value.typeCell() != null) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };
@@ -44295,6 +44316,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (param.ty == .parameter and instance[param.ty.parameter] == .inline_local) {
                 const binding = named.inline_locals[param.ty.parameter].*;
                 if (param.is_comptime or param.optional or op.value != null) return error.UnsupportedSignature;
+                if (binding == .union_type) {
+                    const value = try s.unionArgument(i, arg, binding.union_type, depth + 1, ordinary);
+                    instance[index] = try named.inlineLocal(index, value);
+                    continue;
+                }
                 if (binding == .record_array_type) {
                     const value = try s.inferArgument(i, arg, depth + 1);
                     try binding.record_array_type.check(s, value);
@@ -47129,10 +47155,12 @@ fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {
     }
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = .{ .labels = ty.names } } };
     const zir = &ty.file.program.zir;
-    if (std.mem.eql(u8, name, "layout")) return .{ .container_layout = switch (ty.origin) {
+    const layout = switch (ty.origin) {
         .declared => |owner| zir.getUnionDecl(owner).kind.layout(),
         .reified => |r| r.layout,
-    } };
+    };
+    if (std.mem.eql(u8, name, "layout")) return .{ .container_layout = layout };
+    if (std.mem.eql(u8, name, "backing_integer") and layout != .@"packed") return .{ .reflected_type = null };
     if (std.mem.eql(u8, name, "decl_names")) return s.publicNames(zir, switch (ty.origin) {
         .declared => |owner| zir.getUnionDecl(owner).decls,
         .reified => &.{},
@@ -49591,6 +49619,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const lhs = field.lhs.toIndex() orelse return null;
         const ref = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
         if (try s.caughtUnionField(field)) |value| try s.bindConst(block.main_operand, value);
+        if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "layout") and try s.infoOwner(field.lhs) != null) try s.bindLocal(block.main_operand);
         if (try s.findLocal(ref)) |base| {
             if (base == .record and base.record.frozen != null) try s.bindLocal(block.main_operand);
         }
@@ -49670,6 +49699,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         }
         if (local == .pointer_size) {
             const selected = try switch_cases.selectEnum(p.zir, block, local.pointer_size);
+            return selected;
+        }
+        if (local == .container_layout) {
+            const selected = try switch_cases.selectEnum(p.zir, block, local.container_layout);
             return selected;
         }
         if (local == .signedness) {

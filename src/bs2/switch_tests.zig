@@ -2861,6 +2861,46 @@ test "grouped pointer captures borrow the method receiver across integer peers" 
     , "answer", 42);
 }
 
+test "generic union peers snapshot writes through either grouped pointer capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\inline fn diff(a: anytype, b: anytype) i32 {
+        \\    return compare(@TypeOf(a, b), a, b);
+        \\}
+        \\fn compare(comptime T: type, a: T, b: T) i32 {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"union" => |u| if (u.backing_integer) |_| {
+        \\            return -1;
+        \\        } else switch (u.layout) {
+        \\            .auto => switch (a) {
+        \\                inline else => |n, tag| return n - @field(b, @tagName(tag)),
+        \\            },
+        \\            else => return -2,
+        \\        },
+        \\        else => return -3,
+        \\    }
+        \\}
+        \\export fn answer() i32 {
+        \\    const U = union(enum) {
+        \\        a: c_int, b: i32,
+        \\        fn ptr(u: *@This()) *c_int {
+        \\            switch (u.*) { .b, .a => |*v| return v }
+        \\        }
+        \\    };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    var a: U = .{ .a = 7 };
+        \\    var b: U = .{ .b = 8 };
+        \\    a.ptr().* = -9;
+        \\    b.ptr().* = 28;
+        \\    return diff(U{ .a = 2 }, a) + diff(U{ .b = 59 }, b);
+        \\}
+    , "answer", 42);
+    try testing.expectError(error.InactiveUnionField, s.begin(prefix ++ "return diff(U{ .a = 2 }, U{ .b = 3 }); }", "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const V = union(enum) { a: c_int, b: i32 }; return diff(U{ .a = 2 }, V{ .a = 3 }); }", "answer"));
+}
+
 test "inline union captures preserve the selected payload, tag and address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
