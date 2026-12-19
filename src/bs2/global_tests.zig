@@ -2432,13 +2432,17 @@ test "a local static copies an imported file initializer and keeps its address a
     const state =
         \\const Self = @This();
         \\n: u8,
-        \\pub const init: Self = .{ .n =
+        \\context: *anyopaque,
+        \\var storage: u32 = 9;
+        \\pub const init: Self = .{ .context = &storage, .n =
     ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const State = @import("state.zig");
+        \\var storage: u32 = 0;
         \\inline fn get() !*State {
         \\    const S = struct { var cell: State = .init; };
+        \\    if (@intFromPtr(S.cell.context) == @intFromPtr(&storage)) return error.Bad;
         \\    return &S.cell;
         \\}
         \\export fn start() u8 {

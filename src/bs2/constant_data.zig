@@ -152,7 +152,17 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
             }
             continue;
         }
-        var data = try storage(arena, scratch, files, current, kind, &addresses, tables);
+        // Resolve both the value and its relocations in the initializer's
+        // namespace. Only the destination owns the symbol and storage class.
+        var initializer = current;
+        if (current.global.initializer) |source| switch (source) {
+            .file => |index| {
+                initializer.decl = files.by_path.get(current.global.ty.record.file).?.declaration(index);
+                initializer.global.owner = null;
+            },
+            .member => {},
+        };
+        var data = try storage(arena, scratch, files, initializer, symbol, kind, &addresses, tables);
         data.is_tls = current.decl.decl.is_threadlocal;
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
@@ -163,7 +173,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                 continue;
             }
             if (address.literal) |literal| {
-                if (current.global.owner != null) return error.UnsupportedSignature;
+                if (initializer.global.owner != null) return error.UnsupportedSignature;
                 const source = literal.source;
                 // Copies of the same constant point at the same literal.
                 const target = try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
@@ -171,7 +181,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                 ptr.* = .{ .offset = address.field.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
                 continue;
             }
-            const target = try current.resolve(arena, address);
+            const target = try initializer.resolve(arena, address);
             ptr.* = .{ .offset = address.field.offset, .target = target.decl.symbol, .target_offset = 0, .encoding = .abs64 };
             try pending.append(scratch, target);
         }
@@ -185,9 +195,8 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
     if (needs_empty) try atoms.put(arena, empty, .rodata(empty, &@as([8]u8, @splat(0)), 8));
 }
 
-fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind: Data.Kind, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable)) !Data {
+fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symbol: []const u8, kind: Data.Kind, addresses: *std.ArrayList(Address), tables: *std.ArrayList(GlobalTable)) !Data {
     const p = &cell.decl.file.program;
-    const symbol = cell.decl.symbol;
     const global = cell.global;
     const layout: Layout = if (global.storage == .pointer)
         .{ .size = if (global.storage.pointer.passing.isSlice()) 16 else 8, .alignment = 8 }
@@ -214,9 +223,8 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
     var decl = cell.decl;
-    if (global.initializer) |source| switch (source) {
-        .file => |index| decl = defaults.declaration(index),
-        .member => |index| decl.decl = p.zir.getDeclaration(index),
+    if (global.initializer) |source| if (source == .member) {
+        decl.decl = p.zir.getDeclaration(source.member);
     };
     const writer: GlobalWriter = .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
     if (record.factory != null) {
@@ -225,9 +233,8 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
         const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
     } else {
-        const source = &decl.file.program;
-        const init = global.evaluated orelse try source.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
-        try writeRecord(scratch, source, &defaults.program, bytes, record, init, writer);
+        const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
+        try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
     }
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
