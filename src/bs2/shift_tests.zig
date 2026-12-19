@@ -10,6 +10,23 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "inferred wide conditional evaluates the shift only in its selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn probe(m: u128, bits: u7, explicit: bool) u8 {
+        \\    if (m != if (explicit) @as(u128, 1) << (bits - 1) else 0) return 1;
+        \\    const v = if (explicit) 0 else m;
+        \\    return if (v == 0) 42 else 2;
+        \\}
+        \\export fn start() u8 { return probe(
+    ;
+    try checkSource(&s, head ++ "0, 0, false); }", "start", 42);
+    try checkSource(&s, head ++ "0, 0, true); }", "start", error.Overflow);
+    try checkSource(&s, head ++ "0x40000000000000000000000000000000, 127, true); }", "start", 42);
+    try checkSource(&s, head ++ "0x40000000000000000000000000000001, 127, true); }", "start", 1);
+}
+
 test "enum selects which exact vector shift checks lost bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

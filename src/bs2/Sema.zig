@@ -1236,6 +1236,18 @@ const Local = union(enum) {
         return local.comptime_address.type_cell;
     }
 
+    // Replay through the original declaration only where its lexical name
+    // still identifies the same namespace in the receiving function.
+    fn namespaceRef(local: Local, s: *Sema) !?Inst.Ref {
+        if (local == .namespace_ref) return local.namespace_ref;
+        const cell = local.typeCell() orelse return null;
+        const value = cell.value.* orelse return null;
+        if (value != .declaration or value.declaration.ty.file != s.file) return null;
+        const ref = value.declaration.ref;
+        if (try s.caller.lookup(try s.file.program.declName(ref)) != .file) return null;
+        return ref;
+    }
+
     fn isC(local: Local) bool {
         return local == .slice_ptr and local.slice_ptr.is_c;
     }
@@ -12445,7 +12457,7 @@ const NamedParams = struct {
         return params.runtimeResult(try params.computedType(decl, call, instance));
     }
 
-    fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
+    pub fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.UnsupportedSignature;
         if (result.type_value == .array_pointer) {
@@ -16017,7 +16029,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     const reached = try s.arena.alloc(Files.Namespace, 1);
                     reached[0] = .init(s.files.by_path.getIndex(s.file.path).?, owner, name);
                     try s.visit(reached);
-                    return s.constantTypeAddress(.{ .declaration = .{ .file = s.file, .index = owner } });
+                    return s.constantTypeAddress(.{ .declaration = .{ .ty = .{ .file = s.file, .index = owner }, .ref = ref } });
                 };
             }
             if (p.tag(i) == .ref) {
@@ -31607,7 +31619,7 @@ const TypeCell = struct {
     const Value = union(enum) {
         plain: Program.TypeValue,
         projected: ProjectedType,
-        declaration: NominalType,
+        declaration: struct { ty: NominalType, ref: Inst.Ref },
 
         fn from(local: Local) ?Value {
             return switch (local) {
@@ -31628,14 +31640,14 @@ const TypeCell = struct {
         // mutable cells remain distinct even when they contain the same type.
         const x = a.value.* orelse return false;
         const y = b.value.* orelse return false;
-        return x == .declaration and y == .declaration and std.meta.eql(x.declaration, y.declaration);
+        return x == .declaration and y == .declaration and std.meta.eql(x.declaration.ty, y.declaration.ty);
     }
 
     fn load(cell: TypeCell) !Local {
         return switch (cell.value.* orelse return error.Uninitialized) {
             .plain => |ty| .{ .type_value = ty },
             .projected => |ty| .{ .projected_type = ty },
-            .declaration => |ty| .{ .nominal_type = ty },
+            .declaration => |decl| .{ .nominal_type = decl.ty },
         };
     }
 };
@@ -42719,8 +42731,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else local;
-            if (obj == .namespace_ref) {
-                target = try names.readLexical(&p.zir, obj.namespace_ref, member, &fields);
+            if (try obj.namespaceRef(s)) |ref| {
+                target = try names.readLexical(&p.zir, ref, member, &fields);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
             if (obj == .function_record) {
@@ -44474,6 +44486,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small => {},
+            .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         },
@@ -47107,6 +47120,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
     const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    if (try storage.namespaceRef(s)) |ref| return s.rootMember(i, ref, name);
     const obj = if (storage.typeCell()) |cell| try cell.load() else try s.projectionBase(field.lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
     if (obj == .type_address) {
@@ -51336,7 +51350,11 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         return j.finish(s, try s.mergePair(split, yes, try s.endArm(b[0]), a, b));
     };
     // Lower the typed peer first so a literal can take its type.
-    const literal = first_arm.ref == .bool_true or first_arm.ref == .bool_false or (if (first_arm.ref.toIndex()) |t| p.tag(t) == .enum_literal else false);
+    const literal = first_arm.ref == .bool_true or first_arm.ref == .bool_false or first_arm.ref == .zero or first_arm.ref == .one or
+        (if (first_arm.ref.toIndex()) |t| switch (p.tag(t)) {
+            .enum_literal, .int, .int_big => true,
+            else => false,
+        } else false);
     if (first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
         (s.optionalPeer(second.ref) and !s.optionalPeer(first_arm.ref)) or (s.bareErrorPeer(second.ref) and !s.bareErrorPeer(first_arm.ref)))
     {
@@ -51362,14 +51380,17 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         arm_value.optional_single.local_storage = left.local_storage or right.local_storage;
         return arm_value;
     }
-    if (arg_type) |ty| if (ty == .integer and ty.integer.bits() > 64) {
+    if (arm_value == .wide and (if (arg_type) |ty| ty == .integer and ty.integer.isWordPair() else s.numericArm(else_ref, depth) != .float)) {
         const a = arm_value.wide;
         const yes = try s.endArm(a.lo);
         try second.beginElse(s, split);
-        const b = (try s.conditionalOperand(else_ref, depth + 1, ty, null)).wide;
+        const other = try s.conditionalOperand(else_ref, depth + 1, arg_type, null);
+        // Pair limbs are already sign or zero extended, even when the second arm widens the first.
+        const ty = if (other == .wide) try a.ty.peer(other.wide.ty) else a.ty;
+        const b = try s.wideOperand(other, ty);
         const pair = try s.mergePair(split, yes, try s.endArm(b.lo), .{ a.lo, a.hi }, .{ b.lo, b.hi });
-        return pairLocal(.none, ty.integer, pair[0], pair[1]);
-    };
+        return pairLocal(.none, ty, pair[0], pair[1]);
+    }
     if (arm_value == .union_value or arm_value == .union_slot) {
         const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
         if (ty.kind != .tagged) return error.UnsupportedExpression;

@@ -4656,6 +4656,9 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+                if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
+                    if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
+                }
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit and field.ty == body[0].toRef()) {
                     const e = arg.inline_enum;
                     return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };

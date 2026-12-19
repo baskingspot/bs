@@ -796,6 +796,17 @@ fn typeBody(files: *Files, scratch: Allocator, p: *const Program, init: []const 
     return files.selectedBody(scratch, p, arm, reached);
 }
 
+// A member such as `const mulShift = mulShift64` can forward a call to
+// file scope only if the name does not refer to a sibling instead.
+fn fileAlias(p: *const Program, owner: Inst.Index, decl: Program.Decl) !?[]const u8 {
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
+    const name = try p.declName(body[0].toRef());
+    if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
+    return name;
+}
+
 fn checkAlias(p: *const Program, steps: []const Inst.Index, ref: Inst.Ref) !void {
     for (steps) |i| switch (p.tag(i)) {
         .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
@@ -1090,6 +1101,12 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     if (kind != .alias and rest + 1 == fields.len) {
+                        if (kind == .call) if (try fileAlias(p, i, found)) |alias| {
+                            start = .{ .decl = alias };
+                            rest += 1;
+                            origin.* = Origin.path(.{ .file = file, .node = found.src_node }, origins[rest..]);
+                            continue :aliases;
+                        };
                         if (kind == .call) return .{ .file = file, .index = index, .member = .{
                             .owner = i,
                             .index = member,

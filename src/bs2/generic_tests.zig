@@ -8,6 +8,49 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime namespace selects constants, table rows and a file function alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const offset = 1;
+        \\const rows: [3][2]u64 = .{ .{ 0, 9 }, .{ 7, 3 }, .{ 0x8000000000000000, 42 } };
+        \\fn combine(pair: [2]u64) u64 { return pair[0] + pair[1]; }
+        \\const Tables = struct {
+        \\    const bias = offset;
+        \\    const add = combine;
+        \\    fn get(i: u32) [2]u64 { return rows[i]; }
+        \\};
+        \\fn lookup(comptime tables: anytype, i: u32) u64 {
+        \\    const pair = tables.get(i + tables.bias);
+        \\    return tables.add(pair);
+        \\}
+        \\export fn start() u8 {
+        \\    const t = &Tables;
+        \\    if (lookup(t, 0) != 10 or lookup(t, 1) != 0x800000000000002a) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a factory record parameter can be copied and replaced without changing the input" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Decimal(comptime T: type) type { return struct { m: T, e: i32 }; }
+        \\fn make(comptime T: type, n: T) Decimal(T) { return .{ .m = n, .e = -2 }; }
+        \\fn read(comptime T: type, input: Decimal(T), replace: bool) T {
+        \\    var d = input;
+        \\    if (replace) d = make(T, 30);
+        \\    return input.m + d.m;
+        \\}
+        \\export fn start() u8 {
+        \\    const d = make(u64, 12);
+        \\    if (read(u64, d, false) != 24 or read(u64, d, true) != 42) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a returned factory member resolves after the evaluation arena is gone" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6327,6 +6370,35 @@ test "generic calls bind record literals to the callee and forward them by value
     try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 42);
     fmt.bytes = "pub const Options = struct { pad: u8 = 1, fill: u8 = 7 };\n" ++ render;
     try tests.checkFiles(&s, &.{ root, fmt, writer }, "start", 29);
+}
+
+test "generic record returns preserve both mantissa words across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Decimal(comptime T: type) type {
+        \\    return struct { mantissa: T, exponent: i32, sign: bool };
+        \\}
+        \\noinline fn make(comptime T: type, n: T) Decimal(T) {
+        \\    return .{ .mantissa = n, .exponent = -17, .sign = true };
+        \\}
+        \\export fn start() u8 {
+        \\    const d = make(u128,
+    ;
+    const tail =
+        \\);
+        \\    if (d.mantissa >> 64 != 0xfedcba9876543210) return 1;
+        \\    if (@as(u64, @truncate(d.mantissa)) != 0x0123456789abcdef) return 2;
+        \\    if (d.exponent != -17 or !d.sign) return 3;
+        \\    return 42;
+        \\}
+    ;
+    const original = head ++ "0xfedcba98765432100123456789abcdef" ++ tail;
+    try tests.checkSource(&s, original, "start", 42);
+    try tests.checkSource(&s, head ++ "0x7edcba98765432100123456789abcdef" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "0xfedcba98765432100123456789abcdee" ++ tail, "start", 2);
+    try tests.checkSource(&s, original, "start", 42);
 }
 
 test "generic record fields resolve enum literals in the defining file across edits" {
