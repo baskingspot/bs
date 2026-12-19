@@ -55017,7 +55017,12 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     if (ctx.base) |base| {
         result.record.writer = base;
         result.record.borrows_local = s.locals.get(base).?.record.borrows_local;
-    } else result.record.borrows_local = ctx.local;
+    } else {
+        result.record.borrows_local = ctx.local;
+        // An inline cast has no declaration to bind its writer before
+        // finishBorrows revisits the receiver after later arguments.
+        if (result.record.writer) |writer| try s.locals.put(s.arena, writer, result);
+    }
     return result;
 }
 

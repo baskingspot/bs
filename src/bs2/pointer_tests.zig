@@ -6349,6 +6349,25 @@ test "generic qualified pointers follow the declaring alias and borrow the argum
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "a method on an unnamed opaque pointer cast writes the caller's record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Counter = struct {
+        \\    value: u32,
+        \\    fn bump(self: *Counter) void { self.value += 2; }
+        \\};
+        \\fn edit(ctx: *anyopaque) void {
+        \\    @as(*Counter, @ptrCast(@alignCast(ctx))).bump();
+        \\}
+        \\export fn start() u8 {
+        \\    var counter = Counter{ .value = 40 };
+        \\    edit(&counter);
+        \\    return @intCast(counter.value);
+        \\}
+    , "start", 42);
+}
+
 test "a cast record projects a layout-only method receiver and reads the same storage" {
     const head =
         \\const Failure = error{Busy};
