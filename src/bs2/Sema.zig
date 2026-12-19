@@ -49491,7 +49491,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth);
                 }
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .slice or result == .error_slice or (result == .scalar and (result.scalar == .optional or hasTrapProng(p.tree, node))))) {
+            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .slice or result == .error_slice or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);
@@ -49961,10 +49961,14 @@ fn returnIndirectWord(s: *Sema, value: ir.Ref) !void {
     return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
 }
 
-fn hasTrapProng(tree: Ast, node: Ast.Node.Index) bool {
+fn hasExitProng(tree: Ast, node: Ast.Node.Index) bool {
     const sw = tree.fullSwitch(node) orelse return false;
     for (sw.ast.cases) |case| {
-        if (tree.nodeTag(tree.fullSwitchCase(case).?.ast.target_expr) == .unreachable_literal) return true;
+        const target = tree.fullSwitchCase(case).?.ast.target_expr;
+        if (tree.nodeTag(target) == .unreachable_literal or tree.nodeTag(target) == .@"return") return true;
+        var buf: [2]Ast.Node.Index = undefined;
+        const stmts = tree.blockStatements(&buf, target) orelse continue;
+        if (stmts.len != 0 and tree.nodeTag(stmts[stmts.len - 1]) == .@"return") return true;
     }
     return false;
 }

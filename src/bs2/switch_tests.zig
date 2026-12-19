@@ -7,6 +7,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a selected type switch block can return a scalar from the function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn size(T: type) u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var n: u8 = 0;
+        \\            inline for (info.field_types) |F| n += @sizeOf(F);
+        \\            return n;
+        \\        },
+        \\        else => 17,
+        \\    };
+        \\}
+        \\export fn start() u8 { return size(struct { a: u8, b: u32 }) + size(bool); }
+    , "start", 22);
+}
+
 test "try gates a labeled switch operand in a bare error return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
