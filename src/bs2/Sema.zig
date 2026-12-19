@@ -20800,6 +20800,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
+            if (obj == .tuple or obj == .tuple_storage) return try s.tupleMember(obj, name);
             if (obj == .function_record) return try obj.function_record.field(s, name);
             if (obj == .anonymous_storage) return try obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
             if (obj == .source_location) return try s.sourceField(obj.source_location, name);
@@ -45266,6 +45267,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const field = if (obj == .reified_attrs) reifiedDefault(obj.reified_attrs) else obj.tuple_attrs;
                 if (!std.meta.eql(ty, field.ty)) return error.TypeMismatch;
                 if (ty == .array_pointer) return .{ .optional_literal_string = if (field.fixed) |v| v.bytes else null };
+                if (ty == .pointer and ty.pointer.size == .slice and field.fixed == null) {
+                    const slice = Program.Result.fromSlice(ty.pointer).slice;
+                    return .{ .inline_optional = .{ .optional_slice = try s.optionalSliceValue(slice, .null_value, depth) } };
+                }
                 const scalar = try ty.scalar();
                 return .{ .optional_scalar = .{ .ty = try .fromScalar(scalar), .bits = if (field.fixed) |v| @intCast(v.bits & scalar.storage().mask()) else null } };
             }

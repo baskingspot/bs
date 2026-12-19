@@ -1140,6 +1140,28 @@ test "record reflection preserves declared alignment independently of field poin
     try tests.checkSource(&s, "const R = struct { a: u8, b: u16 align(2) };\n" ++ probe, "start", 2);
 }
 
+test "a tuple slice field has no default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const T = struct { comptime u8 = 17, []const u8 };
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1]) != null) return 1;
+        \\    return info.field_attrs[0].defaultValue(u8).?;
+        \\}
+    , "start", 17);
+}
+
+test "tuple string fields can be indexed in a comptime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 { return args.@"1"[1]; }
+        \\export fn start() u8 { return comptime read(.{ true, "hi" }); }
+    , "start", 'i');
+}
+
 test "record reflection reads typed defaults in field order across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
