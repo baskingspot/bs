@@ -21177,7 +21177,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             // An integer destination of @round(@sqrt(x)) does not coerce x.
             if (outer != cast.dest_type and target != .vector and (target != .ref or try s.floatType(target.ref, expected) == null))
                 return s.infer(cast.operand, depth + 1, null);
-            if (target.is(.void_type) and cast.operand == .undef) return .void_value;
+            if (target.is(.void_type)) {
+                try s.checkVoidPayload(cast.operand, depth);
+                return .void_value;
+            }
             if (target == .layout_int and target.layout_int.bits() > 128) {
                 const int = target.layout_int;
                 if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast) {

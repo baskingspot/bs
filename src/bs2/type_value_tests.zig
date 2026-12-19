@@ -44,6 +44,20 @@ test "type queries distinguish selected panic and void without executing either"
     , "start", 42);
 }
 
+test "explicit coercion to a generic void peer preserves equality" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return @as(T, a) == @as(T, b);
+        \\}
+        \\export fn start() u8 {
+        \\    return if (same({}, {})) 0 else 1;
+        \\}
+    , "start", 0);
+}
+
 test "void arguments perform stores once outside type queries" {
     var s = Session.init(gpa);
     defer s.deinit();
