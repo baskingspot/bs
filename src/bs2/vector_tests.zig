@@ -1604,6 +1604,52 @@ test "integer vector literals preserve lane order and signed widening" {
     inline for (0..8) |i| try checkLane(i);
 }
 
+test "wide vector truncation preserves the destination sign bit in every lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn low(comptime R: type, comptime T: type, x: T) R { return @truncate(x); }
+        \\fn probe(comptime init: anytype) u8 {
+        \\    const T = @TypeOf(init);
+        \\    var v: T = undefined;
+        \\    v = init;
+        \\    const a: @Vector(3, i65) = @truncate(v);
+        \\    const b = comptime low(@Vector(3, i129), T, init);
+        \\    const c = comptime low(@Vector(3, i8), T, init);
+        \\    if (a[0] != -18446744073709551611 or a[1] != -3 or a[2] != 41) return 1;
+        \\    if (b[0] != 18446744073709551621 or b[1] != -3 or b[2] != 41) return 2;
+        \\    return if (c[0] == 5 and c[1] == -3 and c[2] == 41) 42 else 3;
+        \\}
+        \\export fn start() u8 { return probe(@Vector(3, i257){ (1 << 200) + 18446744073709551621, -3, 41 }); }
+    , "start", 42);
+}
+
+test "wide integer vector casts check unobserved lanes against both bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn narrow(comptime init: anytype) u8 {
+        \\    var v: @TypeOf(init) = undefined;
+        \\    v = init;
+        \\    const a: @Vector(3, u65) = @intCast(v);
+        \\    return if (a[0] == 42 and a[1] == 36893488147419103231) 42 else 0;
+        \\}
+        \\export fn start() u8 { return narrow(@Vector(3, i257){ 42, 36893488147419103231,
+    ;
+    const suffix = " }); }";
+    try tests.checkSource(&s, prefix ++ "0" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "-1" ++ suffix, "start", error.OutOfRange);
+    try tests.checkSource(&s, prefix ++ "36893488147419103232" ++ suffix, "start", error.OutOfRange);
+    const widen =
+        \\fn up(x: i8) u8 {
+        \\    const a: @Vector(3, u65) = @intCast(@Vector(3, i8){ 1, x, 127 });
+        \\    return if (a[0] == 1 and a[1] == 106 and a[2] == 127) 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, widen ++ "export fn start() u8 { return up(106); }", "start", 42);
+    try tests.checkSource(&s, widen ++ "export fn start() u8 { return up(-1); }", "start", error.OutOfRange);
+}
+
 test "integer vector casts check even unobserved lanes and truncate independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

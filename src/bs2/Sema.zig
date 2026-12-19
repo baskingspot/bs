@@ -15275,7 +15275,7 @@ fn coerceWords(s: *Sema, value: Local, to: Int, from: Int) !Local {
 // Normalize the source to sign- or zero-extended words. Only indirect
 // storage has zero padding even for negative integers.
 fn indirectCast(s: *Sema, value: Local, to: Int, checked: bool) !Local {
-    if (literalNumber(value)) |n| return s.integerResult(.{ .layout_int = to }, null, if (checked) n else try n.truncated(s.arena, to));
+    if (literalNumber(value)) |n| return s.integerResult((try integerTypeValue(to)).type_value, null, if (checked) n else try n.truncated(s.arena, to));
     const from = switch (value) {
         .integer => |x| x.value.ty,
         .wide => |x| x.ty,
@@ -15302,7 +15302,10 @@ fn indirectCast(s: *Sema, value: Local, to: Int, checked: bool) !Local {
     const words = try s.arena.alloc(ir.Ref, if (guard != null) src_len else @min(src_len, dst_len));
     switch (value) {
         .integer => |x| words[0] = try s.coerce(x, if (signed) .isize else usize_type),
-        .wide => |x| words[0..2].* = .{ x.lo, x.hi },
+        .wide => |x| {
+            words[0] = x.lo;
+            if (words.len > 1) words[1] = x.hi;
+        },
         .packed_words => |x| {
             for (words, 0..) |*word, i| word.* = try s.wordAt(x.ptr, i);
             if (signed and words.len == src_len) {
@@ -18175,7 +18178,56 @@ fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Loca
     return Local.lanes(to, refs);
 }
 
+fn wideVectorCast(s: *Sema, dest: Program.Vector, value: Local, checked: bool) !Local {
+    const src: Program.Vector = switch (value) {
+        .vector_arg => |v| v.ty,
+        .indirect_vector => |v| v.ty,
+        .wide_vector => |v| .{ .len = v.len, .lane = .{ .layout_int = v.lanes[0].ty } },
+        else => unreachable,
+    };
+    if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
+    const to = if (dest.lane == .layout_int) dest.lane.layout_int else try vectorInteger(dest);
+    if (!checked and to.bits() != 0 and src.lane.layout_int.signedness() != to.signedness()) return error.UnsupportedTruncate;
+    if (src.lane.layout_int == to) return value;
+    if (value == .vector_arg and dest.lane == .layout_int) {
+        const lanes = try s.arena.alloc(Number, dest.len);
+        for (lanes, value.vector_arg.lanes) |*lane, n| {
+            lane.* = if (checked) n else try n.truncated(s.arena, to);
+            if (!lane.fits(to)) return error.OutOfRange;
+        }
+        return .{ .vector_arg = .{ .ty = dest, .lanes = lanes } };
+    }
+    const out = if (dest.lane == .layout_int) try IndirectVector.init(s, dest) else null;
+    const refs = try s.arena.alloc(ir.Ref, if (out == null) dest.len else 0);
+    for (0..dest.len) |j| {
+        const lane: Local = switch (value) {
+            .vector_arg => |v| numberLocal(v.lanes[j]),
+            .wide_vector => |v| .{ .wide = v.lanes[if (v.lanes.len == 1) 0 else j] },
+            else => try value.indirect_vector.read(s, j),
+        };
+        const result = try s.indirectCast(lane, to, checked);
+        if (out) |v| try v.write(s, j, result) else refs[j] = result.integer.value.ref;
+    }
+    if (out) |v| return .{ .indirect_vector = v };
+    return .lanes(.{ .integer = to }, refs);
+}
+
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
+    if (tag == .truncate or tag == .int_cast) {
+        if (value == .vector_arg and !value.vector_arg.ty.indirect())
+            return s.vectorCast(tag, dest, try s.argumentLanes(value.vector_arg));
+        if (value == .vector_arg or value == .indirect_vector or value == .wide_vector)
+            return s.wideVectorCast(dest, value, tag == .int_cast);
+        if (value.integerVector() and dest.lane == .layout_int) {
+            const from = vectorInt(value);
+            const to = dest.lane.layout_int;
+            if (tag == .truncate and from.signedness() != to.signedness()) return error.UnsupportedTruncate;
+            if (from.canCoerceTo(to)) return s.coerceVector(value, dest);
+            // Only signed-to-unsigned widening needs a range check.
+            const unsigned = try vectorTypeValue(dest.len, .{ .integer = from.magnitude() });
+            return s.coerceVector(try s.vectorCast(tag, unsigned.vector, value), dest);
+        }
+    }
     if (tag == .float_from_int) return s.floatFromIntVector(dest, value);
     if (tag == .float_cast and dest.lane.child().extendedFloat()) {
         const src = value.extendedVector();
@@ -18195,21 +18247,6 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
         for (refs, 0..) |*r, j| r.* = try s.castFloat(try s.extendedLane(value, src, j), elem.float, true);
         return .lanes(elem, refs);
     };
-    if (tag == .truncate and elem == .integer and (value == .vector_arg or value == .indirect_vector)) {
-        const src = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
-        if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
-        const refs = try s.arena.alloc(ir.Ref, dest.len);
-        for (refs, 0..) |*r, j| {
-            if (value == .vector_arg) {
-                const n = try value.vector_arg.lanes[j].truncated(s.arena, elem.integer);
-                r.* = try s.add(try s.constant(n.small, elem.integer));
-            } else {
-                const low = try s.wordAt(try value.indirect_vector.lanePtr(s, j), 0);
-                r.* = try s.intCast(.typed(usize_type, low), elem.integer, false);
-            }
-        }
-        return .lanes(elem, refs);
-    }
     if (!value.numericVector() or vectorLen(value) != dest.len) return error.TypeMismatch;
     const refs = try s.arena.alloc(ir.Ref, dest.len);
     switch (tag) {
@@ -47152,6 +47189,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             const vector = child.vector_result.?;
             const value = try child.infer(operand, 0, null);
             if (value == .vector_arg) {
+                if (vector.lane == .layout_int) return .{ .inline_vector = try child.coerceVector(value, vector) };
                 if (!std.meta.eql(vector, value.vector_arg.ty)) return error.TypeMismatch;
                 if (kind == .inline_vector) return .{ .inline_vector = value };
                 break :blk .{ .vector = .{ .numbers = value.vector_arg } };
