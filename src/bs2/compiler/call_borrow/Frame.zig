@@ -540,6 +540,7 @@ const Scan = struct {
     guarded: bool = false,
     changed: bool = false,
     progress: bool = false,
+    memory_version: usize = 0,
     requires: ?Guard = null,
     inputs: Set = .empty,
     outputs: Set = .empty,
@@ -715,6 +716,7 @@ const Scan = struct {
             if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant)) {
                 s.applied_mask = 0;
                 s.progress = true;
+                s.memory_version += 1;
             }
         } else if (from.base < local) {
             try s.expose(to, from);
@@ -775,6 +777,9 @@ const Scan = struct {
 
     fn run(s: *Scan, node: Node, nodes: []const Node, summaries: []const Summary) !void {
         const f = node.body.?;
+        const Stamp = struct { memory: usize, arguments: usize };
+        const seen = try s.scratch.alloc(?Stamp, f.calls.len);
+        @memset(seen, null);
         for (s.summary.effects.items, 1..) |e, index| s.effectSlot(e).* = @intCast(index);
         for (0..128) |_| {
             s.progress = false;
@@ -812,8 +817,20 @@ const Scan = struct {
                             s.lent[p.allocation()] = true;
                             s.applied_mask = 0;
                             s.progress = true;
+                            s.memory_version += 1;
                         };
                         const targets = node.targets[step.src];
+                        // Argument sets only append. Sample before substitution so
+                        // a call that writes through an alias revisits itself.
+                        // Only this frame's own summary can change during run.
+                        var count: usize = 0;
+                        for (args) |arg| count += s.values[arg].items.len;
+                        if (seen[step.src]) |last| {
+                            if (last.memory == s.memory_version and last.arguments == count) continue;
+                        }
+                        for (targets) |target| {
+                            if (&summaries[target] == s.summary) break;
+                        } else seen[step.src] = .{ .memory = s.memory_version, .arguments = count };
                         if (targets.len == 0) try s.unknownCall(step.dst, args);
                         if (c.allocator) |op| {
                             if (op == .alloc or op == .remap) {
