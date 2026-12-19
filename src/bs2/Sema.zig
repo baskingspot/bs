@@ -28577,7 +28577,11 @@ const PointerLayout = struct {
                 return storage(s, file, scope, selected, field, level, reached);
             }
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
-            if (member.ref.toIndex() == null) return storage(s, member.file, null, member.ref, field, depth, reached);
+            const inst = member.ref.toIndex() orelse return storage(s, member.file, null, member.ref, field, depth, reached);
+            if (member.file.program.tag(inst) == .array_type) {
+                const container: ?names.Container = if (member.parent == .main_struct_inst) null else .{ .owner = member.parent, .scope = .file };
+                return namedArray(s, .{ .file = member.file, .ref = member.ref, .baseline = member.baseline }, container, field, depth, reached);
+            }
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
                 .struct_decl => break :blk member.container(s.files, index),
@@ -28663,28 +28667,8 @@ const PointerLayout = struct {
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
             return try reflectedTag(s, bound, false, field) orelse return err;
         };
-        if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
-            var walk: ScalarWalk = .{};
-            const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
-            if (field) |f| {
-                // Resolve both the bound and the element in the array's file.
-                // Aggregate elements may still have only a storage layout.
-                const sequence = query.sequenceType(idx, depth) catch |err| switch (err) {
-                    error.UnsupportedSignature, error.UnsupportedExpression, error.TypeMismatch => null,
-                    else => return err,
-                };
-                if (sequence != null and sequence.? == .array) {
-                    const a = sequence.?.array.ty;
-                    try reached.appendSlice(s.arena, walk.reached.items);
-                    f.value = .{ .array = .{ .elem = .{ .scalar = a.elem }, .len = a.len } };
-                    return a.elem.layout().array(a.len);
-                }
-            }
-            var shapes: LayoutQuery.Shapes = .empty;
-            const info = try query.shape(def.ref, depth + 1, &shapes);
-            try reached.appendSlice(s.arena, walk.reached.items);
-            return info.layout;
-        };
+        if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type)
+            return namedArray(s, def, null, field, depth, reached);
         if (def.extended()) |i| {
             if (def.union_name) |name| return taggedStorage(s, def.file, i, name, if (field) |f| &f.value else null, depth, reached);
             // A nested record such as net.Stream.ReadResult resolves through
@@ -28704,6 +28688,29 @@ const PointerLayout = struct {
         }
         if (def.ref.toIndex() != null) return error.UnsupportedSignature;
         return storage(s, def.file, null, def.ref, field, depth, reached);
+    }
+
+    fn namedArray(s: *Sema, def: TypeDefinition, scope: ?names.Container, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        var walk: ScalarWalk = .{ .container = scope };
+        const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+        if (field) |f| {
+            // Resolve both the bound and the element in the array's namespace.
+            // Aggregate elements may still have only a storage layout.
+            const sequence = query.sequenceType(def.ref.toIndex().?, depth) catch |err| switch (err) {
+                error.UnsupportedSignature, error.UnsupportedExpression, error.TypeMismatch => null,
+                else => return err,
+            };
+            if (sequence != null and sequence.? == .array and sequence.?.array.sentinel == null) {
+                const a = sequence.?.array.ty;
+                try reached.appendSlice(s.arena, walk.reached.items);
+                f.value = .{ .array = .{ .elem = .{ .scalar = a.elem }, .len = a.len } };
+                return a.elem.layout().array(a.len);
+            }
+        }
+        var shapes: LayoutQuery.Shapes = .empty;
+        const info = try query.shape(def.ref, depth + 1, &shapes);
+        try reached.appendSlice(s.arena, walk.reached.items);
+        return info.layout;
     }
 
     fn optionalStorage(payload: Layout, field: ?*Field) !Layout {

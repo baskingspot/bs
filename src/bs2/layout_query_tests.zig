@@ -127,6 +127,32 @@ test "field alignment follows layout extrema across edits" {
     try tests.checkSource(&s, prefix ++ "4" ++ suffix, "start", 24);
 }
 
+test "sibling array aliases retain size and field alignment across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("api.zig").Pending;
+        \\export fn start() usize {
+        \\    return @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "tag");
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ 7, 3, 3, 7 }, .{ 4, 4, 16, 4 }) |count, alignment| {
+        files[1].bytes = std.fmt.comptimePrint(
+            \\pub const Pending = struct {{
+            \\    tag: u8,
+            \\    data: Buffer align(@max(@alignOf(usize), {d})),
+            \\    pub const Buffer = [slots]usize;
+            \\    const slots = {d};
+            \\}};
+        , .{ alignment, count });
+        const R = struct { tag: u8, data: [count]usize align(@max(@alignOf(usize), alignment)) };
+        try tests.checkFiles(&s, &files, "start", @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "tag"));
+    }
+}
+
 test "by-value records follow an imported union tag across the zero-bit boundary" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

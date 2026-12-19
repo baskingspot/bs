@@ -812,6 +812,7 @@ pub const MemberType = struct {
     ref: Inst.Ref,
     prefix: ?[]const u8,
     parent: Inst.Index,
+    baseline: Ast.Node.Index = .root,
 
     pub fn direct(file: *const File, ref: Inst.Ref) MemberType {
         return .{ .file = file, .ref = ref, .prefix = null, .parent = .main_struct_inst };
@@ -838,6 +839,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
     origin.* = Origin.path(null, origins[rest..]);
     for (0..64) |_| {
         const p = &file.program;
+        var baseline: Ast.Node.Index = .root;
         const ref = switch (start) {
             .import => blk: {
                 var imported: Origin = .empty;
@@ -878,16 +880,17 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                     continue;
                 }
                 if (names.isThis(&p.zir, ty)) break :blk if (scope) |ns| ns.owner.toRef() else Inst.Index.main_struct_inst.toRef();
+                baseline = decl.src_node;
+                parent = if (scope) |ns| ns.owner else .main_struct_inst;
                 if (namespace.containerIndex(&p.zir, ty)) |idx| {
                     prefix = if (prefix) |outer| try scratch.print("{s}.{s}", .{ outer, name }) else name;
-                    parent = if (scope) |ns| ns.owner else .main_struct_inst;
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = idx, .name = prefix, .parent = parent });
                     scope = .{ .owner = idx, .scope = .file };
                 } else if (rest != fields.len) return error.ExpectedNamespace;
                 break :blk ty;
             },
         };
-        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix, .parent = parent };
+        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix, .parent = parent, .baseline = baseline };
         start = .{ .decl = fields[rest] };
         origin.* = origins[rest];
         rest += 1;
