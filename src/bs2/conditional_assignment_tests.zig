@@ -60,6 +60,50 @@ test "nested catch breaks carry payload writes and skip both tails after cleanup
     , "start", 49);
 }
 
+test "optional imported record pointer keeps the selected local address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn pick(n: ?u32) u32 {
+        \\    var buf: api.Item = undefined;
+        \\    const ptr: ?*api.Item = if (n) |v| fill: {
+        \\        buf = .{ .n = v };
+        \\        break :fill &buf;
+        \\    } else null;
+        \\    if (ptr == null) return 7;
+        \\    if (@intFromPtr(ptr) != @intFromPtr(&buf)) return 0;
+        \\    return buf.n;
+        \\}
+        \\export fn start() u32 { return pick(35) + pick(null); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Item = extern struct { n: u32 }; pub const Other = extern struct { n: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\fn pick(flag: bool) ?*api.Item {
+        \\    var buf: api.Item = undefined;
+        \\    const ptr: ?*api.Item = if (flag) null else &buf;
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 { return @intFromBool(pick(false) == null); }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\fn pick(flag: bool) bool {
+        \\    var buf: api.Other = undefined;
+        \\    const ptr: ?*api.Item = if (flag) &buf else null;
+        \\    return ptr == null;
+        \\}
+        \\export fn start() u8 { return @intFromBool(pick(true)); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a labeled arm assigns the array before yielding its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

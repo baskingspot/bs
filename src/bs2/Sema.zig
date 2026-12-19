@@ -48791,6 +48791,15 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, else_ref:
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     var arm_value = peer_value;
+    if (arm_value == .optional_single and !arm_value.optional_single.ty.tagged()) {
+        const left = arm_value.optional_single;
+        const yes = try s.endArm(left.ptr);
+        try s.beginElse(split);
+        const right = try s.optionalSingleValue(left.ty, else_ref, depth + 1);
+        arm_value.optional_single.ptr = try s.merge(split, yes, try s.endArm(right.ptr), .qword);
+        arm_value.optional_single.local_storage = left.local_storage or right.local_storage;
+        return arm_value;
+    }
     if (arm_value == .union_value or arm_value == .union_slot) {
         const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
         if (ty.kind != .tagged) return error.UnsupportedExpression;
