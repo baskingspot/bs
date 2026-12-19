@@ -22,6 +22,7 @@ pub const Reason = union(enum) {
     narrowing: struct { from: u16, to: u16, from_signed: bool = false, to_signed: bool = false },
     expected_bool: ?Integer,
     found_bool: Integer,
+    found_string: struct { expected: Integer, len: usize },
     argument_count: struct { expected: u8, found: u8 },
     lookup: struct { err: LookupError, name: []const u8 },
     syntax: []const u8,
@@ -42,7 +43,7 @@ pub const Reason = union(enum) {
     /// Only these reasons belong to the operand being converted.
     pub fn isConversion(reason: Reason) bool {
         return switch (reason) {
-            .out_of_range, .wide_out_of_range, .narrowing, .expected_bool, .found_bool => true,
+            .out_of_range, .wide_out_of_range, .narrowing, .expected_bool, .found_bool, .found_string => true,
             else => false,
         };
     }
@@ -157,6 +158,7 @@ pub const Diagnostic = struct {
             else
                 try w.writeAll("expected type 'bool', found 'comptime_int'\n"),
             .found_bool => |t| try w.print("expected type '{s}{d}', found 'bool'\n", .{ if (t.signed) "i" else "u", t.bits }),
+            .found_string => |v| try w.print("expected type '{s}{d}', found '*const [{d}:0]u8'\n", .{ if (v.expected.signed) "i" else "u", v.expected.bits, v.len }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .lookup => |r| switch (r.err) {
                 error.PrivateFunction => try w.print("'{s}' is not marked 'pub'\n", .{r.name}),

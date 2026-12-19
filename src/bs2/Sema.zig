@@ -2168,6 +2168,7 @@ export_count: usize,
 exported_members: std.array_hash_map.Auto(Inst.Index, struct { value: Typed, enumeration: ?*const Enum }),
 replaying: bool,
 reads: std.ArrayList(Program.Read),
+checking_defaults: std.ArrayList(*const Program.Record),
 // Most expanded calls bind only a few locals. Keep their keys contiguous
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
@@ -2348,6 +2349,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .exported_members = .empty,
         .replaying = false,
         .reads = .empty,
+        .checking_defaults = .empty,
         .locals = .empty,
         .const_addresses = .empty,
         .const_arrays = .empty,
@@ -9655,19 +9657,37 @@ const LayoutQuery = struct {
         if (q.scalar != null and record.fileOwned() and record.inst != .main_struct_inst)
             try q.reachContainer(record.file, record.inst, record.name);
         var layout: ?u32 = if (q.scalar == null) try s.observeRecord(record) else null;
-        for (record.fields) |field| {
-            if (field.ty != .callback or field.default_body == null) continue;
-            if (field.ty.callback.known.default_name.len == 0) continue;
+        // Layout precedes defaults. A default may query this layout again,
+        // even through another record's default.
+        const shape_info: Shape = .{ .layout = record.layout, .bits = null };
+        if (std.mem.findScalar(*const Program.Record, s.checking_defaults.items, record) != null) return shape_info;
+        if (s.checking_defaults.items.len >= 64) return error.ExpressionTooDeep;
+        try s.checking_defaults.append(s.arena, record);
+        defer _ = s.checking_defaults.pop();
+        for (record.fields, 0..) |field, index| {
+            switch (field.ty) {
+                .record => |child| {
+                    _ = try q.recordLayout(child);
+                    continue;
+                },
+                .callback => if (field.default_body == null or field.ty.callback.known.default_name.len == 0) continue,
+                .scalar, .optional, .tag, .optional_tag, .packed_record => if (field.default_body == null) continue,
+                else => continue,
+            }
             // A scalar can switch to an equal size without naming this type.
-            // Its value alone cannot replay the callback demand.
+            // Its value alone cannot replay the default demand.
             if (layout == null) {
                 if (s.replaying) return error.UnsupportedExpression;
                 try s.visit(&.{});
                 layout = try s.observeRecord(record);
             }
-            _ = try s.functionQuery(try s.callbackDefault(layout.?, field));
+            if (field.ty == .callback) {
+                _ = try s.functionQuery(try s.callbackDefault(layout.?, field));
+            } else {
+                _ = try s.scalarDefault(.{ .layout = layout.?, .index = @intCast(index), .overridden = true });
+            }
         }
-        return .{ .layout = record.layout, .bits = null };
+        return shape_info;
     }
 
     // The layout read for this initializer already includes the factory
@@ -11843,16 +11863,22 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| blk: {
             if (!field.fixed and initializer == .undef) break :blk .undefined_default;
-            if (initializer.toIndex()) |i| if ((p.tag(i) == .block or error_flow.isCall(p.tag(i))) and !record.fileOwned() and file == s.file) {
+            if (initializer.toIndex()) |i| eval: {
+                if (ty == .integer and p.tag(i) == .str) {
+                    s.reason = .{ .found_string = .{ .expected = diagnosticInt(ty.integer), .len = p.data(i).str.get(p.zir).len } };
+                    return error.TypeMismatch;
+                }
+                if (file != s.file) break :eval;
+                if (record.fileOwned() and p.tag(i) != .call) break :eval;
+                if (p.tag(i) != .block and !error_flow.isCall(p.tag(i))) break :eval;
                 var buf: [2]Ast.Node.Index = undefined;
                 const node = p.data(i).pl_node.src_node.toAbsolute(record.baseline);
                 // Keep simple conditionals on the replayable scalar path.
-                if (p.tag(i) != .block or p.tree.blockStatements(&buf, node) != null) {
-                    if (s.replaying) return error.UnsupportedExpression;
-                    const result = try s.evaluate(s.caller, default[default.len - 1], node);
-                    break :blk try s.coerceScalar(try evaluatedScalar(result), ty);
-                }
-            };
+                if (p.tag(i) == .block and p.tree.blockStatements(&buf, node) == null) break :eval;
+                if (s.replaying) return error.UnsupportedExpression;
+                const result = try s.evaluate(s.caller, default[default.len - 1], node);
+                break :blk try s.coerceScalar(try evaluatedScalar(result), ty);
+            }
             break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty);
         },
         .optional => |payload| blk: {
@@ -28517,18 +28543,19 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
         const value = try s.undefinedVector(vector);
         return value;
     }
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (!try s.isArrayType(i)) {
         if (try s.localUnion(ty)) |u| return .{ .union_slot = try s.unionSlot(u, null) };
-        if (try s.localRecord(ty)) |record| return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } };
-        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-        if (try params.nestedRecord(i.toRef())) |record| return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } };
-        const owner = try s.localContainer(i.toRef()) orelse i;
-        const local = if (p.tag(owner) == .extended or p.tag(owner) == .decl_val) try s.bodyRecord(owner) else null;
-        const record = local orelse try s.tryImportRecord(i.toRef()) orelse return null;
-        if (local != null) _ = try s.observeRecord(record);
-        return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } };
+        const record = try s.localRecord(ty) orelse blk: {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            if (try params.nestedRecord(i.toRef())) |r| break :blk r;
+            const owner = try s.localContainer(i.toRef()) orelse i;
+            const local = if (p.tag(owner) == .extended or p.tag(owner) == .decl_val) try s.bodyRecord(owner) else null;
+            break :blk local orelse try s.tryImportRecord(i.toRef()) orelse return null;
+        };
+        const shape = try query.recordLayout(record);
+        return .{ .record = .{ .ty = record, .ptr = try s.stackSpace(shape.layout) } };
     }
-    const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (p.tag(i) == .array_type) {
         const array = try p.arrayType(i.toRef());
         if (try s.localUnion(array.elem_type)) |u| {

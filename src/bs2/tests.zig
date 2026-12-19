@@ -846,6 +846,27 @@ test "only omitted record fields depend on defaults across edits and rollback" {
     }
 }
 
+test "undefined records check defaults when layout is needed" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix = "export fn main() u8 {\n    const S = struct { x: u32 = \"bad default\" };\n";
+    try checkSource(&s, prefix ++ "    _ = S; return 0; }", "main", 0);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "    const v: S = undefined; _ = v; return 0; }", "main"));
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(33, s.diagnostic.?.location.column);
+    try testing.expectEqual(11, s.diagnostic.?.reason.found_string.len);
+
+    const decl = "const S = struct { x: u8 = ";
+    const use = " }; export fn main() u8 { const v: S = undefined; _ = v; return 0; }";
+    try checkSource(&s, "fn get() u8 { return 1; } " ++ decl ++ "get(), const unused: u8 = true;" ++ use, "main", 0);
+    try checkSource(&s, decl ++ "@sizeOf(T) }; const T = struct { y: u8 = @sizeOf(S)" ++ use, "main", 0);
+    try checkSource(&s, decl ++ "255" ++ use, "main", 0);
+    try testing.expectError(error.OutOfRange, s.compile(decl ++ "256" ++ use, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(decl ++ "true }; export fn main() u8 { return @sizeOf(S); }", "main"));
+}
+
 test "an explicit override still checks the default on replay" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
