@@ -16157,6 +16157,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
             if (s.pointerLocal(operand)) |v| switch (v) {
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
+                .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.loadScalar(ptr.ptr, ptr.ty),
                 .pointer => break :blk false,
                 else => {},
@@ -16221,6 +16222,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and (local == .cursor or local == .tuple_pointer or local == .empty_tuple_ptr))) return (try s.findLocal(ptr)).?;
             };
             if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
+            if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
             if (s.locals.get(ptr)) |local| {
                 if (local == .constant_pointer) return local;
                 if (local == .function_slot) return .{ .function_pointer = .{
@@ -16248,7 +16250,6 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     const code = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 0 } } });
                     return .{ .captured_error = .{ .names = slot.codes, .ref = code } };
                 }
-                if (local == .integer_slot) return s.loadWide(local.integer_slot.ptr, local.integer_slot.ty);
                 if (local == .enum_slot) {
                     const slot = local.enum_slot;
                     if (slot.ty.tag.bits() <= 64) return s.loadTag(slot.ptr, 0, slot.ty);
@@ -21306,6 +21307,11 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
 fn extendedSlot(s: *const Sema, ref: Inst.Ref) ?@FieldType(Local, "extended_slot") {
     const local = s.locals.get(s.pointerBase(ref)) orelse return null;
     return if (local == .extended_slot) local.extended_slot else null;
+}
+
+fn integerSlot(s: *const Sema, ref: Inst.Ref) ?IntegerSlot {
+    const local = s.locals.get(s.pointerBase(ref)) orelse return null;
+    return if (local == .integer_slot) local.integer_slot else null;
 }
 
 const ElementAddress = union(enum) {
@@ -31347,7 +31353,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const src = try s.indirectValue(.{ .vector = slot.ty }, try s.infer(store.rhs, 0, null));
         return s.copyToFreshArray(slot.ptr, src, try IndirectVector.sizeOf(slot.ty));
     };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .integer_slot) return s.storeIntegerSlot(dest.integer_slot, try s.infer(store.rhs, 0, null));
+    if (s.integerSlot(store.lhs)) |slot| return s.storeIntegerSlot(slot, try s.infer(store.rhs, 0, null));
     if (s.locals.get(store.lhs)) |dest| if (dest == .single_slot) {
         const slot = dest.single_slot;
         const value = try s.optionalSingleValue(slot.ty, store.rhs, 0);
@@ -39610,15 +39616,15 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     }
                 };
                 if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
+                if (s.integerSlot(ptr)) |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
+                    .{ .small = slot.ty.shiftCount() }
+                else
+                    .{ .layout_int = slot.ty } };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },
                     .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
                         return .{ .type_value = (try s.aggregateLoadType(local)).? },
-                    .integer_slot => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
-                        .{ .small = slot.ty.shiftCount() }
-                    else
-                        .{ .layout_int = slot.ty } },
                     else => {},
                 };
             } else |_| {}
@@ -43702,6 +43708,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .slice_ptr) {
                     op.inferred = .{ .many = value.slice_ptr };
                     break :blk .{ .inferred_pointer = try value.slice_ptr.info() };
+                }
+                if (!param.is_comptime and value == .integer_slot and value.integer_slot.ty.isWordPair()) {
+                    frame.local.data = true;
+                    break :blk try named.inlineLocal(index, value);
                 }
                 if (value == .optional_single) {
                     if (value.optional_single.local_storage) frame.local.data = true;
@@ -51128,10 +51138,22 @@ fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scal
         errdefer s.expressionFailure(s.file, s.baseline, ref);
         return .{ .wide = try s.wideValue(s.armOperand(ref), depth, ty.integer) };
     };
-    if (scalar == null and slice == null) if (s.locals.get(s.armOperand(ref))) |v| if (v == .undef) {
-        const operand = try s.addressOperand(v);
-        if (operand != .undef) return operand;
-    };
+    if (scalar == null and slice == null) {
+        const source = s.armOperand(ref);
+        if (s.locals.get(source)) |v| {
+            if (v == .undef) {
+                const operand = try s.addressOperand(v);
+                if (operand != .undef) return operand;
+            }
+            // The allocation itself is &r. A value arm loads r before joining.
+            if (v == .record and v.record.borrow == .none and v.record.writer == source) {
+                var address = v.record;
+                address.borrow = .writable;
+                address.local_projection = true;
+                return .{ .record = address };
+            }
+        }
+    }
     const target = slice orelse return s.infer(if (scalar == null) s.armOperand(ref) else ref, depth, scalar);
     return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target, depth) };
 }
@@ -51693,6 +51715,20 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (peer.optional) return if (success_set == null) .{ .optional_slice = seq } else error.UnsupportedExpression;
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };
+    }
+    if (arm_value == .record and arm_value.record.borrow != .none) {
+        var a = try FieldAddress.fromLocal(arm_value);
+        const yes = try s.endArm(a.ptr);
+        try s.beginElse(split);
+        const b = try FieldAddress.fromLocal(try s.conditionalOperand(else_ref, depth + 1, null, null));
+        if (!a.matches(b.elem)) return error.TypeMismatch;
+        a.ptr = try s.merge(split, yes, try s.endArm(b.ptr), .qword);
+        a.writable = a.writable and b.writable;
+        a.local = a.local or b.local;
+        a.borrows_local = a.borrows_local or b.borrows_local;
+        if (a.writer != b.writer) a.writer = null;
+        if (a.alignment != b.alignment) a.alignment = .fromByteUnits(@min(alignmentBytes(a.elem, a.alignment), alignmentBytes(b.elem, b.alignment)));
+        return a.value();
     }
     if (arm_value == .record or arm_value == .optional_record) {
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;

@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anytype borrow divides the caller's wide integer in place" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn digits(buf: []u8, x: anytype, count: usize) void {
+        \\    var i: usize = 0;
+        \\    while (i < count) : (i += 1) {
+        \\        buf[count - i - 1] = '0' + @as(u8, @intCast(x.* % 10));
+        \\        x.* /= 10;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u128 = 0xfedcba98765432100123456789abcdef;
+        \\    var buf: [3]u8 = undefined;
+        \\    digits(&buf, &x,
+    ;
+    const tail =
+        \\);
+        \\    if (buf[0] != '4' or buf[1] != '1' or buf[2] != '5') return 1;
+        \\    if (x != 338770000845734292516042252062085074) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", error.OutOfBounds);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 42);
+}
+
 test "a comptime namespace selects constants, table rows and a file function alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

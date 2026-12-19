@@ -737,3 +737,25 @@ test "while joins feed subsequent assignments and return guards without evaluati
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 47 });
 }
+
+test "a conditional record address writes the selected original while a value keeps its snapshot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn pick(flag: bool) u8 {
+        \\    var a = R{ .n = 5 };
+        \\    var b = R{ .n = 12 };
+        \\    const copy = if (flag) a else b;
+        \\    const ptr = if (flag) &a else &b;
+        \\    a.n = 22;
+        \\    b.n = 44;
+        \\    ptr.n += copy.n;
+        \\    return a.n * 2 + b.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(true) != 98) return 1;
+        \\    return pick(false);
+        \\}
+    , "start", 100);
+}
