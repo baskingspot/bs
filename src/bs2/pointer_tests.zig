@@ -9070,6 +9070,36 @@ test "a loop lends a union receiver only while the callee ignores the erased han
     try testing.expectEqual(2, s.committed.?.units.count());
 }
 
+test "a forwarded constructor copies a local record alongside an incoming handle" {
+    const source =
+        \\const Flags = struct { ready: bool };
+        \\const File = struct { index: usize, flags: Flags };
+        \\const Handle = struct { ptr: ?*anyopaque, tag: usize };
+        \\const View = struct { bytes: []u8 };
+        \\const Reader = struct { file: File, handle: Handle, view: View };
+        \\fn view(bytes: []u8) View { return .{ .bytes = bytes }; }
+        \\export fn start() u8 {
+        \\    return read(.{ .ptr = null, .tag = 1 });
+        \\}
+        \\fn read(h: Handle) u8 {
+        \\    const file: File = .{ .index = 1, .flags = .{ .ready = true } };
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const r = reader(file, h, &bytes);
+        \\    return r.view.bytes[r.file.index];
+        \\}
+        \\fn reader(f: File, h: Handle, bytes: []u8) Reader { return init(f, h, bytes); }
+        \\fn init(f: File, h: Handle, bytes: []u8) Reader {
+    ;
+    const tail = "return .{ .file = f, .handle = h, .view = view(bytes) }; }";
+    const store = "const dst: *View = @ptrCast(@alignCast(h.ptr.?)); dst.bytes = bytes; ";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ store ++ tail, "start"));
+    try testing.expectEqual(13, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, source ++ tail, "start", 42);
+}
+
 test "a record constructor may pair a copied handle with a local slice only for this frame" {
     const types =
         \\const Handle = struct { ptr: *anyopaque, tag: usize };

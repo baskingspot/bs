@@ -1086,6 +1086,17 @@ const Snapshot = struct {
         return .unknown;
     }
 
+    // Both the direct check and the source proof's fallback ask whether
+    // these inputs can receive a borrow. Copying them into the result is
+    // allowed: Sema keeps the result local. They are not unused sources.
+    fn excludesDestinations(s: *const Snapshot, edge: TextReloc, unused: call_borrow.Inputs, required: call_borrow.Inputs) bool {
+        if (required.subsetOf(unused)) return true;
+        return switch (s.resultStorage(edge)) {
+            .constructor => |handles| required.subsetOf(unused.unionWith(handles)),
+            else => false,
+        };
+    }
+
     fn rejectOutput(session: *Session, callee: *const Unit) !void {
         const site = callee.retention.privateOutput().?;
         try session.saveDiagnostic(.at(callee.file, .{ .line = callee.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
@@ -1270,14 +1281,9 @@ const Snapshot = struct {
                         continue;
                     }
                     if (s.consumesTable(u, dep, callee)) continue;
-                    var non_destinations = callee.retention.unused_inputs;
-                    if (!dep.require_unused.subsetOf(non_destinations)) switch (s.resultStorage(r)) {
-                        .constructor => |handles| non_destinations.setUnion(handles),
-                        else => {},
-                    };
                     if ((!dep.require_view or callee.retention.returns_view) and
                         (!dep.require_control or callee.retention.unused_inputs.isSet(1) or (callee.retention.linux_body == .recvmsg and s.borrowsDescriptor(callee))) and
-                        dep.require_unused.subsetOf(non_destinations)) continue;
+                        s.excludesDestinations(r, callee.retention.unused_inputs, dep.require_unused)) continue;
                 };
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
                 if (live.?.contains(name)) return s.rejectRetention(session, name, site);
@@ -1356,7 +1362,7 @@ const Snapshot = struct {
                     const proof = dep.sources;
                     const unused = units[target].retention.unused_inputs;
                     if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
-                        if (slots.subsetOf(unused)) continue;
+                        if (s.excludesDestinations(r, unused, slots)) continue;
                     };
                     if (dep.loan) |slot| if (r.kind == .call and try s.consumesAddress(scratch, target, slot)) continue;
                     if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
