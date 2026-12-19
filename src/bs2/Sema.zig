@@ -845,6 +845,7 @@ const UnionValue = struct {
     address: ?UnionSlot = null,
     comptime_depth: ?u32 = null,
     descriptors: call_borrow.Descriptor = .unknown,
+    runtime_parameter: bool = false,
     local_snapshot: ?ir.Ref = null,
 
     fn borrow(v: *UnionValue, s: *Sema, writable: bool) anyerror!void {
@@ -17380,7 +17381,11 @@ fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32) !Local 
         .enum_literal => |name| u.fields.getIndex(name) orelse return error.MissingMember,
         .enum_value => |v| blk: {
             if (v.ty != e) return error.TypeMismatch;
-            const n = s.knownInt(.typed(e.tag, v.ref)) orelse return error.UnsupportedUnionTag;
+            // Expansion can hide a literal behind a runtime copy. Its bits
+            // still identify which singleton payload to construct.
+            const input = s.values.items[v.ref].kind;
+            const ref = if (input == .copy) input.copy else v.ref;
+            const n = s.knownInt(.typed(e.tag, ref)) orelse return error.UnsupportedUnionTag;
             break :blk try union_decl.fromTag(e.fields.values(), n);
         },
         else => return error.TypeMismatch,
@@ -17471,6 +17476,7 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
     if (ordinary) {
         var leaf = &value;
         while (leaf.* == .union_value) {
+            leaf.union_value.runtime_parameter = true;
             const copy = try s.arena.create(Local);
             copy.* = leaf.union_value.payload.*;
             leaf.union_value.payload = copy;
@@ -63920,9 +63926,13 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
         const value = obj.union_value;
         const index = value.ty.fields.getIndex(name) orelse return error.MissingMember;
         if (index == value.active) return value.read(s);
-        if (value.ty.kind != .@"extern") return error.InactiveUnionField;
-        // Reinterpret the initialized bytes, even when the initializer
-        // crossed into a separate comptime evaluation.
+        if (value.ty.kind != .@"extern") {
+            // An early return can skip a parameter read. Check the tag on
+            // the surviving path without relaxing known initializer errors.
+            if (!value.runtime_parameter or value.ty.tag == null or s.early_returns.items.len == 0 or s.evaluation.depth != 0) return error.InactiveUnionField;
+            if (value.address) |slot| return s.loadVariant(.{ .union_slot = slot }, name);
+        }
+        // Extern unions reinterpret the initialized bytes without a tag.
         const slot = try s.unionSlot(value.ty, null);
         try s.storeUnion(slot, obj);
         return s.loadVariant(.{ .union_slot = slot }, name);

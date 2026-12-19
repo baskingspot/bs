@@ -5105,6 +5105,63 @@ test "generic union peers snapshot writes through either grouped pointer capture
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const V = union(enum) { a: c_int, b: i32 }; return diff(U{ .a = 2 }, V{ .a = 3 }); }", "answer"));
 }
 
+test "an imported tag comparison can return before the peer payload read" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const U = union(enum) { n: u8, empty };
+        \\const compare = @import("compare.zig").compare;
+        \\export fn start() u8 {
+        \\    const a = U{ .n = 3 };
+        \\    compare(a, U.empty) catch |e| {
+        \\        if (e != error.Tag) return 1;
+        \\        compare(U{ .empty = {} }, a) catch |r| {
+        \\            if (r != error.Tag) return 2;
+        \\            return 42;
+        \\        };
+        \\    };
+        \\    return 3;
+        \\}
+    ;
+    const lib =
+        \\pub inline fn compare(a: anytype, b: anytype) !void {
+        \\    return inner(@TypeOf(a, b), a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) !void {
+        \\    const Tag = @typeInfo(T).@"union".tag_type.?;
+        \\    try check(@as(Tag, a) == @as(Tag, b));
+        \\    switch (a) {
+        \\        inline else => |payload, tag| {
+        \\            const other = @field(b, @tagName(tag));
+        \\            if (payload != other) return error.Payload;
+        \\        },
+        \\    }
+        \\}
+        \\fn check(ok: bool) !void { if (!ok) return error.Tag; }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "compare.zig", .bytes = lib } }, "start", 42);
+}
+
+test "a guarded inactive parameter read traps only when reached" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const U = union(enum) { n: u8, empty };
+        \\fn wrong(x: U, skip: bool) u8 {
+        \\    if (skip) return 42;
+    ;
+    const call = "return x.n; } export fn start() u8 { return wrong(U{ .empty = {} }, ";
+    try tests.checkSource(&s, prefix ++ call ++ "true); }", "start", 42);
+    try tests.checkSource(&s, prefix ++ call ++ "false); }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.InactiveUnionField, s.begin(prefix ++
+        \\    _ = x;
+        \\    const z = U{ .empty = {} };
+        \\    return z.n;
+        \\}
+        \\export fn start() u8 { return wrong(U{ .empty = {} }, false); }
+    , "start"));
+}
+
 test "grouped captures widen only the active bytes after a generic union fill" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
