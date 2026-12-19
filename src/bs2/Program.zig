@@ -530,6 +530,19 @@ fn fieldRecordChild(p: *const Program, container: Inst.Index, child: Inst.Index,
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (try p.optionalRecordPointer(f, container, resolver)) |ty| return ty;
+    // *const ?*const T stores the address of an optional slot. Check the
+    // whole type body, including the capture supplying a local record.
+    if (f.type_body.len == 5 and f.default_body == null and f.ty == f.type_body[3].toRef() and p.tag(f.type_body[2]) == .optional_type) {
+        const outer = try pointer.decode(&p.zir, f.ty) orelse return error.UnsupportedSignature;
+        const inner = try pointer.decode(&p.zir, f.type_body[1].toRef()) orelse return error.UnsupportedSignature;
+        if (outer.passing != .read_only or outer.elem != f.type_body[2].toRef() or
+            p.data(f.type_body[2]).un_node.operand != f.type_body[1].toRef() or
+            inner.passing != .read_only or inner.elem != f.type_body[0].toRef()) return error.UnsupportedSignature;
+        if (try p.capturedRecord(container, inner.elem, parent)) |record| return .{ .indirect_optional = .{ .record = record } };
+        const slice = try pointer.decode(&p.zir, inner.elem) orelse return error.UnsupportedSignature;
+        if (slice.passing != .slice or slice.elem != .u8_type) return error.UnsupportedSignature;
+        return .{ .indirect_optional = .{ .slice = .{ .child = .{ .integer = ir.Width.byte.integer() }, .writable = false, .optional = false } } };
+    }
     const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline) blk: {
         var params: [max_parameters]generic.Callback.Parameter = undefined;
         const proto = try generic.Callback.decodeFunction(p.zir, f.type_body[0], &params, &.{}) orelse return error.UnsupportedSignature;
@@ -1274,7 +1287,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1593,6 +1606,7 @@ pub const Record = struct {
         tagged: *const Tagged,
         record: *const Record,
         packed_record: struct { file: []const u8, inst: Inst.Index, int: Int },
+        indirect_optional: Element,
         // Resolve in the declaring file only on use. Null denotes @This().
         record_pointer: struct {
             target: ?names.Path,
@@ -1686,6 +1700,7 @@ pub const Record = struct {
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
+            if (a == .indirect_optional) return b == .indirect_optional and a.indirect_optional.same(b.indirect_optional);
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .empty_error_record) return b == .empty_error_record and a.empty_error_record.same(b.empty_error_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
@@ -1734,7 +1749,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
+                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
                 .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag => error.UnsupportedBody,
@@ -1751,6 +1766,7 @@ pub const Record = struct {
             .many => if (access == .descriptor) return true,
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
+            .indirect_optional => if (access == .any or access == .record_address) return true,
             .record_pointer => |ptr| if ((ptr.array_len != null or !ptr.optional) and
                 (access == .any or access == .record_address or (access == .writable and ptr.writable))) return true,
             .array => |a| {
@@ -5873,6 +5889,14 @@ pub const Signature = struct {
         const arg = sig.instance[param.ty.parameter];
         if (arg != .inline_struct or arg.inline_struct != .tuple) return null;
         return arg.inline_struct.tuple.fields;
+    }
+
+    pub fn boundOptionalScalarPointer(sig: *const Signature, param: generic.Parameter) ?TypeValue.SinglePointer {
+        if (param.ty != .parameter or param.is_comptime or param.optional) return null;
+        const arg = sig.instance[param.ty.parameter];
+        if (arg != .type_arg or arg.type_arg != .single_pointer) return null;
+        const ptr = arg.type_arg.single_pointer;
+        return if (ptr.optional and ptr.child == .scalar and !ptr.is_volatile) ptr else null;
     }
 
     pub fn boundArray(sig: *const Signature, param: generic.Parameter) ?ArrayInfo {

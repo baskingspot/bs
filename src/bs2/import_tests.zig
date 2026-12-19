@@ -370,6 +370,33 @@ test "ZON pointer vectors preserve literal identity and nullable lanes across ed
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "ZON optional pointers keep their type beside null through generic calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read(comptime T: type, a: T, b: T) u8 {
+        \\    if (a != null) return a.?.*;
+        \\    if (b != null) return b.?.*;
+        \\    return 7;
+        \\}
+        \\inline fn first(a: anytype, b: anytype) u8 {
+        \\    return read(@TypeOf(a, b), a, b);
+        \\}
+        \\export fn main() u8 {
+        \\    const ptr: ?*const u8 = @import("value.zon");
+        \\    return first(null, ptr) + first(ptr, null) + first(ptr, ptr);
+        \\}
+    };
+    var data: Session.Source = .{ .path = "value.zon", .bytes = "null" };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 21);
+    data.bytes = "256";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, data }, "main"));
+    data.bytes = "0";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0);
+    data.bytes = "13";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 39);
+}
+
 test "ZON const pointer chains preserve the optional layer across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -399,6 +426,68 @@ test "ZON const pointer chains preserve the optional layer across edits" {
         .{ "256", error.OutOfRange },
         .{ "1.5", error.TypeMismatch },
     }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, none, arr, .{ .path = "a.zon", .bytes = bad[0] } }, "main"));
+}
+
+test "ZON distinguishes an optional pointer to an empty record from a pointer to an optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const R = struct {};
+        \\    const p: ?*const R = @import("value.zon");
+        \\    return @intFromBool(p != null);
+        \\}
+    };
+    var data: Session.Source = .{ .path = "value.zon", .bytes = ".{}" };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 1);
+    data.bytes = "null";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0);
+    const invalid: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const R = struct { a: u8 };
+        \\    const p: *const ?R = @import("value.zon");
+        \\    return p.a;
+        \\}
+    };
+    data.bytes = ".{ .a = 8 }";
+    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ invalid, data }, "main"));
+}
+
+test "ZON pointers to nullable records and byte slices keep distinct slots across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 {
+        \\    const Inner = struct { a: *const ?*const []const u8, b: *const ?*const []const u8 };
+        \\    const Outer = struct { x: *const ?*const Inner, y: *const ?*const Inner };
+        \\    const expected: Outer = .{ .x = &&.{ .a = &null, .b = &&"foo" }, .y = &null };
+        \\    const found: ?*const Outer = @import("tree.zon");
+        \\    if (found == null) return 9;
+        \\    const outer = found.?.*;
+        \\    if (outer.y.* != null or expected.y.* != null) return 1;
+        \\    const inner = outer.x.*.?.*;
+        \\    const other = expected.x.*.?.*;
+        \\    if (inner.a.* != null or other.a.* != null) return 2;
+        \\    const text = inner.b.*.?.*;
+        \\    const reference = other.b.*.?.*;
+        \\    if (reference[0] != 'f' or text.len != 3) return 3;
+        \\    return text[1];
+        \\}
+        \\export fn main() u8 { return read(); }
+    };
+    const prefix = ".{ .x = .{ .b = ";
+    const suffix = ", .a = null }, .y = null }";
+    var data: Session.Source = .{ .path = "tree.zon", .bytes = prefix ++ "\"foo\"" ++ suffix };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 'o');
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 'o');
+    try testing.expectEqual(2, s.committed.?.reused);
+    data.bytes = prefix ++ "true" ++ suffix;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, data }, "main"));
+    data.bytes = "null";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 9);
+    data.bytes = prefix ++ "\"x\\x00z\"" ++ suffix;
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0);
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "ZON recursive records follow immutable links across edits and failed revisions" {
@@ -572,6 +661,32 @@ test "ZON float replay compares bits and converts integers in the result type" {
         try helpers.checkFiles(&s, &.{ root, .{ .path = "value.zon", .bytes = edit[0] } }, "main", edit[1]);
         try testing.expectEqual(edit[2], s.committed.?.reused);
     }
+}
+
+test "ZON scalar floats replay integers wider than the integer literal carrier" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const f: f64 = @import("value.zon");
+        \\export fn main() u64 {
+        \\    const x: f64 = @import("value.zon");
+        \\    if (f != x) return 1;
+        \\    return @bitCast(x);
+        \\}
+    };
+    // 2^160 and 2^160 + 1 round to the same value even at f128 precision.
+    const prefix = "0x1_00000000_00000000_00000000_00000000_0000000";
+    var data: Session.Source = .{ .path = "value.zon", .bytes = prefix ++ "0" };
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0x49f0000000000000);
+    data.bytes = prefix ++ "1";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0x49f0000000000000);
+    try testing.expectEqual(1, s.committed.?.reused);
+    data.bytes = prefix ++ "0 + 1";
+    try testing.expectError(error.Lowering, s.compileFiles(&.{ root, data }, "main"));
+    try testing.expectEqualStrings(data.path, s.diagnostic.?.file);
+    data.bytes = "-" ++ prefix ++ "0";
+    try helpers.checkFiles(&s, &.{ root, data }, "main", 0xc9f0000000000000);
+    try testing.expectEqual(0, s.committed.?.reused);
 }
 
 test "ZON is checked even when unused, and shares bytes across spellings and embedFile" {

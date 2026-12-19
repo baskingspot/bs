@@ -1604,7 +1604,7 @@ pub const ScalarRead = struct {
     order: u32,
     // For @This() there is no owner path. Store just the queried spelling
     // in target and take the current lexical owner again during replay.
-    source: union(enum) { constant, local: usize, default_field: DefaultField, callback: CallbackSlot, member: aggregate.Query, self_member: aggregate.Query.Kind },
+    source: union(enum) { constant, zon: ?Program.Scalar, local: usize, default_field: DefaultField, callback: CallbackSlot, member: aggregate.Query, self_member: aggregate.Query.Kind },
 };
 const Observation = struct { read: ScalarRead, reached: Target };
 const ErrorUnionType = struct {
@@ -4650,6 +4650,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         // The record layout read already checked field names and order.
         const current = (switch (old.source) {
             .constant => s.observe(old.target, old.order),
+            .zon => |ty| s.observeZonScalar(old.target, old.order, ty),
             .local => |ordinal| blk: {
                 try s.restoreNamespaces();
                 const decl = s.localMember(ordinal, old.target.start.decl) catch return false;
@@ -8656,7 +8657,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .import => {
             const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
-            return s.zonNumber(p, imp.res_ty, try s.zonScalar(file, p.zir.nullTerminatedString(imp.path)));
+            return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.zonResultType(p, imp.res_ty));
         },
         .decl_val, .field_ptr_load => {
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
@@ -8708,8 +8709,12 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
 
 const Zoir = frontend.Zoir;
 
-fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8) !ScalarValue {
-    return zonLeaf(Zoir.Node.Index.root.get((try s.files.zonInput(file, literal)).zoir));
+fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8, expected: ?Program.Scalar) !ScalarValue {
+    const node = Zoir.Node.Index.root.get((try s.files.zonInput(file, literal)).zoir);
+    if (expected) |ty| return zonConvert(ty, node);
+    const value = try zonLeaf(node);
+    if (value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
+    return value;
 }
 
 fn zonLeaf(node: Zoir.Node) !ScalarValue {
@@ -8743,30 +8748,21 @@ fn zonFloatLeaf(node: Zoir.Node) !ScalarValue {
     };
 }
 
-// With a known result type ZON accepts integral floats for integers and
-// rounds integers to floats. Leave range checks to the enclosing coercion.
-fn zonNumber(s: *Sema, p: *const Program, result: Inst.Ref, value: ScalarValue) !ScalarValue {
-    if (value != .integer and value != .float_literal) return value;
-    const expected: ?Program.Scalar = known: {
-        if (result == .none) break :known null;
-        if (result.toIndex()) |i| switch (p.tag(i)) {
-            .ret_type => if (s.body_result) |ret| {
-                if (ret == .scalar) break :known ret.scalar;
-            },
-            .optional_type => break :known p.scalarCastType(p.data(i).un_node.operand) catch null,
-            else => {},
-        };
-        break :known p.scalarCastType(result) catch null;
+fn zonResultType(s: *Sema, p: *const Program, result: Inst.Ref) ?Program.Scalar {
+    if (result == .none) return null;
+    if (result.toIndex()) |i| switch (p.tag(i)) {
+        .ret_type => if (s.body_result) |ret| {
+            if (ret == .scalar) return ret.scalar;
+        },
+        .optional_type => return p.scalarCastType(p.data(i).un_node.operand) catch null,
+        else => {},
     };
-    const ty = expected orelse {
-        if (value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
-        return value;
-    };
-    return zonConvert(ty, value);
+    return p.scalarCastType(result) catch null;
 }
 
-fn zonConvert(ty: Program.Scalar, value: ScalarValue) !ScalarValue {
-    if (ty == .float and value == .integer) return .literal(@floatFromInt(value.integer.number));
+fn zonConvert(ty: Program.Scalar, node: Zoir.Node) !ScalarValue {
+    if (ty == .float) return zonFloatLeaf(node);
+    const value = try zonLeaf(node);
     if (ty == .integer and value == .float_literal) {
         const x: f128 = @bitCast(value.float_literal);
         if (@trunc(x) != x) return error.TypeMismatch;
@@ -8799,7 +8795,7 @@ fn zonDocument(s: *Sema, i: Inst.Index, scalar_pointer: bool) !?*const Zoir {
 }
 
 fn zonIntegerBits(s: *Sema, node: Zoir.Node, int: Int) !u64 {
-    const value = try zonConvert(.{ .integer = int }, try zonLeaf(node));
+    const value = try zonConvert(.{ .integer = int }, node);
     if (value != .integer) return error.TypeMismatch;
     return (try s.constant(value.integer.number, int)).kind.constant;
 }
@@ -8816,11 +8812,11 @@ fn zonChild(p: *const Program, ty: Inst.Ref) Inst.Ref {
 
 // A single pointer is transparent in ZON. Validate the whole chain even
 // for null, which belongs to the one optional layer, wherever it occurs.
-fn zonPointer(s: *Sema, z: *const Zoir, node: Zoir.Node, elem: Inst.Ref, optional: bool) !Local {
+fn zonPointer(s: *Sema, z: *const Zoir, node: Zoir.Node, pointee_type: Inst.Ref, optional: bool) !Local {
     const p = &s.file.program;
     var depth: usize = 1;
     var opt: ?usize = if (optional) 0 else null;
-    var child = elem;
+    var child = pointee_type;
     while (true) {
         const unwrapped = zonChild(p, child);
         if (child != unwrapped) {
@@ -8838,6 +8834,18 @@ fn zonPointer(s: *Sema, z: *const Zoir, node: Zoir.Node, elem: Inst.Ref, optiona
         if (opt != null or depth != 1) return error.UnsupportedSignature;
         return arrayAddress(try s.zonSequence(z, node, child));
     };
+    if (depth == 1 and namespace.structIndex(&p.zir, try s.localTypeOperand(child)) != null) {
+        if (opt == depth) return error.UnsupportedSignature;
+        const elem = try s.recordElement(child);
+        if (elem != .record) return error.UnsupportedSignature;
+        const ty: Program.Result.OptionalSingle = .{ .child = elem, .passing = .read_only, .nested = false };
+        if (optional and node == .null) return .{ .optional_single = try s.nullSingle(ty) };
+        var tree: LiteralTree = .{};
+        _ = try tree.append(s, .{ .zon = .{ .z = z, .node = node } }, elem.record, 0);
+        const addr = try tree.address(s);
+        if (optional) return .{ .optional_single = .{ .ty = ty, .ptr = addr } };
+        return .{ .record = .{ .ty = elem.record, .ptr = addr, .borrow = .immutable_data } };
+    }
     const scalar = try p.scalarCastType(child);
     if (scalar != .integer or scalar.integer.bits() == 0 or scalar.integer.bits() > 64) return error.UnsupportedSignature;
     const int = scalar.integer;
@@ -9028,7 +9036,7 @@ fn zonBytes(s: *Sema, z: *const Zoir, node: Zoir.Node) !Local {
             const data = try s.arena.alloc(u8, items.len);
             const ty: Program.Scalar = .{ .integer = byte };
             for (data, 0..) |*b, n| {
-                const value = try zonConvert(ty, try zonLeaf(items.at(@intCast(n)).get(z)));
+                const value = try zonConvert(ty, items.at(@intCast(n)).get(z));
                 b.* = @intCast((try s.coerceScalar(value, ty)).integer.number);
             }
             break :blk data;
@@ -9053,8 +9061,8 @@ fn zonItems(node: Zoir.Node, len: u64) !Zoir.Node.Index.Range {
 }
 
 fn zonBits(s: *Sema, node: Zoir.Node, ty: Program.Scalar) !ir.Ref {
-    if (ty == .float) return s.coerceFloat(try s.scalarLocal(try zonFloatLeaf(node)), ty.float);
-    const value = try s.scalarLocal(try zonConvert(ty, try zonLeaf(node)));
+    const value = try s.scalarLocal(try zonConvert(ty, node));
+    if (ty == .float) return s.coerceFloat(value, ty.float);
     return s.payloadBits(try .fromScalar(ty), value);
 }
 
@@ -9103,7 +9111,7 @@ fn zonPacked(s: *Sema, z: *const Zoir, node: Zoir.Node, record: PackedType) !Loc
             .float => |width| try (try zonFloatLeaf(child)).floatBits(width, false),
             .boolean => @intFromBool((try s.coerceScalar(try zonLeaf(child), .boolean)).boolean),
             .integer => |int| blk: {
-                const input = try zonConvert(.{ .integer = int }, try zonLeaf(child));
+                const input = try zonConvert(.{ .integer = int }, child);
                 if (input != .integer) return error.TypeMismatch;
                 break :blk input.integer.number;
             },
@@ -9116,34 +9124,114 @@ fn zonPacked(s: *Sema, z: *const Zoir, node: Zoir.Node, record: PackedType) !Loc
 
 // Put a finite tree of immutable pointees in one read-only atom. Offsets
 // survive buffer growth and become interior relocations at link time.
-const ZonTree = struct {
+const LiteralTree = struct {
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
+    alignment: u32 = 1,
 
-    fn append(tree: *ZonTree, s: *Sema, z: *const Zoir, node: Zoir.Node, record: *const Program.Record, depth: u32) anyerror!u32 {
+    const Input = union(enum) {
+        zig: Inst.Ref,
+        zon: struct { z: *const Zoir, node: Zoir.Node },
+    };
+
+    fn address(tree: LiteralTree, s: *Sema) !ir.Ref {
+        return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{
+            .bytes = tree.bytes.items,
+            .alignment = tree.alignment,
+            .slots = tree.slots.items,
+        } }));
+    }
+
+    fn reserve(tree: *LiteralTree, arena: Allocator, size: usize, alignment: u32) !u32 {
+        const start = std.mem.alignForward(usize, tree.bytes.items.len, alignment);
+        if (start > std.math.maxInt(u32) or size > std.math.maxInt(u32) - start) return error.OutOfRange;
+        tree.alignment = @max(tree.alignment, alignment);
+        try tree.bytes.appendNTimes(arena, 0, start + size - tree.bytes.items.len);
+        return @intCast(start);
+    }
+
+    fn link(tree: *LiteralTree, arena: Allocator, pos: u32, target: u32) !void {
+        try tree.slots.append(arena, .{ .offset = pos, .target = .{ .interior = target } });
+    }
+
+    fn pointee(p: *const Program, ref: Inst.Ref) !Inst.Ref {
+        const i = ref.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(i) != .ref) return error.TypeMismatch;
+        const cast = p.data(i).un_tok.operand.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(cast) != .coerce_ptr_elem_ty) return error.UnsupportedExpression;
+        return p.zir.extraData(Inst.Bin, p.data(cast).pl_node.payload_index).data.rhs;
+    }
+
+    // The outer pointer is never null. Its slot contains either zero or
+    // a relocation to a record or slice descriptor in this same atom.
+    fn slot(tree: *LiteralTree, s: *Sema, input: Input, elem: Program.Element, depth: u32) !u32 {
+        const p = &s.file.program;
+        const start = try tree.reserve(s.arena, 8, 8);
+        const child: Input = switch (input) {
+            .zig => |ref| blk: {
+                const value = try LiteralTree.pointee(p, ref);
+                if (value == .null_value) return start;
+                break :blk .{ .zig = value };
+            },
+            .zon => |v| if (v.node == .null) return start else input,
+        };
+        const target = if (elem == .record) try tree.append(s, child, elem.record, depth + 1) else blk: {
+            const str = switch (child) {
+                .zig => |ref| try s.stringArgument(try LiteralTree.pointee(p, ref), depth + 1),
+                .zon => |v| if (v.node == .string_literal) v.node.string_literal else return error.TypeMismatch,
+            };
+            const descriptor = try tree.reserve(s.arena, 16, 8);
+            const bytes = try tree.reserve(s.arena, str.len + 1, 1);
+            @memcpy(tree.bytes.items[bytes..][0..str.len], str);
+            try tree.link(s.arena, descriptor, bytes);
+            constant_data.writeBits(tree.bytes.items[descriptor + 8 ..][0..8], str.len);
+            break :blk descriptor;
+        };
+        try tree.link(s.arena, start, target);
+        return start;
+    }
+
+    fn append(tree: *LiteralTree, s: *Sema, input: Input, record: *const Program.Record, depth: u32) anyerror!u32 {
         if (depth >= 64) return error.ExpressionTooDeep;
-        const fields = try s.zonFields(z, node);
+        _ = try s.observeRecord(record);
+        const fields = switch (input) {
+            .zon => |v| try s.zonFields(v.z, v.node),
+            .zig => |ref| blk: {
+                const p = &s.file.program;
+                const i = literalAddressIndex(p, ref) orelse return error.UnsupportedExpression;
+                const literal = try s.readStructOrRef(p, i);
+                if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.UnsupportedExpression;
+                break :blk literal.fields;
+            },
+        };
         if (fields.len != record.fields.len) return error.MissingMember;
-        const start: u32 = @intCast(tree.bytes.items.len);
-        if (record.layout.size > std.math.maxInt(u32) - start) return error.OutOfRange;
-        try tree.bytes.appendNTimes(s.arena, 0, record.layout.size);
+        // Even an empty pointee needs an address inside the atom.
+        const start = try tree.reserve(s.arena, @max(1, record.layout.size), record.layout.alignment);
         for (0..fields.len) |n| {
             const field = try record.initField(fields, n);
             if (field.fixed) return error.UnsupportedZonValue;
-            const child = node.struct_literal.vals.at(@intCast(n)).get(z);
+            const child: Input = switch (input) {
+                .zig => .{ .zig = fields[n].operand },
+                .zon => |v| .{ .zon = .{ .z = v.z, .node = v.node.struct_literal.vals.at(@intCast(n)).get(v.z) } },
+            };
             const pos = start + field.offset;
             switch (field.ty) {
+                .indirect_optional => |elem| try tree.link(s.arena, pos, try tree.slot(s, child, elem, depth)),
                 .scalar => |ty| {
-                    const value = try s.zonBits(child, ty);
+                    if (child == .zig) {
+                        try constant_data.write(&s.file.program, tree.bytes.items[pos..], ty, child.zig);
+                        continue;
+                    }
+                    const value = try s.zonBits(child.zon.node, ty);
                     const bits = s.values.items[value].kind;
                     if (bits != .constant) return error.UnsupportedZonValue;
                     constant_data.writeBits(tree.bytes.items[pos..][0..ty.layout().size], bits.constant);
                 },
-                .record_pointer => |link| {
-                    try checkLink(link);
-                    if (child == .null) continue;
-                    const target = try tree.append(s, z, child, record, depth + 1);
-                    try tree.slots.append(s.arena, .{ .offset = pos, .target = .{ .interior = target } });
+                .record_pointer => |ptr| {
+                    try checkLink(ptr);
+                    if (child == .zig) return error.UnsupportedExpression;
+                    if (child.zon.node == .null) continue;
+                    try tree.link(s.arena, pos, try tree.append(s, child, record, depth + 1));
                 },
                 else => return error.UnsupportedZonValue,
             }
@@ -9151,8 +9239,8 @@ const ZonTree = struct {
         return start;
     }
 
-    fn checkLink(link: @FieldType(Program.Record.FieldType, "record_pointer")) !void {
-        if (!link.optional or link.writable or link.target != null or link.local_child != null or link.array_len != null) return error.UnsupportedZonValue;
+    fn checkLink(ptr: @FieldType(Program.Record.FieldType, "record_pointer")) !void {
+        if (!ptr.optional or ptr.writable or ptr.target != null or ptr.local_child != null or ptr.array_len != null) return error.UnsupportedZonValue;
     }
 };
 
@@ -9165,7 +9253,7 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
         if (field.fixed) {
             if (field.ty != .scalar) return error.UnsupportedBody;
             const ty = field.ty.scalar;
-            const input = if (ty == .float) try zonFloatLeaf(child) else try zonConvert(ty, try zonLeaf(child));
+            const input = try zonConvert(ty, child);
             if (!std.meta.eql(try s.fixedScalar(record, field), try s.coerceScalar(input, ty))) return error.TypeMismatch;
             continue;
         }
@@ -9174,7 +9262,7 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
             .scalar => |ty| try s.storeZonScalar(ptr, pos, ty, child),
             .optional => |payload| {
                 if (payload != .integer) return error.UnsupportedZonValue;
-                const value = try s.scalarLocal(try zonConvert(payload.scalar(), try zonLeaf(child)));
+                const value = try s.scalarLocal(try zonConvert(payload.scalar(), child));
                 try s.storeOptional(ptr, pos, try s.splitOptionalOperand(payload, value));
             },
             .slice => |slice| {
@@ -9188,16 +9276,17 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
                 if (a.sentinel) |bits| try s.storeSentinel(try s.fieldPtr(ptr, pos), a.elem, a.len, bits);
             },
             .record => |r| try s.zonRecord(z, child, ptr, pos, r),
-            .record_pointer => |link| {
-                try ZonTree.checkLink(link);
-                const addr = if (child == .null) try s.coerce(.{ .literal = 0 }, usize_type) else blk: {
-                    var tree: ZonTree = .{};
-                    _ = try tree.append(s, z, child, record, 0);
-                    break :blk try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{
-                        .bytes = tree.bytes.items,
-                        .alignment = record.layout.alignment,
-                        .slots = tree.slots.items,
-                    } }));
+            .record_pointer, .indirect_optional => {
+                var tree: LiteralTree = .{};
+                const input: LiteralTree.Input = .{ .zon = .{ .z = z, .node = child } };
+                const addr = if (field.ty == .indirect_optional) blk: {
+                    _ = try tree.slot(s, input, field.ty.indirect_optional, 0);
+                    break :blk try tree.address(s);
+                } else blk: {
+                    try LiteralTree.checkLink(field.ty.record_pointer);
+                    if (child == .null) break :blk try s.coerce(.{ .literal = 0 }, usize_type);
+                    _ = try tree.append(s, input, record, 0);
+                    break :blk try tree.address(s);
                 };
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = addr } } });
             },
@@ -9215,12 +9304,14 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
     if (try s.recordDefaults(ptr, offset, record, fields, layout, 0)) return error.UnsupportedZonValue;
 }
 
+fn observeZonScalar(s: *Sema, target: names.Path, order: u32, ty: ?Program.Scalar) !Observation {
+    const value = try s.zonScalar(s.file, target.start.import, ty);
+    return .{ .read = .{ .target = target, .source = .{ .zon = ty }, .value = value, .order = order }, .reached = &.{} };
+}
+
 fn observe(s: *Sema, target: names.Path, order: u32) !Observation {
     var walk: ScalarWalk = .lexical(s);
-    const value = if (target.start == .import and target.fields.len == 0)
-        try s.zonScalar(s.file, target.start.import)
-    else
-        try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
+    const value = try s.resolveScalar(try s.bindConstant(s.file, target, &walk, null), &walk, 0);
     return .{ .read = .{ .target = target, .source = .constant, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
@@ -9294,7 +9385,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .vector, .record, .optional_record, .empty_error_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
+        .wide, .vector, .record, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -9694,10 +9785,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (p.tag(i) == .import) {
         const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
         if (try s.zonValue(i, imp.res_ty)) |value| return value;
-        const observation = try s.observe(target, s.next_order);
+        const observation = try s.observeZonScalar(target, s.next_order, s.zonResultType(p, imp.res_ty));
         try s.scalars.append(s.arena, observation);
         s.next_order += 1;
-        return s.scalarLocal(try s.zonNumber(p, imp.res_ty, observation.read.value));
+        return s.scalarLocal(observation.read.value);
     }
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
@@ -20370,6 +20461,7 @@ const OptionalSingle = struct {
 
     fn payload(v: OptionalSingle) Local {
         const passing = v.ty.passing;
+        if (v.ty.child == .slice and passing == .read_only) return .{ .descriptor = .{ .ptr = v.ptr, .child = v.ty.child.slice, .writable = false, .local_storage = v.local_storage } };
         if (passing.isMany()) return .{ .slice_ptr = .{
             .elem = v.ty.child,
             .ptr = v.ptr,
@@ -20472,15 +20564,17 @@ fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result
     if (alignmentBytes(src.child, src.alignment) < alignmentBytes(dest.child, dest.alignment)) return error.TypeMismatch;
 }
 
+fn nullSingle(s: *Sema, ty: Program.Result.OptionalSingle) !OptionalSingle {
+    const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+    return .{ .ty = ty, .ptr = zero, .present = if (ty.tagged()) zero else null };
+}
+
 fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) !OptionalSingle {
     if (ref == .undef) {
         const poison_word = try s.add(undefinedWord(.{ .integer = usize_type }));
         return .{ .ty = ty, .ptr = poison_word, .present = if (ty.tagged()) poison_word else null };
     }
-    if (ref == .null_value) {
-        const zero = try s.coerce(.{ .literal = 0 }, usize_type);
-        return .{ .ty = ty, .ptr = zero, .present = if (ty.tagged()) zero else null };
-    }
+    if (ref == .null_value) return s.nullSingle(ty);
     if (ty.child == .row) {
         const seq = try s.optionalSliceValue(.{ .elem = ty.child.row.element(), .passing = if (ty.writable()) .mutable_array else .const_array }, ref, depth);
         if (try seq.fixedLen(s) != ty.child.row.len()) return error.TypeMismatch;
@@ -20509,6 +20603,7 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         }
     }
     const value = try s.infer(operand, depth + 1, null);
+    if (value == .null_value) return s.nullSingle(ty);
     if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
         // Coerce the payload once. Even a null inner address is present.
         var inner = ty;
@@ -26038,6 +26133,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             const value = try s.coerce(.{ .literal = 0 }, usize_type);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
         },
+        .indirect_optional => return error.UnsupportedBody,
         .optional_storage => |storage| {
             if (operand != .null_value) return error.UnsupportedBody;
             const width: ir.Width = if (storage.presence == null) .qword else .byte;
@@ -26686,6 +26782,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .record_pointer, .optional_single => {
                 if (try s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth)) borrows_local = true;
+            },
+            .indirect_optional => |elem| {
+                var tree: LiteralTree = .{};
+                _ = try tree.slot(s, .{ .zig = init_field.operand }, elem, depth);
+                const addr = try tree.address(s);
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = addr } } });
             },
             .record => |child| {
                 const p = &s.file.program;
@@ -39244,6 +39346,16 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
+        if (local == .optional_single and args.len > 1) {
+            if (index != singletons) return error.TypeMismatch;
+            for (args[index + 1 ..]) |other| {
+                const peer = try s.queryOperand(other);
+                if (peer == .null_value or peer == .undefined_value) continue;
+                if (peer != .optional_single or !std.meta.eql(peer.optional_single.ty, local.optional_single.ty)) return error.TypeMismatch;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return try s.localShape(local) orelse error.UnsupportedSignature;
+        }
         const array_pointer = local == .undef and local.undef == .array_pointer;
         if (((local == .pointer or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
             if (index != nulls) return error.TypeMismatch;
@@ -43683,6 +43795,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (try s.reflectionArgument(decl.file, param, arg, depth + 1)) |info| blk: {
                 named.inline_locals[index] = info;
                 break :blk .inline_local;
+            } else if (sig.boundOptionalScalarPointer(param)) |one| blk: {
+                const ty = try pointerLane(.{ .single_pointer = one });
+                const ptr = try s.optionalSingleValue(ty, arg, depth + 1);
+                if (ptr.local_storage) frame.local.data = true;
+                break :blk try named.inlineLocal(index, .{ .optional_single = ptr });
             } else if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg.is(.enum_literal_type)) blk: {
                 const value = try s.inferArgument(i, arg, depth + 1);
                 if (value != .enum_literal) return error.TypeMismatch;
@@ -43876,6 +43993,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (value == .type_address) break :blk .{ .type_address = value.type_address };
+                if (!param.is_comptime and value == .optional_single) {
+                    const ty = value.optional_single.ty;
+                    if (ty.nested or !ty.passing.isSingle() or ty.passing.isVolatile() or ty.child != .scalar) return error.UnsupportedSignature;
+                    if (value.optional_single.local_storage) frame.local.data = true;
+                    break :blk try named.inlineLocal(index, value);
+                }
                 if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
                     break :blk try named.inlineLocal(index, value);
                 }
@@ -47962,6 +48085,15 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     };
     return switch (f.ty) {
         .layout_only, .optional_storage, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
+        .indirect_optional => |elem| blk: {
+            const slot = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
+            const value = try s.arena.create(Local);
+            value.* = .{ .optional_single = .{
+                .ty = .{ .child = elem, .passing = .read_only, .nested = false },
+                .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } }),
+            } };
+            break :blk .{ .constant_pointer = value };
+        },
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
         .tagged => |ty| blk: {
