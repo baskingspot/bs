@@ -54779,6 +54779,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.wrapper == .optional_union)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector) return .{ .fallible = call };
+    if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
@@ -61426,7 +61427,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Keep inline float constructors in this frame: their constant bits can
     // decide a branch before the interpreter runs. Expansion retains effects.
     const float_constructor = runtime_result and slots == 0 and sig.result == .scalar and sig.result.scalar == .float;
-    if (expansion != null and (forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
+    // Comptime calls also need the specialized body to check inferred exits
+    // and encode them in the destination's error set.
+    if (expansion != null and (narrow or forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
         const guarded = result_borrow.require_unused.count() != 0;
         if (guarded and kind != .emitted) return error.UnsupportedBody;
         // As for comptime, a signature alone cannot validate the caller's

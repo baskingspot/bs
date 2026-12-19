@@ -9,6 +9,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a saved fallible slice keeps its status separate from the descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ok: bool) error{Empty,Invalid}![]const u8 {
+        \\    if (!ok) return error.Invalid;
+        \\    return "a*";
+        \\}
+        \\export fn start() u8 {
+        \\    const bad = read(false);
+        \\    const good = read(true);
+        \\    if (bad) |_| return 1 else |err| if (err != error.Invalid) return 2;
+        \\    const bytes = good catch return 3;
+        \\    return bytes[1];
+        \\}
+    , "start", 42);
+}
+
+test "comptime forwards a generic inferred error into a wider explicit set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(comptime T: type, fail: bool) !T {
+        \\    if (fail) return error.Z;
+        \\    return 42;
+        \\}
+        \\fn read(fail: bool) error{A,Z}!u8 { return get(u8, fail); }
+        \\fn run() u8 { return read(false) catch unreachable; }
+        \\export fn start() u8 { return comptime run(); }
+    , "start", 42);
+}
+
 test "fallible generic allocation returns a writable table of sentinel slices" {
     var s = Session.init(gpa);
     defer s.deinit();
