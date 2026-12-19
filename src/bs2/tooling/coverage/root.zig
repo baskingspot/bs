@@ -101,13 +101,18 @@ fn execute(io: Io, image: []const u8) !Outcome {
 
 const Outcomes = std.EnumArray(Outcome, usize);
 
-// One worker owns these immutable copies. Reread every dependency: only exact
+// The sweep owns these immutable copies. Reread every dependency: only exact
 // bytes can share syntax. Paths, imports and diagnostics stay session-local.
 const DependencySyntax = struct {
-    entries: [64]Session.Syntax = undefined,
+    const per_worker = 64;
+    const source_budget = 4 * 1024 * 1024;
+
+    mutex: Io.Mutex = .init,
+    entries: [per_worker * max_workers]Session.Syntax = undefined,
+    limit: usize = per_worker,
     indexes: std.heap.ArenaAllocator.State = .init,
     len: usize = 0,
-    remaining: usize = 4 * 1024 * 1024,
+    remaining: usize = source_budget,
 
     fn deinit(cache: *DependencySyntax, gpa: Allocator) void {
         cache.indexes.promote(gpa).deinit();
@@ -120,17 +125,17 @@ const DependencySyntax = struct {
         cache.* = undefined;
     }
 
-    fn find(cache: *const DependencySyntax, source: [:0]const u8) ?*const Session.Syntax {
+    // Publish a complete entry once, even on simultaneous first requests.
+    // Borrowers need no lock after lookup. Only dependencies get admitted.
+    fn lookup(cache: *DependencySyntax, io: Io, admit: ?Allocator, source: [:0]const u8) !?*const Session.Syntax {
+        try cache.mutex.lock(io);
+        defer cache.mutex.unlock(io);
         for (cache.entries[0..cache.len]) |*entry| {
             if (std.mem.eql(u8, entry.tree.source, source)) return entry;
         }
-        return null;
-    }
-
-    fn get(cache: *DependencySyntax, gpa: Allocator, source: [:0]const u8) !?*const Session.Syntax {
-        if (cache.find(source)) |entry| return entry;
+        const gpa = admit orelse return null;
         // Never evict a live session's input. Fall back to ordinary supply.
-        if (cache.len == cache.entries.len or source.len > cache.remaining) return null;
+        if (cache.len == cache.limit or source.len > @min(source_budget, cache.remaining)) return null;
         const bytes = try gpa.dupeSentinel(u8, source, 0);
         errdefer gpa.free(bytes);
         var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
@@ -227,7 +232,7 @@ const Root = struct {
         while (next) |dep| {
             const source = try root.dependency(dep);
             defer root.gpa.free(source);
-            const parsed = if (session.wantsBytes()) null else try root.dependencies.get(root.gpa, source);
+            const parsed = if (session.wantsBytes()) null else try root.dependencies.lookup(root.io, root.gpa, source);
             next = (if (parsed) |p| session.supplySyntax(p) else session.supply(source)) catch |err| return .{ .blocked = err };
         }
         session.generate() catch |err| return .{ .blocked = err };
@@ -299,15 +304,12 @@ const Retries = struct {
     }
 
     fn help(q: *Retries, root: Root) anyerror!void {
-        var cache: DependencySyntax = .{};
-        defer cache.deinit(root.gpa);
         var session = Session.init(root.gpa);
         defer session.deinit();
         var path: [Dir.max_path_bytes]u8 = undefined;
         session.failure_path = &path;
         var attempt = root;
         attempt.session = &session;
-        attempt.dependencies = &cache;
         while (try q.take(attempt)) {}
     }
 
@@ -384,7 +386,7 @@ const Individual = struct {
 const Mode = enum { files, individual, execute };
 
 const Report = struct {
-    dependencies: DependencySyntax = .{},
+    dependencies: *DependencySyntax,
     prefix: []const u8 = "",
     target: ?[]const u8 = null,
     mode: Mode = .files,
@@ -414,7 +416,7 @@ const Report = struct {
         const bytes = try dir.readFileAllocOptions(io, full, gpa, .limited(1 << 28), .of(u8), 0);
         defer gpa.free(bytes);
         // An earlier root may have imported this file. Only admit dependencies.
-        const cached = r.dependencies.find(bytes);
+        const cached = try r.dependencies.lookup(io, null, bytes);
         // Session may reject declarations and imports before discovery.
         var tree = if (cached) |p| p.tree else try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
         defer if (cached == null) tree.deinit(gpa);
@@ -441,7 +443,7 @@ const Report = struct {
             .path = path,
             .module_path = if (r.prefix.len == 0) null else full,
             .syntax = &.{ .tree = tree, .zir = zir },
-            .dependencies = &r.dependencies,
+            .dependencies = r.dependencies,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
             .jsonl = r.jsonl,
             .target = r.target,
@@ -539,22 +541,77 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 const Ranges = struct {
     next: std.atomic.Value(usize) = .init(0),
     buffered: []Io.Writer.Allocating,
+    work: []const Range,
+
+    const Range = struct {
+        start: usize,
+        end: usize,
+        index: usize,
+        bytes: u64,
+
+        fn larger(_: void, a: Range, b: Range) bool {
+            return a.bytes > b.bytes;
+        }
+    };
+
+    // Give adjacent generated roots separate workers. Start the biggest
+    // ranges first so other work can overlap their last slow exact retry.
+    fn plan(io: Io, dir: Dir, paths: []const []const u8, storage: []Range) ![]Range {
+        if (storage.len == 1) {
+            storage[0] = .{ .start = 0, .end = paths.len, .index = 0, .bytes = 0 };
+            return storage;
+        }
+        // Reserve half the slots for extra boundaries at large files.
+        const stride = std.math.divCeil(usize, paths.len, storage.len / 2) catch unreachable;
+        var n: usize = 0;
+        for (paths, 0..) |path, i| {
+            const size = (try dir.statFile(io, path, .{})).size;
+            if (n == 0 or (n < storage.len and (size >= parallel_root_bytes or i % stride == 0))) {
+                storage[n] = .{ .start = i, .end = i, .index = n, .bytes = 0 };
+                n += 1;
+            }
+            storage[n - 1].end = i + 1;
+            storage[n - 1].bytes +|= size;
+        }
+        std.mem.sort(Range, storage[0..n], {}, Range.larger);
+        return storage[0..n];
+    }
 };
 
-fn measureRanges(io: Io, dir: Dir, prefix: []const u8, paths: []const []const u8, mode: Mode, ranges: ?*Ranges, out: *Io.Writer) anyerror!void {
+test "large neighbors start separately in size order and retain their output slots" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "small", .data = "x" });
+    const large: [parallel_root_bytes]u8 = @splat(' ');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "large", .data = &large });
+    const paths = [_][]const u8{ "small", "small", "large", "large", "small", "small", "large", "large" };
+    var storage: [4]Ranges.Range = undefined;
+    const work = try Ranges.plan(testing.io, tmp.dir, &paths, &storage);
+    try testing.expectEqual(4, work.len);
+    try testing.expectEqual(3, work[0].index);
+    try testing.expectEqual(0, work[3].index);
+    const boundaries = [_]usize{ 0, 2, 3, 4, 8 };
+    var seen: [storage.len]bool = @splat(false);
+    for (work) |range| {
+        try testing.expect(!seen[range.index]);
+        seen[range.index] = true;
+        try testing.expectEqual(boundaries[range.index], range.start);
+        try testing.expectEqual(boundaries[range.index + 1], range.end);
+    }
+}
+
+fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, initial: Report, ranges: ?*Ranges, out: *Io.Writer) anyerror!void {
     const gpa = std.heap.smp_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var report: Report = .{ .mode = mode, .prefix = prefix };
-    defer report.dependencies.deinit(gpa);
+    var report = initial;
     if (ranges) |queue| {
-        const n = queue.buffered.len + 1;
         while (true) {
             const i = queue.next.fetchAdd(1, .monotonic);
-            if (i >= n) return;
-            report.jsonl = if (i == 0) out else &queue.buffered[i - 1].writer;
-            const range = paths[i * paths.len / n .. (i + 1) * paths.len / n];
-            for (range) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
+            if (i >= queue.work.len) return;
+            const range = queue.work[i];
+            report.jsonl = if (range.index == 0) out else &queue.buffered[range.index - 1].writer;
+            for (paths[range.start..range.end]) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
         }
     }
     for (paths) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
@@ -562,20 +619,26 @@ fn measureRanges(io: Io, dir: Dir, prefix: []const u8, paths: []const []const u8
 }
 
 // Only JSONL concatenates without merging counters and blocker examples.
-// Stream the first range and buffer the rest in path order. Cap the number
-// of independent syntax caches and keep neighboring roots together for reuse.
+// Stream the first range and buffer the rest in path order. Pool the workers'
+// syntax budgets and keep all entries alive until every borrower has joined.
 fn sweep(io: Io, dir: Dir, prefix: []const u8, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
-    if (!jsonl) return measureRanges(io, dir, prefix, paths, mode, null, out);
+    var dependencies: DependencySyntax = .{};
+    defer dependencies.deinit(std.heap.smp_allocator);
+    const initial: Report = .{ .mode = mode, .prefix = prefix, .dependencies = &dependencies };
+    if (!jsonl) return measureRanges(io, dir, paths, initial, null, out);
     var storage: [max_workers]Io.Future(anyerror!void) = undefined;
     const count: usize = @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len);
     const per_worker = 4;
     var buffers: [storage.len * per_worker - 1]Io.Writer.Allocating = undefined;
-    const ranges = if (count == 1) 1 else @min(paths.len, count * per_worker);
-    var queue: Ranges = .{ .buffered = buffers[0 .. ranges - 1] };
+    var jobs: [storage.len * per_worker]Ranges.Range = undefined;
+    const work = try Ranges.plan(io, dir, paths, jobs[0..if (count == 1) 1 else count * per_worker]);
+    var queue: Ranges = .{ .buffered = buffers[0 .. work.len - 1], .work = work };
+    dependencies.limit *= count;
+    dependencies.remaining *= count;
     for (queue.buffered) |*rows| rows.* = .init(std.heap.smp_allocator);
     defer for (queue.buffered) |*rows| rows.deinit();
     const workers = storage[0..count];
-    for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, prefix, paths, mode, &queue, out });
+    for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, paths, initial, &queue, out });
     errdefer for (workers) |*worker| worker.cancel(io) catch continue;
     for (workers) |*worker| try worker.await(io);
     for (queue.buffered) |*rows| try out.writeAll(rows.written());
@@ -602,7 +665,9 @@ pub fn main(init: std.process.Init) !void {
         defer dir.close(init.io);
         var buf: [4096]u8 = undefined;
         var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
+        var dependencies: DependencySyntax = .{};
         var report: Report = .{
+            .dependencies = &dependencies,
             .mode = .execute,
             .jsonl = &stdout.interface,
             .prefix = if (std.mem.startsWith(u8, full, "behavior/")) "behavior/" else "",
@@ -645,7 +710,8 @@ test "only linked nonempty roots contribute tests, even when discovery precedes 
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var report: Report = .{};
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies };
     defer report.dependencies.deinit(testing.allocator);
     // This test belongs to the dependency's inventory, not ok.zig's.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
@@ -675,7 +741,8 @@ test "individual retries keep file totals separate and isolate overlapping and u
     defer tmp.cleanup();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var report: Report = .{ .mode = .individual };
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .individual };
     defer report.dependencies.deinit(testing.allocator);
     const cases = [_]Session.Source{
         .{ .path = "whole.zig", .bytes = "test {}" },
@@ -706,9 +773,14 @@ test "dependency syntax owns exact bytes across failed sessions and stops admitt
     var cache: DependencySyntax = .{};
     defer cache.deinit(gpa);
     var source = "test {".*;
-    const bad = (try cache.get(gpa, &source)).?;
+    try testing.expect(try cache.lookup(testing.io, null, &source) == null);
+    var other = testing.io.async(DependencySyntax.lookup, .{ &cache, testing.io, gpa, &source });
+    defer _ = other.cancel(testing.io) catch null;
+    const bad = (try cache.lookup(testing.io, gpa, &source)).?;
+    try testing.expect(bad == (try other.await(testing.io)).?);
+    try testing.expectEqual(1, cache.len);
     source[5] = '}';
-    try testing.expect(bad != (try cache.get(gpa, &source)).?);
+    try testing.expect(bad != (try cache.lookup(testing.io, gpa, &source)).?);
     for ([_][]const u8{ "a.zig", "b.zig" }) |path| {
         var session = Session.init(gpa);
         defer session.deinit();
@@ -717,18 +789,18 @@ test "dependency syntax owns exact bytes across failed sessions and stops admitt
         try testing.expectEqualStrings(path, session.diagnostic.?.file);
         try testing.expectEqualStrings("test {", bad.tree.source);
     }
-    for (0..cache.entries.len - cache.len) |i| {
+    for (0..cache.limit - cache.len) |i| {
         var buf: [32]u8 = undefined;
-        _ = (try cache.get(gpa, try std.mem.printSentinel(&buf, "// {d}", .{i}, 0))).?;
+        _ = (try cache.lookup(testing.io, gpa, try std.mem.printSentinel(&buf, "// {d}", .{i}, 0))).?;
     }
-    try testing.expect(try cache.get(gpa, "test {}") == null);
-    try testing.expect(bad == (try cache.get(gpa, "test {")).?);
+    try testing.expect(try cache.lookup(testing.io, gpa, "test {}") == null);
+    try testing.expect(bad == (try cache.lookup(testing.io, gpa, "test {")).?);
 
     var small: DependencySyntax = .{ .remaining = 4 };
     defer small.deinit(gpa);
-    const first = (try small.get(gpa, "// a")).?;
-    try testing.expect(try small.get(gpa, "// b") == null);
-    try testing.expect(first == (try small.get(gpa, "// a")).?);
+    const first = (try small.lookup(testing.io, gpa, "// a")).?;
+    try testing.expect(try small.lookup(testing.io, gpa, "// b") == null);
+    try testing.expect(first == (try small.lookup(testing.io, gpa, "// a")).?);
 }
 
 test "a failed retry preserves syntax; exact selection keeps imported code without imported tests" {
@@ -737,7 +809,7 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "dep.zig", .data = "pub fn f() u8 { return 1; } test {}" });
     var cache: DependencySyntax = .{};
     defer cache.deinit(testing.allocator);
-    const syntax = (try cache.get(testing.allocator,
+    const syntax = (try cache.lookup(testing.io, testing.allocator,
         \\const dep = @import("dep.zig");
         \\const Box = struct { test "nested" {} };
         \\comptime { _ = Box; }
@@ -857,7 +929,8 @@ test "JSONL never builds the imported batch for a single root test" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rows = Io.Writer.Allocating.init(arena.allocator());
-    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer };
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer };
     defer report.dependencies.deinit(testing.allocator);
     try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "root.zig");
     try testing.expectEqual(0, report.compiled);
@@ -876,7 +949,8 @@ test "namespace selection requires one exact test, not a substring match" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rows = Io.Writer.Allocating.init(arena.allocator());
-    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer, .target = "model.Inner.test.sam" };
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer, .target = "model.Inner.test.sam" };
     defer report.dependencies.deinit(testing.allocator);
     try testing.expectError(error.DiscoveryMismatch, report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig"));
     report.target = "model.Inner.test.same";
@@ -894,7 +968,8 @@ test "execute isolates linked siblings across traps and retries blocked files" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var rows = Io.Writer.Allocating.init(arena.allocator());
-    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer };
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer };
     defer report.dependencies.deinit(testing.allocator);
     try tmp.dir.createDir(testing.io, "sub", .default_dir);
     const cases = [_]Session.Source{
