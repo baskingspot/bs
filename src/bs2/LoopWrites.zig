@@ -146,6 +146,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         .@"try", .try_ptr, .ret_node, .ret_load, .ret_err_value, .condbr => w.has_return = true,
         .@"break" => {
             const target = try p.breakTarget(inst);
+            if (target == input.outer_block) w.outer_break = true;
             if (target == updates.block) has_break = true;
             if (target == updates.continue_block) w.has_continue = true;
         },

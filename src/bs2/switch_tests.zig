@@ -528,6 +528,35 @@ test "known switch return leaves an infinite loop without taking a step" {
     , "start", 37);
 }
 
+test "a switch in an infinite loop carries a labeled break past the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn pick(input: u8) u8 {
+        \\    var n = input;
+        \\    const x: u8 = out: {
+        \\        while (true) {
+        \\            switch (n) {
+        \\                1 => { n += 2; break :out n; },
+        \\                2 => { n -= 1; continue; },
+        \\                else => return 7,
+        \\            }
+        \\        }
+        \\    };
+        \\    return x + input;
+        \\}
+        \\export fn start() u8 { return pick(1); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:pick", &mem);
+    for ([_]u64{ 4, 5, 7 }, 1..) |expected, input| {
+        try testing.expectEqual(expected, try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    }
+}
+
 test "a switch supplying a labeled break can also break directly to that label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
