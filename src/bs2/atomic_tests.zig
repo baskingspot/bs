@@ -253,6 +253,37 @@ test "packed exchanges return the old record on mismatch and null on success" {
     try tests.checkFiles(&s, &files, "start", 14);
 }
 
+test "record defaults copy specialized fields initialized by literal or constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cell =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+    ;
+    inline for (.{ ".init(42)", ".{ .raw = 17 }" }, .{ 42, 17 }) |init, expected| {
+        const root =
+            \\const Lock = extern struct {
+            \\    state: @import("cell.zig").Cell(u32),
+            \\    pub const init: Lock = .{ .state =
+        ++ init ++
+            \\    };
+            \\};
+            \\const Holder = struct { lock: Lock = .init };
+            \\export fn start() u8 {
+            \\    const holder: Holder = .{};
+            \\    const word: *const u32 = @ptrFromInt(@intFromPtr(&holder));
+            \\    return @intCast(word.*);
+            \\}
+        ;
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "cell.zig", .bytes = cell } }, "start", expected);
+    }
+}
+
 test "nullable pointer exchanges distinguish failure with null from success" {
     var s = Session.init(gpa);
     defer s.deinit();

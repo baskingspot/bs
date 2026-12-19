@@ -33911,13 +33911,19 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     continue;
                 }
                 const p = &s.file.program;
-                const call = init_field.operand.toIndex() orelse return error.UnsupportedBody;
+                const initializer = init_field.operand.toIndex() orelse return error.UnsupportedBody;
                 const child = info.factory orelse return error.UnsupportedBody;
-                const method = try names.inferredCall(&p.zir, call);
+                if (p.tag(initializer) == .struct_init) {
+                    const literal = try s.readStruct(p, initializer);
+                    if (literal.ty != init_field.result_location) return error.TypeMismatch;
+                    if (try s.initRecord(ptr, offset + field.offset, child, literal.fields, stores, depth + 1)) return error.UnsupportedBody;
+                    continue;
+                }
+                const method = try names.inferredCall(&p.zir, initializer);
                 const literal = p.zir.extraData(Inst.Field, p.data(method.callee).pl_node.payload_index).data;
                 const target = p.tag(literal.lhs.toIndex() orelse return error.TypeMismatch);
                 if (target != .elem_type and target != .struct_init_field_type) return error.TypeMismatch;
-                try s.storeFactoryWord(ptr, offset + field.offset, child, p.zir.nullTerminatedString(literal.field_name_start), call, method.argument orelse return error.TypeMismatch);
+                try s.storeFactoryWord(ptr, offset + field.offset, child, p.zir.nullTerminatedString(literal.field_name_start), initializer, method.argument orelse return error.TypeMismatch);
             },
             .slice => {
                 if (try s.storeSliceField(ptr, offset + field.offset, field.ty, init_field.operand, depth)) borrows_local = true;
@@ -34325,7 +34331,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 if (value != .record or value.record.borrow != .none) return error.TypeMismatch;
                 if (overridden) continue;
                 borrows_local = borrows_local or value.record.borrows_local;
-                try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value.record);
+                // As for an explicit declaration literal, the source is fresh
+                // storage and can contain opaque fields or undefined bytes.
+                try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), value.record.ptr, field.ty.record.layout.size);
                 initialized += 1;
                 continue;
             }
