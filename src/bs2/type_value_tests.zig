@@ -4733,6 +4733,37 @@ test "many pointer peers select the address from the taken arm" {
     , "start", 42);
 }
 
+test "C peers combine qualifiers before choosing a pointer representation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn pick(t: bool) u8 {
+        \\    var buf = "a".*;
+        \\    const c: [*c]u8 = &buf;
+        \\    const many: [*:0]allowzero const u8 = "b";
+        \\    const one: *volatile u8 = &buf[0];
+        \\    const raw: [*]volatile u8 = &buf;
+        \\    comptime {
+        \\        if (@TypeOf(many, one, c) != [*c]const volatile u8) unreachable;
+        \\        if (@TypeOf(c, one, many) != @TypeOf(one, c, many)) unreachable;
+        \\        if (@TypeOf(many, raw) != [*]allowzero const volatile u8) unreachable;
+        \\    }
+        \\    const r = if (t) c else many;
+        \\    const q = switch (r[0]) { 'a' => one, 'b' => many, else => c };
+        \\    if (@TypeOf(r) != [*c]const u8 or @TypeOf(q) != [*c]const volatile u8) return 0;
+    ;
+    const suffix =
+        \\    return @volatileCast(q)[0];
+        \\}
+        \\export fn start() u8 {
+        \\    return if (pick(true) == 'a' and pick(false) == 'b') 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = @TypeOf(one, many);" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r[0] = 0;" ++ suffix, "start"));
+}
+
 test "indexed pointer peers select one address and keep only common guarantees" {
     var s = Session.init(gpa);
     defer s.deinit();
