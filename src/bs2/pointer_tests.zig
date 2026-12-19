@@ -195,6 +195,33 @@ test "widening an indexed pointer needs both alignment and remaining storage" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
 }
 
+test "array field borrows keep nominal element, length and mutability without storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    items: [4]Item,
+        \\    const Item = struct {};
+        \\    const Other = struct {};
+        \\};
+        \\fn check() usize {
+        \\    var a: Box = .{ .items = undefined };
+        \\    const b: Box = .{ .items = undefined };
+        \\    if (@TypeOf(a.items[0..]) != *[4]Box.Item) return 1;
+        \\    if (@TypeOf(b.items[0..]) != *const [4]Box.Item) return 2;
+        \\    if (@TypeOf(a.items[0..]) == *[4]Box.Other) return 3;
+        \\    if (@TypeOf(a.items[0..]) == *[3]Box.Item) return 4;
+        \\    if (@typeInfo(@TypeOf(a.items[0..])).pointer.attrs.@"const") return 5;
+        \\    if (!@typeInfo(@TypeOf(b.items[0..])).pointer.attrs.@"const") return 6;
+        \\    const A = @typeInfo(@TypeOf(a.items[0..])).pointer.child;
+        \\    if (@typeInfo(A).array.child != Box.Item) return 7;
+        \\    if (@typeInfo(A).array.len != 4) return 8;
+        \\    return 0;
+        \\}
+        \\export fn start() usize { return check() + comptime check(); }
+    , "start", 0);
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

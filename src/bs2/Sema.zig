@@ -1004,6 +1004,7 @@ const Local = union(enum) {
     optional_pointer_type: pointer.Reflection,
     pointer_info: pointer.Reflection,
     array_info: Program.ArrayType,
+    record_array_info: @FieldType(Program.TypeValue, "record_array"),
     optional_info: Program.TypeValue,
     sentinel_ptr: bool,
     pointer_attrs: pointer.Attributes,
@@ -6059,6 +6060,13 @@ const LayoutQuery = struct {
         if (ty.sentinel == .none) if (try pointer.decode(&p.zir, ty.elem_type)) |ptr| {
             if (!ptr.passing.isSlice()) return .{ .address_array = .{ .len = len, .elem = try .decode(ptr) } };
         };
+        if (ty.sentinel == .none and q.scalar == null and q.file == q.sema.file) {
+            if (try q.sema.nominalLocal(try p.typeOperand(ty.elem_type))) |local| {
+                const t = local.nominal_type;
+                if (t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .struct_decl)
+                    return .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } };
+            }
+        }
         const child = try q.resolveType(ty.elem_type, depth + 1);
         if (ty.sentinel == .none and child == .single_pointer and !child.single_pointer.optional)
             return .{ .address_array = .{ .len = len, .elem = try child.single_pointer.address() } };
@@ -8303,10 +8311,19 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             return .{ .error_set = (try Program.ErrorSet.literal(owner, body[0])).explicit() };
         }
         if (bound.owner != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and
-            body.len == 2 and ref == body[0].toRef() and owner.tag(body[0]) == .extended and owner.data(body[0]).extended.opcode == .enum_decl)
+            body.len == 2 and ref == body[0].toRef() and owner.tag(body[0]) == .extended)
         {
-            try s.visit(walk.reached.items);
-            return .{ .enum_type = try s.fileEnum(bound.file, body[0], null) };
+            switch (owner.data(body[0]).extended.opcode) {
+                .enum_decl => {
+                    try s.visit(walk.reached.items);
+                    return .{ .enum_type = try s.fileEnum(bound.file, body[0], null) };
+                },
+                .struct_decl => {
+                    try s.visit(walk.reached.items);
+                    return .{ .nominal_type = .{ .file = bound.file, .index = body[0] } };
+                },
+                else => {},
+            }
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {
@@ -33255,6 +33272,17 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const peer = try pointers.result();
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             if (peer.single) |single| return (try s.localShape(.{ .pointer = single })).?;
+            if (peer.elem == .record and peer.len != null and !peer.optional and peer.sentinel == null) {
+                const record = peer.elem.record;
+                if (record.factory != null or record.reified != null) return error.UnsupportedSignature;
+                const child: Program.TypeValue = .{ .record_array = .{ .file = record.file, .inst = record.inst, .len = peer.len.? } };
+                return pointerTypeValue(try .init(child, .one, .{
+                    .is_const = !peer.writable,
+                    .is_volatile = false,
+                    .allow_zero = peer.allow_zero,
+                    .alignment = peer.alignment,
+                }, null));
+            }
             const ty = try peer.typeValue();
             if (peer.optional) return .{ .optional_pointer_type = try .init(try scalarTypeValue(peer.elem.scalar), .slice, ty.pointer.attrs, peer.sentinel) };
             return .{ .type_value = ty };
@@ -39755,6 +39783,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     return switch (binding.type_value) {
         .vector => |v| .{ .vector_info = v },
         .array => |a| .{ .array_info = a },
+        .record_array => |a| .{ .record_array_info = a },
         .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
         .optional_wide => |wide| .{ .optional_info = wide.child() },
         .optional => |payload| .{ .optional_info = switch (payload) {
@@ -40028,7 +40057,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
-        .numeric_info, .vector_info, .array_info, .pair_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .record_array_info, .pair_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -40300,6 +40329,13 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = a.sentinel != null };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = try scalarTypeValue(a.ty.elem) };
+        }
+        if (info == .record_array_info) {
+            const a = info.record_array_info;
+            if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            return .{ .nominal_type = .{ .file = s.files.by_path.get(a.file).?, .index = a.inst } };
         }
         if (info == .pair_array_type) {
             if (std.mem.eql(u8, name, "child")) return .{ .type_value = info.pair_array_type.lane.child() };
@@ -42217,7 +42253,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         else => return error.TypeMismatch,
     };
     if (ty == .vector) return .vector;
-    if (ty == .array) return .array;
+    if (ty == .array or ty == .record_array) return .array;
     if (ty == .optional_comptime_int or ty == .optional or ty == .optional_wide) return .optional;
     if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
     if (ty == .pointer or ty == .array_pointer) return .pointer;

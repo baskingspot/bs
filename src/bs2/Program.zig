@@ -1109,6 +1109,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             };
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
+            if (rows == null and name.len != 0 and leaf.elem.toIndex() != null and p.tag(leaf.elem.toIndex().?) == .decl_val) {
+                if (try p.nestedField(container.decls, name, try p.declName(leaf.elem))) |child| {
+                    if (child != .record) return null;
+                    break :blk .{ .array = .{ .elem = .{ .record = child.record }, .len = len } };
+                }
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and rows == null) if (try resolver.siblingStruct(value, leaf.elem)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = try p.recordType(child) orelse return null }, .len = len } };
             const fixed: FixedArray = if (rows == null and (leaf.elem == .void_type or leaf.elem == .u0_type))
@@ -3290,6 +3296,7 @@ pub const TypeValue = union(enum) {
     array: ArrayType,
     address_array: AddressArray,
     vector_array: VectorArray,
+    record_array: struct { file: []const u8, inst: Inst.Index, len: u32 },
     array_pointer: ArrayInfo,
 
     pub const VectorArray = struct {
@@ -3346,7 +3353,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .zero_enum, .tuple_record, .array, .address_array, .vector_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3391,7 +3398,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .array_pointer, .vector => unreachable,
+            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -3414,7 +3421,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .pointer, .array, .address_array, .vector_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };

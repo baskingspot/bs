@@ -295,8 +295,13 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             try machine.enter(@intCast(slot.index + 1), def.body, def.data);
         },
     };
+    // Qualified namespace names can belong to the evaluation arena.
+    const reached = try parent.arena.dupe(Files.Namespace, graph.reached.items);
+    for (reached) |*ns| if (ns.name) |name| {
+        ns.name = try parent.arena.dupe(u8, name);
+    };
     // Even an empty evaluation prevents replay without re-evaluating it.
-    try parent.visit(try parent.arena.dupe(Files.Namespace, graph.reached.items));
+    try parent.visit(reached);
     // Freeze the wrapper's result before committing any scalar writes.
     const result: Value = switch (graph.outputs.result) {
         .direct => |ty| blk: {
