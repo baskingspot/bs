@@ -1240,6 +1240,50 @@ test "imported union takes size and alignment from different sibling records" {
     try tests.checkFiles(&s, &files, "start", @sizeOf(V) * 100 + @alignOf(V));
 }
 
+test "captured unions keep their stride in records with empty union arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const U = union(enum) { n: u128, empty };
+        \\    const S = struct { first: U, second: U, tail: [0]U };
+        \\    var s: S = undefined;
+        \\    _ = &s;
+        \\    var n = U{ .n = 18446744073709551623 };
+        \\    _ = &n;
+        \\    s.second = n;
+        \\    if (s.second.n != 18446744073709551623) return 0;
+        \\    return @intFromPtr(&s.second) - @intFromPtr(&s.first) + s.tail.len;
+        \\}
+    , "start", @sizeOf(union(enum) { n: u128, empty }));
+}
+
+test "union arrays snapshot tags and preserve both words across a padded stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const Tag = enum { n, bytes };
+    const U = union(Tag) { n: i128, bytes: [17]u8 };
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const Tag = enum { n, bytes };
+        \\    const U = union(Tag) { n: i128, bytes: [17]u8 };
+        \\    var a: [2]U = undefined;
+        \\    a[0] = .{ .n = -18446744073709551617 };
+        \\    a[1] = .{ .n = 42 };
+        \\    if (a[0].n != -18446744073709551617 or a[1].n != 42) return 0;
+        \\    var count: usize = 0;
+        \\    for (a) |v| {
+        \\        a[1] = .{ .bytes = undefined };
+        \\        switch (v) {
+        \\            .n => count += 1,
+        \\            else => return 0,
+        \\        }
+        \\    }
+        \\    return 10000 * @sizeOf(U) + 100 * @alignOf(U) + count;
+        \\}
+    , "start", 10000 * @sizeOf(U) + 100 * @alignOf(U) + 2);
+}
+
 test "union layout separates payload size, alignment and packed width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

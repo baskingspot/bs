@@ -1183,6 +1183,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             }
             if (@TypeOf(resolver) != @TypeOf(null) and rows == null) if (try resolver.siblingStruct(value, leaf.elem)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = try p.recordType(child) orelse return null }, .len = len } };
+            if (@TypeOf(resolver) != @TypeOf(null) and rows == null and len == 0) if (try resolver.capturedArrayUnion(value, leaf.elem)) |elem|
+                break :blk .{ .array = .{ .elem = elem, .len = len } };
             const fixed: FixedArray = if (rows == null and (leaf.elem == .void_type or leaf.elem == .u0_type or floatWidth(leaf.elem) != null))
                 .{ .elem = (try p.element(leaf.elem)).scalar, .len = len }
             else
