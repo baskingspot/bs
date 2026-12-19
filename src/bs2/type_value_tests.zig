@@ -4175,6 +4175,60 @@ test "indexed pointer peers select one address and keep only common guarantees" 
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r[0] = 0;" ++ suffix, "start"));
 }
 
+test "volatile array peers require explicit qualifier removal and retain alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn pick(i: u8) u8 {
+        \\    var x align(4) = "ax".*;
+        \\    var y align(4) = "by".*;
+        \\    var z align(4) = "cz".*;
+        \\    const a: [*:0]align(4) const u8 = &x;
+        \\    const b: *align(2) volatile [2:0]u8 = &y;
+        \\    const c: [*:0]allowzero align(4) u8 = &z;
+        \\    const r = switch (i) { 0 => b, 1 => c, else => a };
+        \\    comptime {
+        \\        if (@TypeOf(a, b, c) != [*:0]allowzero align(2) const volatile u8) unreachable;
+        \\        if (@TypeOf(r) != @TypeOf(c, b, a)) unreachable;
+        \\    }
+    ;
+    const reify =
+        \\    const T = comptime blk: {
+        \\        const p = @typeInfo(@TypeOf(r)).pointer;
+        \\        break :blk @Pointer(p.size, .{
+        \\            .@"const" = p.attrs.@"const",
+        \\            .@"volatile" = p.attrs.@"volatile",
+        \\            .@"align" = p.attrs.@"align",
+        \\            .@"addrspace" = p.attrs.@"addrspace",
+        \\        }, p.child, p.sentinel());
+        \\    };
+    ;
+    const suffix =
+        \\    const q = @volatileCast(@as(T, @ptrCast(r)));
+        \\    if (@TypeOf(q) != [*:0]align(2) const u8) return 0;
+        \\    return q[1];
+        \\}
+        \\export fn start() u8 {
+        \\    return if (pick(0) == 'y' and pick(1) == 'z' and pick(2) == 'x') 42 else 0;
+        \\}
+    ;
+    const files = reflectionFiles(prefix ++ reify ++ suffix);
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{ "align(2) const", "align(4) const volatile", "align(2) volatile" }) |attrs| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const T = [*:0]" ++ attrs ++ " u8;" ++ suffix, "start"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(i: u8) [*:0]const u8 {
+        \\    var y align(2) = "by".*;
+        \\    const b: *align(2) volatile [2:0]u8 = &y;
+        \\    const a: [*:0]const u8 = "ax";
+        \\    const r = switch (i) { 0 => b, else => a };
+        \\    return @volatileCast(r);
+        \\}
+        \\export fn start() u8 { return leak(0)[0]; }
+    , "start"));
+}
+
 test "a read-only peer prevents writes in either arm order" {
     var s = Session.init(gpa);
     defer s.deinit();

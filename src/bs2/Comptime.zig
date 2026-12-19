@@ -16,6 +16,7 @@ const Number = @import("wide_literal").Number;
 const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
+const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
@@ -44,6 +45,7 @@ pub const Result = union(enum) {
     optional_int: OptionalInt,
     optional_bytes: ?[]const u8,
     type_value: Program.TypeValue,
+    reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
     aggregate: Aggregate,
     array: struct { lane: Int, bytes: []const ?u8 },
