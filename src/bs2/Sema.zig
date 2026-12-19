@@ -45940,6 +45940,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         break :blk try named.inlineLocal(index, value);
                     }
                     if (value.hasLanes()) {
+                        // Returned types outlive the caller's IR. Capture the lane bits,
+                        // including signed zeros and NaN payloads, rather than IR refs.
+                        if (g.result == .ref and g.result.ref == .type_type and (value == .float_vector or value == .int_vector)) {
+                            const child = try scalarTypeValue(s.vectorElement(value).scalar);
+                            const ty: Program.Vector = .{ .len = vectorLen(value), .lane = try child.vectorLane() };
+                            const lanes = try s.symbols.alloc(Number, ty.len);
+                            for (lanes, 0..) |*lane, n| {
+                                const input = s.values.items[try s.vectorLane(value, @intCast(n))].kind;
+                                if (input != .constant) return error.RuntimeArgument;
+                                lane.* = .{ .small = input.constant };
+                            }
+                            try s.discardComptimeArgument(start);
+                            break :blk .{ .vector_arg = .{ .ty = ty, .lanes = lanes } };
+                        }
                         try s.requireConstantLanes(value);
                         inline_only = true;
                         break :blk try s.inlineVector(value, false);
@@ -47000,7 +47014,7 @@ fn borrowsEnum(instance: []const Program.Argument) bool {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
-        .record_type, .function, .options, .value_arg, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
+        .record_type, .function, .options, .value_arg, .vector_arg, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small => {},

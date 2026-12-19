@@ -316,6 +316,7 @@ pub const Decl = struct {
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
             .vector_arg => |v| {
                 try name.writer.writeByte('[');
+                try writeType(&name.writer, .{ .vector = v.ty });
                 for (v.lanes) |lane| switch (lane) {
                     .small => |n| try name.writer.print("{d};", .{n}),
                     .spill => |n| try n.writeKey(&name.writer),

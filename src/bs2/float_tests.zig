@@ -48,6 +48,27 @@ test "byte views retain file constant bits across payload edits" {
     try tests.checkSource(&s, source ++ "const payload: f32 = @bitCast(@as(u32, 0xffc12346));", "start", 0x46);
 }
 
+test "factory captures compare float vectors by type and lane bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime v: anytype) type {
+        \\    return struct { const value = v; };
+        \\}
+        \\export fn start() u8 {
+        \\    const nan: f32 = @bitCast(@as(u32, 0x7fc00001));
+        \\    const other: f32 = @bitCast(@as(u32, 0x7fc00002));
+        \\    const a: @Vector(2, f32) = .{ 0.0, nan };
+        \\    const b: @Vector(2, f32) = .{ 0.0, other };
+        \\    const c: @Vector(2, f32) = .{ -0.0, nan };
+        \\    if (Box(a) != Box(a)) return 1;
+        \\    if (Box(a) == Box(b)) return 2;
+        \\    if (Box(a) == Box(c)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "float pointer views preserve backing bytes and alias compatible storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

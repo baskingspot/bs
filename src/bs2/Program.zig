@@ -4331,6 +4331,11 @@ pub const Argument = union(enum) {
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .source_location => |x| b == .source_location and x.line == b.source_location.line and x.column == b.source_location.column and
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
+            .vector_arg => |x| blk: {
+                if (b != .vector_arg or !std.meta.eql(x.ty, b.vector_arg.ty)) return false;
+                for (x.lanes, b.vector_arg.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
+                break :blk true;
+            },
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
@@ -6036,6 +6041,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .vector_arg) {
+            if (param.is_comptime and param.ty == .any_type) return;
             const ty = sig.comptimeVector(param) orelse return error.UnsupportedSignature;
             if (!std.meta.eql(ty, arg.vector_arg.ty)) return error.UnsupportedSignature;
             return;
@@ -6883,12 +6889,6 @@ pub const Signature = struct {
                 if (a.instance[index] == .spill) {
                     const x = a.instance[index].spill;
                     if (b.instance[index] != .spill or x.ty != b.instance[index].spill.ty or !x.number.eql(b.instance[index].spill.number)) return false;
-                } else if (a.instance[index] == .vector_arg) {
-                    const x = a.instance[index].vector_arg;
-                    if (b.instance[index] != .vector_arg) return false;
-                    const y = b.instance[index].vector_arg;
-                    if (!std.meta.eql(x.ty, y.ty)) return false;
-                    for (x.lanes, y.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
                 } else if (a.instance[index] == .tuple) {
                     const fields = a.instance[index].tuple;
                     if (b.instance[index] != .tuple or fields.len != b.instance[index].tuple.len) return false;
