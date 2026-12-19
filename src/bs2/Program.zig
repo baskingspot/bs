@@ -2002,7 +2002,10 @@ pub const Global = struct {
     evaluated: ?[]const aggregate.InitField = null,
     // A copied literal retains its own call sites and source baseline.
     initializer: ?Initializer = null,
+    // A relocation changes the data image, not the pointer's load shape.
+    element_address: ?*const ElementAddress = null,
 
+    pub const ElementAddress = struct { index: usize, array: Array, offset: u32 };
     const Initializer = union(enum) { file: usize, member: Inst.Index };
 
     pub fn scalar(g: Global) !Scalar {

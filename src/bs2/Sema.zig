@@ -3716,6 +3716,48 @@ fn localArraySource(s: *Sema, query: LayoutQuery, ordinal: usize, decl: Program.
     return dst;
 }
 
+fn elementPointerGlobal(query: LayoutQuery, decl: Program.Decl) anyerror!?Program.Global {
+    if (decl.kind != .@"var" or decl.linkage != .normal or decl.type_body != null) return null;
+    const p = &query.file.program;
+    const body = decl.value_body orelse return null;
+    const operand = try p.result(body);
+    const op = subscript.read(&p.zir, operand.toIndex() orelse return null) orelse return null;
+    if (op != .elem_ptr_node) return null;
+    const bin = op.elem_ptr_node;
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .validate_ref_ty, .decl_ref, .decl_val, .int, .elem_ptr_node, .add, .sub, .mul => {},
+        else => return error.UnsupportedExpression,
+    };
+    const name = try p.declName(bin.lhs);
+    const index = p.decls.getIndex(name) orelse return error.MissingMember;
+    const base = query.file.declaration(index);
+    try p.checkDecl(base.decl);
+    if (base.decl.is_threadlocal) return error.RuntimeArgument;
+    // Only descend into array initializers, never another pointer initializer.
+    if (try p.constantArray(base.decl) == null and try p.result(base.decl.value_body orelse return error.UnsupportedDeclaration) != .undef) return error.TypeMismatch;
+    const s = query.sema;
+    const walk = query.scalar.?.walk;
+    const binding = try s.dataBinding(.decl(name), .lexical, s.next_order, base, .empty, null) orelse return error.TypeMismatch;
+    try walk.reached.appendSlice(s.arena, binding.reached);
+    if (binding.dependency.kind != .data or binding.dependency.sequence_form == .pointer) return error.TypeMismatch;
+    const array = binding.dependency.kind.data;
+    if (array.elem != .scalar and array.elem != .record) return error.UnsupportedSignature;
+    const n = try query.length(bin.rhs, 0);
+    if (n >= array.len()) return error.OutOfBounds;
+    const address = try s.symbols.create(Program.Global.ElementAddress);
+    address.* = .{ .index = index, .array = array, .offset = (try array.elem.layout().array(n)).size };
+    return .{
+        .ty = array.elem,
+        .storage = .{ .pointer = .{ .passing = .forSingle(base.decl.kind == .@"var", false) } },
+        .operand = operand,
+        .owner = null,
+        .alignment = try p.declAlignment(decl),
+        .read_only = false,
+        .tags = &.{},
+        .element_address = address,
+    };
+}
+
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace), owner: ?Inst.Index) !?Binding {
     // Replay rebinds the data, so its length reads belong to this binding,
     // not to separate observations in the caller's instruction stream.
@@ -3784,6 +3826,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         computed;
     const global = data == null and str == null;
     if (global and !cell and scope != .local) return null;
+    if (global and owner == null and scope == .lexical) local_cell = try elementPointerGlobal(query, decl);
     const storage = if (global) local_cell orelse try p.global(decl, owner, query) else null;
     return .{
         .decl = bound,
@@ -40202,9 +40245,38 @@ fn nominalMemberType(s: *Sema, t: NominalType, name: []const u8) !Local {
     return .{ .projected_type = .{ .file = t.file, .ref = ref, .scope = scope } };
 }
 
+// The array's type determines len even when its storage cannot be read by
+// the evaluator. Resolve the dimension in the declaring namespace only.
+fn comptimeArrayLen(s: *Sema, lhs: Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const name = p.declName(lhs) catch return null;
+    const found = try s.caller.lookup(name);
+    const decl = switch (found) {
+        .missing => return null,
+        .file => |index| p.decls.values()[index],
+        .sibling => |index| p.zir.getDeclaration(index),
+    };
+    if (decl.kind != .@"var" or decl.linkage != .normal) return null;
+    const declared = if (decl.type_body) |body| try p.result(body) else null;
+    const literal = try p.constantArray(decl);
+    if (literal == null) {
+        _ = p.arrayType(declared orelse return null) catch return null;
+        if (try p.scalarBody(decl.value_body orelse return error.UnsupportedDeclaration) != .undef) return null;
+    }
+    try p.checkDecl(decl);
+    var walk: ScalarWalk = if (found == .sibling) .lexical(s) else .{};
+    const query: LayoutQuery = .{ .sema = s, .file = s.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
+    const len = if (literal) |value| (try query.array(value.init, declared)).len() else (try query.arraySpec(declared.?)).len;
+    try s.visit(walk.reached.items);
+    return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
+}
+
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (s.evaluation.depth != 0 and std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) {
+        if (try s.comptimeArrayLen(field.lhs)) |len| return len;
+    }
     // A fixed field belongs to the type. Do not capture the outer frame's storage.
     if (s.outer) |outer| if (outer.file == s.file) {
         const packed_type = if (outer.variables.get(field.lhs)) |v| v.packed_type else blk: {

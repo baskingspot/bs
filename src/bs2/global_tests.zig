@@ -6,6 +6,47 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a mutable pointer starts at the selected array element across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\var items = [_]u32{ 3, 27 };
+        \\export fn start() u32 {
+        \\    items[0] += 1;
+        \\    items[1] += 1;
+        \\    const first = ptr.*;
+        \\    ptr = &items[0];
+        \\    ptr.* = 9;
+        \\    return first + items[0];
+        \\}
+    ;
+    inline for (.{ "1", "0" }, .{ 37, 13 }, 0..) |index, expected, revision| {
+        try tests.checkSource(&s, "var ptr = &items[" ++ index ++ "];" ++ body, "start", expected);
+        try testing.expectEqual(revision, s.committed.?.reused);
+    }
+    try testing.expectError(error.OutOfBounds, s.begin("var ptr = &items[2];" ++ body, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("var i: usize = 1; var ptr = &items[i];" ++ body, "start"));
+}
+
+test "comptime sees the extent of an undefined sibling array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "1024", "17" }, .{ 1024, 17 }) |len, expected| {
+        try tests.checkSource(&s,
+            \\export fn start() usize {
+            \\    const S = struct {
+            \\        var bytes: [
+        ++ len ++
+            \\]u8 = undefined;
+            \\        fn count() usize { return bytes.len; }
+            \\    };
+            \\    return comptime S.count();
+            \\}
+        , "start", expected);
+        try testing.expectEqual(0, s.committed.?.data.count());
+    }
+}
+
 test "declared storage identity keeps a record initializer separate from its mutable copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
