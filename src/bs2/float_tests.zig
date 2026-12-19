@@ -626,6 +626,23 @@ test "bitCast into a mutable wide result location preserves the last significand
     , "start", 42);
 }
 
+test "intFromFloat takes pair and multiword widths from the return type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\inline fn cast(comptime T: type, x: f16) T { return @intFromFloat(x); }
+        \\fn check(x: f16) u8 {
+        \\    const a = comptime cast(i128, -42.5);
+        \\    const b = comptime cast(i256, -42.5);
+        \\    if (a != -42 or b != -42 or cast(i128, x) != a or cast(i256, x) != b) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(-42.5); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "comptime float predicates discard untaken branches before lowering" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

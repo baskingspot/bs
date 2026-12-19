@@ -41627,6 +41627,9 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     if (s.vector_result) |v| if (ref.toIndex()) |i| {
         if (p.tag(i) == .ret_type) return .{ .type_value = .{ .vector = v } };
     };
+    if (s.body_result) |result| if (result == .wide) {
+        if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return .{ .type_value = .{ .layout_int = result.wide } };
+    };
     // AstGen uses the switch instruction as the result location of a
     // continue operand, even when the switch itself returns another type.
     if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) {
