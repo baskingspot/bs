@@ -3161,6 +3161,38 @@ test "comptime extended reductions return a scalar at lane precision" {
     , "main", 0);
 }
 
+test "comptime lane writes preserve snapshots and strict reduction order at runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // The second lane rounds away before cancellation. Pairwise addition
+    // would lose the last lane as well and produce zero.
+    try tests.checkSource(&s,
+        \\inline fn runtime(comptime T: type, comptime x: T) T {
+        \\    if (@inComptime()) return x;
+        \\    return struct { var data: T = x; }.data;
+        \\}
+        \\inline fn sum(comptime T: type, comptime bits: comptime_int, _: T) @typeInfo(T).vector.child {
+        \\    comptime var v: T = @splat(1);
+        \\    v[0] = @exp2(bits);
+        \\    const old = v;
+        \\    v[2] = -v[0];
+        \\    v[3] = @exp2(-bits);
+        \\    if (old[2] != 1) return 9;
+        \\    return @reduce(.Add, runtime(T, v));
+        \\}
+        \\fn check(comptime T: type, comptime bits: comptime_int, comptime x: T, comptime want: comptime_float) bool {
+        \\    const expected = comptime sum(T, bits, x);
+        \\    if (expected != want) return false;
+        \\    return sum(T, bits, x) == expected;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(@Vector(4, f16), 11, undefined, 0x1p-11)) return 1;
+        \\    if (!check(@Vector(4, f128), 113, undefined, 0x1p-113)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "float reductions keep the last constant zero and ignore a leading extended NaN" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1236,6 +1236,7 @@ const Local = union(enum) {
     comptime_strings: struct { value: *std.ArrayList([]const u8), runtime_depth: u32 },
     comptime_integer: struct { value: *Number, runtime_depth: u32 },
     comptime_float_cell: struct { value: *f128, runtime_depth: u32 },
+    comptime_vector: struct { ty: Program.Vector, lanes: []Number, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
     target_pointer,
     target_cpu,
@@ -1299,8 +1300,8 @@ const Local = union(enum) {
         return local == .slice_ptr and local.slice_ptr.is_c;
     }
 
-    fn comptimeScalarCell(local: Local) bool {
-        return local == .comptime_integer or local == .comptime_float_cell or local == .comptime_optional;
+    fn comptimeValueCell(local: Local) bool {
+        return local == .comptime_integer or local == .comptime_float_cell or local == .comptime_optional or local == .comptime_vector;
     }
 
     fn peerSequence(local: Local) ?Sequence {
@@ -4178,7 +4179,7 @@ fn capturedParameter(s: *Sema, owner: Inst.Index, body: []const Inst.Index) !?Lo
 
 // A direct read of the sole member of an anonymous namespace cannot
 // expose its address. Its initializer is the only possible writer.
-fn anonymousOptional(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u8) !?Local {
+fn anonymousVariable(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u8) anyerror!?Local {
     const p = &s.file.program;
     if (p.tag(i) != .field_ptr_load or namespace.structIndex(&p.zir, owner.toRef()) == null) return null;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -4192,6 +4193,12 @@ fn anonymousOptional(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
     if (ty != .type_value) return null;
     const value = try s.capturedParameter(owner, decl.value_body orelse return null) orelse return null;
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    if (value == .vector_arg and ty.type_value == .vector and std.meta.eql(ty.type_value.vector, value.vector_arg.ty)) {
+        if (value.vector_arg.ty.indirect()) return .{ .indirect_vector = try s.runtimeVector(value) };
+        const lanes = try s.argumentLanes(value.vector_arg);
+        const vector = try s.loadVector(try s.vectorArray(lanes));
+        return vector;
+    }
     if (value == .optional and ty.type_value == .optional and std.meta.eql(ty.type_value.optional, value.optional.ty)) {
         var opt = value.optional;
         opt.ref = try s.runtimeValue(opt.ref);
@@ -4218,7 +4225,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         const member = try s.localMember(try s.localOrdinal(outer), p.zir.nullTerminatedString(parent.field_name_start));
         break :nested namespace.container(&p.zir, member) orelse return null;
     };
-    if (try s.anonymousOptional(i, owner, p.zir.nullTerminatedString(field.field_name_start))) |value| return value;
+    if (try s.anonymousVariable(i, owner, p.zir.nullTerminatedString(field.field_name_start))) |value| return value;
     const name_ref = p.zir.nullTerminatedString(field.field_name_start);
     const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name_ref) orelse return error.MissingMember;
     if (s.exported_members.get(index)) |cell| {
@@ -6238,6 +6245,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (init_store.lhs != ref) return unsupported;
                     const target = p.data(ptr).un_node.operand;
                     if (try s.bindComptimeArray(ref, target, init_store.rhs)) continue;
+                    if (try s.bindComptimeVector(ref, target, init_store.rhs)) continue;
                     if (try s.bindComptimeNumber(.{ .ref = target }, init_store)) continue;
                     if (target == .type_type) {
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
@@ -11050,7 +11058,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .load) {
                 const ptr = p.data(body[0]).un_node.operand;
                 if (s.typeCellAt(ptr)) |cell| return cell.load();
-                if (s.locals.get(ptr)) |local| if (local.comptimeScalarCell()) return s.loadVariable(ptr);
+                if (s.locals.get(ptr)) |local| if (local.comptimeValueCell()) return s.loadVariable(ptr);
                 if (s.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
             if (result.toIndex()) |root| if (p.tag(root) == .array_cat) return s.comptimeConcat(body[0 .. body.len - 1], result);
@@ -16916,7 +16924,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (local == .tuple_pointer or local == .empty_tuple_ptr) return local;
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
                 if (local == .tuple or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.vectorValue()) return local;
-                if (local.comptimeScalarCell()) return s.loadVariable(ptr);
+                if (local.comptimeValueCell()) return s.loadVariable(ptr);
                 if (local == .comptime_slice) return .{ .sequence = local.comptime_slice.value.* };
                 if (local == .slice_address) return local;
                 if (local == .union_value) return local;
@@ -16930,7 +16938,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             } else if (s.outer) |outer| {
                 if (outer.locals.get(ptr)) |local| {
                     if (local.hasLanes() or local.arrayValue()) return (try s.findLocal(ptr)).?;
-                    if (destructurable(local) or local.comptimeScalarCell()) return s.loadVariable(ptr);
+                    if (destructurable(local) or local.comptimeValueCell()) return s.loadVariable(ptr);
                 }
                 if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
@@ -28839,6 +28847,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         break :blk try s.infer(operand, depth + 1, null);
     };
     const base = switch (storage) {
+        .comptime_vector => |v| Local{ .vector_arg = .{ .ty = v.ty, .lanes = v.lanes } },
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
         .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .ref_deref) word.load() else try s.projectionBase(lhs, storage),
         .single_payload => try s.projectionBase(lhs, storage),
@@ -29645,6 +29654,32 @@ const ComptimeArray = struct {
     contents: union(enum) { uninitialized, types: ?[]const Local, fill: u8, bytes: []const u8 },
 };
 
+fn constantLaneBits(s: *Sema, ty: Program.Vector, operand: Inst.Ref, depth: u32) !Number {
+    if (ty.lane.child().extendedFloat()) {
+        const value = try s.extendedCast(ty.lane.ref, try s.infer(operand, depth, null), false);
+        return .{ .small = value.bits() };
+    }
+    const input = try s.scalarValue(try ty.lane.child().scalar(), operand, depth);
+    const kind = s.values.items[input].kind;
+    if (kind != .constant) return error.RuntimeArgument;
+    return .{ .small = kind.constant };
+}
+
+fn bindComptimeVector(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !bool {
+    const p = &s.file.program;
+    const splat = (try p.typeOperand(rhs)).toIndex() orelse return false;
+    if (p.tag(splat) != .splat) return false;
+    const ty = try s.boundType(target);
+    if (ty != .vector) return false;
+    const v = ty.vector;
+    if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
+    if (!v.lane.child().extendedFloat() and (try vectorScalar(v)) != .float) return false;
+    const lanes = try s.arena.alloc(Number, v.len);
+    @memset(lanes, try s.constantLaneBits(v, s.splatOperand(p.storeOperands(splat).rhs), 0));
+    try s.locals.put(s.arena, ref, .{ .comptime_vector = .{ .ty = v, .lanes = lanes, .runtime_depth = s.runtime_depth } });
+    return true;
+}
+
 fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !bool {
     const p = &s.file.program;
     const ty = (try p.typeOperand(target)).toIndex() orelse return false;
@@ -29959,6 +29994,10 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     if (binding) |local| {
         if (local == .comptime_integer) return numberLocal(local.comptime_integer.value.*);
         if (local == .comptime_float_cell) return .{ .float_literal = local.comptime_float_cell.value.* };
+        if (local == .comptime_vector) {
+            const v = local.comptime_vector;
+            return .{ .vector_arg = .{ .ty = v.ty, .lanes = try s.arena.dupe(Number, v.lanes) } };
+        }
         if (local == .comptime_optional) return .{ .optional_literal = local.comptime_optional.value.* };
         // A typed destructured const is read through its result pointer.
         // Copy the constant into this frame before using its IR reference.
@@ -33304,6 +33343,13 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             return;
         };
         if (try s.packedVariable(store.lhs)) |target| return target.store(s, store.rhs, null, conditional);
+        if (s.elementTarget(store.lhs)) |target| if (s.locals.get(target.lhs)) |local| if (local == .comptime_vector) {
+            const v = local.comptime_vector;
+            if (conditional != null or s.query_depth != 0 or s.runtime_depth != v.runtime_depth) return error.RuntimeArgument;
+            const index = try s.tupleIndex(target.rhs, 0, v.lanes.len);
+            v.lanes[index] = try s.constantLaneBits(v.ty, store.rhs, 0);
+            return;
+        };
         const element: ?@FieldType(Local, "comptime_element") = blk: {
             if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) break :blk local.comptime_element;
             const target = s.elementTarget(store.lhs) orelse break :blk null;
@@ -41323,6 +41369,8 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         if (try s.backingQuery(s.file, i)) |int| return integerTypeValue(int);
         if (p.tag(i) == .typeof or p.tag(i) == .typeof_log2_int_type or p.tag(i) == .elem_type or (p.tag(i) == .extended and p.data(i).extended.opcode == .inplace_arith_result_ty)) {
             if (s.resultLocationPtr(i)) |ptr| {
+                if (s.elementTarget(ptr)) |elem| if (s.locals.get(elem.lhs)) |base| if (base == .comptime_vector)
+                    return .{ .type_value = base.comptime_vector.ty.lane.child() };
                 if (p.tag(i) == .elem_type) if (ptr.toIndex()) |alloc| {
                     if (p.tag(alloc) == .alloc_mut or p.tag(alloc) == .alloc) {
                         const ty = p.data(alloc).un_node.operand;
@@ -42565,6 +42613,11 @@ fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Pro
         return .{ .vector_arg = value.vector_arg };
     }
     const i = arg.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) == .load) if (s.locals.get(p.data(i).un_node.operand)) |local| if (local == .comptime_vector) {
+        const v = local.comptime_vector;
+        if (!std.meta.eql(v.ty, ty)) return error.TypeMismatch;
+        return .{ .vector_arg = .{ .ty = ty, .lanes = try s.symbols.dupe(Number, v.lanes) } };
+    };
     if (p.tag(i) != .array_init and p.tag(i) != .array_init_anon) return null;
     const array = try aggregate.arrayInit(&p.zir, i);
     if (array.ty != call.toRef() and array.ty != .none) return error.UnsupportedExpression;
@@ -42584,17 +42637,7 @@ fn vectorNumbers(s: *Sema, array: aggregate.ArrayInit, depth: u32, ty: Program.V
             continue;
         }
         const start = s.values.items.len;
-        if (ty.lane.child().extendedFloat()) {
-            const value = try s.extendedCast(ty.lane.ref, try s.infer(operand, depth + 1, null), false);
-            lane.* = .{ .small = value.bits() };
-            try s.discardComptimeArgument(start);
-            continue;
-        }
-        const scalar = try ty.lane.child().scalar();
-        const input = s.scalarValue(scalar, operand, depth + 1) catch |err| return if (err == error.OutOfRange) error.ArgumentOutOfRange else err;
-        const kind = s.values.items[input].kind;
-        if (kind != .constant) return error.RuntimeArgument;
-        lane.* = .{ .small = kind.constant };
+        lane.* = s.constantLaneBits(ty, operand, depth + 1) catch |err| return if (err == error.OutOfRange and !ty.lane.child().extendedFloat()) error.ArgumentOutOfRange else err;
         try s.discardComptimeArgument(start);
     }
     return .{ .ty = ty, .lanes = lanes };
@@ -45922,7 +45965,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // Bind immutable lanes directly in expanded calls. Passing an
             // address would lose the numbers before a comptime reduction.
             const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
-            if (folding) {
+            if (folding and !sig.discarded.isSet(index)) {
                 if (sig.indirect_vectors[index]) |source| if (instance[source] == .type_arg) {
                     if (g.result == .type_call or (g.result == .vector_child and g.result.vector_child == source) or (g.result == .parameter and g.result.parameter == source)) {
                         if (try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector)) |known| {
