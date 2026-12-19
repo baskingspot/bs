@@ -5,6 +5,27 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constant tuple checks each function in its declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const Ops = struct {
+        \\        const Table = struct { (fn () u32), (fn (u32) u32) };
+        \\        fn seed() u32 { return 19; }
+        \\        fn twice(n: u32) u32 { return n * 2; }
+        \\        const ops: Table =
+    ;
+    const tail =
+        \\    };
+        \\    const n = Ops.ops[0]();
+        \\    return Ops.ops[1](n + 2);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".{ seed, twice };" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ ".{ seed, seed };" ++ tail, "start"));
+}
+
 test "array elements keep local factory defaults across specializations and edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -4039,6 +4039,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         if (p.tag(i) == .field_ptr and decl.type_body != null) {
             const ref = try p.result(decl.type_body.?);
             const name = p.zir.nullTerminatedString(decl.name);
+            if (try s.localFunctionTuple(ordinal, ref, decl)) |value| return value;
             if (ref.toIndex()) |idx| if (p.tag(idx) == .array_type and try p.result(decl.value_body.?) == .undef) {
                 const array = try p.arrayType(ref);
                 if (array.elem_type.toIndex()) |elem| if (p.tag(elem) == .decl_val) {
@@ -4062,12 +4063,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl, null)) |value| return value;
         if (try p.constantArray(decl)) |array| {
             if (array.pointer) if (try functionPointerArray(p, array.init.ty)) |proto| {
-                // Initializers resolve unqualified functions in the table's namespace.
-                if (s.inline_depth >= 16) return error.DepthExceeded;
-                const scope = try s.localScope(ordinal);
-                var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
-                child.inline_depth = s.inline_depth + 1;
-                child.resumeOutput(s);
+                var child = try s.tableScope(ordinal, decl);
                 defer s.resumeOutput(&child);
                 const elements = try child.functionElements(array.init, proto);
                 return elements;
@@ -23870,6 +23866,47 @@ fn declaredFunctions(s: *Sema, index: usize) !?Local {
     try p.checkDecl(decl);
     try s.reads.append(s.arena, .declSource(p, index));
     return functions;
+}
+
+// Initializers resolve unqualified functions in the table's namespace.
+fn tableScope(s: *Sema, ordinal: usize, decl: Program.Decl) !Sema {
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    const scope = try s.localScope(ordinal);
+    var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    return child;
+}
+
+fn localFunctionTuple(s: *Sema, ordinal: usize, ty: Inst.Ref, decl: Program.Decl) !?Local {
+    const p = &s.file.program;
+    if (p.tag(ty.toIndex() orelse return null) != .decl_val) return null;
+    const body = decl.value_body orelse return null;
+    if (p.tag(body[0]) != .validate_array_init_result_ty) return null;
+    const init_idx = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(init_idx) != .array_init) return null;
+    const alias = s.localMember(ordinal, try p.declName(ty)) catch |err| switch (err) {
+        error.MissingMember => return null,
+        else => return err,
+    };
+    if (alias.kind != .@"const" or alias.type_body != null) return null;
+    const idx = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
+    if (!isTupleDecl(p, idx)) return null;
+    const tuple = try aggregate.Tuple.read(&p.zir, idx);
+    const literal = try aggregate.arrayInit(&p.zir, init_idx);
+    if (tuple.len() == 0 or try functionPrototype(p, tuple.field(0).ty) == null) return null;
+    if (literal.operands.len != tuple.len()) return error.ArrayLengthMismatch;
+    if (tuple.len() > Comptime.max_values) return error.NoSpaceLeft;
+    var child = try s.tableScope(ordinal, decl);
+    defer s.resumeOutput(&child);
+    const fields = try s.arena.alloc(Local, tuple.len());
+    for (fields, literal.operands, 0..) |*field, operand, n| {
+        const item = tuple.field(n);
+        const proto = try functionPrototype(p, item.ty) orelse return error.UnsupportedSignature;
+        if (item.default != .none) return error.UnsupportedSignature;
+        field.* = .{ .function = try child.functionElement(operand, try child.prototype(proto), proto) };
+    }
+    return .{ .tuple_ref = fields };
 }
 
 fn functionPrototype(p: *const Program, ref: Inst.Ref) !?Inst.Index {
