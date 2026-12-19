@@ -1087,6 +1087,28 @@ test "an enum method borrows a field only as writable as its parent" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ suffix, "start"));
 }
 
+test "a record field selects its imported enum method before lexical lookup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const mode =
+        \\pub const Mode = enum(u16) {
+        \\    read = 0o640, write = 0o620, _,
+        \\    pub fn bits(self: @This()) u16 { return @backingInt(self)
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Options = struct { mode: @import("mode.zig").Mode };
+        \\fn bits(_: u16) u16 { return 0; }
+        \\fn read(options: Options) u16 { return options.mode.bits(); }
+        \\export fn start() u16 { return read(.{ .mode = .write }); }
+        },
+        .{ .path = "mode.zig", .bytes = mode ++ "; } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 0o620);
+    files[1].bytes = mode ++ " + 3; } };";
+    try tests.checkFiles(&s, &files, "start", 0o623);
+}
+
 test "enum method @This() follows the declaring enum across same-width tag edits" {
     var s = Session.init(gpa);
     defer s.deinit();

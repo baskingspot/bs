@@ -17820,7 +17820,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
-                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many and member.ty != .array and member.ty != .vector) return null;
+                if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
