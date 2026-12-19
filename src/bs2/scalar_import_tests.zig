@@ -140,6 +140,18 @@ test "a selected record constant supplies a callback receiver without a local co
     _ = std.mem.replace(u8, service, "arg = 37", "arg = 12", &edited);
     files[2].bytes = &edited;
     try tests.checkFiles(&s, &files, "start", 17);
+
+    const custom =
+        \\const Service = @import("Service.zig");
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\pub const custom: Service = .{ .table = &.{ .apply = twice }, .arg =
+    ;
+    var overrides = files ++ [_]Session.Source{.{ .path = "provider.zig", .bytes = custom ++ "19 };" }};
+    overrides[0].bytes = root ++ "pub const custom = @import(\"provider.zig\").custom;";
+    try tests.checkFiles(&s, &overrides, "start", 38);
+    overrides[3].bytes = custom ++ "11 };";
+    try tests.checkFiles(&s, &overrides, "start", 22);
+    try tests.checkFiles(&s, &files, "start", 17);
 }
 
 test "a static optional method receiver follows the selected declaration across edits" {

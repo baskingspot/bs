@@ -11939,9 +11939,39 @@ fn returnsMethodCall(p: *const Program, body: []const Inst.Index) bool {
     return p.tag(ref.toIndex() orelse return false) == .field_call;
 }
 
-fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local {
+fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?Local {
+    // An untyped alias gets its layout and initializer from the defining
+    // declaration. Leave the original path intact for scalar replay.
+    var aliases: ScalarWalk = .{};
+    var walk = original;
+    var bound = initial;
+    for (0..Program.alias_limit) |depth| {
+        if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return null;
+        if (bound.field != null or bound.receiver != null or bound.decl.type_body != null) break;
+        const owner = &bound.file.program;
+        const body = bound.decl.value_body orelse return null;
+        const ref = try owner.result(body);
+        switch (owner.tag(ref.toIndex() orelse return null)) {
+            .decl_val, .field_ptr_load => {},
+            else => break,
+        }
+        _ = owner.scalarBody(body) catch return null;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.readLexical(&owner.zir, ref, null, &fields) catch return null;
+        if (depth == 0) {
+            try aliases.reached.appendSlice(s.arena, original.reached.items);
+            walk = &aliases;
+        }
+        const scope: ?names.Container = if (bound.owner) |container| .{ .owner = container, .scope = .file } else null;
+        var origin: Files.Origin = .empty;
+        bound = s.files.bindScoped(.projection, s.arena, bound.file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
+            error.OutOfMemory, error.MissingFile => return err,
+            else => return null,
+        };
+        if (bound.field != null or bound.receiver != null) return null;
+    } else return null;
+
     const decl = bound.decl;
-    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const p = &bound.file.program;
     const type_ref = if (decl.type_body) |annotation| p.scalarBody(annotation) catch return null else inferred: {
         if (bound.field != null) return null;
