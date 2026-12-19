@@ -447,6 +447,42 @@ test "extern union storage follows qualified record payloads across edits" {
     try testing.expectError(error.UnsupportedUnionType, s.compileFiles(&files, "start"));
 }
 
+test "inline extern union bitcast copies the sentinel and preserves adjacent fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const R = @import("api.zig").Request;
+        \\const Name = @import("api.zig").Name;
+        \\fn read(name: *const Name) usize {
+        \\    var r: R = .{ .pre = 3, .head = .{ .bytes = @bitCast(name.bytes) }, .body = undefined, .post = 7 };
+        \\    r.body.value = 13;
+        \\    return @as(usize, r.head.bytes[0]) + r.head.bytes[3] + r.head.bytes[4] + r.body.value + r.pre + r.post;
+        \\}
+        \\export fn start() usize {
+        \\    const name = Name{ .bytes = .{ 11, 2, 3, 17 } };
+        \\    return read(&name) + @sizeOf(R) * 10000 + @offsetOf(R, "body") * 100;
+        \\}
+    ;
+    const prefix =
+        \\const Map = extern struct { a: u64, b: u32 };
+        \\pub const Name = struct { bytes: [n:9]u8, pub const n = @import("limits.zig").size; };
+        \\pub const Request = extern struct {
+        \\    pre: u8,
+        \\    head: extern union { bytes: [len]u8 },
+        \\    body: extern union { map: Map, value: u32 },
+        \\    post: u8,
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = prefix ++ "const len = 5;" },
+        .{ .path = "limits.zig", .bytes = "pub const size = 4;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 320860);
+    files[1].bytes = prefix ++ "const len = 6;";
+    try testing.expectError(error.InvalidBitCast, s.compileFiles(&files, "start"));
+}
+
 test "inline extern unions lay out named records, backed flags and nullable many pointers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

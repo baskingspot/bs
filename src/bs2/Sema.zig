@@ -6236,7 +6236,7 @@ const LayoutQuery = struct {
         return null;
     }
 
-    fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes) anyerror!UnionShape {
+    fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes, variants: ?[]Program.Record.Tagged.Variant) anyerror!UnionShape {
         const p = &q.file.program;
         const decl = p.zir.getUnionDecl(owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
@@ -6277,6 +6277,19 @@ const LayoutQuery = struct {
                     break :blk try q.autoShape(inst, owner, depth + 1, shapes);
                 break :blk try q.shape(ty, depth + 1, shapes);
             } else try q.shape(ty, depth + 1, shapes);
+            if (variants) |items| {
+                const variant = &items[field.idx];
+                variant.* = .{ .name = p.zir.nullTerminatedString(field.name), .ty = ty };
+                if (ty.toIndex()) |idx| {
+                    // Preserve the checked extent of a byte array, including lengths
+                    // computed in a different file. Other aggregates only supply storage.
+                    if (p.tag(idx) == .array_type and (try p.arrayType(ty)).elem_type == .u8_type) {
+                        const bytes = try q.sema.evaluation.symbols.create(Program.Record.FieldType);
+                        bytes.* = .{ .array = .{ .elem = .byte, .len = child.layout.size } };
+                        variant.resolved = bytes;
+                    } else variant.layout_only = child.layout;
+                }
+            }
             if (decl.kind.layout() == .@"packed") {
                 const bits = child.bits orelse return error.NoBitSize;
                 _ = try overlay.place(try Int.init(.unsigned, std.math.cast(u16, bits) orelse return error.Overflow));
@@ -6450,7 +6463,7 @@ const LayoutQuery = struct {
         if (shapes.get(inst)) |cached| return cached orelse error.ExpressionTooDeep;
         if (p.data(inst).extended.opcode == .union_decl) {
             try shapes.put(arena, inst, null);
-            const info: Shape = switch (try q.unionShape(inst, depth, shapes)) {
+            const info: Shape = switch (try q.unionShape(inst, depth, shapes, null)) {
                 .bits => |shape_info| shape_info,
                 .storage => |storage| .{ .layout = storage.layout, .bits = null },
             };
@@ -9356,7 +9369,7 @@ fn bitCastInput(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     return s.infer(ref, depth, null);
 }
 
-fn byteArray(s: *const Sema, value: Local, bits: u16) !Sequence {
+fn byteArray(s: *const Sema, value: Local, bits: u64) !Sequence {
     if (value != .sequence or !value.sequence.array) return error.UnsupportedExpression;
     const seq = value.sequence;
     if (seq.elem != .scalar or seq.elem.scalar != .integer or seq.elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
@@ -11954,7 +11967,7 @@ fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
     if (ty.kind == .ordinary and ty.fields.count() > 256) return error.UnsupportedUnionLayout;
     const query: LayoutQuery = .{ .sema = s, .file = ty.file };
     var shapes: LayoutQuery.Shapes = .empty;
-    const storage = if (ty.reified() or ty.qualified_payload or ty.file != s.file) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes)).storage;
+    const storage = if (ty.reified() or ty.qualified_payload or ty.file != s.file) try query.reifiedStorage(ty, 0, &shapes) else (try query.unionShape(ty.owner, 0, &shapes, null)).storage;
     if (storage.layout.alignment > 16) return error.UnsupportedUnionLayout;
     return storage;
 }
@@ -22843,6 +22856,7 @@ fn clearVariant(s: *Sema, ptr: ir.Ref, offset: u32, layout: Layout) !void {
 
 fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !bool {
     const p = &s.file.program;
+    if (operand == .undef and tagged.tag_offset == null) return false;
     if (tagged.captured) {
         const u = try s.localUnionDecl(tagged.inst);
         const slot = try s.unionSlot(u, try s.fieldPtr(ptr, offset));
@@ -22881,6 +22895,18 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     const base = offset + tagged.payloadOffset();
     const ty = try tagged.payload(index);
     switch (ty) {
+        .array => |a| {
+            const dst = try s.fieldPtr(ptr, base);
+            const rhs = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(rhs) == .bitcast and !s.locals.contains(item.operand)) {
+                const cast = p.storeOperands(rhs);
+                const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(dest) != .struct_init_field_type and p.tag(dest) != .elem_type) return error.TypeMismatch;
+                const input = try s.bitCastInput(cast.rhs, depth + 1);
+                const src = try s.byteArray(input, @as(u64, a.len) * 8);
+                try s.snapshotArray(dst, src.ptr, a.elem.scalar, a.len);
+            } else try s.copyArray(dst, a.elem, a.len, a.sentinel, item.operand, depth + 1);
+        },
         .void_value => try s.checkVoidPayload(item.operand, depth),
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
@@ -23304,7 +23330,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (field.ty == .tagged) {
             const tagged = field.ty.tagged;
             try s.clearVariant(ptr, dest, tagged.layout);
-            dest += tagged.tag_offset.?;
+            dest += tagged.tag_offset orelse return error.UnsupportedBody;
         }
         const value = switch (default) {
             .float => |x| try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }),
@@ -25409,6 +25435,16 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     return .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .sentinel = seq.sentinel, .sentinel_binding = seq.sentinel_binding, .local_storage = true } };
 }
 
+fn copyArrayField(s: *Sema, ptr: ir.Ref, offset: u32, a: @FieldType(Program.Record.FieldType, "array")) !Local {
+    return s.arrayCopy(.{
+        .ptr = try s.fieldPtr(ptr, offset),
+        .elem = a.elem,
+        .len = try s.coerce(.{ .literal = a.len }, usize_type),
+        .sentinel = a.sentinel,
+        .array = true,
+    });
+}
+
 fn recordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, elem: Program.Element, depth: u32) !RecordValue {
     if (try s.argumentFields(call, arg)) |fields| return (try s.recordInit(elem, fields, null, depth)).record;
     return s.recordOperand(arg, elem.record, depth);
@@ -26347,7 +26383,22 @@ const PointerLayout = struct {
                 p.data(first).extended.opcode == .union_decl and p.zir.getUnionDecl(first).kind == .@"extern")
             {
                 var shapes: LayoutQuery.Shapes = .empty;
-                layout.* = (try q.containerShape(first, depth + 1, &shapes)).?.layout;
+                try shapes.put(s.arena, first, null);
+                const arena = s.evaluation.symbols;
+                const variants = try arena.alloc(Program.Record.Tagged.Variant, p.zir.getUnionDecl(first).field_names.len);
+                layout.* = (try q.unionShape(first, depth + 1, &shapes, variants)).storage.layout;
+                const tagged = try arena.create(Program.Record.Tagged);
+                tagged.* = .{
+                    .file = file.path,
+                    .inst = first,
+                    .name = f.name,
+                    .captured = false,
+                    .variants = variants,
+                    .has_slice = false,
+                    .tag_offset = null,
+                    .layout = layout.*,
+                };
+                field.value = .{ .tagged = tagged };
             } else {
                 if (order == .@"extern") {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
@@ -26377,6 +26428,8 @@ const PointerLayout = struct {
             if (f.align_body) |body| {
                 const alignment = (try p.fieldAlignment(ns.container, body, null)).toByteUnits();
                 field.underaligned = alignment < layout.alignment;
+                // Variant copies use the natural payload alignment as their stride.
+                if (field.underaligned and field.value == .tagged) field.value = .layout_only;
                 layout.alignment = @intCast(alignment);
             }
             // Pointers have a fixed layout even when the prototype depends
@@ -40662,6 +40715,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const f = try s.pointerField(ptr.identity, name);
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
+        if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
         if (f.aligned_bytes) |bytes| {
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
@@ -40861,6 +40915,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
     const payload = try tagged.payload(index);
+    if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
     if (payload == .error_union) {
         if (field.frozen != null) return error.UnsupportedBody;
         const eu = payload.error_union;
