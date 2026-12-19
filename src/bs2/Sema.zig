@@ -14374,7 +14374,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const borrowed = TupleStorage.address(base);
                 if (TupleStorage.get(borrowed) != null) return borrowed;
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
-                    return PointerWord.borrow(base);
+                    return PointerWord.borrow(base, referenceBase(p, ref));
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
                 if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent();
                 if (base == .union_slot) return base.union_slot.parent();
@@ -15213,12 +15213,18 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .sequence = try s.sequenceArgument(cast.operand, elem, ty.passing, depth + 1) };
                 }
                 if (ty.passing == .read_only) {
+                    if (try s.findLocal(try p.typeOperand(ty.elem))) |child| if (child == .type_value and child.type_value == .single_pointer) {
+                        const value = try s.infer(cast.operand, depth + 1, null);
+                        if (value != .pointer_word) return error.TypeMismatch;
+                        const one = child.type_value.single_pointer;
+                        return value.pointer_word.retype(try pointerLane(.{ .single_pointer = one }), one.optional, .one, false);
+                    };
                     if (s.locals.get(cast.operand)) |v| if (v == .pointer_word)
                         return v.pointer_word.view(p, (try types.singlePointer(dest, depth)).?, false);
                     if (cast.operand.toIndex()) |addr| if (p.tag(addr) == .ref) {
                         const inner = referenceBase(p, cast.operand);
                         if (inner.toIndex()) |op| if (p.tag(op) == .ptr_from_int and !s.locals.contains(inner))
-                            return PointerWord.borrow(try s.pointerFromInt(ty.elem.toIndex() orelse return error.TypeMismatch, op, depth + 1));
+                            return PointerWord.borrow(try s.pointerFromInt(ty.elem.toIndex() orelse return error.TypeMismatch, op, depth + 1), inner);
                     };
                 }
                 if (ty.elem.toIndex()) |child| if (p.tag(child) == .array_type or p.tag(child) == .array_type_sentinel) {
@@ -17921,11 +17927,12 @@ const PointerWord = struct {
     value: OptionalSingle,
     optional: bool,
     size: pointer.Size = .one,
+    binding: ?Inst.Ref = null,
 
-    fn borrow(base: Local) !Local {
+    fn borrow(base: Local, binding: Inst.Ref) !Local {
         const word = try OptionalSingle.fromLocal(base);
         if (word.ty.tagged()) return error.UnsupportedExpression;
-        return .{ .pointer_word = .{ .value = word, .optional = base == .optional_single } };
+        return .{ .pointer_word = .{ .value = word, .optional = base == .optional_single, .binding = binding } };
     }
 
     fn view(word: PointerWord, p: *const Program, one: LayoutQuery.Single, explicit: bool) !Local {
@@ -17935,20 +17942,23 @@ const PointerWord = struct {
 
     fn childView(word: PointerWord, p: *const Program, child: Inst.Ref, size: pointer.Size, explicit: bool) !Local {
         const opt = try p.optionalPointer(child);
-        var result = word;
-        result.size = size;
         if (opt) |ty| {
             if (ty != .optional_single or ty.optional_single.tagged()) return error.TypeMismatch;
-            result.value.ty = ty.optional_single;
-        } else {
-            const ptr = try pointer.decode(&p.zir, child) orelse return error.TypeMismatch;
-            if (ptr.passing.isSlice() or ptr.passing.terminated() or ptr.passing.isVolatile()) return error.UnsupportedExpression;
-            const elem: Program.Element = if (ptr.elem == .anyopaque_type and ptr.passing.isSingle()) .{ .incomplete = null } else .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
-            result.value.ty = .{ .child = elem, .passing = ptr.passing, .nested = false };
+            return word.retype(ty.optional_single, true, size, explicit);
         }
-        result.optional = opt != null;
-        if (explicit and word.optional and !result.optional) return error.TypeMismatch;
-        if (!explicit) try word.check(result.value.ty, result.optional);
+        const ptr = try pointer.decode(&p.zir, child) orelse return error.TypeMismatch;
+        if (ptr.passing.isSlice() or ptr.passing.terminated() or ptr.passing.isVolatile()) return error.UnsupportedExpression;
+        const elem: Program.Element = if (ptr.elem == .anyopaque_type and ptr.passing.isSingle()) .{ .incomplete = null } else .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
+        return word.retype(.{ .child = elem, .passing = ptr.passing, .nested = false }, false, size, explicit);
+    }
+
+    fn retype(word: PointerWord, ty: Program.Result.OptionalSingle, optional: bool, size: pointer.Size, explicit: bool) !Local {
+        if (explicit and word.optional and !optional) return error.TypeMismatch;
+        if (!explicit) try word.check(ty, optional);
+        var result = word;
+        result.size = size;
+        result.value.ty = ty;
+        result.optional = optional;
         return .{ .pointer_word = result };
     }
 
@@ -33114,6 +33124,13 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left.pointer.ty != right.pointer.ty) return error.TypeMismatch;
         return s.compare(op, left.pointer.ptr, right.pointer.ptr, usize_type);
     }
+    if ((op == .eq or op == .neq) and left == .pointer_word and right == .pointer_word) {
+        const a = left.pointer_word;
+        const b = right.pointer_word;
+        if (a.binding == null or b.binding == null) return error.UnsupportedExpression;
+        if (a.size != b.size or !a.value.ty.child.same(b.value.ty.child)) return error.TypeMismatch;
+        return .{ .known = (a.binding == b.binding) == (op == .eq) };
+    }
     if ((op == .eq or op == .neq) and left == .sequence and right == .sequence and left.sequence.array_ptr and right.sequence.array_ptr) {
         const peer = try (try PointerPeer.from(s, left)).combine(try PointerPeer.from(s, right));
         if (peer.len == null) return error.TypeMismatch;
@@ -39271,7 +39288,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
         if (item != .instruction) continue;
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         keys[count] = item.instruction;
-        if (p.tag(item.instruction) == .array_type) try s.bindLocal(item.instruction.toRef());
+        if (p.tag(item.instruction) == .array_type or p.tag(item.instruction) == .ptr_type) try s.bindLocal(item.instruction.toRef());
         args[count] = s.frozenCapture(item.instruction);
         count += 1;
     }
@@ -39291,6 +39308,7 @@ fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .source_location) return .{ .source_location = value.source_location };
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
+    if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
     if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .small)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
     const ty, const ref = value.scalarArgument() catch return .fixed;

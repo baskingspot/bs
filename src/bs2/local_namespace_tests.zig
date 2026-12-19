@@ -5,6 +5,37 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured pointer types keep explicit alignment through a const borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const A = *u32;
+        \\    const B = *align(
+    ;
+    const tail =
+        \\) u32;
+        \\    const S = struct {
+        \\        fn read() u32 {
+        \\            comptime if (A == B) unreachable;
+        \\            var x: u32 = 37;
+        \\            const p: A = &x;
+        \\            const q: *const A = &p;
+        \\            const r: *const B = q;
+        \\            comptime if (@TypeOf(r.*) != B) unreachable;
+        \\            if (q != r) unreachable;
+        \\            const other: B = p;
+        \\            if (r == &other) unreachable;
+        \\            return r.*.*;
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "@alignOf(u32)" ++ tail, "start", 37);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
+}
+
 test "nested array defaults resolve a later sibling on repeated calls" {
     var s = Session.init(gpa);
     defer s.deinit();
