@@ -20480,7 +20480,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .abs, .array_cat, .array_init_anon, .as_node, .block, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => try s.infer(base, depth + 1, null),
+        .abs, .add, .sub, .array_cat, .array_init_anon, .as_node, .block, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => try s.infer(base, depth + 1, null),
         .struct_init, .struct_init_ref => blk: {
             const literal = try s.readStructOrRef(p, inst);
             const record = try s.localPackedType(literal.ty) orelse {
@@ -45519,6 +45519,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                             const array = try p.arrayInit(idx);
                             if (try s.literalVector(array.ty)) |v| if (v.lane == .layout_int)
                                 break :blk try named.inlineLocal(index, .{ .vector_arg = try s.vectorNumbers(array, depth + 1, v) });
+                            if ((try p.typeOperand(array.ty)).toIndex()) |ty| if (p.tag(ty) == .array_type or p.tag(ty) == .array_type_sentinel) {
+                                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                                const literal = try query.array(array, null);
+                                if (literal.elem != .scalar) return error.UnsupportedSignature;
+                                const value = try s.immutableArray(literal, depth + 1);
+                                if (value.sequence.local_storage) return error.RuntimeArgument;
+                                break :blk try named.inlineLocal(index, value);
+                            };
                         }
                         if (p.tag(idx) == .struct_init and g.result == .ref and g.result.ref == .type_type) {
                             if (try s.argumentFields(i, arg)) |entries| {

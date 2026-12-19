@@ -297,6 +297,28 @@ test "an imported factory has the same identity in a return type and a local ann
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
 }
 
+test "comptime arrays keep distinct storage across calls and pointer offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime a: anytype, i: usize) u16 {
+        \\    const s: []const @typeInfo(@TypeOf(a)).array.child = &a;
+        \\    if (&(s.ptr + i)[0] != &a[i]) return 0;
+        \\    if (&(s.ptr + 2 - i)[0] != &s.ptr[1..][0]) return 0;
+        \\    return s[i];
+        \\}
+        \\export fn start() u8 {
+        \\    if (read([2]u16{7, 500}, 1) != 500) return 1;
+        \\    if (read([2]u16{7, 501}, 1) != 501) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn head(comptime a: anytype) u8 { return a[0]; }
+        \\export fn start() u8 { var x: u8 = 7; _ = &x; return head([1]u8{x}); }
+    , "start"));
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
