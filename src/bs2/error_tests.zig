@@ -1295,6 +1295,24 @@ test "errorCast follows edits to the reflected inferred set without executing th
     }
 }
 
+test "errorCast checks a decoded error against the imported destination" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const dep = @import("dep.zig");
+        \\fn decode(code: u16) u8 {
+        \\    const err: dep.Errors = @errorCast(@errorFromInt(code));
+        \\    return if (err == error.Parent) 1 else 42;
+        \\}
+        \\export fn start() u8 { return decode(@intFromError(error.Child)); }
+    ;
+    const member = "pub const Errors = error{Parent} || error{Child};";
+    const missing = "pub const Errors = error{Parent} || error{Other};";
+    for ([_][:0]const u8{ member, missing, member }, 0..) |dep, i| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "dep.zig", .bytes = dep } }, "start", if (i == 1) error.ReachedUnreachable else 42);
+    }
+}
+
 test "errorCast consumes a producer once and checks open error identities" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -14629,6 +14629,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .optional_literal = try s.optionalLiteral(cast.operand, depth + 1) };
             }
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .extended) switch (p.data(op).extended.opcode) {
+                .error_cast => {
+                    // The inner cast already checks this result type. A distinct
+                    // outer coercion must still check the narrowed set.
+                    const args = p.zir.extraData(Inst.BinNode, p.data(op).extended.operand).data;
+                    if (args.lhs == cast.dest_type) return s.infer(cast.operand, depth + 1, null);
+                },
                 .field_parent_ptr => {
                     const args = p.zir.extraData(Inst.FieldParentPtr, p.data(op).extended.operand).data;
                     if (args.parent_ptr_type != cast.dest_type) return error.TypeMismatch;
