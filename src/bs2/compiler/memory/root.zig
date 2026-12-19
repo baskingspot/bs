@@ -59,14 +59,19 @@ pub const Memory = struct {
         return if (m.tagged) (@as(u64, end) << 32) | address else address;
     }
 
-    /// Copy an immutable input. The source need not survive this call.
-    pub fn input(m: *Memory, bytes: []const u8, alignment: usize) !u64 {
+    /// Copy immutable bytes (u8) or a snapshot with holes (?u8).
+    pub fn input(m: *Memory, bytes: anytype, alignment: usize) !u64 {
         const address = try m.alloc(bytes.len, alignment);
         for (m.cells[m.used - bytes.len .. m.used], bytes) |*cell, byte| {
             cell.value = byte;
             cell.read_only = true;
         }
         return address;
+    }
+
+    /// Copy storage without interpreting undefined bytes as reads.
+    pub fn snapshot(m: *const Memory, address: u64, bytes: []?u8) !void {
+        for (try m.range(address, bytes.len), bytes) |cell, *byte| byte.* = cell.value;
     }
 
     fn access(m: *const Memory, address: u64, width: u8) ![]Cell {

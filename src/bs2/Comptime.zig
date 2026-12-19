@@ -45,7 +45,7 @@ pub const Result = union(enum) {
     type_value: Program.TypeValue,
     field_names: Program.StructFields,
     aggregate: Aggregate,
-    array: struct { lane: Int, bytes: []const u8 },
+    array: struct { lane: Int, bytes: []const ?u8 },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -209,6 +209,13 @@ pub const Outputs = struct {
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
+
+    pub fn setArray(out: *Outputs, elem: Program.Scalar, len: usize) !void {
+        if (elem != .integer) return error.UnsupportedExpression;
+        const size = (try elem.layout().array(len)).size;
+        if (size == 0 or size > max_values) return error.NoSpaceLeft;
+        out.result = .{ .array = .{ .lane = elem.integer, .size = size } };
+    }
 };
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
@@ -322,7 +329,11 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
         },
-        .array => |arr| .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = try readBytes(parent.symbols, &graph.mem, bits, arr.size) } }, .bits = 0 },
+        .array => |arr| blk: {
+            const bytes = try parent.symbols.alloc(?u8, arr.size);
+            try graph.mem.snapshot(bits, bytes);
+            break :blk .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = bytes } }, .bits = 0 };
+        },
         .extern_union => |u| .{ .result = .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } }, .bits = 0 },
         .aggregate => |out| blk: {
             // Only the wrapper owns the IR references. Freeze its computed
@@ -543,6 +554,10 @@ const Graph = struct {
                     .data => |array| blk: {
                         const slot = try g.inputs.getOrPut(a, decl.symbol);
                         if (slot.found_existing) break :blk slot.value_ptr.*;
+                        if (array.storage == .snapshot) {
+                            slot.value_ptr.* = try g.mem.input(array.storage.snapshot, array.elem.layout().alignment);
+                            break :blk slot.value_ptr.*;
+                        }
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         slot.value_ptr.* = try g.mem.input(input.bytes, input.alignment);
                         break :blk slot.value_ptr.*;

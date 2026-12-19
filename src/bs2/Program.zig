@@ -1915,7 +1915,7 @@ pub const Array = struct {
     elem: Element,
     /// Evaluated bytes include any sentinel. Undefined static arrays need
     /// only an extent, never one synthetic operand per element.
-    storage: union(enum) { operands: []const Inst.Ref, evaluated: []const u8, uninitialized: u32 },
+    storage: union(enum) { operands: []const Inst.Ref, evaluated: []const u8, snapshot: []const ?u8, uninitialized: u32 },
     /// Coerced storage bits. The terminator isn't an initializer operand.
     sentinel: ?u64,
 
@@ -1930,6 +1930,7 @@ pub const Array = struct {
     pub fn len(a: Array) usize {
         return switch (a.storage) {
             .operands => |operands| operands.len,
+            .snapshot => |bytes| @divExact(bytes.len, a.elem.layout().size),
             .evaluated => |bytes| @divExact(bytes.len, a.elem.layout().size) - @intFromBool(a.sentinel != null),
             .uninitialized => |count| count,
         };
@@ -2496,11 +2497,24 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     return null;
 }
 
-// Recognize a break loading a local array without executing scalar blocks
+// Recognize array initializers without executing scalar blocks or calls
 // speculatively. Sema checks the statements and the actual result type.
 pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const init_body = decl.value_body orelse return null;
+    if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
+        const call = init_body[2];
+        if ((p.result(init_body) catch return null) != call.toRef()) return null;
+        const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
+        if (callee != init_body[0].toRef()) return null;
+        const target = p.decls.get(p.declName(callee) catch return null) orelse return null;
+        const func = (p.result(target.value_body orelse return null) catch return null).toIndex() orelse return null;
+        if (p.tag(func) != .func and p.tag(func) != .func_fancy) return null;
+        const info = p.zir.getFnInfo(func);
+        if (info.inferred_error_set or info.ret_ty_body.len == 0) return null;
+        const ty = (p.result(info.ret_ty_body) catch return null).toIndex() orelse return null;
+        return if (p.tag(ty) == .array_type) call else null;
+    }
     if (init_body.len != 2 or p.tag(init_body[0]) != .block) return null;
     const root = init_body[0];
     if ((p.result(init_body) catch return null) != root.toRef()) return null;

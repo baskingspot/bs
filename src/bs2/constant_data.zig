@@ -246,6 +246,11 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     const operands = switch (array.storage) {
         .operands => |items| items,
         .evaluated => |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{}),
+        .snapshot => |cells| {
+            const image = try arena.alloc(u8, cells.len);
+            for (cells, image) |cell, *byte| byte.* = cell orelse 0xaa;
+            return .initialized(symbol, kind, image, layout.alignment, &.{});
+        },
         .uninitialized => return .bss(symbol, @max(1, layout.size), layout.alignment),
     };
     if (kind == .rodata and elem == .slice and elem.slice.nested and elem.slice.elem == Program.Element.byte.scalar.integer)

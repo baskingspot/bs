@@ -2024,10 +2024,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         }
         if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
-            if (!seq.array or seq.sentinel != null or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
-            const size = (try seq.elem.layout().array(try seq.fixedLen(s))).size;
-            if (size == 0 or size > Comptime.max_values) return error.NoSpaceLeft;
-            result.* = .{ .array = .{ .lane = seq.elem.scalar.integer, .size = size } };
+            if (!seq.array or seq.sentinel != null or seq.elem != .scalar) return error.UnsupportedExpression;
+            try outputs.setArray(seq.elem.scalar, try seq.fixedLen(s));
             try s.endReturn(seq.ptr);
             return s.finish(.qword);
         }
@@ -2103,6 +2101,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         result.* = .{ .optional_bytes = emitted.result_ptr.? };
     } else if (emitted.ty == .record and (emitted.ty.record.fileOwned() or struct_field)) {
         result.* = .{ .record = emitted.ty.record };
+    } else if (initializer and emitted.ty == .array) {
+        try outputs.setArray(emitted.ty.array.elem, emitted.ty.array.len);
     } else if (emitted.ty == .wide) {
         result.* = .{ .words = emitted.ty.wide };
         if (emitted.ty.wide.isWordPair()) {
@@ -3629,7 +3629,7 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index) anyerror!Program.Ar
     if (value.result != .array) return error.TypeMismatch;
     const array: Program.Array = .{
         .elem = .{ .scalar = .{ .integer = value.result.array.lane } },
-        .storage = .{ .evaluated = value.result.array.bytes },
+        .storage = .{ .snapshot = value.result.array.bytes },
         .sentinel = null,
     };
     try s.arrays.put(s.arena, key, array);
@@ -8732,7 +8732,9 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     if (value.result == .array) {
         const a = value.result.array;
         const elem: Program.Scalar = .{ .integer = a.lane };
-        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
+        const bytes = try s.symbols.alloc(u8, a.bytes.len);
+        for (a.bytes, bytes) |cell, *b| b.* = cell orelse return error.Uninitialized;
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
         return .{ .emitted = .{ .ty = .{ .array = .{ .elem = elem, .len = @intCast(a.bytes.len / elem.layout().size) } }, .value = ptr } };
     }
     if (value.result == .record) {
@@ -30989,7 +30991,14 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = opt.status.? } } });
         return s.endReturn(opt.ref);
     }
-    if (result == .scalar) return s.endReturn(try s.scalarValue(result.scalar, ref, depth));
+    if (result == .scalar) {
+        const ty = result.scalar;
+        if (ref == .undef and (ty == .integer or ty == .float)) {
+            if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
+            return s.endReturn(try s.undefinedLane(ty));
+        }
+        return s.endReturn(try s.scalarValue(ty, ref, depth));
+    }
     if (result.error_scalar.payload.wideOptional()) {
         try s.storeOptional(s.return_ptr.?, 0, try s.wideOptionalValue(result.error_scalar.payload.optional, ref, depth));
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
@@ -35260,6 +35269,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     const base = switch (p.tag(address)) {
         .extended => if (extendedAlloc(p, address)) arg else return error.TypeMismatch,
         .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => arg,
+        .alloc_comptime_mut => if (s.evaluation.depth != 0) arg else return error.TypeMismatch,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
         .block => if ((s.locals.get(arg) orelse return error.TypeMismatch) == .incomplete_pointer) arg else return error.TypeMismatch,

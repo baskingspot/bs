@@ -984,16 +984,44 @@ test "array initialization publishes one complete table and charges each back ed
     }
 }
 
-test "array block snapshots before cleanup and rejects missing storage bytes" {
+test "array block snapshots before cleanup and only reads require initialized bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
     const use = "export fn main() u16 { return items[5]; }";
     const start = "const items = make: { var a: [7]u16 = undefined; for (&a, 0..) |*x, i| { ";
     const end = "x.* = @intCast(i * i * 301 + 17); } defer a[5] = 0; break :make a; };" ++ use;
     try tests.checkSource(&s, "const items = [_]u16{ 1, 2, 3, 4, 5, 6, 7 };" ++ use, "main", 6);
-    try testing.expectError(error.Uninitialized, s.begin(start ++ "if (i != 3) " ++ end, "main"));
+    try tests.checkSource(&s, start ++ "if (i != 3) " ++ end, "main", 7542);
     try tests.checkSource(&s, start ++ end, "main", 7542);
     try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "static array calls preserve holes and comptime record writes initialize only their field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn make() [3]u16 { var a: [3]u16 = undefined; a[2] = 513; return a; }
+        \\const items = make();
+        \\const Pair = struct { a: u16, b: u16 };
+        \\fn set(p: *Pair) void { p.b = items[2]; }
+        \\export fn main() u16 {
+        \\    comptime {
+        \\        var p: Pair = undefined;
+        \\        set(&p);
+        \\        if (p.b != 513) unreachable;
+    ;
+    const end = " } return items[2]; }";
+    try tests.checkSource(&s, source ++ end, "main", 513);
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "if (items[1] == 0) unreachable;" ++ end, "main"));
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "if (p.a == 0) unreachable;" ++ end, "main"));
+}
+
+test "undefined integer returns get Debug poison only at runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = "fn unknown() u16 { return undefined; } export fn main() u16 { ";
+    try tests.checkSource(&s, source ++ "return unknown(); }", "main", 0xaaaa);
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "comptime { if (unknown() == 0) unreachable; } return 0; }", "main"));
 }
 
 test "comptime byte concatenation checks every initializer and retains interior zeros" {
