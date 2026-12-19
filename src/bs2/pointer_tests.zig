@@ -9090,6 +9090,37 @@ test "a callback loan reaches only compatible targets on each revision" {
     try tests.checkSource(&s, safe, "start", 42);
 }
 
+test "callback loans distinguish pointers after a slice across target edits" {
+    const head =
+        \\const View = struct { saved: []const u8 };
+        \\const Table = struct {
+        \\    read: *const fn (*View, []const u8, *View) u8,
+        \\    save: *const fn (*View, []const u8, View) u8,
+        \\};
+        \\fn save(v: *View, bytes: []const u8, _: View) u8 {
+    ;
+    const body =
+        \\    return bytes[0];
+        \\}
+        \\fn lend(v: *View, table: *const Table) u8 { return table.read(v, &.{ v.saved[0], 7 }, v); }
+        \\export fn start() u8 {
+        \\    const table: *const Table = &.{ .read = read, .save = save };
+        \\    var v = View{ .saved = "#" };
+        \\    return lend(&v, table);
+        \\}
+        \\fn read(v: *View, bytes: []const u8, _: *const View) u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read = "return v.saved[0] + bytes[1]; }";
+    const publish = "v.saved = bytes;";
+    const changed = head ++ publish ++ body;
+    try tests.checkSource(&s, head ++ "_ = v;" ++ body ++ read, "start", 42);
+    try tests.checkSource(&s, changed ++ read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(changed ++ publish ++ read, "start"));
+    try tests.checkSource(&s, changed ++ read, "start", 42);
+}
+
 test "callback loans distinguish defining files and follow receiver aliases across edits" {
     const root =
         \\const View = @import("a.zig").View;

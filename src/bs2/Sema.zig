@@ -57427,12 +57427,13 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
 }
 
 // acceptsCallback can widen errors and relax constness, but Result.same
-// preserves the record name and wrapper, and sameParameters keeps slices
-// in place. Use the defining file for a receiver (possibly incomplete),
+// preserves the record name and wrapper, and sameParameters keeps pointer
+// positions even when a by-value argument lowers to a snapshot address.
+// Use the defining file for a receiver (possibly incomplete),
 // never a revision-local ZIR address. Collisions only add candidates.
 fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call_borrow.Callbacks.Shape {
     if (sig.c_abi or sig.variadic or sig.naked) return null;
-    var shape: call_borrow.Callbacks.Shape = .{ .words = words, .params = sig.count, .result = @backingInt(sig.result), .records = 0, .first_slice = 0 };
+    var shape: call_borrow.Callbacks.Shape = .{ .words = words, .params = sig.count, .result = @backingInt(sig.result), .records = 0, .first_slice = 0, .pointers = sig.callbacks };
     if (sig.result.recordPayload()) |record| {
         const wrapper: u64 = if (sig.result == .error_record) @backingInt(sig.result.error_record.wrapper) else 0;
         shape.records = @truncate(std.hash.Wyhash.hash(wrapper, record.name));
@@ -57442,8 +57443,12 @@ fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call
         if (sig.named_params.isSet(i)) return null;
         const param = sig.parameter(i);
         if (param.passing.isSlice()) {
-            shape.first_slice = @intCast(i + 1);
-            break;
+            if (shape.first_slice == 0) shape.first_slice = @intCast(i + 1);
+            continue;
+        }
+        switch (param.passing) {
+            .value, .array_value, .minimal => continue,
+            else => shape.pointers.set(i),
         }
         if (i != 0 or !param.passing.isSingle()) continue;
         const file = switch (param.elem) {
