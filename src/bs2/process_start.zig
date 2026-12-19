@@ -5,12 +5,10 @@ const std = @import("std");
 const Io = std.Io;
 const root = @import("root");
 
-// Keep the allocator at a stable address for the entire process. Initialize
-// it before taking the interface, as in bs2's test allocator setup.
-var safe_allocator: std.heap.SafeAllocator = undefined;
+// The allocator interface borrows this state for the entire process.
+var safe_allocator: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
 
 pub fn start(minimal: std.process.Init.Minimal) u8 {
-    safe_allocator = std.heap.SafeAllocator.init(std.heap.page_allocator, .{});
     const gpa = safe_allocator.allocator();
     defer _ = safe_allocator.deinit();
 

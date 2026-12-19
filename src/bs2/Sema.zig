@@ -8489,6 +8489,14 @@ const LayoutQuery = struct {
         };
     }
 
+    pub fn globalConstructor(q: LayoutQuery, receiver: Inst.Ref) !*const Program.Record {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&q.file.program.zir, receiver, null, &fields);
+        const record = try q.sema.globalTargetRecord(q.file, null, path);
+        if (record.layout.size == 0) return error.UnsupportedSignature;
+        return record;
+    }
+
     pub fn globalFactory(q: LayoutQuery, i: Inst.Index, owner: ?Inst.Index) !*const Program.Record {
         const scope: ?names.Container = if (owner) |o| .{ .owner = o, .scope = .checked } else null;
         const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, scope, i, &q.scalar.?.walk.reached);
@@ -11926,15 +11934,19 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
                     s.reason = .{ .found_string = .{ .expected = diagnosticInt(ty.integer), .len = p.data(i).str.get(p.zir).len } };
                     return error.TypeMismatch;
                 }
-                if (file != s.file) break :eval;
-                if (record.fileOwned() and p.tag(i) != .call) break :eval;
                 if (p.tag(i) != .block and !error_flow.isCall(p.tag(i))) break :eval;
+                var owner = s.caller;
+                if (record.fileOwned()) {
+                    if (record.name.len == 0 or p.tag(i) == .block) break :eval;
+                    owner = file.declaration(p.decls.getIndex(record.name) orelse return error.UnsupportedExpression);
+                    owner.enclosing = .{ .owner = record.inst, .prefix = owner.symbol, .source = null, .factory = null };
+                } else if (file != s.file) break :eval;
                 var buf: [2]Ast.Node.Index = undefined;
                 const node = p.data(i).pl_node.src_node.toAbsolute(record.baseline);
                 // Keep simple conditionals on the replayable scalar path.
                 if (p.tag(i) == .block and p.tree.blockStatements(&buf, node) == null) break :eval;
                 if (s.replaying) return error.UnsupportedExpression;
-                const result = try s.evaluate(s.caller, default[default.len - 1], node);
+                const result = try s.evaluate(owner, default[default.len - 1], node);
                 break :blk try s.coerceScalar(try evaluatedScalar(result), ty);
             }
             break :blk try s.coerceScalar(try s.scalarExpr(file, initializer, &walk, 0, record.baseline), ty);
@@ -12239,23 +12251,31 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
         if (bound.field != null) return null;
         const body = decl.value_body orelse return null;
         const initializer = (try p.result(body)).toIndex() orelse return null;
-        if (bound.index) |index| if (p.tag(initializer) == .block) {
-            const cond = p.conditional(initializer) catch return null;
-            if (!returnsMethodCall(p, cond.yes) and !returnsMethodCall(p, cond.no)) return null;
-            // A selected method belongs to the constant's file, not the
-            // importing function. Never interpret its receiver as a predicate.
-            var depth: u32 = 0;
+        if (bound.index) |index| if (p.tag(initializer) == .block or p.tag(initializer) == .field_call) {
             var selection: ScalarWalk = .{};
-            const selected = (try s.selectedInitializer(bound, &selection, &depth)).toIndex() orelse return null;
+            const selected = if (p.tag(initializer) == .block) blk: {
+                const cond = p.conditional(initializer) catch return null;
+                if (!returnsMethodCall(p, cond.yes) and !returnsMethodCall(p, cond.no)) return null;
+                var depth: u32 = 0;
+                break :blk (try s.selectedInitializer(bound, &selection, &depth)).toIndex() orelse return null;
+            } else initializer;
             if (p.tag(selected) != .field_call) return null;
             const call = p.zir.extraData(Inst.FieldCall, p.data(selected).pl_node.payload_index).data;
             const name = p.declName(call.obj_ptr) catch return null;
             const receiver = p.decls.get(name) orelse return null;
             if (receiver.kind != .@"var") return null;
+            if (selected == initializer) _ = try p.scalarBody(body);
             try s.visit(walk.reached.items);
             try s.visit(selection.reached.items);
-            const record = try s.constructedRecord(bound.file.declaration(index), selected);
-            return record;
+            const frozen = s.frozenReceiver(bound.file.declaration(index), selected, null) catch |err| switch (err) {
+                // An inferred method can also return a scalar.
+                error.ExpectedNamespace => return null,
+                else => {
+                    s.expressionFailure(bound.file, decl.src_node, selected.toRef());
+                    return err;
+                },
+            };
+            return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
         };
         if (bound.index == null or (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty)) return null;
         const literal = try s.readStruct(p, initializer);
@@ -13486,7 +13506,7 @@ fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutpu
     const table = if (output.storage) |storage| try s.dataAddress(s.inlineData(.{ .literal_aggregate = storage })) else null;
     for (output.words.items) |word| {
         if (word.poison) {
-            try s.poisonElement(try s.fieldPtr(dest, word.offset), .{ .scalar = .{ .integer = usize_type } });
+            try s.poison(try s.fieldPtr(dest, word.offset), try s.coerce(.{ .literal = @backingInt(word.width) / 8 }, usize_type));
             continue;
         }
         const v = if (word.interior) |offset|
@@ -33827,6 +33847,14 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
         if (elem != .record or elem.record != child) return error.TypeMismatch;
     } else if (p.tag(index) == .struct_init_ref and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
     return s.dataAddress(try s.recordTable(p, child, literal, null));
+}
+
+pub fn comptimeArrayField(s: *Sema, record: *const Program.Record, index: usize) !@FieldType(Program.Record.FieldType, "array") {
+    const field = try PointerLayout.recordMember(s, record, index);
+    const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
+    const elem = try field.namedArrayElement(s, ns, .view) orelse return error.UnsupportedBody;
+    if (elem != .record or field.array_len > std.math.maxInt(u32)) return error.UnsupportedBody;
+    return .{ .elem = elem, .len = @intCast(field.array_len) };
 }
 
 pub fn globalTargetRecord(s: *Sema, file: *const Files.File, scope: ?names.Container, path: names.Path) !*const Program.Record {

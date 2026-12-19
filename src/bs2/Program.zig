@@ -2813,6 +2813,11 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
                 if (field.ty == .scalar) continue;
                 if (field.ty == .record and kind == .field_call and p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data.flags.args_len == 0) continue;
+            } else if (kind == .call) {
+                // The whole record goes through comptime, which checks all arguments.
+                const call = p.zir.extraData(Inst.Call, p.data(i).pl_node.payload_index).data;
+                if (p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
+                continue;
             }
             if (kind == .call) {
                 _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
@@ -3141,15 +3146,24 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 return resolver.globalEnum(operand, try p.declAlignment(decl));
             };
             if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
-                // Factory(T).method(value): AstGen takes the address of the
-                // factory result. Consume the whole prefix before using it.
-                const call = try names.setCall(&p.zir, i);
-                const addr = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
-                if (p.tag(addr) != .ref) return error.UnsupportedDeclaration;
-                const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
-                const tail = try names.setPrefix(&p.zir, body, factory_call.toRef());
-                if (tail.len != 4 or tail[0] != addr or p.tag(tail[1]) != .dbg_stmt or tail[2] != i) return error.UnsupportedDeclaration;
-                const record = try resolver.globalFactory(factory_call, owner);
+                const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+                const addr = call.obj_ptr.toIndex() orelse return error.UnsupportedDeclaration;
+                if (body.len < 4 or body[body.len - 4] != addr or p.tag(body[body.len - 3]) != .dbg_stmt or body[body.len - 2] != i) return error.UnsupportedDeclaration;
+                const record = if (p.tag(addr) == .ref) factory: {
+                    // Factory(T).method(value): AstGen takes the address of the factory result.
+                    if (call.flags.args_len != 1) return error.UnsupportedSignature;
+                    const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
+                    if ((try names.setPrefix(&p.zir, body, factory_call.toRef())).len != 4) return error.UnsupportedDeclaration;
+                    break :factory try resolver.globalFactory(factory_call, owner);
+                } else named: {
+                    // T.method(args): the writer checks the result against T.
+                    if (owner != null or call.flags.packed_modifier != 0) return error.UnsupportedDeclaration;
+                    for (body[0 .. body.len - 3]) |step| switch (p.tag(step)) {
+                        .decl_ref, .field_ptr => {},
+                        else => return error.UnsupportedDeclaration,
+                    };
+                    break :named try resolver.globalConstructor(call.obj_ptr);
+                };
                 return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
             };
         }

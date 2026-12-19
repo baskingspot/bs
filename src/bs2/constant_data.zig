@@ -319,10 +319,19 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
     } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .field_call) {
-        const call = p.zir.extraData(Inst.FieldCall, p.data(global.operand.toIndex().?).pl_node.payload_index).data;
-        if (call.flags.args_len != 0) return error.UnsupportedExpression;
-        const method = try writer.member(defaults, record, p.zir.nullTerminatedString(call.field_name_start));
-        try writer.construct(scratch, bytes, record, defaults, method, .none);
+        const i = global.operand.toIndex().?;
+        const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+        // Preserve the empty slice relocation instead of copying a borrowed slice.
+        const empty_string = if (call.flags.args_len == 1 and record.hasBorrow(.slice)) blk: {
+            const arg = (try names.setCall(&p.zir, i)).argument;
+            break :blk arg.len == 2 and p.tag(arg[0]) == .str and p.data(arg[0]).str.get(p.zir).len == 0 and try Program.generic.operand(p.zir, i, arg[1]) == arg[0].toRef();
+        } else false;
+        if (call.flags.args_len != 0 and !empty_string) {
+            try writer.evaluateRecord(scratch, bytes, record, i, record);
+        } else {
+            const method = try writer.member(defaults, record, p.zir.nullTerminatedString(call.field_name_start));
+            try writer.construct(scratch, bytes, record, defaults, method, if (empty_string) .empty_slice else .none);
+        }
     } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .call) {
         try writer.evaluateRecord(scratch, bytes, record, global.operand.toIndex().?, record);
     } else {

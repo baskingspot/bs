@@ -46,6 +46,44 @@ test "tuple captures record with slice and const array pointer" {
     , "start"));
 }
 
+test "a global inferred constructor takes its backing value and options across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const State = struct {
+        \\    n: u8,
+        \\    const Options = struct { extra: u8 = 11 };
+        \\    fn init(backing: u8, options: Options) State {
+        \\        return .{ .n = backing + options.extra };
+        \\    }
+        \\};
+        \\export fn start() u8 { return state.n; }
+        \\var state: State = .init(31,
+    ;
+    try tests.checkSource(&s, source ++ ".{});", "start", 42);
+    try tests.checkSource(&s, source ++ ".{ .extra = 6 });", "start", 37);
+}
+
+test "a global constructor freezes each field of a padded record array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const State = struct {
+        \\    const Cell = struct { _: void align(64) = {}, x: u8, y: usize };
+        \\    cells: [3]Cell,
+        \\    fn init(n: u8) State {
+        \\        return .{ .cells = @splat(.{ .x = n, .y = 11 }) };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    state.cells[1].x = 9;
+        \\    return @intCast(state.cells[2].x + state.cells[0].y + state.cells[1].x);
+        \\}
+        \\var state: State = .init(22);
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "local namespace array loads snapshot the mutable storage across calls and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3004,6 +3042,33 @@ test "qualified and lexical stores share the declaring namespace across alias ed
     try testing.expectEqual(2, s.committed.?.data.count());
     try testing.expectEqual(2, s.committed.?.reused);
     try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
+}
+
+test "an inferred method result keeps the address of its mutable global receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { data: *State };
+        \\const Options = struct { extra: u32 = extraValue() };
+        \\const State = struct {
+        \\    n: u32,
+        \\    scratch: [2]usize,
+        \\    fn init(n: u32, options: Options) State {
+        \\        return .{ .n = n + options.extra, .scratch = undefined };
+        \\    }
+        \\    fn view(self: *State) View { return .{ .data = self }; }
+        \\};
+        \\const handle = state.view();
+        \\var state = State.init(10, .{});
+        \\export fn start() u32 {
+        \\    const v = handle;
+        \\    v.data.n += 25;
+        \\    return state.n;
+        \\}
+        \\fn extraValue() u32 { return
+    ;
+    try tests.checkSource(&s, source ++ " 7; }", "start", 42);
+    try tests.checkSource(&s, source ++ " 9; }", "start", 44);
 }
 
 test "a frozen receiver preserves the global pointer but cannot read mutable storage" {

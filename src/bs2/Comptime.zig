@@ -250,6 +250,15 @@ pub const RecordOutput = struct {
         unreachable;
     }
 
+    // Poison is word-wide. Never discard the initialized bytes of a partial store.
+    fn undefinedWord(mem: *const memory.Memory, address: u64, offset: u32, width: ir.Width) !Word {
+        var bytes: [8]?u8 = undefined;
+        const size = @backingInt(width) / 8;
+        try mem.snapshot(address + offset, bytes[0..size]);
+        for (bytes[0..size]) |byte| if (byte != null) return error.Uninitialized;
+        return .{ .offset = offset, .width = width, .bits = 0, .bytes = null, .poison = true };
+    }
+
     // Extract initialized words only, never padding or virtual addresses.
     fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64) !void {
         var storage: FrozenStorage = .{};
@@ -264,10 +273,22 @@ pub const RecordOutput = struct {
 
     fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize) !void {
         const mem = &graph.mem;
-        for (record.fields) |field| {
+        for (record.fields, 0..) |field, field_index| {
             if (field.fixed or field.ty == .void_value) continue;
             var ty = field.ty;
             var base = start + field.offset;
+            if (ty == .array_storage) ty = .{ .array = try parent.comptimeArrayField(record, field_index) };
+            if (ty == .array and ty.array.elem == .record) {
+                const elem = ty.array.elem.record;
+                const count = ty.array.count();
+                if (count > remaining.*) return error.NoSpaceLeft;
+                remaining.* -= count;
+                for (0..count) |j| {
+                    const offset = base + @as(u32, @intCast(j)) * elem.layout.size;
+                    try out.readFields(arena, parent, graph, address, elem, offset, storage, remaining);
+                }
+                continue;
+            }
             if (ty == .record) {
                 try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining);
                 continue;
@@ -289,10 +310,7 @@ pub const RecordOutput = struct {
                 const ptr = mem.load(address + base, 8) catch |err| {
                     if (err != error.Uninitialized or (ty != .context and ty != .optional_context)) return err;
                     // Copy an undefined context without interpreting it as a pointer.
-                    var bytes: [8]?u8 = undefined;
-                    try mem.snapshot(address + base, &bytes);
-                    for (bytes) |byte| if (byte != null) return err;
-                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .poison = true });
+                    try out.words.append(arena, try undefinedWord(mem, address, base, .qword));
                     continue;
                 };
                 if (FrozenStorage.zeroAddress(ty, ptr)) {
@@ -341,7 +359,12 @@ pub const RecordOutput = struct {
             const size = @backingInt(width) / 8;
             for (0..count) |j| {
                 const offset = base + @as(u32, @intCast(j)) * size;
-                try out.words.append(arena, .scalar(offset, width, try mem.load(address + offset, size)));
+                const bits = mem.load(address + offset, size) catch |err| {
+                    if (err != error.Uninitialized or ty != .array) return err;
+                    try out.words.append(arena, try undefinedWord(mem, address, offset, width));
+                    continue;
+                };
+                try out.words.append(arena, .scalar(offset, width, bits));
             }
         }
     }
