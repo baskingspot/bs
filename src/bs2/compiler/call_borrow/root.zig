@@ -971,6 +971,26 @@ pub const Expansion = struct {
         return f.required.subsetOf(scanInputs(f, .unused, null));
     }
 
+    // The expansion may read local slices, but only bytes can accompany the
+    // original records into direct calls. Replay checks those callees again.
+    pub fn forwardsBytes(f: Expansion, handle: ir.Ref, writer: ir.Ref) bool {
+        if (!f.required.subsetOf(scanInputs(f, .forward, null))) return false;
+        for (f.values) |v| switch (v.kind) {
+            .store, .copy_bytes => return false,
+            .call => |c| {
+                if (c.variadic or c.abi.extended_result != null) return false;
+                for (f.arguments[c.start..][0..c.len]) |arg| {
+                    if (arg == writer or arg == handle) continue;
+                    if (arg < f.first) return false;
+                    const word = f.values[arg - f.first];
+                    if (word.width != .byte or (word.kind != .constant and word.kind != .load)) return false;
+                }
+            },
+            else => {},
+        };
+        return true;
+    }
+
     // Direct calls keep their replay checks. An indirect call has no
     // binding to check, so require both its target and arguments to come
     // from the live inputs, never the address of the handle copy itself.

@@ -9732,6 +9732,42 @@ test "a checked dispatch can consume a caller-backed message slice through an ex
     try tests.checkSource(&s, head ++ "dispatch(&b, h); b.bytes[0] -= 3;" ++ tail, "start", 39);
 }
 
+test "an expanded loop forwards bytes but cannot publish the writer through a handle" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Sink = struct { address: usize };
+        \\const Writer = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .address = 0 };
+        \\    return run(.{ .ctx = &sink });
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    var w = Writer{ .n = 0 };
+        \\    var data = [_]u8{ 7, 35 };
+        \\    var i: usize = 0;
+        \\    while (i < data.len) : (i += 1) {
+        \\        send(h, &w, &data, i) catch return 1;
+        \\    }
+        \\    return w.n;
+        \\}
+        \\inline fn send(h: Handle, w: *Writer, data: []const u8, i: usize) error{Bad}!void {
+        \\    try put(w, h, data[i]);
+        \\}
+        \\fn put(w: *Writer, h: Handle, b: u8) error{Bad}!void {
+        \\    w.n += b;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "_ = h; }", "start", 42);
+    const escape = head ++ "const dst: *Sink = @ptrCast(@alignCast(h.ctx)); dst.address = @intFromPtr(w); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try testing.expectEqual(12, s.diagnostic.?.location.line); // The loop loan, not the helper body.
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded call lends a named reader beside a copied handle" {
     const head =
         \\const Io = struct { ctx: *anyopaque, send: *const fn (*anyopaque, []const u8) void };

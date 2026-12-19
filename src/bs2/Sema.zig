@@ -57716,6 +57716,20 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
+    fn forwardsBytes(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, result: Program.Result) bool {
+        if (result != .plain_void and result != .error_void) return false;
+        if (a.records.items.len != 2 or proof.required.count() != 1) return false;
+        const index: usize = @intFromBool(a.records.items[0].value_slot == null);
+        const handle = a.records.items[index];
+        const writer = a.records.items[1 - index];
+        const slot = handle.value_slot orelse return false;
+        if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return false;
+        if (!writer.owned or !writer.local_address or writer.local or !writer.writable or writer.temporary_slot != null) return false;
+        const ptr = a.inputs[writer.address_slot orelse return false];
+        if (s.values.items[ptr].kind != .alloc) return false;
+        return proof.forwardsBytes(a.inputs[slot], ptr);
+    }
+
     fn lentByteInput(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, sig: *const Program.Signature) ?u8 {
         if (sig.result != .plain_void or (s.body_result orelse return null) != .plain_void) return null;
         // Only the byte view may carry a second borrow into the handle.
@@ -58924,7 +58938,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (delegated) {
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
-        } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) {
+        } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result) and !frame.forwardsBytes(s, proof, sig.result)) {
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
             const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
