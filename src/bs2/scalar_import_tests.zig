@@ -298,6 +298,54 @@ test "projected enum follows qualified mode default and root override" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "projected function fields select imported defaults and private root overrides" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.options.write(.warn, .net, "x", @as(u8, 5)); }
+    ;
+    const custom = root ++
+        \\pub const custom: lib.Options = .{ .write = override };
+        \\fn override(comptime level: lib.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, arg: anytype) u8 {
+        \\    _ = level; _ = scope; _ = fmt;
+        \\    return arg + 37;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\pub const log = @import("log.zig");
+        \\pub const Options = struct {
+        \\    write: fn (comptime level: log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, arg: anytype) u8 = log.write,
+        \\};
+        \\pub const options: Options = if (@hasDecl(root, "custom")) root.custom else .{};
+        },
+        .{ .path = "log.zig", .bytes =
+        \\pub const Level = enum { warn, info };
+        \\pub fn write(comptime level: Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, arg: anytype) u8 {
+        \\    _ = level; _ = scope; _ = fmt;
+        \\    return arg + 12;
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = custom;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++
+        \\pub const custom: lib.Options = .{ .write = override };
+        \\const Other = enum { warn, info };
+        \\fn override(comptime level: Other, comptime scope: @EnumLiteral(), comptime fmt: []const u8, arg: anytype) u8 {
+        \\    _ = level; _ = scope; _ = fmt;
+        \\    return arg + 37;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = root ++ "pub const custom: lib.Options = .{};";
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "inline iteration projects default and overridden slices of comptime records" {
     const root =
         \\const lib = @import("lib.zig");

@@ -3421,7 +3421,27 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             .file => {},
         };
     }
-    const function = try s.files.bindScoped(.call, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, origin);
+    const function = s.files.bindScoped(.call, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, origin) catch |err| switch (err) {
+        error.UnsupportedExpression, error.ExpectedNamespace => {
+            if (target.fields.len == 0 or s.replaying) return err;
+            // A bare function field is a comptime value, not a method with
+            // an implicit receiver. Follow the record's selected initializer.
+            var walk = ScalarWalk.lexical(s);
+            var field_origin: Files.Origin = .empty;
+            const bound = s.files.bindScoped(.projection, s.arena, s.file, walk.container, target, &walk.reached, &field_origin) catch |failure| switch (failure) {
+                error.OutOfMemory, error.MissingFile => return failure,
+                else => return err,
+            };
+            if (bound.field == null) return err;
+            const annotation = try bound.file.program.scalarBody(bound.decl.type_body orelse return err);
+            if (annotation.toIndex() == null) return err;
+            const field = try s.bindingProjection(bound, &walk, 0, false);
+            if (field != .function) return error.ExpectedFunction;
+            try s.visit(walk.reached.items);
+            return field.function.*;
+        },
+        else => return err,
+    };
     if (function.receiver) |r| {
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
@@ -7578,7 +7598,55 @@ const Projection = union(enum) {
     scalar: ScalarValue,
     records: []const Local,
     tag: struct { ty: *const Enum, number: Literal },
+    function: *const Files.Decl,
 };
+
+fn prototypeParameter(p: *const Program, param: Inst.Index) !Inst.Ref {
+    const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+    const body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
+    return Program.generic.Callback.checkType(p.zir, body[0 .. body.len - 1], try p.result(body), &.{});
+}
+
+// Bare generic functions have no runtime callback signature. Check their
+// parameter types in the two defining files before specializing the call.
+fn projectedFunction(s: *Sema, owner: *const Files.File, proto: Inst.Index, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !*const Files.Decl {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&file.program.zir, ref, null, &fields);
+    var origin: Files.Origin = .empty;
+    const bound = try s.files.bind(.call, s.arena, file, path, &walk.reached, &origin);
+    if (bound.member != null or bound.receiver != null or bound.factory_method != null) return error.UnsupportedSignature;
+    const decl = try s.arena.create(Files.Decl);
+    decl.* = bound.file.declaration(bound.index);
+    const a = &owner.program;
+    const b = &bound.file.program;
+    if (b.tree.nodeTag(decl.decl.src_node) != .fn_decl) return error.ExpectedFunction;
+    const func = (try b.result(decl.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
+    if (!Program.generic.isRegular(b.zir, func)) return error.TypeMismatch;
+    const expected = a.zir.getFnInfo(proto);
+    const actual = b.zir.getFnInfo(func);
+    if (expected.total_params_len != actual.total_params_len or actual.inferred_error_set or
+        Program.generic.noaliasBits(a.zir, proto, expected) != Program.generic.noaliasBits(b.zir, func, actual)) return error.TypeMismatch;
+    if (expected.ret_ty_body.len != 0 or actual.ret_ty_body.len != 0 or expected.ret_ty_ref.toIndex() != null) return error.UnsupportedSignature;
+    if (expected.ret_ty_ref != actual.ret_ty_ref) return error.TypeMismatch;
+    for (expected.param_body[0..expected.total_params_len], actual.param_body[0..actual.total_params_len]) |x, y| {
+        if (a.tag(x) != b.tag(y)) return error.TypeMismatch;
+        if (a.tag(x) == .param_anytype or a.tag(x) == .param_anytype_comptime) continue;
+        const lhs = try prototypeParameter(a, x);
+        const rhs = try prototypeParameter(b, y);
+        if (lhs.toIndex() == null or rhs.toIndex() == null) {
+            if (lhs != rhs) return error.TypeMismatch;
+        } else if (try pointer.decode(&a.zir, lhs)) |ptr| {
+            const other = try pointer.decode(&b.zir, rhs) orelse return error.TypeMismatch;
+            if (ptr.elem.toIndex() != null or !std.meta.eql(ptr, other)) return error.TypeMismatch;
+        } else {
+            var path_fields: [names.max_fields][]const u8 = undefined;
+            const want = try s.typeDefinition(owner, try names.read(&a.zir, lhs, null, &path_fields), &walk.reached);
+            const got = try s.typeDefinition(bound.file, try names.read(&b.zir, rhs, null, &path_fields), &walk.reached);
+            if (want.file != got.file or want.ref != got.ref) return error.TypeMismatch;
+        }
+    }
+    return decl;
+}
 
 fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, walk: *ScalarWalk) ![]const Local {
     const refs = try aggregate.referenceOperands(&p.zir, ref.toIndex() orelse return error.TypeMismatch) orelse return error.UnsupportedExpression;
@@ -7676,6 +7744,11 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             if (input == null and field.default_body == null) return error.MissingMember;
             const selected = std.mem.eql(u8, key, name);
             if (!selected and !(field.is_comptime and input != null)) continue;
+            if (selected and !unwrap and field.type_body.len == 2) if (try functionPrototype(source, try source.result(field.type_body))) |proto| {
+                if (field.default_body) |body| result = .{ .function = try s.projectedFunction(def.file, proto, def.file, try source.scalarBody(body), walk) };
+                if (input) |entry| result = .{ .function = try s.projectedFunction(def.file, proto, current.file, entry.value, walk) };
+                continue;
+            };
             var resolved: ?ScalarValue = null;
             const ref = try source.scalarBody(field.type_body);
             if (selected and !unwrap and !field.is_comptime) if (try pointer.decode(&source.zir, ref)) |ptr| {
@@ -7729,7 +7802,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
     return switch (try s.bindingProjection(bound, walk, depth, unwrap)) {
         .scalar => |value| value,
-        .records, .tag => error.UnsupportedExpression,
+        .records, .tag, .function => error.UnsupportedExpression,
     };
 }
 
@@ -9368,6 +9441,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         .tag => |tag| {
             try s.visit(walk.reached.items);
             return s.enumConstantValue(tag.ty, tag.number);
+        },
+        .function => |function| {
+            try s.visit(walk.reached.items);
+            return .{ .function = .{ .returned = try s.fileCallback(function.*) } };
         },
     };
     try s.scalars.append(s.arena, .{ .read = .{ .target = target, .source = .constant, .value = value, .order = s.next_order }, .reached = walk.reached.items });
