@@ -5044,7 +5044,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .const_indirect, .extended, .union_storage, .enumeration => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -12756,6 +12756,7 @@ const NamedParams = struct {
             .type_arg => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .type_value = ty }),
             .record_type => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .record_type = ty }),
             .inline_enum => |e| try child.locals.put(s.arena, call.params[i].toRef(), .{ .enum_type = e }),
+            .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             else => {},
         };
@@ -12783,6 +12784,7 @@ const NamedParams = struct {
                 break :blk .{ .nominal_type = .{ .file = def.file, .index = def.extended().?, .pointer_mutable = ptr.writable, .alignment = ptr.alignment } };
             },
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
+            .inferred_array => |a| .{ .type_value = if (a.mode == .value) .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } } else .{ .array_pointer = a } },
             .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
@@ -12893,6 +12895,7 @@ const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.UnsupportedSignature;
+        if (result.type_value == .packed_pointer) return .{ .slice = result.type_value.packed_pointer.slice() };
         if (result.type_value == .array_pointer) {
             const a = result.type_value.array_pointer;
             if (a.allow_zero or a.sentinel != null) return error.UnsupportedSignature;
@@ -16573,6 +16576,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .function => |value| .{ .function = value },
             .integer => |ptr| .{ .pointer = ptr },
             .enumeration => |slot| .{ .enum_slot = slot },
+            .packed_ptr => |ptr| .{ .packed_ptr = ptr },
             .slice => |slot| .{ .descriptor = slot },
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
@@ -17069,6 +17073,24 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const size = try s.infer(try Program.generic.castTarget(p.zir, args.size), depth + 1, null);
                 const attrs = try s.infer(try p.typeOperand(args.attrs), depth + 1, null);
                 if (size != .pointer_size or attrs != .pointer_attrs) return error.TypeMismatch;
+                const elem = try p.typeOperand(args.elem_ty);
+                if (s.locals.get(elem)) |local| if (local == .struct_type and local.struct_type == .declared) {
+                    const decl = local.struct_type.declared;
+                    const a = attrs.pointer_attrs;
+                    if (decl.schema().layout != .@"packed" or a.is_volatile or a.allow_zero or try p.typeOperand(args.sentinel) != .null_value) return error.UnsupportedSignature;
+                    const passing = switch (size.pointer_size) {
+                        .many => pointer.Passing.forMany(a.is_const, false),
+                        .slice => pointer.Passing.forSlice(a.is_const, false),
+                        else => return error.UnsupportedSignature,
+                    };
+                    const record = try s.localPackedType(elem) orelse return error.UnsupportedSignature;
+                    const q: LayoutQuery = .{ .sema = s, .file = decl.file };
+                    return .{ .type_value = .{ .packed_pointer = .{
+                        .child = .{ .decl = decl, .layout = q.integerShape(record.carrier.bits()).layout },
+                        .passing = passing,
+                        .alignment = a.alignment,
+                    } } };
+                };
                 const child = try s.pointerChild(args.elem_ty);
                 const sentinel = try s.pointerSentinel(args.sentinel, child, depth + 1);
                 return pointerTypeValue(try pointer.Reflection.init(child, size.pointer_size, attrs.pointer_attrs, sentinel));
@@ -17229,6 +17251,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     }
                 }
                 const dest = try s.boundType(ptr.dest);
+                if (dest == .packed_pointer) return s.pointerCast(ref, dest.packed_pointer.slice(), source, ptr.flags);
                 if (dest != .pointer) return error.UnsupportedExpression;
                 const info = dest.pointer;
                 return s.pointerCast(ref, .{ .elem = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment, .sentinel_bits = info.sentinel }, source, ptr.flags);
@@ -21865,6 +21888,7 @@ fn integerSlot(s: *const Sema, ref: Inst.Ref) ?IntegerSlot {
 }
 
 const ElementAddress = union(enum) {
+    packed_ptr: PackedPointer,
     row: Sequence,
     literal_view: LiteralView,
     union_slot: UnionSlot,
@@ -21982,6 +22006,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         return .{ .type_id = try s.elementPtr(seq, index) };
     }
     if (seq.elem == .enumeration) return .{ .enumeration = try s.enumElement(seq, target.lhs, index) };
+    if (seq.elem == .packed_record and use == .borrow) return .{ .packed_ptr = try s.packedElement(seq, target.lhs, index) };
     if (seq.elem == .vector) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
@@ -22720,7 +22745,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     const mode = target.passing;
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = target.elem;
-    if (elem != .scalar and elem != .row and elem != .record and elem != .record_address) return error.UnsupportedExpression;
+    if (elem != .scalar and elem != .row and elem != .record and elem != .record_address and elem != .packed_record) return error.UnsupportedExpression;
     if (elem == .record and elem.record.hasBorrow(.any)) return error.TypeMismatch;
     var view: Many = switch (source) {
         .packed_ptr => |v| blk: {
@@ -26299,7 +26324,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         switch (elem) {
             .incomplete => unreachable,
             .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
-            .record_address, .const_indirect => return error.UnsupportedBody,
+            .record_address, .const_indirect, .packed_record => return error.UnsupportedBody,
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row, .record_row, .vector_row => {
                 const row = elem.rowInfo().?;
@@ -27664,6 +27689,20 @@ fn writableElement(seq: Sequence, base: Inst.Ref) bool {
     return if (seq.array) seq.writer == base else seq.writer != .none;
 }
 
+fn packedElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !PackedPointer {
+    const decl = seq.elem.packed_record.decl;
+    var walk: ScalarWalk = .{};
+    const record = try s.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
+    return .{
+        .carrier = record.carrier,
+        .slot = .{ .ty = .{ .record = record }, .offset = 0 },
+        .ptr = try s.elementPtr(seq, index),
+        .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
+        .writable = writableElement(seq, base),
+        .borrowed = !seq.local_storage,
+    };
+}
+
 fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
     if (!seq.local_storage and seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
     return .{
@@ -27724,9 +27763,10 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
 }
 
 fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local {
+    if (seq.elem == .packed_record) return (try s.packedElement(seq, owner, index)).load(s);
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
-        .incomplete, .const_indirect => unreachable,
+        .incomplete, .const_indirect, .packed_record => unreachable,
         .row, .record_row, .vector_row => return error.UnsupportedBody,
         .union_storage => |u| s.snapshotVariant(ptr, 0, u.tagged orelse return error.UnsupportedBody, seq.local_storage),
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
@@ -28556,6 +28596,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (seq.elem == .record and !seq.array and op == .elem_ptr_node)
             return (try s.recordElementAddress(seq, lhs, start)).value();
+        if (seq.elem == .packed_record and op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(seq, lhs, start) };
         return s.elementValue(seq, start, i.toRef());
     }
     const many = base == .slice_ptr;
@@ -46103,7 +46144,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             .{ .optional_literal = try child.optionalLiteral(operand, 0) }
         else
             .{ .literal = try child.comptimeInteger(try child.infer(operand, 0, null)) };
-        if (result == .type_value and result.type_value != .vector and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.is(.void_type) and !result.type_value.extendedFloat()) {
+        if (result == .type_value and result.type_value != .vector and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .packed_pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.is(.void_type) and !result.type_value.extendedFloat()) {
             errdefer {
                 const ret = p.data(last).un_node.src_node.toAbsolute(child.baseline);
                 if (p.tree.nodeData(ret).opt_node.unwrap()) |expr| child.failed_expr = .{ .file = decl.file, .node = expr };

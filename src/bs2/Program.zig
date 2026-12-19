@@ -1889,6 +1889,7 @@ pub const Element = union(enum) {
 
     scalar: Scalar,
     enumeration: *const Enum,
+    packed_record: struct { decl: StructFields.Declaration, layout: Layout },
     extended: Inst.Ref,
     row: Row,
     vector_row: VectorRow,
@@ -2028,6 +2029,7 @@ pub const Element = union(enum) {
 
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
+        if (e == .packed_record) return e.packed_record.layout;
         if (e == .enumeration) return (Scalar{ .integer = e.enumeration.tag }).layout();
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
@@ -3637,6 +3639,17 @@ pub const TypeValue = union(enum) {
     vector_array: VectorArray,
     record_array: struct { file: []const u8, inst: Inst.Index, len: u32 },
     array_pointer: ArrayInfo,
+    packed_pointer: PackedPointer,
+
+    pub const PackedPointer = struct {
+        child: @FieldType(Element, "packed_record"),
+        passing: pointer.Passing,
+        alignment: ?std.mem.Alignment,
+
+        pub fn slice(ptr: PackedPointer) Result.Slice {
+            return .{ .elem = .{ .packed_record = ptr.child }, .passing = ptr.passing, .alignment = ptr.alignment };
+        }
+    };
 
     pub const VectorArray = struct {
         len: u32,
@@ -3692,7 +3705,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .zero_enum, .tuple_record, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3737,7 +3750,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector => unreachable,
+            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector => unreachable,
         };
     }
 
@@ -3760,7 +3773,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .zero_enum, .tuple_record, .pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -4540,6 +4553,7 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
             .type_of, .type_call => return null,
             .parameter => |slot| if (signature.params[slot].isTypeArgument() and generic.isRegular(p.zir, index)) {
+                if (bindings != null) return null;
                 if (original.count != 1) generic.typeParameters(p.zir, index, buf[0..call.count]) catch return err;
                 if (p.zir.getFnInfo(index).total_params_len == call.count) return null;
             },

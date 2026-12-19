@@ -2093,6 +2093,47 @@ test "computed array pointer results preserve the scalar borrow and alignment" {
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "a reified packed slice uses ABI stride and preserves adjacent bytes" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const root =
+        \\const Part = packed struct { field: u24, pad: u8 };
+        \\const P = packed struct { head: u16, a: Part, b: Part, tail: u16 };
+        \\export fn start() u8 {
+        \\    var bytes: [34]u8 = @splat(0xa5);
+        \\    const p = &@import("std").mem.view(P, bytes[1..33])[1];
+        \\    p.a.field = 0x123456;
+        \\    p.b.field = 0x789abc;
+        \\    if (p.a.field != 0x123456 or p.b.field != 0x789abc) return 1;
+        \\    if (bytes[18] != 0xa5 or bytes[19] != 0x56 or bytes[22] != 0xa5) return 2;
+        \\    if (bytes[23] != 0xbc or bytes[24] != 0x9a or bytes[26] != 0xa5) return 3;
+        \\    if (bytes[33] != 0xa5) return 4;
+        \\    return bytes[25];
+        \\}
+    ;
+    const helper =
+        \\const std = @import("std.zig");
+        \\fn Copy(comptime S: type, comptime size: std.builtin.Type.Pointer.Size, comptime T: type) type {
+        \\    var attrs = @typeInfo(S).pointer.attrs;
+        \\    attrs.@"align" = 1;
+        \\    return @Pointer(size, attrs, T, null);
+        \\}
+        \\fn View(comptime T: type, comptime S: type) type { return Copy(S, .slice, T); }
+        \\pub fn view(comptime T: type, bytes: anytype) View(T, @TypeOf(bytes)) {
+        \\    const M = Copy(@TypeOf(bytes), .many, T);
+        \\    return @as(M, @ptrCast(bytes))[0..@divExact(bytes.len, @sizeOf(T))];
+        \\}
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = lang_import ++ "pub const mem = @import(\"mem.zig\");" },
+        .{ .path = "std:mem.zig", .bytes = helper },
+        .{ .path = "std:lang.zig", .bytes = lang_source },
+    }, "start", 0x78);
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
