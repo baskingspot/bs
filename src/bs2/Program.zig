@@ -4246,7 +4246,18 @@ pub const Argument = union(enum) {
     };
     // The named parameter fixes the nominal type. Keep the field name, not
     // its ordinal or storage bytes: even an extern union has an active field.
-    pub const UnionArg = struct { member: []const u8, payload: ?ScalarArgument };
+    pub const UnionArg = struct {
+        member: []const u8,
+        payload: union(enum) { empty, scalar: ScalarArgument, string: String },
+
+        fn same(a: UnionArg, b: UnionArg) bool {
+            if (!std.mem.eql(u8, a.member, b.member)) return false;
+            return switch (a.payload) {
+                .string => |str| b.payload == .string and Argument.sameCapture(.{ .string = str }, .{ .string = b.payload.string }),
+                else => std.meta.eql(a.payload, b.payload),
+            };
+        }
+    };
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
@@ -4295,7 +4306,7 @@ pub const Argument = union(enum) {
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
-            .union_arg => |u| b == .union_arg and std.mem.eql(u8, u.member, b.union_arg.member) and std.meta.eql(u.payload, b.union_arg.payload),
+            .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
             .record_type, .type_address => a.sameRecordType(b),
@@ -4367,7 +4378,13 @@ pub const Argument = union(enum) {
             if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
-            if (arg.* == .union_arg) arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
+            if (arg.* == .union_arg) {
+                arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
+                if (arg.union_arg.payload == .string) {
+                    const str = &arg.union_arg.payload.string;
+                    str.base = try arena.dupe(u8, str.base);
+                }
+            }
             if (arg.* == .options) {
                 arg.options.schema = try arena.dupe(u8, arg.options.schema);
                 const fields = try arena.dupe(Option, arg.options.fields);

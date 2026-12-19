@@ -1517,6 +1517,7 @@ pub const Dependency = struct {
     assigned_from: ?usize,
     // Rebind and demand the same signature as a call, but emit a LEA.
     function_address: bool,
+    export_name: ?[]const u8 = null,
     // A runtime specialization starts a fresh count at the caller's limit.
     instance_quota: u32,
     check_retention: ?Location,
@@ -7041,6 +7042,7 @@ const LayoutQuery = struct {
         };
         const ref = try p.typeOperand(operand);
         const s = q.sema;
+        if (ref == .null_value and elem == .address and (elem.address.optional or elem.address.passing == .c or elem.address.passing == .mutable_c)) return 0;
         if (q.scalar) |ctx| {
             if (elem != .scalar) return error.UnsupportedExpression;
             const value = try s.scalarExpr(q.file, ref, ctx.walk, depth, ctx.baseline);
@@ -11730,7 +11732,11 @@ fn parameterUnion(s: *Sema, param: Inst.Index, arg: Program.Argument.UnionArg, e
     const ty = resolved.value.union_type;
     const active = ty.fields.getIndex(arg.member) orelse return error.MissingMember;
     const payload = try s.arena.create(Local);
-    payload.* = if (arg.payload) |v| try s.scalarBinding(v) else .void_value;
+    payload.* = switch (arg.payload) {
+        .empty => .void_value,
+        .scalar => |v| try s.scalarBinding(v),
+        .string => |str| try s.comptimeBytes(str.view()),
+    };
     return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
 }
 
@@ -19660,13 +19666,20 @@ fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
     const exp = p.zir.extraData(Inst.Export, p.data(inst).pl_node.payload_index).data;
     const ptr = exp.exported.toIndex() orelse return error.UnsupportedDeclaration;
     if (p.tag(ptr) == .decl_ref) {
-        const found = try s.caller.lookup(try p.declName(exp.exported));
-        if (found != .file) return error.UnsupportedDeclaration;
+        const name = try p.declName(exp.exported);
+        const found = try s.caller.lookup(name);
+        const options = try s.symbolOptions(exp.options, depth, .definition);
+        if (options.weak) return error.UnsupportedLinkage;
+        if (found != .file or (p.isFunctionDecl(p.decls.values()[found.file]) and p.decls.values()[found.file].linkage == .normal)) {
+            var binding = try s.bindFunctionAddress(.decl(name), .lexical, .infer);
+            if (!binding.dependency.kind.call.c_abi) return error.UnsupportedSignature;
+            binding.dependency.export_name = options.name;
+            _ = try s.functionQuery(binding);
+            return;
+        }
         const target = s.file.declaration(found.file);
         if (target.decl.is_threadlocal) return error.UnsupportedDeclaration;
         if (target.decl.linkage != .@"export" and (target.decl.linkage != .normal or target.decl.kind != .@"var")) return error.UnsupportedDeclaration;
-        const options = try s.symbolOptions(exp.options, depth, .definition);
-        if (options.weak) return error.UnsupportedLinkage;
         if (s.export_aliases.contains(options.name)) return error.DuplicateSymbol;
         try s.export_aliases.put(s.arena, options.name, target);
         try s.visit(&.{});
@@ -42017,14 +42030,20 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
     const input = try s.unionArgument(call, arg, expected, depth, false);
     if (input != .union_value) return error.RuntimeArgument;
     const u = input.union_value;
-    const payload: ?Program.ScalarArgument = if (u.payload.* == .void_value) null else scalar: {
+    var result: Program.Argument.UnionArg = .{ .member = u.ty.fields.keys()[u.active], .payload = .empty };
+    if (u.payload.* == .sequence) {
+        if (!u.payload.sequence.elem.same(.byte)) return error.UnsupportedSignature;
+        result.payload = .{ .string = try s.storageView(u.payload.sequence) };
+        return .{ .union_arg = result };
+    }
+    if (u.payload.* != .void_value) {
         const ty, const ref = try s.localWord(u.payload.*);
         const word = s.values.items[ref];
         if (word.kind != .constant) return error.RuntimeArgument;
-        break :scalar .{ .ty = ty, .value = .{ .bits = word.kind.constant } };
-    };
+        result.payload = .{ .scalar = .{ .ty = ty, .value = .{ .bits = word.kind.constant } } };
+    }
     try s.discardComptimeArgument(start);
-    return .{ .union_arg = .{ .member = u.ty.fields.keys()[u.active], .payload = payload } };
+    return .{ .union_arg = result };
 }
 
 // Forward by member name, like a literal, never by revision-local tag bits.
@@ -45192,6 +45211,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     } };
                 }
                 if (value == .slice_ptr) {
+                    if (value.slice_ptr.elem == .address and !param.is_comptime) {
+                        inline_only = true;
+                        break :blk try named.inlineLocal(index, value);
+                    }
                     op.inferred = .{ .many = value.slice_ptr };
                     break :blk .{ .inferred_pointer = try value.slice_ptr.info() };
                 }

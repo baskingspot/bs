@@ -51,6 +51,87 @@ test "an anytype result array divides the argument's bit width" {
     , "start", 42);
 }
 
+test "one function export per specialization despite distinct runtime slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn foo() callconv(.c) void {}
+        \\        fn copy(comptime T: type, dest: []T, src: []const T) void {
+        \\            @export(&foo, .{ .name = "published" });
+        \\            for (src, 0..) |x, i| dest[i] = x
+    ;
+    const tail =
+        \\;
+        \\        }
+        \\    };
+        \\    var buf: [4]u8 = undefined;
+        \\    S.copy(u8, &buf, "abc");
+        \\    S.copy(u8, &buf, "*");
+    ;
+    const end = "return buf[0]; }";
+    try tests.checkSource(&s, head ++ tail ++ end, "start", 42);
+    try testing.expect(s.committed.?.units.contains("published"));
+    try tests.checkSource(&s, head ++ " + 1" ++ tail ++ end, "start", 43);
+    try testing.expectError(error.DuplicateSymbol, s.begin(head ++ tail ++ "var words: [2]u16 = undefined; S.copy(u16, &words, &words);" ++ end, "start"));
+}
+
+test "comptime union byte slices distinguish contents and length across body edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        const U = union(enum) { s: []const u8 };
+        \\        fn read(comptime u: U) usize { return u.s
+    ;
+    const tail =
+        \\; }
+        \\    };
+        \\    return S.read(.{ .s = "a" }) + S.read(.{ .s = "ab" }) + S.read(.{ .s = "z" });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".len" ++ tail, "start", 4);
+    try tests.checkSource(&s, head ++ "[0]" ++ tail, "start", 316);
+}
+
+test "tuple result types capture their enclosing specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Capture(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn foo(comptime x: usize) struct { T } { return .{x
+    ;
+    const tail =
+        \\}; }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    const F = Capture(f64);
+        \\    const I = Capture(u16);
+        \\    const f = F.foo(123);
+        \\    const i = I.foo(300);
+        \\    if (f[0] != 123.0) return 1;
+        \\    return i[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 300);
+    try tests.checkSource(&s, head ++ " + 1" ++ tail, "start", 1);
+}
+
+test "anytype preserves null terminated C pointer arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn address(ptr: anytype) usize { return @intFromPtr(ptr); }
+        \\export fn start() usize {
+        \\    return address(@as([*:null]const [*c]const u8, @ptrFromInt(8))) + address(@as([*:null][*c]u16, @ptrFromInt(32)));
+        \\}
+    , "start", 40);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -650,7 +650,12 @@ const Snapshot = struct {
             for (sema.queries.items, queries) |binding, *query| {
                 query.* = binding.dependency;
                 if (query.target) |target| query.target = try target.clone(a);
-                if (query.kind == .call) try queue.demand(binding.decl, query.instance_quota);
+                if (query.export_name) |name| {
+                    var root = binding.decl;
+                    root.symbol = try a.dupe(u8, name);
+                    query.export_name = root.symbol;
+                    try queue.addExport(s, root);
+                } else if (query.kind == .call) try queue.demand(binding.decl, query.instance_quota);
                 if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
                 if (query.kind == .literal_aggregate) {
                     query.kind.literal_aggregate.bytes = try a.dupe(u8, query.kind.literal_aggregate.bytes);

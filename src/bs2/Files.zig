@@ -261,7 +261,11 @@ pub const Decl = struct {
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .union_arg => |u| {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
-                if (u.payload) |v| try writeValue(&name.writer, v) else try name.writer.writeByte('z');
+                switch (u.payload) {
+                    .empty => try name.writer.writeByte('z'),
+                    .scalar => |v| try writeValue(&name.writer, v),
+                    .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
+                }
             },
             .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
