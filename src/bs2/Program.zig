@@ -2587,6 +2587,16 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     };
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
+        const string = body.len == 2 and operand == body[0].toRef() and p.tag(body[0]) == .str;
+        const empty = body.len == 3 and p.tag(body[0]) == .validate_ref_ty and operand == body[1].toRef() and p.tag(body[1]) == .struct_init_empty_ref_result;
+        if (decl.kind == .@"var" and (string or empty) and (annotation.len == 1 or (annotation.len == 2 and annotation[0].toRef() == declared))) {
+            if (try pointer.decode(&p.zir, declared)) |ptr| if (ptr.passing.isSlice()) {
+                if (string and (ptr.elem != .u8_type or (ptr.passing != .slice and ptr.passing != .slice_z))) return error.TypeMismatch;
+                if (empty and ptr.passing.terminated()) return error.UnsupportedSignature;
+                const elem = try Scalar.fromElementRef(ptr.elem);
+                return .{ .ty = .{ .scalar = elem }, .storage = .{ .pointer = .{ .passing = ptr.passing } }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+            };
+        }
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if ((outer.passing.isSlice() or outer.passing.isSingle()) and outer.elem.toIndex() == null) return p.undefinedStorage(decl, declared, owner);

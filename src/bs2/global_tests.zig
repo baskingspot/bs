@@ -1191,6 +1191,55 @@ test "a method writes through the pointer stored in its enclosing namespace" {
     , "start", 43);
 }
 
+test "global string slice keeps its initializer and generic replacement across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn forward(x: anytype) void { save(x); }
+        \\fn save(x: anytype) void { view = x; }
+        \\export fn start() u8 {
+        \\    const old = view;
+        \\    forward("abcde");
+        \\    if (old.len != 2 or view.len != 5) return 0;
+        \\    return old[1] + view[4];
+        \\}
+    ;
+    try tests.checkSource(&s, "var view: []const u8 = \"xA\";" ++ body, "start", 'A' + 'e');
+    try tests.checkSource(&s, "var view: []const u8 = \"xB\";" ++ body, "start", 'B' + 'e');
+    try testing.expectError(error.TypeMismatch, s.begin("var view: []u8 = \"xB\";" ++ body, "start"));
+}
+
+test "global string slice cannot return a stack borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\var view: []const u8 = "";
+        \\fn escape() []const u8 {
+        \\    var bytes = [_]u8{42};
+        \\    view = &bytes;
+        \\    return view;
+        \\}
+        \\export fn start() u8 { return escape()[0]; }
+    , "start"));
+}
+
+test "global string slice and empty scalar slice have writable descriptors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var numbers: []u16 = &.{};
+        \\var text: [:0]const u8 = "hi";
+        \\export fn start() u16 {
+        \\    if (numbers.len != 0 or text[2] != 0) return 0;
+        \\    var a = [_]u16{ 256, 42 };
+        \\    numbers = &a;
+        \\    text = "";
+        \\    if (text.len != 0 or numbers.len != 2) return 0;
+        \\    return numbers[1];
+        \\}
+    , "start", 42);
+}
+
 test "local static slice field updates keep both descriptor words" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

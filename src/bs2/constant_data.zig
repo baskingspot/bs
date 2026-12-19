@@ -243,6 +243,17 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         @memset(bytes, 0xaa);
         return .initialized(symbol, kind, bytes, layout.alignment, &.{});
     }
+    if (global.storage == .pointer and global.storage.pointer.passing.isSlice()) {
+        const i = global.operand.toIndex().?;
+        const string = if (p.tag(i) == .str) p.data(i).str.get(p.zir) else null;
+        if (string == null and global.ty.layout().alignment > 8) return error.UnsupportedSignature;
+        const bytes = try arena.alloc(u8, layout.size);
+        @memset(bytes, 0);
+        if (string) |literal| writeBits(bytes[8..16], literal.len);
+        const ty: Program.Record.FieldType = .{ .slice = .{ .elem = global.ty, .writable = global.storage.pointer.passing == .mutable_slice } };
+        try addresses.append(scratch, .{ .field = .{ .name = "", .ty = ty, .offset = 0, .default_body = null, .fixed = false }, .name = "", .string = string });
+        return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+    }
     if (global.ty == .scalar or global.ty == .union_storage) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
