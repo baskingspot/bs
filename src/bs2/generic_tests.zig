@@ -378,6 +378,18 @@ test "dependent anyerror parameters accept payloads and propagate failures" {
     , "start", 42);
 }
 
+test "anytype retains the reflected type of each argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn classify(info: anytype) u8 {
+        \\    if (info == .@"struct") return 17;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return classify(@typeInfo(@TypeOf(.{}))) - classify(@typeInfo(u8)); }
+    , "start", 14);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

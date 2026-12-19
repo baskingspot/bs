@@ -45908,7 +45908,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (!param.is_comptime) if (UnionType.of(value)) |ty| break :blk try named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
-                if (value == .enum_literal) break :blk try named.inlineLocal(index, value);
+                if (value == .enum_literal or value == .type_info) break :blk try named.inlineLocal(index, value);
                 if (param.is_comptime and value.typeCell() != null) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
