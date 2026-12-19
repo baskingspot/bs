@@ -5127,7 +5127,14 @@ fn elementPointerGlobal(query: LayoutQuery, decl: Program.Decl) anyerror!?Progra
 }
 
 fn needsEvaluation(p: *const Program, array: Program.Array) bool {
-    if (array.elem == .scalar) return array.elem.scalar == .float;
+    if (array.elem == .scalar) {
+        if (array.elem.scalar == .integer) {
+            for (array.storage.operands) |operand| {
+                if (operand != .undef) _ = p.integer(operand) catch return true;
+            }
+        }
+        return array.elem.scalar == .float;
+    }
     if (array.elem != .record or array.elem.record.layout.size == 0) return false;
     for (array.storage.operands) |operand| {
         if (operand.toIndex()) |i| if (error_flow.isCall(p.tag(i))) return true;
@@ -5212,7 +5219,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
                 continue;
             }
             const value = try s.scalarExpr(bound.file, operand, &walk, 0, decl.src_node);
-            constant_data.writeBits(lane, try value.floatBits(array.elem.scalar.float, false));
+            constant_data.writeBits(lane, try s.scalarBits(value, array.elem.scalar));
         }
         if (array.sentinel) |bits| constant_data.writeBits(bytes[bytes.len - stride ..], bits);
         array.storage = .{ .evaluated = bytes };
@@ -10546,6 +10553,10 @@ pub fn globalScalarBits(s: *Sema, decl: Files.Decl, record: ?*const Program.Reco
         break :blk try evaluatedScalar(try s.evaluate(owner, root, baseline));
     } else try s.scalarExpr(file, i.toRef(), &walk, 0, baseline);
     if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
+    return s.scalarBits(value, ty);
+}
+
+fn scalarBits(s: *Sema, value: ScalarValue, ty: Program.Scalar) !u64 {
     return switch (try s.coerceScalar(value, ty)) {
         .integer => |n| @intCast(n.number & ty.storage().mask()),
         .boolean => |b| @intFromBool(b),
@@ -34227,6 +34238,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .layout_only => {
                 if (record.factory != null or record.reified != null) return error.UnsupportedBody;
                 const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name));
+                if (init_field.operand != .undef) if (try s.constArrayField(s.files.by_path.get(record.file).?, info.raw.ty)) |array| {
+                    const value = try s.arrayPointerValue(init_field.operand, .{ .elem = .{ .scalar = array.elem }, .passing = .const_array }, array.len, depth + 1);
+                    if (value.sequence.local_storage) return error.UnsupportedBody;
+                    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.sequence.ptr } } });
+                    continue;
+                };
                 if (try info.recordSlice(s, record)) |slice| {
                     if (try s.storeSliceField(ptr, offset + field.offset, slice, init_field.operand, depth)) return error.UnsupportedBody;
                     continue;
@@ -41224,6 +41241,30 @@ fn loadSingleRecord(s: *Sema, file: *const Files.File, ptr: pointer.Type, base: 
     return recordBorrow(elem, addr, ptr.passing == .writable, local);
 }
 
+fn constArrayField(s: *Sema, file: *const Files.File, ty: Inst.Ref) !?Program.FixedArray {
+    const p = &file.program;
+    const ptr = (pointer.decode(&p.zir, ty) catch return null) orelse return null;
+    if (ptr.passing != .read_only) return null;
+    const i = ptr.elem.toIndex() orelse return null;
+    if (p.tag(i) != .array_type) return null;
+    const q: LayoutQuery = .{ .sema = s, .file = file };
+    const child = try q.sequenceType(i, 0);
+    if (child != .array or child.array.ty.elem != .integer) return null;
+    return child.array.ty;
+}
+
+fn loadArrayField(s: *Sema, array: Program.FixedArray, base: ir.Ref, offset: u32, local: bool) !Local {
+    return .{ .sequence = .{
+        .elem = .{ .scalar = array.elem },
+        .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } }),
+        .len = try s.coerce(.{ .literal = array.len }, usize_type),
+        .array = false,
+        .array_ptr = true,
+        .writer = .none,
+        .local_storage = local,
+    } };
+}
+
 fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, offset: u32, local: bool, owner: Inst.Ref) !?Local {
     const file = s.files.by_path.values()[ns.file];
     const p = &file.program;
@@ -41235,6 +41276,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         break :blk .{ .elem = a.child, .passing = a.passing() };
     } else try pointer.decode(&p.zir, ty) orelse return null;
     if (ptr.passing == .writable or ptr.passing == .read_only) {
+        if (try s.constArrayField(file, ty)) |array| return try s.loadArrayField(array, base, offset, local);
         return s.loadSingleRecord(file, ptr, base, offset, local);
     }
     const many = ptr.passing == .many or ptr.passing == .mutable_many;
@@ -54690,7 +54732,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
                 // caller's ZIR binding. Local projections still need that binding.
                 if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
                 if (r.borrow == .none) {
-                    if (!tupleSliceRecord(r.ty)) return error.UnsupportedExpression;
+                    if (!try s.tupleSliceRecord(r.ty)) return error.UnsupportedExpression;
                     if (r.writer != null) element.* = try s.recordCopy(r);
                     continue;
                 }
@@ -54719,12 +54761,17 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
 
 // A slice of scalars can share its data without sharing a writer for the
 // descriptor. Nested tables and pointer-bearing variants need their own proof.
-fn tupleSliceRecord(ty: *const Program.Record) bool {
-    for (ty.fields) |field| switch (field.ty) {
+fn tupleSliceRecord(s: *Sema, ty: *const Program.Record) !bool {
+    for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag => {},
         .slice => |view| if (view.elem != .scalar) return false,
-        .record => |child| if (!tupleSliceRecord(child)) return false,
+        .record => |child| if (!try s.tupleSliceRecord(child)) return false,
         .tagged => |tagged| if (tagged.has_slice or tagged.mayBorrowPointer()) return false,
+        .layout_only => {
+            if (ty.factory != null or ty.reified != null) return false;
+            const member = try PointerLayout.recordMember(s, ty, index);
+            if (try s.constArrayField(s.files.by_path.get(ty.file).?, member.raw.ty) == null) return false;
+        },
         else => return false,
     };
     return true;
@@ -54741,9 +54788,8 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
             if (r.borrow == .none) {
-                // The tuple shares this frame's snapshot, not a storable
-                // record field. A returned view must not outlive it.
-                if (r.ty.hasBorrow(.any)) frame.local.data = true;
+                // Copying a descriptor does not shorten its pointee's lifetime.
+                if (r.borrows_local) frame.local.data = true;
                 continue;
             }
             try frame.rememberRecord(s.arena, .{ .base = null, .ty = r.ty, .writable = r.borrow == .writable, .local = false });
@@ -61960,6 +62006,11 @@ fn arrayPointerValue(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, len:
 
 fn arrayPointerSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Sequence {
     const elem = target.elem;
+    if (arg.toIndex()) |i| if (s.file.program.tag(i) == .switch_block and !s.locals.contains(arg)) {
+        const value = try s.breakSwitch(i, .expression, depth, null, null);
+        if (value != .sequence) return error.TypeMismatch;
+        return value.sequence;
+    };
     // An indexed address may already point to an entire row. Infer it once
     // before deciding whether it needs the single-element conversion.
     const single = if (elem == .scalar and elem.scalar == .integer and s.elementTarget(arg) == null) try s.scalarBorrow(arg, depth) else null;
@@ -65096,6 +65147,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);
             const member = try PointerLayout.recordMember(s, record.ty, index);
+            if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
             if (member.array_view) |view| {
                 f.ty = .{ .record = view };
                 return s.recordField(record, f, base, owner);

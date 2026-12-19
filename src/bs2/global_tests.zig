@@ -6,6 +6,46 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "namespace integers in static arrays follow edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail =
+        \\; };
+        \\const items = [_]u8{ 3, Codes.k, 5 };
+        \\export fn start() u8 { return items[0] + items[1] * items[2]; }
+    ;
+    try tests.checkSource(&s, "const Codes = struct { const k = 7" ++ tail, "start", 38);
+    try tests.checkSource(&s, "const Codes = struct { const k = 13" ++ tail, "start", 68);
+}
+
+test "tuple captures record with slice and const array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct {
+        \\    bytes: []const u8,
+        \\    digits: *const [3]u8,
+        \\    const first = "abc";
+        \\    const second = "XYZ";
+        \\};
+        \\fn view(bytes: []const u8, pick: enum { a, b }) View {
+        \\    return .{ .bytes = bytes, .digits = switch (pick) {
+        \\        .a => View.first,
+        \\        .b => View.second,
+        \\    } };
+        \\}
+        \\fn read(args: anytype) u8 { return args[0].digits[args[0].bytes[1]]; }
+        \\export fn start() u8 {
+        \\    return read(.{view("\x00\x02", .a)}) - read(.{view("\x02\x01", .b)});
+        \\}
+    , "start", 'c' - 'Y');
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const View = struct { digits: *const [3]u8 };
+        \\fn view() View { return .{ .digits = "abcd" }; }
+        \\export fn start() u8 { return view().digits[0]; }
+    , "start"));
+}
+
 test "local namespace array loads snapshot the mutable storage across calls and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
