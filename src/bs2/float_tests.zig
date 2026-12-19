@@ -1076,6 +1076,22 @@ test "closed calls still charge each expansion's branches" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "501" ++ suffix, "start"));
 }
 
+test "typed comptime float parameters force nested calls before conversion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(x: f16) f16 {
+        \\    if (!@inComptime()) unreachable;
+        \\    return x + 0.0625;
+        \\}
+        \\fn convert(comptime T: type, comptime x: T) i8 { return @intFromFloat(x); }
+        \\export fn start() u8 {
+        \\    if (convert(f16, step(step(-128))) != -127) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "inferred comptime float arguments share the caller's quota" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

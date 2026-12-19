@@ -46098,7 +46098,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const start = s.values.items.len;
                 const previous = s.comptime_argument;
                 defer s.comptime_argument = previous;
-                if (!builtin_call and (scalar == .boolean or scalar == .integer)) s.comptime_argument = true;
+                if (!builtin_call and (scalar == .boolean or scalar == .integer or scalar == .float)) s.comptime_argument = true;
                 if (scalar == .optional) {
                     if (op.value != null) return error.UnsupportedSignature;
                     const bits = try s.optionalBits(try s.optionalValue(scalar.optional, arg, depth + 1));
