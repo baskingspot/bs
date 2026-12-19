@@ -753,6 +753,24 @@ test "optional pointer preserves the identity of an empty record" {
     , "start"));
 }
 
+test "nested return casts use the innermost field width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Result = struct { handle: u16, file: struct { handle: u8 } };
+        \\fn open(n: u32) error{Bad}!Result {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .handle = @intCast(n + 1), .file = .{ .handle = @intCast(n) } };
+        \\}
+        \\export fn start() u16 {
+        \\    const r = open(
+    ;
+    const tail = ") catch return 0; return r.handle + r.file.handle; }";
+    try tests.checkSource(&s, source ++ "255" ++ tail, "start", 511);
+    try tests.checkSource(&s, source ++ "256" ++ tail, "start", error.OutOfRange);
+    try tests.checkSource(&s, source ++ "0" ++ tail, "start", 0);
+}
+
 test "cast result locations preserve the payload type through optional and error returns" {
     var s = Session.init(gpa);
     defer s.deinit();

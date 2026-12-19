@@ -13597,7 +13597,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         const ptr = s.resultLocationPtr(i) catch return null;
         if (s.variables.get(ptr)) |v| return v.enum_type;
         if (s.locals.get(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
-        if (try s.resultField(ptr)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
+        if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
@@ -16365,7 +16365,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (target != .ref) break :blk false;
             const dest = target.ref;
             if (dest.toIndex()) |index| if (p.tag(index) == .elem_type) {
-                if (try s.resultField(try s.resultLocationPtr(index))) |field| if (field.ty == .tag) {
+                if (try s.resultField(try s.resultLocationPtr(index), 0)) |field| if (field.ty == .tag) {
                     return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null));
                 };
                 const ty = try s.resultLocationType(index, expected);
@@ -24029,7 +24029,7 @@ fn packedSlot(s: *Sema, ptr: Inst.Ref) !?PackedInit.Slot {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         const base = field.lhs.toIndex() orelse return null;
         if (p.tag(base) != .opt_eu_base_ptr_init) return null;
-        const parent = try s.resultField(p.data(base).un_node.operand) orelse return null;
+        const parent = try s.resultField(p.data(base).un_node.operand, 0) orelse return null;
         if (parent.ty != .packed_record) return null;
         const child = try s.packedChild(parent.ty.packed_record);
         const slot = try child.member(p.zir.nullTerminatedString(field.field_name_start));
@@ -38160,7 +38160,8 @@ fn resultLocationPtr(s: *const Sema, dest: Inst.Index) !Inst.Ref {
     return p.data(source).un_node.operand;
 }
 
-fn resultField(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record, ty: Program.Record.FieldType } {
+fn resultField(s: *Sema, ptr: Inst.Ref, depth: u32) !?struct { record: *const Program.Record, ty: Program.Record.FieldType } {
+    if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const i = ptr.toIndex() orelse return null;
     if (p.tag(i) != .struct_init_field_ptr) return null;
@@ -38170,6 +38171,11 @@ fn resultField(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
     const dest = p.data(base).un_node.operand;
     const record = switch (p.tag(dest.toIndex() orelse return null)) {
         .ret_ptr => (s.body_result orelse return null).recordPayload() orelse return null,
+        .struct_init_field_ptr => blk: {
+            const parent = try s.resultField(dest, depth + 1) orelse return null;
+            if (parent.ty != .record) return null;
+            break :blk parent.ty.record;
+        },
         .field_ptr => blk: {
             const binding = try s.globalBinding(dest) orelse return null;
             const g = binding.dependency.kind.global;
@@ -38185,6 +38191,7 @@ fn resultField(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
 fn fieldResultType(field: Program.Record.FieldType) !Program.Scalar {
     return switch (field) {
         .scalar => |ty| ty,
+        .wide => |ty| .{ .integer = ty },
         .optional => |payload| .{ .optional = payload },
         else => error.UnsupportedBody,
     };
@@ -38202,7 +38209,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     if (p.tag(dest) == .extended) if (s.cursorAt(ptr)) |cursor| {
         if (cursor.passing.isMany()) return .{ .integer = usize_type };
     };
-    if (try s.resultField(ptr)) |field| return fieldResultType(field.ty);
+    if (try s.resultField(ptr, 0)) |field| return fieldResultType(field.ty);
     if (s.pointerLocal(ptr)) |v| switch (v) {
         .comptime_element => |elem| if (elem.array.slots == .integers) return .{ .integer = elem.array.slots.integers.lane },
         .scalar_ptr, .lane_ptr => |addr| return addr.ty,
