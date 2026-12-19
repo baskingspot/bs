@@ -2799,6 +2799,40 @@ test "an empty optional slice has a relocation while null has none" {
     for (state.pointers, [_]u32{ 0, 32, 64 }) |ptr, offset| try testing.expectEqual(offset, ptr.offset);
 }
 
+test "optional record slice globals distinguish null and present empty across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Entry = struct { n: usize };
+        \\const enabled = true;
+        \\items: if (enabled) ?[]Entry else ?noreturn,
+        \\view: ?[]const Entry,
+        \\export fn start() usize {
+        \\    if (state.view == null) return 1;
+        \\    if (state.items == null) return 17;
+        \\    return 42;
+        \\}
+        \\var state: @This() = .{ .view = &.{}, .items =
+    ;
+    try tests.checkSource(&s, prefix ++ "null };", "start", 17);
+    try tests.checkSource(&s, prefix ++ "&.{} };", "start", 42);
+}
+
+test "optional global record slices check bounds, qualifiers and local borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Entry = struct { n: u8 };
+        \\items: ?[]Entry,
+        \\view: ?[]const Entry,
+        \\var state: @This() = .{ .items = null, .view = &.{} };
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, prefix ++ "return state.view.?[0].n; }", "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "state.items = state.view; return 0; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]Entry{.{ .n = 1 }}; state.items = &a; return 0; }", "start"));
+}
+
 test "optional callback globals follow initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -21538,6 +21538,18 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
 }
 
 fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !Program.Record.FieldType {
+    if (ty == .slice and ty.slice.optional and ty.slice.elem == .incomplete) {
+        // Runtime operations such as indexing need a real stride. Never
+        // publish the frozen descriptor's incomplete element as a sequence.
+        const ns = s.incomplete_types.get(ty.slice.elem.incomplete orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
+        const file = s.files.by_path.values()[ns.file];
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const child = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedBody;
+        try s.visit(reached.items);
+        var slice = ty.slice;
+        slice.elem = .{ .record = child };
+        return .{ .slice = slice };
+    }
     if (ty != .record_slice) return ty;
     const slice = ty.record_slice;
     if (slice.name.len == 0) return error.UnsupportedExpression;
@@ -28145,7 +28157,8 @@ const PointerLayout = struct {
         return layout.materialize(s, ns, .value);
     }
 
-    fn globalSlice(p: *const Program, f: aggregate.Field) !Program.Record.FieldType {
+    fn globalSlice(q: LayoutQuery, owner: ?Inst.Index, f: aggregate.Field) !Program.Record.FieldType {
+        const p = &q.file.program;
         var child = f.ty;
         if (child.toIndex()) |i| if (p.tag(i) == .optional_type) {
             child = p.data(i).un_node.operand;
@@ -28153,11 +28166,18 @@ const PointerLayout = struct {
         if (child.toIndex()) |i| if (LayoutQuery.alignedSlice(p, i)) return .layout_only;
         const ptr = try pointer.decode(&p.zir, child) orelse return .layout_only;
         if (!ptr.passing.isSlice()) return .layout_only;
+        const optional = child != f.ty;
+        if (optional and (ptr.passing == .slice or ptr.passing == .mutable_slice) and ptr.elem.toIndex() != null) {
+            // fieldType already checked the selector. A null or empty slice
+            // needs the selected element's identity, not its recursive layout.
+            _ = try p.scalarBody(f.type_body);
+            const elem = try q.globalPointee(ptr.elem, owner);
+            return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice, .optional = true } };
+        }
         for (f.type_body) |i| switch (p.tag(i)) {
             .ptr_type, .optional_type, .as_node, .break_inline => {},
             else => return .layout_only,
         };
-        const optional = child != f.ty;
         if (ptr.passing == .slice_z) {
             if (ptr.elem == .u8_type) return .{ .sentinel_slice = .{ .optional = optional, .end = .zero_byte } };
             const el = ptr.elem.toIndex() orelse return .layout_only;
@@ -28194,7 +28214,7 @@ const PointerLayout = struct {
                 };
                 if (f.factory) |factory| {
                     ty = .{ .record = factory };
-                } else if (ty == .layout_only) ty = try globalSlice(p, f.raw.*);
+                } else if (ty == .layout_only) ty = try globalSlice(.{ .sema = s, .file = file }, if (ns.container == .main_struct_inst) null else ns.container, f.raw.*);
             } else if (ty == .error_union) {
                 // We can freeze a failure, but cannot snapshot a live payload.
                 ty = .layout_only;
@@ -28473,7 +28493,7 @@ const PointerLayout = struct {
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
             if (field != null and ptr.passing == .slice_z)
-                field.?.value = try globalSlice(p, field.?.raw.*);
+                field.?.value = try globalSlice(.{ .sema = s, .file = file }, null, field.?.raw.*);
             if (child != ref) if (optionalPointer(ptr, field)) |layout| {
                 if (field) |f| if (ptr.elem.toIndex()) |idx| if (p.tag(idx) == .array_type) {
                     const array = try p.arrayType(ptr.elem);
