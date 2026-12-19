@@ -707,6 +707,68 @@ test "anytype preserves dot literals until an ordinary or reified enum supplies 
     }
 }
 
+test "peer calls preserve optional enum tags and distinguish zero from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u8) { red = 0, blue = 23 };
+        \\inline fn pair(a: anytype, b: anytype) u8 { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    switch (@typeInfo(@TypeOf(a))) { .optional => {}, else => return 1, }
+        \\    const first: u8 = if (a) |e| @backingInt(e) else 7;
+        \\    const second: u8 = if (b) |e| @backingInt(e) else 11;
+        \\    return first + second;
+        \\}
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    return pair(@as(?E, .red), @as(?E, null)) + pair(null, @as(?E, .blue)) + pair(E.blue, null);
+        \\}
+    , "start", 75);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const F = enum(u8) { red = 0 }; return pair(@as(?E, .red), F.red); }", "start"));
+}
+
+test "a peer error union keeps the enum declaration through success and failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Err = error{Oops, Lost};
+        \\const E = enum(u8) { red = 0, blue = 23 };
+        \\inline fn pair(a: anytype, b: anytype) u8 { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    const first: u8 = if (a) |e| @backingInt(e) else |_| 7;
+        \\    const second: u8 = if (b) |e| @backingInt(e) else |_| 11;
+        \\    return first + second;
+        \\}
+        \\export fn start() u8 { return pair(@as(Err!E, E.blue), @as(Err!E, error.Oops)); }
+    , "start", 34);
+}
+
+test "an imported peer call reads both tagged union enum payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const E = enum(u8) { red = 3, blue = 23 };
+        \\const U = union(enum) { color: E, empty };
+        \\export fn start() u8 { return @import("lib.zig").pair(U{ .color = .red }, U{ .color = .blue }); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub inline fn pair(a: anytype, b: anytype) u8 { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    switch (a) {
+        \\        inline else => |payload, tag| {
+        \\            if (comptime tag == .empty) return 0;
+        \\            if (@backingInt(payload) != 3) return 1;
+        \\            return @backingInt(@field(b, @tagName(tag)));
+        \\        },
+        \\    }
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 23);
+}
+
 test "@Enum consumes reflected names and computed tags in a sibling comptime parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

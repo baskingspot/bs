@@ -9144,6 +9144,7 @@ const LayoutQuery = struct {
         for (ty.fields.values(), 0..) |ref, index| {
             if (ref == .noreturn_type) continue;
             const field = blk: {
+                if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
                 if (try ty.qualifiedPayload(q.sema, ref)) |member| break :blk switch (member) {
                     .scalar => |scalar| scalar.layout(),
                     .tagged => |tagged| tagged.layout,
@@ -17478,6 +17479,8 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
         if (leaf.* == .wide) {
             leaf.wide.lo = try s.runtimeValue(leaf.wide.lo);
             leaf.wide.hi = try s.runtimeValue(leaf.wide.hi);
+        } else if (leaf.* == .enum_value) {
+            leaf.enum_value.ref = try s.runtimeValue(leaf.enum_value.ref);
         } else if (leaf.* == .record) {
             // A second expansion copies the immutable parameter, not the
             // original literal. Keep its proof across that copy.
@@ -51521,6 +51524,7 @@ const PointerPeer = struct {
 const ErrorPeers = struct {
     sets: std.ArrayList(error_flow.Set) = .empty,
     has_void: bool = false,
+    payload_enum: ?*const Enum = null,
 
     fn addUnion(ep: *ErrorPeers, arena: Allocator, ty: Program.Result, known: bool, peers: *Program.ScalarPeers) !void {
         switch (ty) {
@@ -51830,13 +51834,18 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
         // Literals contribute no nominal site. Only a coercion to the
         // resulting type needs to check that the member exists.
-        if (local == .enum_literal or enumOfValue(local) != null or UnionType.of(local) != null) {
-            if (index != singletons or nulls != 0) return error.TypeMismatch;
-            var ty = enumOfValue(local);
+        if (local == .enum_literal or local == .optional_enum or enumOfValue(local) != null or UnionType.of(local) != null) {
+            if (index != singletons) return error.TypeMismatch;
+            var nullable = nulls != 0 or local == .optional_enum;
+            var ty = if (local == .optional_enum) local.optional_enum.ty else enumOfValue(local);
             var container = UnionType.of(local);
             for (args[index + 1 ..]) |other| {
                 const peer = try s.queryOperand(other);
                 if (peer == .undefined_value) continue;
+                if (peer == .null_value) {
+                    nullable = true;
+                    continue;
+                }
                 if (UnionType.of(peer)) |u| {
                     if (container != null and container != u) return error.TypeMismatch;
                     if (container == null and u.tag == null) return error.TypeMismatch;
@@ -51845,11 +51854,16 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 }
                 if (container) |u| if (u.tag == null) return error.TypeMismatch;
                 if (peer == .enum_literal) continue;
-                const e = enumOfValue(peer) orelse return error.TypeMismatch;
+                nullable = nullable or peer == .optional_enum;
+                const e = if (peer == .optional_enum) peer.optional_enum.ty else enumOfValue(peer) orelse return error.TypeMismatch;
                 if (ty != null and ty != e) return error.TypeMismatch;
                 ty = e;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            if (nullable) {
+                if (container != null) return error.TypeMismatch;
+                return .{ .optional_enum_type = ty orelse return error.TypeMismatch };
+            }
             if (container) |u| {
                 if (ty != null and u.tag != ty) return error.TypeMismatch;
                 return .{ .union_type = u };
@@ -52070,6 +52084,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
         if (local == .fallible or local == .undef_union or local == .identity_union) {
             const ty = if (local == .fallible) local.fallible.ty else if (local == .identity_union) local.identity_union.call.ty else local.undef_union;
+            if (local == .fallible) if (local.fallible.payload_enum) |e| {
+                if (ty != .error_scalar or ty.error_scalar.payload != .integer) return error.UnsupportedSignature;
+                if (error_peers.payload_enum) |prev| if (prev != e) return error.TypeMismatch;
+                error_peers.payload_enum = e;
+                try error_peers.sets.append(s.arena, (ty.errors() orelse return error.UnsupportedSignature).explicit());
+                continue;
+            };
             if (ty == .error_optional_single) {
                 const ptr = ty.error_optional_single;
                 if (address_payload) |prev| if (!std.meta.eql(prev, ptr.payload)) return error.TypeMismatch;
@@ -52137,6 +52158,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const success = try error_peers.success(peers);
         if (error_peers.sets.items.len == 0) return .{ .type_value = .{ .ref = .void_type } };
         const set = try s.peerSet(error_peers.sets.items);
+        if (error_peers.payload_enum) |e| {
+            if (success != null or address_payload != null or payload != null) return error.TypeMismatch;
+            const slot = try s.arena.create(Local);
+            slot.* = .{ .enum_type = e };
+            return .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = slot } };
+        }
         if (address_payload) |ptr| {
             if (success != null) return error.TypeMismatch;
             return AddressJoin.shape(closedSet(set) orelse return error.UnsupportedSignature, ptr, s);
@@ -52639,7 +52666,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
-        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .inline_array_type => blk: {
+        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_enum_type, .error_union_type, .error_set, .inline_array_type => blk: {
             if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
@@ -58549,6 +58576,11 @@ const ArgumentBinding = struct {
                 return .inline_local;
             }
             if ((call.ty != .error_scalar and call.ty != .error_void) or call.result_ptr != null) return error.UnsupportedSignature;
+            if (call.payload_enum != null) {
+                var saved = call;
+                if (ordinary) saved.value = try s.runtimeValue(call.value);
+                return named.inlineLocal(index, .{ .fallible = saved });
+            }
             // The packed word alone does not identify the error set on replay.
             ctx.inline_only.* = true;
             const ty = try s.arena.create(Program.Result);
@@ -58572,6 +58604,11 @@ const ArgumentBinding = struct {
             named.records[index] = try PackedParam.save(s, .{ .record = ty });
             op.inferred = .{ .word = if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr };
             return .fixed;
+        }
+        if (value == .optional_enum) {
+            var opt = value.optional_enum;
+            if (ordinary) opt.ref = try s.runtimeValue(opt.ref);
+            return named.inlineLocal(index, .{ .optional_enum = opt });
         }
         if (value == .enum_value) {
             // The tag alone cannot identify the declaration on replay.
@@ -59165,6 +59202,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     instance[index] = try named.inlineLocal(index, value);
                     continue;
                 }
+                if (binding == .optional_enum_type) {
+                    const value = try s.inferArgument(i, arg, depth + 1);
+                    var opt = try s.optionalEnum(i, binding.optional_enum_type, if (value == .null_value) null else value);
+                    if (ordinary) opt.optional_enum.ref = try s.runtimeValue(opt.optional_enum.ref);
+                    instance[index] = try named.inlineLocal(index, opt);
+                    continue;
+                }
                 if (binding == .nominal_type and binding.nominal_type.pointer_mutable != null and binding.nominal_type.file.program.data(binding.nominal_type.index).extended.opcode == .union_decl) {
                     const ty = binding.nominal_type;
                     var value = try s.inferArgument(i, arg, depth + 1);
@@ -59226,6 +59270,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
                 if (binding == .error_union_type) {
                     const child = binding.error_union_type.payload.*;
+                    if (child == .enum_type) {
+                        const set = binding.error_union_type.set;
+                        if (set != .explicit) return error.UnsupportedSignature;
+                        const ty = try Program.Result.errorScalar(.{ .integer = try child.enum_type.runtimeTag() }, closedSet(set.explicit));
+                        var value = try s.convertUnion(.{ .ty = ty, .payload_enum = child.enum_type }, arg, depth + 1, .implicit);
+                        if (ordinary) value.fallible.value = try s.runtimeValue(value.fallible.value);
+                        instance[index] = try named.inlineLocal(index, value);
+                        continue;
+                    }
                     if (child == .optional_pointer_type or (child == .type_value and child.type_value == .single_pointer)) {
                         const join = try AddressJoin.fromType(binding.error_union_type);
                         const value = try s.inferArgument(i, arg, depth + 1);
@@ -65989,7 +66042,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
-        .optional_pointer_type, .optional_union_type, .optional_record_type => return .optional,
+        .optional_pointer_type, .optional_union_type, .optional_record_type, .optional_enum_type => return .optional,
         .nominal_type => |t| {
             if (t.pointer_mutable != null) return .pointer;
             if (t.file.program.data(t.index).extended.opcode == .union_decl) return .@"union";
