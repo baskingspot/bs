@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic tuple forwarding preserves C and many pointer fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(args: anytype) u8 {
+        \\    if (@TypeOf(args[0]) != [*c]u8 or @TypeOf(args[1]) != [*]const u8) return 1;
+        \\    if (args[0] == null) return 2;
+        \\    return args[0][0] + args[1][1];
+        \\}
+        \\fn forward(comptime fmt: []const u8, args: anytype) u8 {
+        \\    return read(args) + fmt[0];
+        \\}
+        \\fn pair(a: [*c]u8, b: [*]const u8) u8 { return forward("!", .{ a, b }); }
+        \\export fn start() u8 {
+        \\    var left = [_]u8{ 7, 11 };
+        \\    var right = [_]u8{ 13, 2 };
+        \\    return pair(&left, &right);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "qualified array parameter bounds follow edits in the declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

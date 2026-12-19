@@ -836,21 +836,25 @@ const TupleStorage = struct {
         return true;
     }
 
+    fn borrowsLocal(value: Local) bool {
+        return switch (value) {
+            inline .sequence, .slice_ptr => |seq| seq.local_storage,
+            else => false,
+        };
+    }
+
     fn write(t: TupleStorage, s: *Sema, index: usize, value: Local) !void {
         if (t.read_only) return error.TypeMismatch;
         if ((try t.fields[index].layout()).size == 0) return;
         const offset = t.offsets[index];
         if (value == .record) return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), value.record);
-        if (value == .sequence) {
-            const seq = value.sequence;
-            if (seq.local_storage) {
-                // An earlier load can see this store on the next iteration.
-                if (s.in_loop and !t.local_slices[index]) return error.UnsupportedBody;
-                t.local_slices[index] = true;
-            }
-            return s.storePair(t.ptr, offset, seq.ptr, seq.len);
+        if (borrowsLocal(value)) {
+            // An earlier load can see this store on the next iteration.
+            if (s.in_loop and !t.local_slices[index]) return error.UnsupportedBody;
+            t.local_slices[index] = true;
         }
-        const scalar, const ref = try s.localWord(value);
+        if (value == .sequence) return s.storePair(t.ptr, offset, value.sequence.ptr, value.sequence.len);
+        const scalar, const ref = if (value == .slice_ptr) .{ Program.Scalar{ .integer = usize_type }, value.slice_ptr.ptr } else try s.localWord(value);
         _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = t.ptr, .offset = offset, .value = ref } } });
     }
 
@@ -866,11 +870,19 @@ const TupleStorage = struct {
         }
         if (field.ty == .tuple_record) return s.recordCopy(.{ .ty = try s.tupleFieldRecord(field.ty), .ptr = try s.fieldPtr(t.ptr, t.offsets[index]) });
         if (field.ty == .pointer) {
+            if (t.initial.len == 0) return error.UnsupportedExpression;
+            const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
+            if (field.ty.pointer.size != .slice) {
+                var many = t.initial[index].slice_ptr;
+                many.local_storage = t.local_slices[index];
+                many.ptr = ptr;
+                return .{ .slice_ptr = many };
+            }
             var seq = t.initial[index].sequence;
             seq.local_storage = t.local_slices[index];
             seq.has_endpoint = false;
             seq.table = null;
-            seq.ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
+            seq.ptr = ptr;
             seq.len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8 } } });
             return .{ .sequence = seq };
         }
@@ -35406,7 +35418,7 @@ fn storeFields(s: *Sema, fields: []const TupleField, values: []const Local, orde
     const local_slices = try s.arena.alloc(bool, fields.len);
     const t: TupleStorage = .{ .ptr = ptr, .layout = shape.layout, .offsets = shape.offsets, .fields = fields, .initial = values, .local_slices = local_slices };
     for (values, 0..) |value, index| {
-        local_slices[index] = value == .sequence and value.sequence.local_storage;
+        local_slices[index] = TupleStorage.borrowsLocal(value);
         try t.write(s, index, value);
     }
     return t;
