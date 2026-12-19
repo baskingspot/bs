@@ -186,8 +186,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
         if (session.diagnostic) |diag| {
-            var d = diag;
-            d.file = try revision.path(d.file);
+            const d = try revision.resolvePaths(diag);
             try d.write(errors);
         } else if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
@@ -283,6 +282,17 @@ const Revision = struct {
         const root, const relative = r.graph.source(r.root, name);
         const parent = Dir.path.dirname(root) orelse return r.arena.dupe(u8, relative);
         return Dir.path.join(r.arena, &.{ parent, relative });
+    }
+
+    fn resolvePaths(r: *Revision, diag: Diagnostic) !Diagnostic {
+        var d = diag;
+        d.file = try r.path(diag.file);
+        const notes = try r.arena.dupe(Diagnostic.Note, diag.notes);
+        for (notes) |*note| {
+            if (note.file) |file| note.file = try r.path(file);
+        }
+        d.notes = notes;
+        return d;
     }
 
     fn upstream(r: *Revision, process: std.process.Init) ![]const u8 {
@@ -443,14 +453,15 @@ const Revision = struct {
     fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
-        if (session.diagnostic) |d| {
+        if (session.diagnostic) |diag| {
+            const d = try r.resolvePaths(diag);
             var text: Io.Writer.Allocating = .init(r.arena);
             try d.writeMessage(&text.writer);
-            const src_path = try wip.addString(try r.path(d.file));
+            const src_path = try wip.addString(d.file);
             const notes = try r.arena.alloc(std.zig.ErrorBundle.ErrorMessage, d.notes.len);
             for (notes, d.notes) |*dest, note| dest.* = .{
                 .msg = try wip.addString(note.message),
-                .src_loc = try wip.addSourceLocation(sourceLocation(src_path, note)),
+                .src_loc = try wip.addSourceLocation(sourceLocation(if (note.file) |file| try wip.addString(file) else src_path, note)),
             };
             try wip.addRootErrorMessageWithNotes(.{
                 // Only the final newline belongs to writeMessage, not @compileError.

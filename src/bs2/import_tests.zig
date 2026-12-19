@@ -264,6 +264,24 @@ test "ZON tuple fields retain both words and extended float precision" {
     try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "nums.zon", .bytes = ".{ 0x20000000000000000, 0, 0, 0 }" } }, "main"));
 }
 
+test "ZON scalar range error names the literal and the failing import" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const x: i6 = @import("n.zon");
+        \\    const y: i5 = @import("n.zon");
+        \\    return @intFromBool(x == y);
+        \\}
+    };
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "n.zon", .bytes = "// value\n  -17" } }, "main"));
+    const d = s.diagnostic.?;
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try d.write(&text.writer);
+    try testing.expectEqualStrings("n.zon:2:3: error: type 'i5' cannot represent integer value '-17'\nroot.zig:3:27: note: imported here\n", text.written());
+}
+
 test "ZON inferred aggregates, zero lanes and immutable integer addresses survive edits" {
     var s = Session.init(gpa);
     defer s.deinit();

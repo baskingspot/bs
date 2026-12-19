@@ -55,6 +55,10 @@ test "function types and referenced declarations reject uninhabitable parameters
         try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn bad(x: " ++ ty ++ ") void { _ = x; }\nexport fn probe() u8 { _ = bad; return 42; }", "probe"));
         try testing.expectEqual(2, s.diagnostic.?.location.line);
         try testing.expectEqual(8, s.diagnostic.?.location.column);
+        if (ty.len == 1) {
+            try testing.expectEqual(1, s.diagnostic.?.notes.len);
+            try testing.expectEqual(11, s.diagnostic.?.notes[0].location.column);
+        } else try testing.expectEqual(0, s.diagnostic.?.notes.len);
     }
     try tests.checkSource(&s, head ++
         \\fn take(_: *O, _: *anyopaque) noreturn { @compileError("unused body"); }

@@ -1332,10 +1332,10 @@ pub fn nextZon(files: *Files, gpa: Allocator, failure: *?Diagnostic) !?[]const u
     return null;
 }
 
-pub fn zonInput(files: *const Files, file: *const File, literal: []const u8) !struct { zoir: *const Zoir, bytes: []const u8 } {
+pub fn zonInput(files: *const Files, file: *const File, literal: []const u8) !struct { zoir: *const Zoir, bytes: [:0]const u8, path: []const u8 } {
     const path = file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedExpression;
     const zoir = files.zon.getPtr(path) orelse return error.UnsupportedExpression;
-    return .{ .zoir = zoir, .bytes = files.embeds.get(path).? };
+    return .{ .zoir = zoir, .bytes = files.embeds.get(path).?, .path = path };
 }
 
 pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []const u8) ![:0]const u8 {

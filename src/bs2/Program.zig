@@ -140,6 +140,7 @@ fn tokenSpan(tree: Ast, token: Ast.TokenIndex, offset: u32) Ast.Span {
 
 fn frontendMessage(lines: LineIndex, span: Ast.Span, text: []const u8) Diagnostic.Note {
     return .{
+        .file = null,
         .location = lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
         .message = text,

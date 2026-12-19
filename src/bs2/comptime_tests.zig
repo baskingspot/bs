@@ -1290,15 +1290,66 @@ test "an extern array default splats only the payload and stores a distinct sent
 test "comptime overflow after a nested call reports the logical operands' result at the operator" {
     var s = Session.init(gpa);
     defer s.deinit();
-    inline for (.{ "+", "*" }, .{ "-66", "189" }) |op, value| {
+    inline for (.{ "+", "*", "-" }, .{ "-66", "189", "-68" }, .{ "-3", "-3", "5" }) |op, value, rhs| {
         const source = "fn id(x: i7) i7 { return x; }\n" ++
-            "fn calc() i7 {\n    return id(-63) " ++ op ++ " -3;\n}\n" ++
+            "fn calc() i7 {\n    return id(-63) " ++ op ++ " " ++ rhs ++ ";\n}\n" ++
             "export fn start() i8 { return comptime calc(); }";
         try testing.expectError(error.Overflow, s.begin(source, "start"));
         const d = s.diagnostic.?;
         try testing.expectEqual(3, d.location.line);
         try testing.expectEqual(20, d.location.column);
-        try testing.expectEqualStrings("overflow of integer type 'i7' with value '" ++ value ++ "'", d.reason.lowering);
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try d.writeMessage(&text.writer);
+        try testing.expectEqualStrings("overflow of integer type 'i7' with value '" ++ value ++ "'\n", text.written());
+    }
+}
+
+test "address type query checks the inferred initializer and identifies its comptime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const n = twice(";
+    const tail = ");\nfn twice(x: u8) u8 { return x + x; }\nexport fn start() usize { return @sizeOf(@TypeOf(&n)); }";
+    try tests.checkSource(&s, head ++ "127" ++ tail, "start", 8);
+    try testing.expectError(error.Overflow, s.begin(head ++ "128" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(256, d.reason.overflow.value.?);
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(31, d.location.column);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(head.len, d.notes[0].location.column);
+    try testing.expectEqualStrings("called at comptime here", d.notes[0].message);
+}
+
+test "only a failing intCast blames the operand, not a successful inner cast" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const x: u8 = ";
+    const tail = "; return x; }";
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "@intCast(300)" ++ tail, "start"));
+    try testing.expectEqual(head.len + "@intCast(".len, s.diagnostic.?.span.main);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "@as(u16, 300)" ++ tail, "start"));
+    try testing.expectEqual(head.len, s.diagnostic.?.span.main);
+}
+
+test "integer diagnostics preserve the mathematical result and distinguish a bad shift count" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, anyerror, []const u8, []const u8 }{
+        .{ "@as(i7, -64) / -1", error.Overflow, "/", "overflow of integer type 'i7' with value '64'" },
+        .{ "@shlExact(@as(i7, -19), 2)", error.Overflow, "@shlExact", "overflow of integer type 'i7' with value '-76'" },
+        .{ "@as(u8, 3) << 9", error.OutOfRange, "9", "type 'u3' cannot represent integer value '9'" },
+    }) |case| {
+        const source = try gpa.printSentinel("export fn start() i16 {{\n    return {s};\n}}", .{case[0]}, 0);
+        defer gpa.free(source);
+        try testing.expectError(case[1], s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(std.mem.find(u8, source, case[2]).?, d.span.main);
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try d.writeMessage(&text.writer);
+        try testing.expectEqualStrings(case[3], std.mem.trimEnd(u8, text.written(), "\n"));
     }
 }
 

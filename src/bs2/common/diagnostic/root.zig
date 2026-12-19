@@ -8,9 +8,10 @@ const Location = @import("source").Location;
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
 pub const Reason = union(enum) {
-    out_of_range: struct { value: i130, bits: u16, signed: bool = false },
+    // Numeric names are static primitive names. Unnamed integers use bits and signedness.
+    out_of_range: struct { value: i130, bits: u16, signed: bool = false, name: ?[]const u8 = null },
     wide_out_of_range: struct { bits: u16, signed: bool },
-    overflow: struct { bits: u16, signed: bool },
+    overflow: struct { bits: u16, signed: bool, value: ?i130 = null, name: ?[]const u8 = null },
     untyped_bit_not,
     expected_fixed_integer,
     division_by_zero,
@@ -55,13 +56,23 @@ pub const Diagnostic = struct {
     location: Location,
     reason: Reason,
     span: Span,
-    /// Notes refer to the same file as the primary error.
     notes: []const Note,
     /// File-level errors use 1:1 for display only. A real position can lack a byte span.
     file_only: bool,
 
     const Span = struct { start: u32, main: u32, end: u32 };
-    pub const Note = struct { location: Location, span: Span, message: []const u8 };
+    pub const Note = struct {
+        /// Null for notes in the primary error's file.
+        file: ?[]const u8,
+        location: Location,
+        span: Span,
+        message: []const u8,
+
+        fn deinit(note: Note, gpa: Allocator) void {
+            if (note.file) |file| gpa.free(file);
+            gpa.free(note.message);
+        }
+    };
 
     pub fn clone(d: Diagnostic, gpa: Allocator) !Diagnostic {
         var owned = d;
@@ -70,12 +81,14 @@ pub const Diagnostic = struct {
         const notes = try gpa.alloc(Note, d.notes.len);
         var copied: usize = 0;
         errdefer {
-            for (notes[0..copied]) |note| gpa.free(note.message);
+            for (notes[0..copied]) |note| note.deinit(gpa);
             gpa.free(notes);
         }
         for (notes, d.notes) |*dest, note| {
             dest.* = note;
             dest.message = try gpa.dupe(u8, note.message);
+            errdefer gpa.free(dest.message);
+            if (note.file) |file| dest.file = try gpa.dupe(u8, file);
             copied += 1;
         }
         owned.notes = notes;
@@ -90,7 +103,7 @@ pub const Diagnostic = struct {
 
     pub fn deinit(d: Diagnostic, gpa: Allocator) void {
         gpa.free(d.file);
-        for (d.notes) |note| gpa.free(note.message);
+        for (d.notes) |note| note.deinit(gpa);
         gpa.free(d.notes);
         switch (d.reason) {
             .lookup => |r| gpa.free(r.name),
@@ -113,7 +126,7 @@ pub const Diagnostic = struct {
         try writePrefix(w, d.file, d.location);
         try d.writeMessage(w);
         for (d.notes) |note| {
-            try writeLocation(w, d.file, note.location);
+            try writeLocation(w, note.file orelse d.file, note.location);
             try w.print("note: {s}\n", .{note.message});
         }
     }
@@ -137,9 +150,16 @@ pub const Diagnostic = struct {
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
-            .out_of_range => |r| try w.print("type '{s}{d}' cannot represent integer value '{d}'\n", .{ if (r.signed) "i" else "u", r.bits, r.value }),
+            inline .out_of_range, .overflow => |r, tag| {
+                try w.writeAll(if (tag == .overflow) "overflow of integer type '" else "type '");
+                if (r.name) |name| try w.writeAll(name) else try w.print("{s}{d}", .{ if (r.signed) "i" else "u", r.bits });
+                try w.writeByte('\'');
+                if (tag == .out_of_range) {
+                    try w.print(" cannot represent integer value '{d}'", .{r.value});
+                } else if (r.value) |value| try w.print(" with value '{d}'", .{value});
+                try w.writeByte('\n');
+            },
             .wide_out_of_range => |r| try w.print("type '{s}{d}' cannot represent this integer value\n", .{ if (r.signed) "i" else "u", r.bits }),
-            .overflow => |r| try w.print("overflow of integer type '{s}{d}'\n", .{ if (r.signed) "i" else "u", r.bits }),
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .expected_fixed_integer => try w.writeAll("expected integer or vector, found 'comptime_int'\n"),
             .division_by_zero => try w.writeAll("division by zero here causes illegal behavior\n"),
@@ -206,7 +226,7 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
 
 test "escaped path stays in one field and every short writer fails" {
     var d: Diagnostic = .at("é:\\n\n\r\t\x1b\xff:", .{ .line = 1, .column = 7 }, .{ .syntax = "syntax error" });
-    d.notes = &.{.{ .location = .{ .line = 2, .column = 3 }, .span = d.span, .message = "here" }};
+    d.notes = &.{.{ .file = null, .location = .{ .line = 2, .column = 3 }, .span = d.span, .message = "here" }};
     const escaped = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a";
     const expected = escaped ++ ":1:7: error: syntax error\n" ++ escaped ++ ":2:3: note: here\n";
     var buf: [expected.len]u8 = undefined;

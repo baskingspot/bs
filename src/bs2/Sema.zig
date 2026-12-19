@@ -2214,10 +2214,18 @@ pub fn failedDeclaration(s: *const Sema) Failure {
 fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, ref: Inst.Ref) void {
     if (s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return;
     const node = expression_site.instruction(file.program.zir, baseline, ref) orelse return;
+    const tree = file.program.tree;
+    const tag = file.program.tag(ref.toIndex().?);
+    // Only a failing cast blames its operand. An outer coercion can fail
+    // even when the cast itself succeeded.
+    if (s.reason) |reason| if (reason == .out_of_range and tag == .int_cast) {
+        var buf: [2]Ast.Node.Index = undefined;
+        if (tree.builtinCallParams(&buf, node)) |args| if (args.len == 1)
+            return s.report(file, tree.nodeToSpan(args[0]), reason);
+    };
     // AstGen gives the implicit load in a compound assignment the whole
     // assignment's node. Only the left operand is read by that load.
-    const tree = file.program.tree;
-    const lhs = file.program.tag(ref.toIndex().?) == .load and iteration.assignment(tree, node) and tree.nodeTag(node) != .assign;
+    const lhs = tag == .load and iteration.assignment(tree, node) and tree.nodeTag(node) != .assign;
     s.failed_expr = .{ .file = file, .node = if (lhs) tree.nodeData(node).node_and_node[0] else node };
 }
 
@@ -5584,7 +5592,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         // The record layout read already checked field names and order.
         const current = (switch (old.source) {
             .constant => s.observe(old.target, old.order),
-            .zon => |ty| s.observeZonScalar(old.target, old.order, ty),
+            .zon => |ty| s.observeZonScalar(old.target, old.order, ty, null),
             .local => |ordinal| blk: {
                 try s.restoreNamespaces();
                 const decl = s.localMember(ordinal, old.target.start.decl) catch return false;
@@ -10621,6 +10629,12 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
                 const evaluated = s.evaluate(owner, root, node) catch |err| switch (err) {
                     error.UnsupportedBody => return error.UnsupportedExpression,
+                    error.Overflow => {
+                        if (error_flow.isCall(p.tag(root))) if (s.diagnostic) |*d| {
+                            if (d.reason == .overflow) try s.addNote(d, bound.file, p.tree.nodeToSpan(node), "called at comptime here");
+                        };
+                        return err;
+                    },
                     else => return err,
                 };
                 break :blk try evaluatedScalar(evaluated);
@@ -11173,7 +11187,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .import => {
             const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
-            return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.zonResultType(p, imp.res_ty));
+            return s.zonScalar(file, p.zir.nullTerminatedString(imp.path), s.zonResultType(p, imp.res_ty), .{ .inst = i, .baseline = baseline });
         },
         .decl_val, .field_ptr_load => {
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
@@ -11210,7 +11224,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     return .{ .float = x };
                 }
                 if (tag == .abs) break :unary try s.integerAbs(try s.scalarOperand(value));
-                break :unary try s.negate(try s.scalarOperand(value), false);
+                break :unary try s.negate(null, try s.scalarOperand(value), false);
             } else binop: {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
                 const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
@@ -11238,11 +11252,41 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
 
 const Zoir = frontend.Zoir;
 
-fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8, expected: ?Program.Scalar) !ScalarValue {
-    const node = Zoir.Node.Index.root.get((try s.files.zonInput(file, literal)).zoir);
-    if (expected) |ty| return zonConvert(ty, node);
-    const value = try zonLeaf(node);
-    if (value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
+const ZonSite = struct { inst: Inst.Index, baseline: Ast.Node.Index };
+
+fn zonScalar(s: *Sema, file: *const Files.File, literal: []const u8, expected: ?Program.Scalar, site: ?ZonSite) !ScalarValue {
+    const input = try s.files.zonInput(file, literal);
+    const node = Zoir.Node.Index.root.get(input.zoir);
+    const value = if (expected) |ty| try zonConvert(ty, node) else try zonLeaf(node);
+    if (expected == null and value == .float_literal and !std.math.isFinite(@as(f128, @bitCast(value.float_literal)))) return error.TypeMismatch;
+    const origin = site orelse return value;
+    if (node != .int_literal and node != .char_literal) return value;
+    const p = &file.program;
+    const data = p.data(origin.inst).pl_tok;
+    const int = if (expected) |ty| switch (ty) {
+        .integer => |dest| dest,
+        else => return value,
+    } else blk: {
+        const imp = p.zir.extraData(Inst.Import, data.payload_index).data;
+        const ty = p.typeValue(imp.res_ty);
+        if (ty != .layout_int) return value;
+        break :blk ty.layout_int;
+    };
+    s.checkRange(value.integer.number, int) catch |err| {
+        // Successful imports retain only ZOIR. Recover the root span on failure.
+        const arena = s.evaluation.scratch;
+        var tree = try Ast.parse(arena, input.bytes, .{ .mode = .zon, .language = .newest });
+        defer tree.deinit(arena);
+        const root = tree.rootDecls()[0];
+        const span = tree.nodeToSpan(root);
+        const loc = tree.tokenLocation(0, tree.nodeMainToken(root));
+        var d = Diagnostic.at(input.path, .{ .line = @intCast(loc.line + 1), .column = @intCast(loc.column + 1) }, s.reason.?);
+        d.span = .{ .start = span.start, .main = span.main, .end = span.end };
+        const tok = data.src_tok.toAbsolute(p.tree.firstToken(origin.baseline));
+        try s.addNote(&d, file, p.tree.tokenToSpan(tok), "imported here");
+        s.diagnostic = d;
+        return err;
+    };
     return value;
 }
 
@@ -11837,8 +11881,8 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
     if (try s.recordDefaults(ptr, offset, record, fields, layout, 0)) return error.UnsupportedZonValue;
 }
 
-fn observeZonScalar(s: *Sema, target: names.Path, order: u32, ty: ?Program.Scalar) !Observation {
-    const value = try s.zonScalar(s.file, target.start.import, ty);
+fn observeZonScalar(s: *Sema, target: names.Path, order: u32, ty: ?Program.Scalar, site: ?ZonSite) !Observation {
+    const value = try s.zonScalar(s.file, target.start.import, ty, site);
     return .{ .read = .{ .target = target, .source = .{ .zon = ty }, .value = value, .order = order }, .reached = &.{} };
 }
 
@@ -12475,7 +12519,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (p.tag(i) == .import) {
         const imp = p.zir.extraData(Inst.Import, p.data(i).pl_tok.payload_index).data;
         if (try s.zonValue(i, imp.res_ty)) |value| return value;
-        const observation = try s.observeZonScalar(target, s.next_order, s.zonResultType(p, imp.res_ty));
+        const observation = try s.observeZonScalar(target, s.next_order, s.zonResultType(p, imp.res_ty), .{ .inst = i, .baseline = s.baseline });
         try s.scalars.append(s.arena, observation);
         s.next_order += 1;
         return s.scalarLocal(observation.read.value);
@@ -12804,7 +12848,7 @@ fn ignoredDiagnostic(s: *Sema, node: Ast.Node.Index, comptime fmt: []const u8, a
     const message = scratch.print(fmt, args) catch |err| return err;
     var d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
     const notes = scratch.alloc(Diagnostic.Note, messages.len) catch |err| return err;
-    for (notes, messages) |*note, text| note.* = .{ .location = d.location, .span = d.span, .message = text };
+    for (notes, messages) |*note, text| note.* = .{ .file = null, .location = d.location, .span = d.span, .message = text };
     d.notes = notes;
     s.diagnostic = d;
     return error.TypeMismatch;
@@ -13859,10 +13903,10 @@ fn integerAbs(s: *Sema, operand: Operand) !Operand {
     return s.binary(.sub_wrap, to, flipped, mask);
 }
 
-fn negate(s: *Sema, operand: Operand, wrap: bool) !Operand {
+fn negate(s: *Sema, source: ?Inst.Index, operand: Operand, wrap: bool) !Operand {
     if (operand == .literal) return .{ .literal = try std.math.sub(Literal, 0, operand.literal) };
     if (!wrap and operand.value.ty.signedness() == .unsigned) return error.UnsupportedExpression;
-    return s.binary(if (wrap) .sub_wrap else .sub, operand.value.ty, .{ .literal = 0 }, operand);
+    return s.arithmetic(if (source) |i| .{ .inst = i } else null, if (wrap) .subwrap else .sub, .{ .literal = 0 }, operand);
 }
 
 // A vector array has two physical strides. The next vector starts after
@@ -14462,7 +14506,17 @@ fn floatFromInteger(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir
     // Zig 0.17.1's comptime @floatFromInt goes through f128. @floatCast
     // on a comptime_int instead rounds directly to the requested format.
     if (explicit) return s.castFloat(.{ .float_literal = try n.toFloat(f128, true) }, width, true);
-    return s.castFloat(numberLocal(n), width, false);
+    return s.castFloat(numberLocal(n), width, false) catch |err| {
+        if (err == error.TypeMismatch and n == .small) s.reason = .{ .out_of_range = .{
+            .value = n.small,
+            .bits = @backingInt(width),
+            .name = switch (width) {
+                inline .word, .dword, .qword => |w| @typeName(ir.FloatType(w)),
+                .byte => unreachable,
+            },
+        } };
+        return err;
+    };
 }
 
 fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
@@ -17308,7 +17362,22 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
         .name = null,
         .tag = tag,
         .nonexhaustive = input.nonexhaustive,
-        .fields = if (empty) .empty else try enum_tags.reify(arena, tag, input.nonexhaustive, labels, values),
+        .fields = if (empty) .empty else enum_tags.reify(arena, tag, input.nonexhaustive, labels, values) catch |err| {
+            if (err == error.OutOfRange) {
+                var buf: [2]Ast.Node.Index = undefined;
+                const operand = p.tree.builtinCallParams(&buf, args.node).?[3];
+                const list = if (p.tree.nodeTag(operand) == .address_of) p.tree.nodeData(operand).node else operand;
+                const array = p.tree.fullArrayInit(&buf, list);
+                for (values, 0..) |value, index| {
+                    s.checkRange(value, tag) catch {
+                        const node = if (array != null and array.?.ast.elements.len == values.len) array.?.ast.elements[index] else operand;
+                        s.conversionFailure(s.file, node);
+                        break;
+                    };
+                }
+            }
+            return err;
+        },
     };
     // The input slices may belong to a temporary interpreter graph.
     try pool.put(arena, .{ .site = key, .nonexhaustive = ty.nonexhaustive, .labels = ty.fields.keys(), .values = ty.fields.values() }, ty);
@@ -20526,7 +20595,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 @memset(zeros, try s.add(try s.constant(0, v.lane)));
                 return s.vectorArithmetic(if (tag == .negate) .sub else .subwrap, .{ .lane = v.lane, .refs = zeros }, v);
             }
-            if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, tag == .negate_wrap) };
+            if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(i, value.integer, tag == .negate_wrap) };
             if (tag == .negate_wrap) return error.TypeMismatch;
             if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
             if (value.extendedType() != null) return s.extendedSign(value, tag == .abs);
@@ -22118,7 +22187,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (a == .spill or b == .spill) return s.multiwordMath(tag, null, lhs, rhs),
         else => {},
     };
-    if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(i, tag, lhs.integer, rhs.integer) };
+    if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(.{ .inst = i }, tag, lhs.integer, rhs.integer) };
     switch (tag) {
         .mulwrap, .mul_sat => if (try multiwordPeer(lhs, rhs)) |ty| return s.emitWordMath(.mul_overflow, ty, lhs, rhs, if (tag == .mulwrap) .wrap else .saturate),
         .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (try multiwordPeer(lhs, rhs)) |ty| return s.multiwordMath(tag, ty, lhs, rhs),
@@ -22176,7 +22245,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         for (refs, 0..) |*r, j| {
             const a: Operand = .typed(vectorInt(lhs), try s.vectorLane(lhs, @intCast(j)));
             const b: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j)));
-            r.* = (try s.arithmetic(i, tag, a, b)).value.ref;
+            r.* = (try s.arithmetic(.{ .inst = i, .lane = @intCast(j) }, tag, a, b)).value.ref;
         }
         return .{ .int_vector = .{ .lane = lane, .refs = refs } };
     }
@@ -22672,7 +22741,7 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
         if (a.lane != lane or b.lane != lane or a.refs.len != b.refs.len) return error.TypeMismatch;
         const indices = try s.arena.alloc(?i32, a.refs.len);
         for (indices, a.refs, b.refs) |*r, x, y| {
-            const result = try s.arithmetic(root, .mod_rem, .typed(lane, x), .typed(lane, y));
+            const result = try s.arithmetic(.{ .inst = root }, .mod_rem, .typed(lane, x), .typed(lane, y));
             r.* = @intCast(s.knownInt(result) orelse return error.RuntimeArgument);
         }
         return indices;
@@ -51962,7 +52031,7 @@ pub fn decode(ty: Int, n: u64) i128 {
 
 fn checkRange(s: *Sema, n: Literal, to: Int) !void {
     if (!to.fits(n)) {
-        s.reason = .{ .out_of_range = .{ .value = n, .bits = to.bits(), .signed = to.signedness() == .signed } };
+        s.reason = .{ .out_of_range = .{ .value = n, .bits = to.bits(), .signed = to.signedness() == .signed, .name = std.enums.tagName(Int, to) } };
         return error.OutOfRange;
     }
 }
@@ -51994,27 +52063,45 @@ fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Oper
     return s.binaryRefs(operation, ty, try s.coerce(lhs, ty), try s.coerce(rhs, ty), null, null);
 }
 
+fn integerOverflow(ty: Int, value: ?Literal) Reason {
+    return .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed, .name = std.enums.tagName(Int, ty), .value = value } };
+}
+
 // Keep the logical operands before carrier alignment, especially for signed products.
 pub const OverflowSite = struct {
+    const Source = struct { inst: Inst.Index, lane: ?u32 = null };
+
     file: *const Files.File,
     node: Ast.Node.Index,
     ty: Int,
-    multiply: bool,
+    operation: ir.Op,
+    lane: ?u32,
     lhs: ir.Ref,
     rhs: ir.Ref,
 
+    fn reason(op: ir.Op, ty: Int, left: u64, right: u64) Reason {
+        const a: Literal = decode(ty, left);
+        const b: Literal = decode(ty, right);
+        return integerOverflow(ty, switch (op) {
+            .add => a + b,
+            .sub => a - b,
+            .mul => a * b,
+            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed => @divTrunc(a, b),
+            else => null,
+        });
+    }
+
     pub fn report(site: OverflowSite, s: *Sema, left: u64, right: u64) !void {
-        const a: Literal = decode(site.ty, left);
-        const b: Literal = decode(site.ty, right);
-        const value = if (site.multiply) a * b else a + b;
-        const arena = s.evaluation.scratch;
-        const name = std.enums.tagName(Int, site.ty) orelse try arena.print("{s}{d}", .{ if (site.ty.signedness() == .signed) "i" else "u", site.ty.bits() });
-        const message = try arena.print("overflow of integer type '{s}' with value '{d}'", .{ name, value });
-        s.report(site.file, site.file.program.tree.nodeToSpan(site.node), .{ .lowering = message });
+        const span = site.file.program.tree.nodeToSpan(site.node);
+        s.report(site.file, span, reason(site.operation, site.ty, left, right));
+        if (site.lane) |index| {
+            const message = try s.evaluation.scratch.print("when computing vector element at index '{d}'", .{index});
+            try s.addNote(&s.diagnostic.?, site.file, span, message);
+        }
     }
 };
 
-fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, source: ?Inst.Index) !Operand {
+fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, source: ?OverflowSite.Source) !Operand {
     if (ty == Program.zero_bit) switch (operation) {
         .add_wrap, .sub_wrap, .mul_wrap => {
             if (flag) |out| out.* = lhs;
@@ -52055,11 +52142,12 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
     }
     const left = s.values.items[l].kind;
     const right = s.values.items[r].kind;
-    const site: ?OverflowSite = if (source) |i| .{
+    const site: ?OverflowSite = if (source) |src| .{
         .file = s.file,
-        .node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline),
+        .node = expression_site.instruction(s.file.program.zir, s.baseline, src.inst.toRef()) orelse s.baseline,
+        .lane = src.lane,
         .ty = ty,
-        .multiply = operation == .mul,
+        .operation = operation,
         .lhs = lhs,
         .rhs = rhs,
     } else null;
@@ -52073,7 +52161,7 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
                 return err;
             };
             s.reason = switch (err) {
-                error.Overflow => .{ .overflow = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } },
+                error.Overflow => OverflowSite.reason(operation, ty, s.values.items[lhs].kind.constant, s.values.items[rhs].kind.constant),
                 error.DivisionByZero => .division_by_zero,
                 error.UnexpectedRemainder => .unexpected_remainder,
             };
@@ -52338,6 +52426,26 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
     };
     if (arg.toIndex()) |i| if (p.tag(i) == .decl_val) {
         if (try s.nominalLocal(arg)) |ty| return ty;
+    };
+    // An inferred file constant has no declared storage type. Resolve its
+    // initializer before taking its address, just as for a value query.
+    if (arg.toIndex()) |i| if (p.tag(i) == .decl_ref) inferred: {
+        const found = try s.caller.lookup(try p.declName(arg));
+        if (found != .file) break :inferred;
+        const decl = p.decls.values()[found.file];
+        if (decl.kind != .@"const" or decl.type_body != null) break :inferred;
+        const body = decl.value_body orelse break :inferred;
+        const root = (p.result(body) catch break :inferred).toIndex() orelse break :inferred;
+        if (!error_flow.isCall(p.tag(root))) break :inferred;
+        const value = try s.rootLocal(i);
+        const child, _ = value.scalarArgument() catch break :inferred;
+        return .{ .undef = .{ .single_pointer = .{
+            .child = .{ .scalar = child },
+            .writable = false,
+            .is_volatile = false,
+            .optional = false,
+            .alignment = null,
+        } } };
     };
     if (arg.toIndex()) |i| if (p.tag(i) == .load) {
         const ptr = p.data(i).un_node.operand;
@@ -54611,6 +54719,18 @@ fn conversionFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) vo
 
 fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
     s.diagnostic = sourceDiagnostic(file, span, reason);
+}
+
+fn addNote(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span, message: []const u8) !void {
+    const notes = try s.evaluation.scratch.alloc(Diagnostic.Note, d.notes.len + 1);
+    @memcpy(notes[0..d.notes.len], d.notes);
+    notes[d.notes.len] = .{
+        .file = if (std.mem.eql(u8, d.file, file.path)) null else file.path,
+        .location = file.program.lines.location(span.main).?,
+        .span = .{ .start = span.start, .main = span.main, .end = span.end },
+        .message = message,
+    };
+    d.notes = notes;
 }
 
 fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason) Diagnostic {
@@ -63963,6 +64083,11 @@ fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: enum { parameter, r
         break :blk try s.evaluation.scratch.print("{s} '{s}' not allowed", .{ prefix, name });
     };
     s.report(s.file, span, .{ .lowering = message });
+    if (ty == .nominal_type) {
+        const t = ty.nominal_type;
+        const owner = &t.file.program;
+        try s.addNote(&s.diagnostic.?, t.file, owner.tree.nodeToSpan(owner.zir.getOpaqueDecl(t.index).src_node), "opaque declared here");
+    }
     return error.TypeMismatch;
 }
 
@@ -66867,7 +66992,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .abs => return s.integerAbs(try s.expression(d.un_node.operand, depth + 1, null)),
         .negate, .negate_wrap => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
-            return s.negate(operand, tag == .negate_wrap);
+            return s.negate(i, operand, tag == .negate_wrap);
         },
         .bit_not, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         // Keep spilled intermediates until the complete expression narrows.
@@ -66876,7 +67001,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
-            return s.arithmetic(i, p.tag(i), lhs, rhs);
+            return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs);
         },
         .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
@@ -67139,6 +67264,15 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
         return numberLocal(result);
     }
     if (lhs != .integer) return error.UnsupportedExpression;
+    errdefer {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        var buf: [2]Ast.Node.Index = undefined;
+        if (p.tree.builtinCallParams(&buf, node)) |args| {
+            if (args.len == 2) s.conversionFailure(s.file, args[1]);
+        } else if (p.tree.nodeTag(node) == .shl or p.tree.nodeTag(node) == .shr) {
+            s.conversionFailure(s.file, p.tree.nodeData(node).node_and_node[1]);
+        }
+    }
     return .{ .integer = try s.typedShift(tag, lhs.integer.value, bin.rhs, depth) };
 }
 
@@ -67226,7 +67360,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const left = s.values.items[operand].kind;
     const shifted = if (left == .constant and right == .constant) folded: {
         const n = op.eval(width, left.constant, right.constant) catch |err| {
-            s.reason = .{ .overflow = .{ .bits = ty.bits(), .signed = signed } };
+            s.reason = integerOverflow(ty, if (tag == .shl_exact) @as(Literal, decode(ty, s.values.items[lhs.ref].kind.constant)) << @intCast(right.constant) else null);
             return err;
         };
         break :folded try s.add(.{ .width = width, .kind = .{ .constant = n } });
@@ -67235,7 +67369,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     return Operand.typed(ty, if (padded and tag == .shl) try s.restorePadding(ty, shifted, .low) else shifted);
 }
 
-fn arithmetic(s: *Sema, source: ?Inst.Index, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
+fn arithmetic(s: *Sema, source: ?OverflowSite.Source, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {
     const peer = try commonType(lhs, rhs);
     const unsigned = peer != null and peer.?.signedness() == .unsigned;
     const op: ir.Op = switch (tag) {
@@ -67292,7 +67426,7 @@ fn arithmetic(s: *Sema, source: ?Inst.Index, tag: Inst.Tag, lhs: Operand, rhs: O
         };
         return .{ .literal = n };
     };
-    const site = if (s.evaluation.depth != 0 and (op == .add or op == .mul)) source else null;
+    const site = if (s.evaluation.depth != 0 and (op == .add or op == .sub or op == .mul or op.signedDivision())) source else null;
     const result = try s.binaryRefs(op, ty, try s.coerce(lhs, ty), try s.coerce(rhs, ty), null, site);
     if (s.runtime_safety and s.panic_use == .none and source != null and (op == .add or op == .sub or op == .mul) and s.values.items[result.value.ref].kind != .constant)
         s.panic_use = .safety;
@@ -67811,7 +67945,7 @@ fn labelLimit(zir: *const frontend.Zir, i: Inst.Index, depth: u32) u32 {
 
 fn switchNote(s: *Sema, node: Ast.Node.Index, message: []const u8) Diagnostic.Note {
     const d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
-    return .{ .location = d.location, .span = d.span, .message = message };
+    return .{ .file = null, .location = d.location, .span = d.span, .message = message };
 }
 
 fn switchEnumNode(s: *Sema, ty: *const Enum) ?Ast.Node.Index {
