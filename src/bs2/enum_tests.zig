@@ -9,6 +9,52 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern union defaults reinterpret captured bytes at the field offset" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const bytes = [_]u8{ 9, 23, 42, 77 };
+        \\    const U = extern union { word: u32, byte: u8 };
+        \\    const S = extern struct { prefix: u32, u: U = @as(*align(1) const U, @ptrCast(&bytes)).* };
+        \\    const x: S = .{ .prefix = 5 };
+        \\    if (x.u.word != 0x4d2a1709 or x.prefix != 5) return 1;
+        \\    return x.u.byte;
+        \\}
+    , "start", 9);
+}
+
+test "a local union namespace global changes tag and payload together" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u16, b: u32, var state: @This() = undefined; };
+        \\    U.state = .{ .a = 321 };
+        \\    if (U.state != .a or U.state.a != 321) return 1;
+        \\    U.state = .{ .b = 123456 };
+        \\    if (U.state == .a or U.state.b != 123456) return 2;
+        \\    return 43;
+        \\}
+    , "start", 43);
+}
+
+test "a nested untagged union exposes its empty payload at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Inner = union { some: u8, none: void };
+        \\    const Wrapper = struct { prefix: u32, inner: Inner };
+        \\    const val: Wrapper = .{ .prefix = 1, .inner = .{ .none = {} } };
+        \\    comptime if (val.inner.none != {}) @compileError("expected void");
+        \\    const full: Wrapper = .{ .prefix = 4, .inner = .{ .some = 37 } };
+        \\    comptime if (full.inner.some != 37) @compileError("expected payload");
+        \\    return 39;
+        \\}
+    , "start", 39);
+}
+
 test "extern fields retain a captured singleton enum's storage and identity" {
     var s = Session.init(gpa);
     defer s.deinit();

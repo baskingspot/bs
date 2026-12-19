@@ -4579,6 +4579,8 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         if (ty.toIndex() == null or p.tag(ty.toIndex().?) != .array_type) {
             if (scope == .local or (owner != null and bound.enclosing != null and bound.enclosing.?.source != null)) {
                 if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                // Let staticContainer resolve @This() against the union namespace.
+                if (owner != null and p.data(owner.?).extended.opcode == .union_decl and names.isThis(&p.zir, ty)) break :blk null;
                 local_cell = try p.undefinedStorage(decl, ty, owner);
             }
             break :blk null;
@@ -12783,7 +12785,7 @@ const NamedParams = struct {
             return .{ .tagged = try p.unionVariants(s.symbols, "", child, variants, null) };
         }
         const u = try s.localUnionDecl(child);
-        if (u.fields.count() > 256 or p.zir.getUnionDecl(child).kind != .tagged_enum) return error.UnsupportedSignature;
+        if (u.fields.count() > 256 or (decl.kind != .tagged_enum and decl.kind != .auto)) return error.UnsupportedSignature;
         var has_slice = false;
         if (!u.tag_only) for (u.fields.values()) |ty| if (ty != .void_type) {
             if (try u.slicePayload(ty) != null) {
@@ -26893,7 +26895,7 @@ pub fn constructorBits(s: *Sema, file: *const Files.File, ty: Program.Factory.No
 
 // A field default may read the byte image of a captured constant. Resolve
 // both captures in the declaring struct before interpreting the low bits.
-fn packedDefaultImage(s: *Sema, owner: Inst.Index, dest: PackedType, load: Inst.Index, depth: u32) !Number {
+fn defaultImageOperands(s: *Sema, owner: Inst.Index, dest: Inst.Ref, layout: Layout, load: Inst.Index, depth: u32) ![]const Inst.Ref {
     const p = &s.file.program;
     const addr = p.data(load).un_node.operand.toIndex() orelse return error.TypeMismatch;
     if (p.tag(addr) != .as_node) return error.UnsupportedExpression;
@@ -26902,21 +26904,27 @@ fn packedDefaultImage(s: *Sema, owner: Inst.Index, dest: PackedType, load: Inst.
     const q: LayoutQuery = .{ .sema = s, .file = s.file };
     const one = try q.singlePointer(as.dest_type, depth) orelse return error.TypeMismatch;
     const child = try s.unionPayloadType(s.file, owner, one.child);
-    if (child != dest.def.ref or dest.def.file != s.file or one.writable or one.is_volatile or one.allow_zero) return error.TypeMismatch;
+    if (child != dest or one.writable or one.is_volatile or one.allow_zero) return error.TypeMismatch;
     if (p.tag(cast.source.toIndex() orelse return error.TypeMismatch) != .ref) return error.UnsupportedExpression;
     const base = referenceBase(p, cast.source).toIndex() orelse return error.TypeMismatch;
     const slot = Program.generic.captureSlot(p.zir, base) orelse return error.UnsupportedCapture;
     const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
     if (capture != .instruction or p.tag(capture.instruction) != .array_init) return error.UnsupportedCapture;
     const array = try q.array(try p.arrayInit(capture.instruction), null);
-    const layout = q.integerShape(dest.carrier.bits()).layout;
     const alignment = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
     if (!array.elem.same(.byte) or array.len() < layout.size or alignment > 1) return error.TypeMismatch;
+    return array.storage.operands[0..layout.size];
+}
+
+fn packedDefaultImage(s: *Sema, owner: Inst.Index, dest: PackedType, load: Inst.Index, depth: u32) !Number {
+    if (dest.def.file != s.file) return error.TypeMismatch;
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const layout = q.integerShape(dest.carrier.bits()).layout;
     if (layout.size > 8) return error.UnsupportedSignature;
     var bytes: [8]u8 = undefined;
-    for (array.storage.operands[0..layout.size], 0..) |operand, j| {
+    for (try s.defaultImageOperands(owner, dest.def.ref, layout, load, depth), 0..) |operand, j| {
         if (operand == .undef) return error.Uninitialized;
-        try constant_data.write(p, bytes[j..], array.elem.scalar, operand);
+        try constant_data.write(&s.file.program, bytes[j..], Program.Element.byte.scalar, operand);
     }
     return .{ .small = std.mem.readVarInt(u64, bytes[0..layout.size], .little) & ir.lowMask(@intCast(dest.carrier.bits())) };
 }
@@ -26975,6 +26983,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local };
     var word_count = elem.record.fields.len;
     var arrays = false;
+    var has_union = false;
     for (elem.record.fields) |field| {
         if (field.fixed) return .{ .record = record };
         if (field.ty == .array) {
@@ -26982,6 +26991,12 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
             if (a.elem != .scalar or a.elem.scalar == .optional or a.elem.scalar.zeroBit()) return .{ .record = record };
             word_count = word_count - 1 + a.count();
             arrays = true;
+            continue;
+        }
+        if (field.ty == .tagged and field.ty.tagged.captured) {
+            // Scalar and void variants write the payload and safety tag directly.
+            for (field.ty.tagged.variants) |v| if (v.ty.toIndex() != null) return .{ .record = record };
+            has_union = true;
             continue;
         }
         if (field.ty == .slice) {
@@ -27000,7 +27015,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
         if (v.kind != .store) continue;
         var offset = v.kind.store.offset;
         if (v.kind.store.ptr != ptr) {
-            if (!arrays) continue;
+            if (!arrays and !has_union) continue;
             const address = try s.baseAddress(v.kind.store.ptr) orelse continue;
             if (address.base != ptr) continue;
             offset += @intCast(address.offset);
@@ -27034,7 +27049,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     if (arrays and words.items.len != word_count) return .{ .record = record };
     const output = try s.arena.create(Comptime.RecordOutput);
     output.* = .{ .ty = elem.record, .words = words, .storage = storage };
-    if (words.items.len == word_count) record.frozen = output else record.backing = output;
+    if (!has_union and words.items.len == word_count) record.frozen = output else record.backing = output;
     return .{ .record = record };
 }
 
@@ -28414,11 +28429,20 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (std.mem.eql(u8, field.name, explicit.name)) break true;
         } else false;
         if (field.ty == .tagged and field.ty.tagged.tag_offset == null and field.default_body != null) {
-            try s.checkZeroes(record, field);
-            if (!overridden) {
-                try s.clearVariant(ptr, offset + field.offset, field.ty.tagged.layout);
-                initialized += 1;
+            if (!std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedSignature;
+            const p = &s.file.program;
+            const t = field.ty.tagged;
+            const load = (try p.result(field.default_body.?)).toIndex() orelse return error.UnsupportedSignature;
+            if (p.tag(load) == .deref) {
+                const operands = try s.defaultImageOperands(record.inst, t.inst.toRef(), t.layout, load, depth);
+                if (overridden) continue;
+                for (operands, 0..) |operand, j| try s.storeScalar(ptr, offset + field.offset + @as(u32, @intCast(j)), .{ .integer = byte }, operand, depth);
+            } else {
+                try s.checkZeroes(record, field);
+                if (overridden) continue;
+                try s.clearVariant(ptr, offset + field.offset, t.layout);
             }
+            initialized += 1;
             continue;
         }
         if (reified_default) |n| {
@@ -30711,6 +30735,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         if (s.variables.get(dest)) |variable| if (variable.packed_type != null) return error.UnsupportedBody;
         if (try s.packedVariable(dest)) |target| return target.store(s, inst.toRef(), stores, null);
         var destination = s.locals.get(dest);
+        if (destination == null) if (try s.globalBinding(dest)) |binding| {
+            const g = binding.dependency.kind.global;
+            if (g.ty == .union_storage and !g.read_only) destination = try s.globalLocal(binding, dest);
+        };
         if (s.elementTarget(dest)) |target| if (s.locals.get(target.lhs)) |base| {
             if (base == .union_array) destination = .{ .union_slot = (try s.checkedElement(target, 0, .store)).union_slot };
         };
