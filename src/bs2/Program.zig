@@ -7483,6 +7483,17 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
     return resolver.fileRecord(ref, .value);
 }
 
+pub fn recordAddressElement(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?Element {
+    const ptr = try pointer.decode(&p.zir, ref) orelse return null;
+    if (ptr.passing != .writable) return null;
+    const child = try p.typeOperand(ptr.elem);
+    const i = child.toIndex() orelse return null;
+    if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, i)) |slot|
+        return .{ .record_address = try resolver.capturedRecord(slot) orelse return null };
+    if (p.tag(i) != .decl_val) return null;
+    return .{ .record_address = try p.resultRecord(child, resolver, context) orelse return null };
+}
+
 fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
     return switch (p.tag(i)) {
         .decl_val, .field_ptr_load, .import => true,
@@ -7841,6 +7852,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return resolver.resolveResult(ref, .plain);
             }
             if (p.tag(last) == .ptr_type) if (try pointer.decode(&p.zir, last.toRef())) |ptr| {
+                if (!c_abi and body.len == 4 and p.tag(body[1]) == .ptr_type and
+                    ptr.elem == body[1].toRef() and (ptr.passing == .slice or ptr.passing == .mutable_slice) and
+                    try pointer.plainChild(&p.zir, p.data(body[1]).ptr_type) == body[0].toRef())
+                {
+                    if (try p.recordAddressElement(ptr.elem, resolver, context)) |elem|
+                        return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
+                }
                 const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
                 if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or (body.len == 2 and ptr.elem == .anyopaque_type))) {
                     const child = try p.optionalChild(ptr.elem, resolver);

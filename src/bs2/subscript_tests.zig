@@ -572,6 +572,89 @@ test "empty ranges on undefined many pointers need no address" {
     try testing.expectError(error.Uninitialized, s.begin("export fn start() usize { return @as([*]u16, undefined)[6..7].len; }", "start"));
 }
 
+test "returned record pointers from an undefined empty range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { name: []const u8 };
+        \\fn items() []*Item { return @as([*]*Item, undefined)[3..
+    ;
+    const suffix =
+        \\]; }
+        \\export fn start() u8 {
+        \\    var result: u8 = 7;
+        \\    for (items()) |item| result += item.name[0];
+        \\    return result;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "3" ++ suffix, "start", 7);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "4" ++ suffix, "start"));
+}
+
+test "returned record pointers resolve the enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Item = struct { name: []const u8 };
+        \\        const List = struct {
+        \\            fn items(self: *List) []*Item {
+        \\                _ = self;
+        \\                return @as([*]*Item, undefined)[0..0];
+        \\            }
+        \\        };
+        \\        fn run() u8 {
+        \\            var list: List = undefined;
+        \\            for (list.items()) |item| return item.name[0];
+        \\            return 42;
+        \\        }
+        \\    };
+        \\    return S.run();
+        \\}
+    , "start", 42);
+}
+
+test "returned record pointers load each pointee in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { name: []const u8, links: [2]*@This() };
+        \\fn items(node: *Node) []*Node { return node.links[0..]; }
+        \\export fn start() u8 {
+        \\    var a: Node = undefined;
+        \\    var b: Node = undefined;
+        \\    a = Node{ .name = "A", .links = .{ &b, &a } };
+        \\    b = Node{ .name = "C", .links = .{ &a, &b } };
+        \\    var result: u8 = 0;
+        \\    for (items(&a)) |item| result = result * 2 + item.name[0];
+        \\    return result;
+        \\}
+    , "start", 199);
+}
+
+test "returned record pointers require live writable slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const Node = struct { links: [2]*@This() }; ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn items(node: *const Node) []*Node { return node.links[0..]; }
+        \\export fn start() usize {
+        \\    var a: Node = undefined;
+        \\    a = Node{ .links = .{ &a, &a } };
+        \\    return items(&a).len;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\fn items() []*Node {
+        \\    var a: Node = undefined;
+        \\    a = Node{ .links = .{ &a, &a } };
+        \\    return a.links[0..];
+        \\}
+        \\export fn start() usize { return items().len; }
+    , "start"));
+}
+
 test "root pointer slices scale integer addresses and retain remaining length" {
     var s = Session.init(gpa);
     defer s.deinit();

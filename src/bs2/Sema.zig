@@ -29791,8 +29791,10 @@ fn comptimeSliceBounds(s: *Sema, op: subscript.Operands, first: Inst.Ref, depth:
     return .{ start, end };
 }
 
+const UndefinedMany = struct { elem: Program.Element, attrs: pointer.Attributes };
+
 // pointer.Info only represents integer children. Keep void distinct from u0.
-fn undefinedVoidMany(s: *Sema, source: Inst.Ref) !?pointer.Attributes {
+fn undefinedNonIntMany(s: *Sema, source: Inst.Ref) !?UndefinedMany {
     const p = &s.file.program;
     const i = source.toIndex() orelse return null;
     if (p.tag(i) != .as_node) return null;
@@ -29800,17 +29802,25 @@ fn undefinedVoidMany(s: *Sema, source: Inst.Ref) !?pointer.Attributes {
     const dest = cast.dest_type.toIndex() orelse return null;
     if (cast.operand != .undef or p.tag(dest) != .ptr_type) return null;
     const ptr = p.data(dest).ptr_type;
-    if (ptr.size != .many or ptr.flags.has_sentinel or p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != .void_type) return null;
+    if (ptr.size != .many or ptr.flags.has_sentinel) return null;
+    const child = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+    if (child != .void_type) {
+        if (child.toIndex() == null or p.tag(child.toIndex().?) != .ptr_type) return null;
+        _ = try pointer.plainChild(&p.zir, ptr);
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        const elem = try p.recordAddressElement(child, &params, s.caller.context(s.symbols)) orelse return null;
+        return .{ .elem = elem, .attrs = .{ .is_const = !ptr.flags.is_mutable, .is_volatile = false, .allow_zero = ptr.flags.is_allowzero } };
+    }
     const info = try s.pointerReflection(ptr);
     if (info.attrs.is_volatile) return error.UnsupportedSignature;
-    return info.attrs;
+    return .{ .elem = .{ .scalar = .void_value }, .attrs = info.attrs };
 }
 
-fn undefinedMany(s: *Sema, source: Inst.Ref, depth: u32) !?struct { scalar: Program.Scalar, attrs: pointer.Attributes } {
-    if (try s.undefinedVoidMany(source)) |attrs| return .{ .scalar = .void_value, .attrs = attrs };
+fn undefinedMany(s: *Sema, source: Inst.Ref, depth: u32) !?UndefinedMany {
+    if (try s.undefinedNonIntMany(source)) |info| return info;
     const ty = try s.undefinedType(source, depth) orelse return null;
     if (ty != .pointer or ty.pointer.size != .many) return error.TypeMismatch;
-    return .{ .scalar = .{ .integer = ty.pointer.child }, .attrs = ty.pointer.attrs };
+    return .{ .elem = .{ .scalar = .{ .integer = ty.pointer.child } }, .attrs = ty.pointer.attrs };
 }
 
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
@@ -29830,7 +29840,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const source = referenceBase(&s.file.program, lhs);
         if (try s.undefinedMany(source, depth + 1)) |info| {
             const attrs = info.attrs;
-            const elem: Program.Element = .{ .scalar = info.scalar };
+            const elem = info.elem;
             const start = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
             const end = try s.coerce(try s.expression(op.slice_end.end, depth + 1, usize_type), usize_type);
             try s.checkBound(start, .lte, end);
@@ -29840,7 +29850,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const known = s.knownInt(len);
             if (known) |n| {
                 if (n != 0) return error.Uninitialized;
-            } else if (!elem.scalar.zeroBit()) return error.Uninitialized;
+            } else if (elem.layout().size != 0) return error.Uninitialized;
             const proof = s.offsetProof(attrs.alignment, attrs.allow_zero, elem, start);
             return .{ .sequence = .{
                 .elem = elem,
