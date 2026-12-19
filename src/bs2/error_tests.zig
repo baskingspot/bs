@@ -1721,6 +1721,37 @@ test "recursive try forwards a record, null and distinct ranked failures" {
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(11); }", "start", 21);
 }
 
+test "a failed while poll returns before the switch in its body" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { n: u32, extra: u32 };
+        \\fn next(n: *u32) error{Bad}!?Item {
+        \\    n.* += 1;
+        \\    if (n.* == 3) return null;
+        \\    if (n.* > 3) return error.Bad;
+        \\    return .{ .n = n.*, .extra = 20 };
+        \\}
+        \\fn find(n: *u32, target: u32) error{Bad}!u32 {
+        \\    while (try next(n)) |item| {
+        \\        switch (item.n) {
+        \\            1 => return item.extra + target,
+        \\            else => {},
+        \\        }
+        \\    }
+        \\    return 9;
+        \\}
+        \\fn check(start: u32) u32 {
+        \\    var n = start;
+        \\    const result = find(&n, 2) catch 70;
+        \\    return result + n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(0); }", "run", 23);
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(1); }", "run", 12);
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(3); }", "run", 74);
+}
+
 test "expanded while try exits on a matching record, exhaustion or poll failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1748,6 +1779,36 @@ test "expanded while try exits on a matching record, exhaustion or poll failure"
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(2); }", "start", 22);
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(4); }", "start", 3);
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(5); }", "start", 77);
+}
+
+test "a catch return in the while condition exits before the body's switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn next(n: *u32) error{TooFar}!?Pair {
+        \\    n.* += 1;
+        \\    if (n.* == 3) return null;
+        \\    if (n.* > 3) return error.TooFar;
+        \\    return .{ .a = n.*, .b = 20 };
+        \\}
+        \\fn find(seed: u32) error{Bad}!u32 {
+        \\    var n = seed;
+        \\    while (next(&n) catch return error.Bad) |pair| {
+        \\        switch (pair.a) {
+        \\            2 => return pair.a + pair.b,
+        \\            else => continue,
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = find(0) catch return 1;
+        \\    const b = find(2) catch return 2;
+        \\    const c = find(3) catch 17;
+        \\    return a + b + c;
+        \\}
+    , "start", 42);
 }
 
 test "recursive try propagates the base case status and error identity" {
@@ -8102,6 +8163,27 @@ test "private payloads reject unsupported signatures and dropped results" {
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
     try testing.expectError(error.TypeMismatch, compile(&s, "fn get() error{Bad}!u8 { return 1; } fn bad() u8 { return try get(); } test { _ = bad(); }"));
     try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
+}
+
+test "try nested in an integer peer returns only from the selected inline arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn leaf(x: usize) error{Bad}!usize {
+        \\    if (x == 0) return error.Bad;
+        \\    return x;
+        \\}
+        \\inline fn inner(ok: bool, x: usize) error{Bad}!usize {
+        \\    const value = if (ok) (try leaf(x)) + 2 else 0;
+        \\    return value + 3;
+        \\}
+        \\fn run(ok: bool, x: usize) usize {
+        \\    return inner(ok, x) catch 19;
+        \\}
+        \\export fn start() usize {
+        \\    return run(true, 7) + run(true, 0) + run(false, 0);
+        \\}
+    , "start", 34);
 }
 
 test "inline try joins inside the taken arm and returns to the calling expression" {

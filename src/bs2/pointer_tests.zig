@@ -5455,6 +5455,47 @@ test "incomplete pointer reads retain the declared packed field type" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a caller record field can point at a named record during the call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Cell = struct { n: u32 };
+        \\const Holder = struct { ptr: *Cell };
+    ;
+    const head = types ++ "export fn start() u32 { var h: Holder = undefined; return run(&h); }";
+    const direct = head ++ "fn run(h: *Holder) u32 {";
+    const body =
+        \\    var cell: Cell = .{ .n = 9 };
+        \\    h.ptr = &cell;
+        \\    h.ptr.n += 33;
+        \\    return cell.n;
+        \\}
+    ;
+    try tests.checkSource(&s, direct ++ body, "start", 42);
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return extern struct { n: T }; }
+        \\const Holder = struct { result: u32, ptr: *Box(u32) };
+        \\const Handle = opaque {};
+        \\fn run(raw: *Handle) void {
+        \\    const h: *Holder = @ptrCast(@alignCast(raw));
+        \\    var cell: Box(u32) = .{ .n = 11 };
+        \\    h.ptr = &cell;
+        \\    const saved = h.ptr;
+        \\    saved.n += 3;
+        \\    h.result = cell.n;
+        \\}
+        \\export fn start() u32 { var h: Holder = undefined; run(@ptrCast(&h)); return h.result; }
+    , "start", 14);
+    try testing.expectError(error.TypeMismatch, s.begin(direct ++ "var other: Holder = undefined; h.ptr = &other; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn run(h: *const Holder) u32 {" ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(direct ++ "h.ptr = &Cell{ .n = 9 }; return 0; }", "start"));
+    const leak = types ++ "export fn start() u32 { var h: Holder = undefined; return run(&h).n; }" ++
+        "fn run(h: *Holder) *Cell { var cell: Cell = .{ .n = 9 }; h.ptr = &cell;";
+    try testing.expectError(error.Lowering, s.begin(leak ++ "return &cell; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(leak ++ "return h.ptr; }", "start"));
+    try tests.checkSource(&s, direct ++ body, "start", 42);
+}
+
 test "record pointer field aliases preserve pointee access across calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6051,11 +6092,13 @@ test "factory pointer loads and stores check specialization, const and local lif
         .{ "i32", "", "m.slot = value;", error.TypeMismatch },
         .{ "u32", "const ", "m.slot = value;", error.TypeMismatch },
         .{ "i32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", error.TypeMismatch },
-        .{ "u32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", error.UnsupportedBody },
+        .{ "u32", "", "m.slot = &cells.Cell(u32){ .raw = value.raw };", error.TypeMismatch },
     }) |case| {
         files[0].bytes = std.fmt.comptimePrint(source, .{ case[0], case[1], case[2], case[1] });
         try testing.expectError(case[3], s.beginFiles(&files, "start"));
     }
+    files[0].bytes = std.fmt.comptimePrint(source, .{ "u32", "", "_ = value; var x: cells.Cell(u32) = .init(0); m.slot = &x;", "" });
+    try tests.checkFiles(&s, &files, "start", 0);
     files[0].bytes = std.fmt.comptimePrint(source, .{ "u32", "", "const old = m.slot; m.slot = value; _ = old.bump(3);", "" });
     try s.beginFiles(&files, "start");
     var cells: [64]memory.Cell = undefined;
@@ -11417,6 +11460,32 @@ test "a writable argument alone does not establish an initialized value" {
     const read = "return @truncate(status + 1); }";
     try testing.expectError(error.Uninitialized, s.begin(source ++ "leave(&status);" ++ read, "start"));
     try testing.expectError(error.Uninitialized, s.begin(source ++ "set(&status); status = undefined;" ++ read, "start"));
+}
+
+test "scalar reads after byte slice calls observe only bytes actually written" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn bytes(p: *u64) *[8]u8 { return @ptrCast(p); }
+        \\fn full(b: []u8) void { @memset(b, 0x12); b[0] = 7; }
+        \\fn partial(b: []u8) void { b[0] = 7; }
+        \\fn empty(_: []u8) void {}
+    ;
+    const start = head ++ "export fn start() u64 { var x: u64 = undefined; ";
+    inline for (.{ "full", "partial", "empty" }, .{ 0x1212121212121207, error.Uninitialized, error.Uninitialized }) |writer, expected| {
+        try tests.checkSource(&s, start ++ writer ++ "(@ptrCast(&x)); return x; }", "start", expected);
+        try tests.checkSource(&s, head ++
+            \\fn indirect(write: *const fn ([]u8) void) u64 {
+            \\    var x: u64 = undefined;
+            \\    write(bytes(&x));
+            \\    return x;
+            \\}
+            \\export fn start() u64 { return indirect(
+        ++ writer ++ "); }", "start", expected);
+    }
+    try tests.checkSource(&s, start ++ "full(bytes(&x)); return @intFromBool(x == 0x1212121212121207); }", "start", 1);
+    try testing.expectError(error.Uninitialized, s.begin(start ++ "_ = &x; return x; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(start ++ "full(bytes(&x)); x = undefined; return x; }", "start"));
 }
 
 test "resetting an integer discards writes through a byte view even without a definite assignment" {

@@ -7,6 +7,128 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch argument loads only the selected width and returns on invalid sizes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn identity(n: anytype) ?u64 { return n; }
+        \\fn load(size: u8, addr: usize) !u64 {
+        \\    const bits = identity(@as(u64, switch (size) {
+        \\        1 => @as(*const u8, @ptrFromInt(addr)).*,
+        \\        2 => @as(*const u16, @ptrFromInt(addr)).*,
+        \\        4 => @as(*const u32, @ptrFromInt(addr)).*,
+        \\        8 => @as(*const u64, @ptrFromInt(addr)).*,
+        \\        else => return error.BadSize,
+        \\    })) orelse return error.BadSize;
+        \\    return bits;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u64 = 0xfedcba9876543210;
+        \\    const addr = @intFromPtr(&x);
+        \\    if ((load(1, addr) catch return 1) != 0x10) return 2;
+        \\    if ((load(2, addr) catch return 3) != 0x3210) return 4;
+        \\    if ((load(4, addr) catch return 5) != 0x76543210) return 6;
+        \\    if ((load(8, addr) catch return 7) != x) return 8;
+        \\    _ = load(3, 0) catch return 0;
+        \\    return 9;
+        \\}
+    , "start", 0);
+}
+
+test "opcode switch reads optional union fields only on the matching edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Arg = union(enum) { count: u8, info: struct { size: u8, offset: usize } };
+        \\fn read(op: u8) !?Arg {
+        \\    if (op == 4) return .{ .count = 11 };
+        \\    if (op == 5) return .{ .info = .{ .size = 17, .offset = 42 } };
+        \\    return null;
+        \\}
+        \\fn size(op: u8) !u8 {
+        \\    const arg = try read(op);
+        \\    const n = switch (op) {
+        \\        1, 2 => @sizeOf(usize),
+        \\        3, 4 => arg.?.count,
+        \\        5, 6 => arg.?.info.size,
+        \\        else => unreachable,
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((size(1) catch return 4) != 8) return 1;
+        \\    if ((size(4) catch return 5) != 11) return 2;
+        \\    if ((size(5) catch return 6) != 17) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "optional switch runs discard, guard and fallible break only on the selected edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pop(n: *usize) usize {
+        \\    n.* -= 1;
+        \\    return n.*;
+        \\}
+        \\fn read(n: usize) !usize {
+        \\    if (n == 2) return error.Bad;
+        \\    return n - 1;
+        \\}
+        \\fn step(op: u8, n: *usize) !usize {
+        \\    const addr: ?usize = switch (op) {
+        \\        7 => 0xffffffffffffffff,
+        \\        1, 3, 5 => blk: {
+        \\            _ = pop(n);
+        \\            if (n.* == 0) return error.Empty;
+        \\            break :blk try read(n.*);
+        \\        },
+        \\        else => null,
+        \\    };
+        \\    return addr orelse 99;
+        \\}
+        \\fn failed(op: u8, n: *usize) bool {
+        \\    _ = step(op, n) catch return true;
+        \\    return false;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: usize = 4;
+        \\    if ((step(2, &n) catch return 1) != 99 or n != 4) return 2;
+        \\    if ((step(3, &n) catch return 3) != 2 or n != 3) return 4;
+        \\    if (!failed(5, &n) or n != 2) return 5;
+        \\    if ((step(1, &n) catch return 6) != 0) return 7;
+        \\    if (!failed(3, &n) or n != 0) return 8;
+        \\    if ((step(7, &n) catch return 9) != 0xffffffffffffffff) return 10;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "a guarded union switch converts only the active address payload to a pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { reg: u8, generic: usize, other: usize };
+        \\const State = struct { value: Value };
+        \\fn read(state: State) error{Invalid}!usize {
+        \\    const value = state.value;
+        \\    const ptr: *const usize = switch (value) {
+        \\        .generic => |addr| @ptrFromInt(addr),
+        \\        else => return error.Invalid,
+        \\    };
+        \\    return ptr.*;
+        \\}
+        \\export fn entry() usize {
+        \\    const x: usize = 123;
+        \\    const good = read(.{ .value = .{ .generic = @intFromPtr(&x) } }) catch return 1;
+        \\    const bad = read(.{ .value = .{ .reg = 0 } }) catch 7;
+        \\    const other = read(.{ .value = .{ .other = 0 } }) catch 11;
+        \\    return good + bad + other;
+        \\}
+    , "entry", 141);
+}
+
 test "nested switches compare only matching union pointee payloads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -122,11 +244,13 @@ test "a terminal tagged switch breaks to its enclosing value arm or returns" {
 test "a nested switch breaks to the captured union arm or returns before the join" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const prefix =
         \\fn bad() error{Bad} { return error.Bad; }
         \\const Form = union(enum) { direct: u64, other: u64, index: u64, invalid };
         \\const Entry = struct { form: Form };
         \\const Format = enum { small, large };
+    ;
+    const source =
         \\fn read(entry: *const Entry, format: Format) !u64 {
         \\    const n = switch (entry.form) {
         \\        .direct, .other => |off| off,
@@ -155,12 +279,22 @@ test "a nested switch breaks to the captured union arm or returns before the joi
         \\    if (check(.{ .form = .{ .index = 2 } }, .small) != 13) return 1;
         \\    if (check(.{ .form = .{ .index = 2 } }, .large) != 19) return 2;
         \\    if (check(.{ .form = .{ .index = 3 } }, .large) != 99) return 3;
+        \\    if (check(.{ .form = .{ .index = 5 } }, .small) != 25) return 4;
+        \\    if (check(.{ .form = .{ .index = 6 } }, .small) != 99) return 5;
+        \\    return 42;
+        \\}
+        \\export fn other() u8 {
         \\    if (check(.{ .form = .{ .direct = 30 } }, .small) != 32) return 4;
         \\    if (check(.{ .form = .{ .other = 40 } }, .large) != 42) return 5;
         \\    if (check(.{ .form = .invalid }, .small) != 99) return 6;
         \\    return 42;
         \\}
-    , "run", 42);
+    ;
+    inline for (.{ "", "inline " }) |modifier| {
+        const program = prefix ++ "\n" ++ modifier ++ source;
+        try tests.checkSource(&s, program, "run", 42);
+        try tests.checkSource(&s, program, "other", 42);
+    }
 }
 
 test "a tagged switch runs a fallible binding before its labeled break" {
@@ -1165,6 +1299,39 @@ test "tagged return resolves named record variants in the declaring file" {
     try tests.checkFiles(&s, &files, "main", 40);
     files[0].bytes = head ++ " Data" ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "main"));
+}
+
+test "a field initializer calls a nested union's named self constructor across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum {
+        \\    raw, wrapped,
+        \\    const Metadata = union(Kind) {
+        \\        raw: void,
+        \\        wrapped: struct { count: u32 =
+    ;
+    const tail =
+        \\ },
+        \\        fn init(kind: Kind) Metadata {
+        \\            return switch (kind) {
+        \\                .wrapped => .{ .wrapped = .{} },
+        \\                .raw => .raw,
+        \\            };
+        \\        }
+        \\    };
+        \\};
+        \\const Box = struct { metadata: Kind.Metadata };
+        \\fn make(kind: Kind) Box { return .{ .metadata = .init(kind) }; }
+        \\export fn start() u32 {
+        \\    const a = make(.raw);
+        \\    const b = make(.wrapped);
+        \\    if (a.metadata != .raw or b.metadata != .wrapped) return 0;
+        \\    return b.metadata.wrapped.count;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "42" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "17" ++ tail, "start", 17);
 }
 
 test "tagged return keeps the declaring scope of a defaulted record field" {

@@ -313,6 +313,77 @@ test "a tuple exposes an empty union field type without requiring its layout" {
     , "probe", 42);
 }
 
+test "a zipped loop initializes a local tagged union from the second capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Context = struct { pub const Word = usize; };
+        \\const Rule = union(enum) { skip, value: usize, other: usize };
+        \\fn sum(x: usize) usize {
+        \\    var rules: [3]Rule = undefined;
+        \\    rules[0] = .{ .value = x };
+        \\    rules[1] = .{ .skip = {} };
+        \\    rules[2] = .{ .other = 5 };
+        \\    const regs = [_]usize{ 2, 11, 7 };
+        \\    var total: usize = 0;
+        \\    for (regs, rules) |reg, rule| {
+        \\        const result: union(enum) { same, val: Context.Word } = switch (rule) {
+        \\            .skip => done: { break :done .same; },
+        \\            .value => |v| done: {
+        \\                const next = v + 1;
+        \\                break :done .{ .val = next };
+        \\            },
+        \\            .other => |v| .{ .val = v },
+        \\        };
+        \\        switch (result) {
+        \\            .same => {},
+        \\            .val => |v| total += reg * v,
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn entry() usize { return sum(3); }
+    , "entry", 43);
+}
+
+test "a nested switch breaks to the union initializer or returns an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { bad: u8, generic: usize };
+        \\const State = struct { value: Value };
+        \\const Rule = union(enum) { skip, evaluate: usize };
+        \\fn sum(state: State) error{Invalid}!usize {
+        \\    var rules: [2]Rule = undefined;
+        \\    rules[0] = .{ .skip = {} };
+        \\    rules[1] = .{ .evaluate = 3 };
+        \\    var total: usize = 0;
+        \\    for (rules) |rule| {
+        \\        const result: union(enum) { same, val: usize } = switch (rule) {
+        \\            .skip => .same,
+        \\            .evaluate => |offset| done: {
+        \\                const value = state.value;
+        \\                switch (value) {
+        \\                    .generic => |v| break :done .{ .val = v + offset },
+        \\                    else => return error.Invalid,
+        \\                }
+        \\            },
+        \\        };
+        \\        switch (result) {
+        \\            .same => total += 2,
+        \\            .val => |v| total += v,
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn entry() usize {
+        \\    const good = sum(.{ .value = .{ .generic = 29 } }) catch return 1;
+        \\    const bad = sum(.{ .value = .{ .bad = 0 } }) catch 7;
+        \\    return good + bad;
+        \\}
+    , "entry", 41);
+}
+
 test "zipped arrays snapshot nested tagged union fields and retain nominal identity" {
     var s = Session.init(gpa);
     defer s.deinit();

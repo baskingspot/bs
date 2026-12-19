@@ -447,7 +447,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture != .none;
         if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
-        if (!named and (mode == .expression or mode == .inferred)) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
+        if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
             const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
             if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
@@ -943,12 +943,17 @@ const Reader = struct {
             reader.target = i;
             // A store contributes to the enclosing assignment join even when
             // the break operand has no data dependency on it.
+            var discard = false;
             if ((r.mode == .initializer or r.mode == .inferred) and outer) for (nested) |stmt| {
-                if (r.zir.instructions.items(.tag)[@backingInt(stmt)] != .store_node) continue;
+                const tag = r.zir.instructions.items(.tag)[@backingInt(stmt)];
+                if (tag == .ensure_result_non_error) discard = true;
+                if (tag != .store_node) continue;
                 var a: Arm = .init(body, try reader.result(nested, .@"break"), index);
                 a.value_block = i;
                 return a;
             };
+            // A discarded call still runs before the break on this edge.
+            if (discard) return .init(body, i.toRef(), index);
             body = nested;
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
@@ -1067,7 +1072,15 @@ const Reader = struct {
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
                 if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+            .ptr_type, .ptr_from_int => |tag| {
+                if (tag == .ptr_from_int and r.suppliesResult(i, body[next], value)) continue;
+                const load = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
+                if (load.tag != .deref) return error.UnsupportedExpression;
+                const ptr = r.zir.instructions.get(@backingInt(load.data.un_node.operand.toIndex() orelse return error.UnsupportedExpression));
+                if (ptr.tag != .as_node) return error.UnsupportedExpression;
+                const cast = r.zir.extraData(Inst.As, ptr.data.pl_node.payload_index).data;
+                if ((if (tag == .ptr_type) cast.dest_type else cast.operand) != i.toRef()) return error.UnsupportedExpression;
+            },
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
@@ -1108,6 +1121,20 @@ const Reader = struct {
                     }
                 }
                 if (ref != value) return error.UnsupportedExpression;
+            },
+            .optional_payload_safe_ptr => {
+                // The unwrap can trap. Follow the field address chain through
+                // the final load so an unrelated unwrap cannot disappear.
+                var ptr = i.toRef();
+                for (body[next..]) |user| {
+                    const inst = r.zir.instructions.get(@backingInt(user));
+                    if (inst.tag == .dbg_stmt) continue;
+                    if (inst.tag != .field_ptr and inst.tag != .field_ptr_load) return error.UnsupportedExpression;
+                    if (r.zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs != ptr) return error.UnsupportedExpression;
+                    ptr = user.toRef();
+                    if (inst.tag == .field_ptr_load) break;
+                }
+                if (ptr != source) return error.UnsupportedExpression;
             },
             .deref, .optional_payload_safe => |tag| if (value != i.toRef()) {
                 // Both can trap. The nested switch must consume this operand.

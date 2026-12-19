@@ -1054,7 +1054,11 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
 }
 
 fn dependentArray(p: *const Program, field: aggregate.Field) bool {
-    if (p.tag(field.ty.toIndex() orelse return false) != .array_type) return false;
+    switch (p.tag(field.ty.toIndex() orelse return false)) {
+        .block => return true,
+        .array_type => {},
+        else => return false,
+    }
     for (field.type_body) |i| if (p.tag(i) == .decl_val or generic.captureSlot(p.zir, i) != null) return true;
     return false;
 }
@@ -1443,7 +1447,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
-        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) {
+        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
             if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
@@ -6033,7 +6037,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
         } else {
             const ty = switch (param.ty) {
                 .parameter => |i| if (args[i] == .type_arg) try args[i].type_arg.scalar() else return null,
-                .ref => |ty| try Scalar.fromRef(ty),
+                .ref => |ty| try callee.typeValue(ty).scalar(),
                 else => return null,
             };
             const bits: u64 = switch (try p.scalarOption(ty, ref)) {

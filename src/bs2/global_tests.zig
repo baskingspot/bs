@@ -4642,6 +4642,36 @@ test "a nested handle keeps its enclosing type's callback table across edits" {
     try tests.checkSource(&s, head ++ "second" ++ tail, "start", 17);
 }
 
+test "a nested handle selects a static callback table at runtime across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Table = struct { read: *const fn () u32 };
+        \\const Handle = struct { table: *const Table };
+        \\const Owner = struct {
+        \\    io: Handle,
+        \\    fn make(len: usize) Owner {
+        \\        return .{ .io = .{ .table = if (len == 0) &direct else &indirect } };
+        \\    }
+        \\    fn first() u32 { return 4; }
+        \\    fn second() u32 { return 2; }
+        \\    const direct: Table = .{ .read = first };
+        \\    const indirect: Table = .{ .read =
+    ;
+    const tail =
+        \\ };
+        \\};
+        \\export fn start() u32 {
+        \\    const a = Owner.make(0);
+        \\    const b = Owner.make(7);
+        \\    return a.io.table.read() * 10 + b.io.table.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "second" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "first" ++ tail, "start", 44);
+    try tests.checkSource(&s, head ++ "second" ++ tail, "start", 42);
+}
+
 test "a handle borrows a local callback table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

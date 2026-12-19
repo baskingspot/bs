@@ -1741,6 +1741,63 @@ test "imported union takes size and alignment from different sibling records" {
     try tests.checkFiles(&s, &files, "start", @sizeOf(V) * 100 + @alignOf(V));
 }
 
+test "an imported record specializes direct factory aliases independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const Symbol = packed struct(u16) { value: u12 = 0, bits: u4 = 0 };
+        \\fn Table(comptime n: u16, comptime bits: u4) type {
+        \\    const mask = (1 << bits) - 1;
+        \\    return struct {
+        \\        data: [n]u8 = undefined,
+        \\        lookup: [1 << bits]Symbol = undefined,
+        \\        linked: if (bits == 3) void else [n]struct { sym: Symbol, code: u16 } = undefined,
+        \\        pub fn index(x: u16) u16 { return x & mask; }
+        \\    };
+        \\}
+        \\const Small = Table(7, 3);
+        \\const Large = Table(11, 4);
+        \\pub const Reader = struct { small: Small, large: Large, offset: u16 };
+    ;
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() usize {
+        \\    var r: lib.Reader = .{ .small = .{}, .large = .{}, .offset = 0 };
+        \\    r.offset = 22;
+        \\    return @sizeOf(lib.Reader) + r.offset;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 136);
+}
+
+test "an imported record stores a union tagged by its enclosing enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\pub const Format = enum {
+        \\    raw, framed,
+        \\    pub const Metadata = union(Format) {
+        \\        raw: void,
+        \\        framed: struct { checksum: u32 = 0, count: u32 = 0 },
+        \\    };
+        \\};
+        \\pub const Reader = struct {
+        \\    metadata: Format.Metadata,
+        \\    offset: u32,
+        \\    pub fn init(n: u32) Reader { return .{ .metadata = .raw, .offset = n }; }
+        \\};
+    ;
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() usize {
+        \\    var r: lib.Reader = .init(25);
+        \\    r.offset += 1;
+        \\    return @sizeOf(lib.Reader) + r.offset;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 42);
+}
+
 test "imported untagged union layout follows sibling payload edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2107,8 +2164,10 @@ test "methods on an options factory field share the projected storage" {
         \\const lib = @import("lib.zig");
         \\const State = struct { vm: lib.Machine(.{ .wide = true }) };
         \\fn run(state: *State) u8 {
-        \\    state.vm.set(43);
-        \\    return state.vm.read();
+        \\    state.vm.set(21);
+        \\    const a = state.vm.read();
+        \\    state.vm.set(22);
+        \\    return a + state.vm.read();
         \\}
         \\export fn start() u8 { var state: State = undefined; return run(&state); }
         },
@@ -2126,9 +2185,11 @@ test "methods on an options factory field share the projected storage" {
         },
     };
     try tests.checkFiles(&s, &files, "start", 43);
+    // Both calls to each method share one runtime specialization.
+    try testing.expectEqual(4, s.committed.?.units.count());
 }
 
-test "an expanded list method receives a union specialized by its caller's factory" {
+test "a list method receives a union specialized by its caller's factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const machine =
@@ -2269,9 +2330,10 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\}
     ;
     try tests.checkFiles(&s, &files, "start", 4294967338);
-    // The method borrows the factory's scratch layout. Queuing it would
-    // leave the next analysis unit with a dangling receiver type.
-    for (s.committed.?.units.values()) |unit| try testing.expect(!std.mem.eql(u8, unit.file, "machine.zig"));
+    // The receiver and its captures must survive queuing the method.
+    for (s.committed.?.units.values()) |unit| {
+        if (std.mem.eql(u8, unit.file, "machine.zig")) break;
+    } else return error.MissingMethod;
 
     files[1].bytes = run ++
         \\            _ = self.list.push(wrap(x));
@@ -2325,6 +2387,26 @@ test "an expanded list method receives a union specialized by its caller's facto
     defer s.gpa.free(image);
     files[1].bytes = bytes ++ "var buf = [_]u8{ @truncate(x), 17 };" ++ store;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+
+    // Both lists capture the same union instruction. Their payload sizes
+    // depend on different options, then change without editing the list.
+    files[0].bytes =
+        \\const m = @import("machine.zig");
+        \\const State = struct { a: m.Machine(.{ .wide = true }), b: m.Machine(.{ .wide = false }) };
+        \\fn run(state: *State) usize { return state.a.measure() * 10 + state.b.measure(); }
+        \\export fn start() usize { var state: State = undefined; return run(&state); }
+    ;
+    files[3].bytes = list ++ "_ = item; _ = self; return @sizeOf(T); } }; }";
+    const measure = "pub fn measure(self: *Self) usize { return self.list.push(.empty); } }; }";
+    files[1].bytes = machine ++ "const Value = union(enum) { empty, data: Word };" ++ measure;
+    try tests.checkFiles(&s, &files, "start", 168);
+    var methods: usize = 0;
+    for (s.committed.?.units.values()) |unit| {
+        if (std.mem.eql(u8, unit.file, "lib.zig")) methods += 1;
+    }
+    try testing.expectEqual(2, methods);
+    files[1].bytes = machine ++ "const Value = union(enum) { empty, data: Word, other: u64 };" ++ measure;
+    try tests.checkFiles(&s, &files, "start", 176);
 }
 
 test "layout option defaults follow architecture aliases and check the endian declaration" {
@@ -2661,6 +2743,17 @@ test "a typed local uses the nested factory alias for its initializer and method
         \\    const Array = lib.Bank(Item.Key, ?Item);
         \\    const Key = enum { a, b, c };
         \\};
+        \\const Entry = struct {
+        \\    n: u32,
+        \\    const Array = lib.Bank(Entry.Key, ?Entry);
+        \\    const Key = enum { a, b, c };
+        \\};
+        \\const Result = struct { items: Entry.Array };
+        \\fn load() Result {
+        \\    var items: Entry.Array = .filled(null);
+        \\    items.put(.b, .{ .n = 42 });
+        \\    return .{ .items = items };
+        \\}
         \\export fn start() u8 {
         \\    var items: Item.Array = .filled(null);
         \\    items.put(.b, .{ .bytes = "hello" });
@@ -2670,7 +2763,10 @@ test "a typed local uses the nested factory alias for its initializer and method
         \\    var more: Item.Array = .filled(.{ .bytes = "xy" });
         \\    more.put(.a, null);
         \\    if (more.get(.a) != null or more.get(.c) == null) return 4;
-        \\    return 42;
+        \\    const result = load();
+        \\    if (result.items.get(.a) != null) return 5;
+        \\    const entry = result.items.get(.b) orelse return 6;
+        \\    return @intCast(entry.n);
         \\}
     ;
     const lib =
