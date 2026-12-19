@@ -26,6 +26,20 @@ test "cast context rounds at the inner block type before widening" {
     , "start", 42);
 }
 
+test "cast context reaches a labeled operand through scalar builtins" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i32) u8 {
+        \\    const y: f64 = @floor(@floatFromInt(blk: { break :blk x; }));
+        \\    const z = @as(i8, @trunc(@ceil(blk: { break :blk y + 0.25; })));
+        \\    const r: f32 = @round(blk: { break :blk 0x1.ffffffp-2; });
+        \\    return if (y == -2 and z == -1 and r == 1) 42 else 1;
+        \\}
+        \\export fn start() u8 { return probe(-2); }
+    , "start", 42);
+}
+
 test "comptime vector results retain scalar calls until the interpreter runs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

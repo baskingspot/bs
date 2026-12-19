@@ -5554,8 +5554,22 @@ fn castOperandNode(tree: Ast, initializer: Ast.Node.Index) Ast.Node.Index {
     var buf: [2]Ast.Node.Index = undefined;
     while (tree.builtinCallParams(&buf, node)) |args| {
         const name = tree.tokenSlice(tree.nodeMainToken(node));
-        if (!std.mem.eql(u8, name, "@as")) break;
-        node = ungroup(tree, args[1]);
+        const info = frontend.BuiltinFn.get(tree.language, name) orelse break;
+        node = ungroup(tree, switch (info.tag) {
+            .as => args[1],
+            .float_cast,
+            .float_from_int,
+            .int_from_float,
+            .int_cast,
+            .bit_cast,
+            .truncate,
+            .floor,
+            .ceil,
+            .trunc,
+            .round,
+            => args[0],
+            else => break,
+        });
     }
     return node;
 }
