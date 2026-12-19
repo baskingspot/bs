@@ -1775,6 +1775,7 @@ pub const Element = union(enum) {
         elem: Int,
         writable: bool,
         nested: bool,
+        sentinel: ?u64 = null,
 
         pub fn element(s: Slice) Element {
             if (s.nested) return .{ .slice = .{ .elem = s.elem, .writable = false, .nested = false } };
@@ -1782,14 +1783,19 @@ pub const Element = union(enum) {
         }
 
         pub fn fromInfo(ptr: pointer.Info) !Slice {
-            if (ptr.size != .slice or ptr.sentinel != null or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
-            return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const, .nested = false };
+            if (ptr.size != .slice or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
+            return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const, .nested = false, .sentinel = ptr.sentinel };
         }
     };
 
     pub fn sliceType(ptr: pointer.Type) !Element {
-        if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
-        return .{ .slice = .{ .elem = try intType(ptr.elem), .writable = ptr.passing == .mutable_slice, .nested = false } };
+        if (!ptr.passing.isSlice() or ptr.passing.allowZero() or ptr.passing == .slice_string) return error.UnsupportedSignature;
+        return .{ .slice = .{
+            .elem = try intType(ptr.elem),
+            .writable = ptr.passing.isMutableSlice(),
+            .nested = false,
+            .sentinel = if (ptr.passing.terminated()) 0 else null,
+        } };
     }
 
     pub fn sliceElement(p: *const Program, ptr: pointer.Type) !Element {
@@ -5845,6 +5851,10 @@ pub const Signature = struct {
         sig.slice_tables.setValue(index, child.nested);
         sig.writable_children.setValue(index, child.writable);
         sig.scalars[index] = .{ .integer = child.elem };
+        if (child.sentinel) |bits| {
+            sig.sentinel_slices.set(index);
+            sig.aggregate_info[index] = .{ .sentinel = bits };
+        }
     }
 
     pub fn setElement(sig: *Signature, index: usize, elem: Element) void {
@@ -5920,7 +5930,12 @@ pub const Signature = struct {
         assert(!sig.named_params.isSet(index));
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
-            .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index), .nested = sig.slice_tables.isSet(index) } },
+            .elem = .{ .slice = .{
+                .elem = sig.scalars[index].integer,
+                .writable = sig.writable_children.isSet(index),
+                .nested = sig.slice_tables.isSet(index),
+                .sentinel = if (sig.sentinel_slices.isSet(index)) sig.aggregate_info[index].sentinel else null,
+            } },
             .passing = sig.passing[index],
             .array_len = 0,
             .tagged_optional = false,

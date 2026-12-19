@@ -1122,6 +1122,29 @@ test "nested slice arguments capture runtime bytes and descriptors in order" {
     , "main", 118);
 }
 
+test "generic nested slice arguments preserve the child sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn end(comptime T: type, rows: []const T) u8 {
+        \\    if (rows.len == 0) return 42;
+        \\    const row = rows[0];
+        \\    return row[row.len];
+        \\}
+        \\export fn start() u8 { return end(
+    ;
+    try tests.checkSource(&s, source ++ "[:0]const u8, &.{}); }", "start", 42);
+    try tests.checkSource(&s, source ++ "[:0]const u8, &.{\"hi\"}); }", "start", 0);
+    try tests.checkSource(&s, source ++ "[:7]const u8, &.{&[_:7]u8{1}}); }", "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[:0]const u8, &.{&[_:7]u8{1}}); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[:0]const u8, &[_][]const u8{\"hi\"}); }", "start"));
+
+    const take = "fn take(comptime T: type, rows: ";
+    const call = " T) usize { return rows.len; } export fn start() usize { var a: [1][:0]u8 = undefined; return take([]u8, &a); }";
+    try tests.checkSource(&s, take ++ "[]const" ++ call, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(take ++ "[]" ++ call, "start"));
+}
+
 test "nested slice coercion cannot grant writes to either level" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -22180,7 +22180,11 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
         try s.poisonElement(try s.fieldPtr(slot.ptr, offset), .{ .slice = child });
         return false;
     }
-    const seq = try s.sequenceArgument(operand, child.element(), if (child.writable) .mutable_slice else .slice, depth + 1);
+    const seq = try s.sequenceAs(operand, .{
+        .elem = child.element(),
+        .passing = .forSlice(!child.writable, child.sentinel != null),
+        .sentinel_bits = child.sentinel,
+    }, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
     if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
@@ -22989,6 +22993,7 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
     return .{ .sequence = .{
         .elem = child.element(),
         .array = false,
+        .sentinel = child.sentinel,
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
         .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 8 } } }),
         .writer = if (child.writable) owner else .none,
@@ -38486,9 +38491,11 @@ fn rejectAddress(s: *Sema, op: std.math.CompareOperator, bits: ir.Ref) !void {
 }
 
 fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writable: bool) !void {
-    // Only a read-only outer view can add const to the child: otherwise
-    // a store could put a read-only slice into a writable child's slot.
-    if (!writable and src == .slice and elem == .slice and !elem.slice.writable and src.slice.nested == elem.slice.nested and src.slice.elem == elem.slice.elem) return;
+    // Only a read-only outer view can add const or drop a child sentinel:
+    // a store through a writable view must preserve the original slot type.
+    if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
+        src.slice.nested == elem.slice.nested and src.slice.elem == elem.slice.elem and
+        (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel)) return;
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
 }
 
