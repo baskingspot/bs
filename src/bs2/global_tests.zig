@@ -211,6 +211,22 @@ test "splat rows share a symbol across qualified and lexical access and recover 
     try tests.checkSource(&s, head ++ " 41" ++ middle ++ "Row" ++ tail, "start", 56);
 }
 
+test "an inferred global address reads the live slice descriptor across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Item = struct { name: []const u8 };
+        \\const alias = &item;
+        \\export fn start() u8 {
+        \\    const old = alias.name[1];
+        \\    alias.name = "B";
+        \\    return old + alias.name[0];
+        \\}
+    ;
+    try tests.checkSource(&s, "var item = Item{ .name = \"za\" };" ++ body, "start", 'a' + 'B');
+    try tests.checkSource(&s, "var item = Item{ .name = \"zc\" };" ++ body, "start", 'c' + 'B');
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

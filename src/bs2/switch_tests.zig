@@ -36,6 +36,25 @@ test "switch expressions on caught tagged results load each active payload befor
     try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "unreachable;" ++ tail, "answer"));
 }
 
+test "nested switch assignment excludes early returns from the join in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn pick(n: u8) u8 {
+        \\    var x: u8 = 0;
+        \\    x = switch (x) { 0 => switch (n) {
+    ;
+    const tail =
+        \\        else => return 23,
+        \\    }, else => x };
+        \\    return x + 1;
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1) + pick(2) + pick(3); }
+    ;
+    try tests.checkSource(&s, head ++ "0 => return 7, 1...1 => 11, 2 => n," ++ tail, "start", 45);
+    try tests.checkSource(&s, head ++ "2 => n, 1...1 => 11, 0 => return 7," ++ tail, "start", 45);
+}
+
 test "scalar pointer prongs borrow the operand or a constant inline item" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

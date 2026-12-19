@@ -2349,7 +2349,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
             } else _ = names.setCall(&p.zir, i) catch return error.UnsupportedExpression;
         },
-        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
+        .str, .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .int_big, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
         .ref => {

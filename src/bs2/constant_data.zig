@@ -79,6 +79,7 @@ const Address = struct {
     field: Program.Record.Field,
     name: []const u8,
     cell: ?*const Cell = null,
+    string: ?[]const u8 = null,
     literal: ?struct { index: Inst.Index, table: *const Program.Record, source: Files.Decl, named: bool = false } = null,
 };
 
@@ -170,6 +171,15 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |address, *ptr| {
+            if (address.string) |bytes| {
+                const target = try arena.print(":string:{d}:{s}", .{ address.field.offset, symbol });
+                const storage_bytes = try arena.alloc(u8, bytes.len + 1);
+                @memcpy(storage_bytes[0..bytes.len], bytes);
+                storage_bytes[bytes.len] = 0;
+                try atoms.put(arena, target, .rodata(target, storage_bytes, 1));
+                ptr.* = .{ .offset = address.field.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
+                continue;
+            }
             if (address.field.ty == .slice or address.field.ty == .sentinel_slice) {
                 needs_empty = true;
                 ptr.* = .{ .offset = address.field.offset, .target = empty, .target_offset = 0, .encoding = .abs64 };
@@ -191,7 +201,8 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         std.mem.sort(Pointer, pointers, {}, Table.lessThan);
         if (pointers.len != 0) data.pointers = pointers;
         try data.validate();
-        slot.value_ptr.* = data;
+        // Inserting literal storage may have moved the cell's slot.
+        atoms.getPtr(symbol).?.* = data;
     }
     // A present empty slice needs a non-null pointer. A zero word also
     // supplies the addressable sentinel for both bytes and nullable pointers.
@@ -1029,6 +1040,15 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             }
             if (item.operand == .null_value and optionalSlice(field.ty)) continue;
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) == .str) {
+                if (field.ty != .slice or field.ty.slice.writable or !field.ty.slice.elem.same(.byte) or field.ty.slice.alignment != null) return error.TypeMismatch;
+                const bytes = p.data(i).str.get(p.zir);
+                writeBits(row[field.offset + 8 ..][0..8], bytes.len);
+                var slot = field;
+                slot.offset += writer.offset;
+                try writer.addresses.append(scratch, .{ .field = slot, .name = "", .string = bytes });
+                continue;
+            }
             if (writer.empty_slice != item.operand and p.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedExpression;
             if (field.ty == .slice and field.ty.slice.elem == .incomplete) {
                 // A zero-length array needs no backing bytes. Use a non-null

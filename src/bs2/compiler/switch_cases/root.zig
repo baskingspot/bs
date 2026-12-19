@@ -350,8 +350,9 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     for (body[0 .. body.len - 1]) |inst| {
         const prefix = tags[@backingInt(inst)];
         if (prefix == .dbg_stmt) continue;
+        if (tag == .ret_node and prefix == .int) continue;
         if (tag == .break_inline and prefix == .check_comptime_control_flow) continue;
-        if ((tag == .@"break" or tag == .break_inline) and prefix == .restore_err_ret_index_unconditional) continue;
+        if ((tag == .@"break" or tag == .break_inline or tag == .ret_node) and prefix == .restore_err_ret_index_unconditional) continue;
         return null;
     }
     return last;
@@ -861,6 +862,13 @@ const Reader = struct {
             body = nested;
         }
         if (!forwarding) if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
+        if (r.mode == .expression or r.mode == .inferred) {
+            if (directExit(r.zir, body, .ret_node)) |ret| {
+                var arm_value: Arm = .init(body, ret.toRef(), index);
+                arm_value.terminal_statements = true;
+                return arm_value;
+            }
+        }
         // Sema validates the target against the enclosing loop and visits
         // the entire arm, including any statements before an exit.
         if ((r.mode == .loop_statement or r.mode == .inline_loop) and body.len != 0)
@@ -1501,6 +1509,15 @@ test "const switch keeps a shared expression, a direct operand and a typed liter
     _ = try f.expectOp(sw.fallback.result, .as_node);
 }
 
+test "a direct return terminates an expression prong" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator(), "fn select(x: u8) u8 { return switch (x) { 0 => x, else => return 2 }; }");
+    const sw = try decode(arena.allocator(), f.zir, f.index, 63);
+    try testing.expect(sw.fallback.terminal_statements);
+    _ = try f.expectOp(sw.fallback.result, .ret_node);
+}
+
 test "reject captures, inline, computed labels, missing else and work outside the result" {
     inline for (.{
         "0 => |n| n, else => x",
@@ -1511,7 +1528,7 @@ test "reject captures, inline, computed labels, missing else and work outside th
         "0 => x",
         "0 => blk: { sink(); break :blk x; }, else => 2",
         "0 => x, else => { sink(); return error.Bad; }",
-        "0 => x, else => return 2",
+        "0 => x, else => { sink(); return 2; }",
     }) |prongs| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

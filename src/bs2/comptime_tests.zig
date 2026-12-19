@@ -92,6 +92,42 @@ test "a returned comptime enum slice keeps its signed tags after the helper exit
     try testing.expectError(error.InvalidEnumTag, s.begin(head ++ "10" ++ tail, "start"));
 }
 
+test "comptime array rows survive subsequent calls and preserve name order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    const A = enum { a, pub fn ax() void {} };
+        \\    const B = enum { b, pub fn bz() void {} };
+        \\    const S = struct {
+        \\        fn names(comptime T: type) []const [:0]const u8 {
+        \\            return @typeInfo(T).@"enum".decl_names;
+        \\        }
+        \\    };
+        \\    const rows = comptime [_][]const [:0]const u8{
+    ;
+    const end = "}; return rows[0][0][1] + rows[1][0][0]; }";
+    try tests.checkSource(&s, body ++ "S.names(A), S.names(B)" ++ end, "start", 'x' + 'b');
+    try tests.checkSource(&s, body ++ "S.names(B), S.names(A)" ++ end, "start", 'z' + 'a');
+}
+
+test "a comptime copy of an inferred root record owns its field stores" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Info = struct { version: u8 };
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        var copy = original;
+        \\        copy.version = 11;
+        \\        break :blk original.version * 10 + copy.version;
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, "const original = Info{ .version = 3 };" ++ body, "start", 41);
+    try tests.checkSource(&s, "const original = Info{ .version = 7 };" ++ body, "start", 81);
+}
+
 test "array layout observes the executed field stores at the query across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
