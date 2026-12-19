@@ -2705,6 +2705,11 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
     if (captured != .instruction) return error.UnsupportedCapture;
     const i = captured.instruction;
     const ref = i.toRef();
+    // Enum evaluation copies the captured type whether the enclosing
+    // function received it as a parameter or computed it locally.
+    if (p.data(owner).extended.opcode == .enum_decl) {
+        if (s.locals.get(ref)) |local| if (local == .type_value) return local;
+    }
     switch (p.tag(i)) {
         .param_comptime => return s.locals.get(ref) orelse error.UnsupportedCapture,
         .decl_val => {
@@ -11597,7 +11602,7 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
         } else break :blk null;
         if (captures.len != 1) return error.UnsupportedEnum;
         const item = captures[0].unwrap();
-        if (item != .instruction or p.tag(item.instruction) != .param_comptime) return error.UnsupportedEnum;
+        if (item != .instruction) return error.UnsupportedEnum;
         const local = s.locals.get(item.instruction.toRef()) orelse return error.UnsupportedEnum;
         if (local != .type_value) return error.UnsupportedEnum;
         const t = local.type_value;

@@ -667,6 +667,38 @@ test "enum rules: a singleton parameter selects a break before an invalid statem
     try testing.expectError(error.ComptimeError, s.begin("const E = enum(i33) { x = -9 };" ++ body, "start"));
 }
 
+test "enum factories reuse the same declaration and captured integer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 { return read(); }
+        \\fn read() u8 {
+        \\    const S = struct {
+        \\        fn make(comptime I: type) type {
+        \\            const Tag = @Int(.unsigned, @typeInfo(I).int.bits);
+        \\            return enum(Tag) { _ };
+        \\        }
+        \\        fn other(comptime Tag: type) type { return enum(Tag) { _ }; }
+        \\    };
+        \\    const A = S.make(u8);
+        \\    if (A != S.make(i8)) return 1;
+        \\    if (A == S.make(u16)) return 2;
+        \\    if (A == S.other(u8)) return 3;
+        \\    if (S.other(u8) == S.other(i8)) return 4;
+        \\    if (A != S.make(u8)) return 5;
+        \\    const a: A = @fromBackingInt(@intCast(34));
+        \\    const b: S.make(i8) = a;
+        \\    return @backingInt(b) + @bitSizeOf(S.make(Input));
+        \\}
+    ;
+    const original = "const Input = i8;" ++ body;
+    const edited = "const Input = i16;" ++ body;
+    inline for (.{ original, edited, original }, .{ 42, 50, 42 }, .{ 0, 1, 1 }) |source, expected, reused| {
+        try tests.checkSource(&s, source, "start", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "enum rules: a captured backing type distinguishes instantiations" {
     var s = Session.init(gpa);
     defer s.deinit();
