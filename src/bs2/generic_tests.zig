@@ -75,6 +75,33 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "comptime type addresses specialize by declaration across edits" {
+    const source =
+        \\const A = struct {
+        \\    const T = u16;
+        \\    fn add(n: u8) u8 { return n + 10; }
+        \\};
+        \\const B = struct {
+        \\    const T = u16;
+        \\    fn add(n: u8) u8 { return n + offset; }
+        \\};
+        \\fn identify(comptime tables: anytype, n: u8) u8 {
+        \\    if (tables.T != u16) return 0;
+        \\    if (tables.* == A) return tables.add(n);
+        \\    if (tables.* == B) return tables.add(n) + 1;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const tables = if (true) &A else &B;
+        \\    return identify(tables, 2) + identify(&B, 3);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "const offset = 20;", "start", 36);
+    try tests.checkSource(&s, source ++ "const offset = 26;", "start", 42);
+}
+
 test "qualified array parameter bounds follow edits in the declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

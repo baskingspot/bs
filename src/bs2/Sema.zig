@@ -970,6 +970,7 @@ const Local = union(enum) {
     nominal_type: NominalType,
     projected_type: ProjectedType,
     record_type: Program.Argument.RecordType,
+    type_address: Program.Argument.RecordType,
     record_pointer_type: Program.Argument.InferredRecord,
     optional_record_type: *const Program.Record,
     type_id: ir.Ref,
@@ -4448,12 +4449,16 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     error.UnsupportedSignature => return false,
                     else => return err,
                 };
-                for (instance) |*arg| if (arg.* == .record_type or arg.* == .inferred_record) {
-                    const ty = if (arg.* == .record_type) &arg.record_type else &arg.inferred_record.ty;
+                for (instance) |*arg| {
+                    const ty = switch (arg.*) {
+                        inline .record_type, .type_address => |*t| t,
+                        .inferred_record => |*r| &r.ty,
+                        else => continue,
+                    };
                     const record = ty.record;
                     const file = s.files.by_path.get(record.file) orelse return false;
                     ty.* = try file.recordTypeArgument(record.name) orelse return false;
-                };
+                }
                 var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
                 var site: Program.generic.Site = .declaration;
                 var current = decl.file.program.resolveFunction(decl.decl, instance, null, &named, decl.context(s.symbols), &site) catch |err| switch (err) {
@@ -4860,6 +4865,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .singleton => |kind| singletonValue(kind),
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .type_address => |ty| .{ .type_address = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
             .wide_int => |v| .{ .wide_int = v },
@@ -15243,6 +15249,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
         .alloc_mut => return .{ .pointer = try s.scalarBorrow(ref, depth) orelse return error.UnsupportedExpression },
         .ref, .decl_ref => {
             if (p.tag(i) == .ref) if (s.pointerLocal(ref)) |addr| return addr;
+            if (p.tag(i) == .decl_ref) {
+                const name = try p.declName(ref);
+                const found = try s.caller.lookup(name);
+                if (found == .file) if (try s.file.recordTypeArgument(name)) |ty| {
+                    try s.reads.append(s.arena, .declSource(p, found.file));
+                    return .{ .type_address = ty };
+                };
+            }
             if (try s.functionAddress(ref)) |value| {
                 const decl = try s.callback(try s.callbackKey(value));
                 const owner = &decl.file.program;
@@ -15313,6 +15327,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (s.pointerLocal(operand)) |v| if (v == .scalar_ptr) return s.loadScalar(v.scalar_ptr.ptr, v.scalar_ptr.ty);
             if (s.pointerAt(operand) != null) break :blk false;
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
+            if (base == .type_address) return .{ .record_type = base.type_address };
             if (base == .record_slot_ptr) return s.loadRecordSlot(base.record_slot_ptr.slot);
             if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .comptime_address) return base.comptime_address.load(s);
@@ -40163,8 +40178,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
-            if (obj == .record_type) {
-                const record = obj.record_type.record;
+            if (obj == .record_type or obj == .type_address) {
+                const ty = if (obj == .record_type) obj.record_type else obj.type_address;
+                const record = ty.record;
                 if (record.fileOwned()) {
                     scope = .{ .file_record = try s.observeRecord(record) };
                 } else {
@@ -40173,7 +40189,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     const e = try s.symbols.create(Program.Enclosing);
                     e.* = .{
                         .source = file.program.tree.getNodeSource(file.program.zir.getStructDecl(record.inst).src_node),
-                        .prefix = obj.record_type.symbol,
+                        .prefix = ty.symbol,
                         .owner = record.inst,
                         .factory = null,
                         .factory_file = file,
@@ -40853,6 +40869,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .null_value) break :blk .{ .singleton = .null };
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
+                if (value == .type_address) break :blk .{ .type_address = value.type_address };
                 if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
                     break :blk try named.inlineLocal(index, value);
                 }
@@ -44220,6 +44237,19 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
     const obj = try s.projectionBase(field.lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
+    if (obj == .type_address) {
+        const record = obj.type_address.record;
+        const file = s.files.by_path.get(record.file).?;
+        const zir = &file.program.zir;
+        const index = try names.findMember(zir, .file, zir.typeDecls(record.inst), name) orelse return error.MissingMember;
+        const decl = zir.getDeclaration(index);
+        if (file != s.file and !decl.is_pub) return error.PrivateFunction;
+        var walk: ScalarWalk = .{};
+        try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, record.inst, null));
+        const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = record.inst }, &walk, 0);
+        try s.visit(walk.reached.items);
+        return s.scalarLocal(value);
+    }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMemberType(obj.nominal_type, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
     if (obj == .factory) {

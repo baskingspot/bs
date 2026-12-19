@@ -3971,6 +3971,7 @@ pub const Argument = union(enum) {
     source_location: *const SourceLocation,
     type_arg: TypeValue,
     record_type: RecordType,
+    type_address: RecordType,
     value_arg: ScalarArgument,
     union_arg: UnionArg,
     undef_arg: TypeValue,
@@ -4090,12 +4091,13 @@ pub const Argument = union(enum) {
             .union_arg => |u| b == .union_arg and std.mem.eql(u8, u.member, b.union_arg.member) and std.meta.eql(u.payload, b.union_arg.payload),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
-            .record_type => a.sameRecordType(b),
+            .record_type, .type_address => a.sameRecordType(b),
             else => std.meta.eql(a, b),
         };
     }
 
     fn sameRecordType(a: Argument, b: Argument) bool {
+        if (a == .type_address) return b == .type_address and std.mem.eql(u8, a.type_address.symbol, b.type_address.symbol);
         return b == .record_type and std.mem.eql(u8, a.record_type.symbol, b.record_type.symbol);
     }
 
@@ -5093,7 +5095,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -5757,6 +5759,10 @@ pub const Signature = struct {
             } else if (param.ty != .any_type) return error.UnsupportedSignature;
             return;
         }
+        if (arg == .type_address) {
+            if (param.ty != .any_type) return error.UnsupportedSignature;
+            return;
+        }
         if (arg == .string) {
             if (!param.isStringArgument() and !(param.is_comptime and param.ty == .any_type)) return error.UnsupportedSignature;
             return;
@@ -6243,7 +6249,7 @@ pub const Signature = struct {
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .vector_array_arg, .record_slice => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 
