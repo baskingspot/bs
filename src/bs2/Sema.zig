@@ -4876,7 +4876,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 for (instance) |*arg| {
                     const ty = switch (arg.*) {
                         inline .record_type, .type_address => |*t| t,
-                        .inferred_record => |*r| &r.ty,
+                        .inferred_record, .record_pointer_type => |*r| &r.ty,
                         else => continue,
                     };
                     const record = ty.record;
@@ -5295,6 +5295,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .singleton => |kind| singletonValue(kind),
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .record_pointer_type => |ptr| .{ .indirect_type = .{ .elem = .{ .record = ptr.ty.record }, .layer = if (ptr.optional) .optional else .payload } },
             .type_address => |ty| .{ .type_address = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
@@ -12964,7 +12965,7 @@ const NamedParams = struct {
                 .wide => |x| integerVectorType(x.len, x.lanes[0].ty),
                 .array => |a| .{ .pair_array_type = .{ .len = @intCast(a.lanes.len), .lane = a.lane } },
             },
-            .inferred_record => |r| if (r.passing == .value) .{ .record_type = r.ty } else .{ .record_pointer_type = r },
+            .inferred_record => |r| if (r.optional) .{ .indirect_type = .{ .elem = .{ .record = r.ty.record }, .layer = .optional } } else if (r.passing == .value) .{ .record_type = r.ty } else .{ .record_pointer_type = r },
             else => error.UnsupportedSignature,
         };
     }
@@ -38828,11 +38829,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (!left.record.ty.sameType(right.record.ty)) return error.TypeMismatch;
         if (left.record.borrow == .none and !isAddress(p, bin.lhs.toIndex().?)) return error.TypeMismatch;
         if (right.record.borrow == .none and !isAddress(p, bin.rhs.toIndex().?)) return error.TypeMismatch;
-        if (try s.baseAddress(left.record.ptr)) |a| {
-            if (try s.baseAddress(right.record.ptr)) |b| {
-                if (a.base == b.base and a.offset == b.offset) return .{ .scalar = .{ .known = op == .eq } };
-            }
-        }
+        if (try s.sameRecordAddress(left.record.ptr, right.record.ptr)) return .{ .scalar = .{ .known = op == .eq } };
         return .{ .scalar = try s.compare(op, left.record.ptr, right.record.ptr, usize_type) };
     }
     if ((op == .eq or op == .neq) and left == .byte_vector and right == .byte_vector) {
@@ -40370,7 +40367,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             // Like captureWord, give runtime inputs an unknown value in the
             // query's scratch IR. No caller address crosses the frame.
             .inferred => |ty| .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .parameter = 0 } })),
-            .inferred_record => |r| .{ .record = .{
+            .inferred_record => |r| if (r.optional) .{ .optional_single = .{
+                .ty = .{ .child = .{ .record = r.ty.record }, .passing = r.passing, .nested = false },
+                .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }),
+            } } else .{ .record = .{
                 .ty = r.ty.record,
                 .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }),
                 .borrow = switch (r.passing) {
@@ -40512,17 +40512,17 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
-        if (IndirectType.of(local)) |ty| {
+        if (IndirectType.of(s, local)) |ty| {
             if (index != singletons or (ty.layer != .optional and nulls != 0)) return error.TypeMismatch;
             for (args[index + 1 ..]) |other| {
                 const peer = try s.queryOperand(other);
                 if (peer == .undefined_value or (peer == .null_value and ty.layer == .optional)) continue;
-                if (!ty.matches(peer)) return error.TypeMismatch;
+                if (!ty.matches(s, peer)) return error.TypeMismatch;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .indirect_type = ty };
         }
-        if (local == .optional_single and args.len > 1) {
+        if (local == .optional_single and args.len > 1 and !local.optional_single.integerPeer()) {
             if (index != singletons) return error.TypeMismatch;
             for (args[index + 1 ..]) |other| {
                 const peer = try s.queryOperand(other);
@@ -40543,11 +40543,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (peer.alignment != null) return error.UnsupportedSignature;
             const ty = try s.recordTypeArgument(peer.elem.record) orelse return error.UnsupportedSignature;
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .record_pointer_type = .{ .ty = ty, .passing = .forSingle(peer.writable, false) } };
+            return .{ .record_pointer_type = .{ .ty = ty, .passing = .forSingle(peer.writable, false), .optional = false } };
         }
         const array_pointer = local == .undef and local.undef == .array_pointer;
         if (((local == .pointer or local == .optional_single or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
-            if (index != nulls) return error.TypeMismatch;
+            if (index != singletons) return error.TypeMismatch;
             var pointers: PointerPeers = .{ .has_null = nulls != 0 };
             try pointers.addQuery(s, local);
             for (args[index + 1 ..]) |other| {
@@ -40873,19 +40873,20 @@ fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
     } } };
 }
 
-// The record layout belongs to this analysis. Keep both *const ?*const T
-// and its optional child in the inline frame, never in a symbol key.
+// A forwarded record can reuse its caller's symbol for ?*const T and
+// *const T. Anonymous layouts and pointers to optional slots stay inline.
 const IndirectType = struct {
     elem: Program.Element,
     layer: enum { slot, optional, payload },
 
-    fn of(value: Local) ?IndirectType {
+    fn of(s: *Sema, value: Local) ?IndirectType {
         if (value == .record) {
             const r = value.record;
             // Local addresses need their nominal receiver and a fresh binding
             // in the callee. The caller's writer is not a callee local.
             if (r.writer != null or r.local_projection) return null;
-            if (r.borrow != .read_only or r.field_alignment != null or r.ty.fileOwned() or r.ty.factory != null or r.ty.reified != null) return null;
+            if (r.borrow != .read_only or r.field_alignment != null or r.ty.factory != null or r.ty.reified != null) return null;
+            if (r.ty.fileOwned() and s.forwardedRecord(.{ .record = r.ty }) == null) return null;
             return .{ .elem = .{ .record = r.ty }, .layer = .payload };
         }
         if (value == .descriptor) {
@@ -40911,8 +40912,8 @@ const IndirectType = struct {
         };
     }
 
-    fn matches(ty: IndirectType, value: Local) bool {
-        const other = of(value) orelse return false;
+    fn matches(ty: IndirectType, s: *Sema, value: Local) bool {
+        const other = of(s, value) orelse return false;
         if (ty.layer != other.layer) return false;
         if (ty.elem == .record) return other.elem == .record and ty.elem.record.sameType(other.elem.record);
         return ty.elem.same(other.elem);
@@ -40920,7 +40921,7 @@ const IndirectType = struct {
 };
 
 fn localShape(s: *Sema, local: Local) !?Local {
-    if (IndirectType.of(local)) |ty| return .{ .indirect_type = ty };
+    if (IndirectType.of(s, local)) |ty| return .{ .indirect_type = ty };
     if (local == .union_value) return .{ .union_type = local.union_value.ty };
     if (local == .union_slot) return .{ .union_type = local.union_slot.ty };
     if (local == .literal_view and local.literal_view.pointer and local.literal_view.dims.len == 0)
@@ -41000,16 +41001,25 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
     return scope.factory.?.resolveLayout(s.symbols, &file.program, &params);
 }
 
-fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argument.RecordType {
+fn forwardedRecord(s: *Sema, elem: Program.Element) ?Program.Argument.RecordType {
     // A forwarded local belongs to the original caller's namespace list.
     for (s.caller.instance) |arg| {
         const ty = switch (arg) {
             .record_type => arg.record_type,
-            .inferred_record => arg.inferred_record.ty,
+            .inferred_record, .record_pointer_type => |ptr| ptr.ty,
             else => continue,
         };
-        if (ty.record == record) return ty;
+        switch (elem) {
+            .record => |record| if (ty.record == record) return ty,
+            .incomplete => |id| if (s.identifiesRecord(id orelse return null, ty.record)) return ty,
+            else => return null,
+        }
     }
+    return null;
+}
+
+fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argument.RecordType {
+    if (s.forwardedRecord(.{ .record = record })) |ty| return ty;
     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
     const symbol = if (record.factory) |f| identity: {
         if (f.parent != null) {
@@ -41125,6 +41135,9 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         }
     }
     const ty = try s.typeBinding(arg);
+    if (ty == .indirect_type and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
+        if (s.forwardedRecord(ty.indirect_type.elem)) |r| return .{ .record_pointer_type = .{ .ty = r, .passing = .read_only, .optional = ty.indirect_type.layer == .optional } };
+    }
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // These types borrow the caller's analysis arena.
@@ -43652,7 +43665,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     const base = switch (p.tag(address)) {
         .extended => if (extendedAlloc(p, address)) arg else return error.TypeMismatch,
-        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr, .switch_block_ref => arg,
+        .alloc_mut, .resolve_inferred_alloc, .param, .param_anytype, .as_node, .field_ptr, .field_ptr_load, .elem_ptr_load, .optional_payload_safe_ptr, .switch_block_ref => arg,
         .alloc_comptime_mut => if (s.evaluation.depth != 0) arg else return error.TypeMismatch,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
@@ -43706,7 +43719,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     // Even a switch_block_ref can bind a value copy in another prong.
     const borrowed = switch (p.tag(address)) {
-        .param, .as_node, .optional_payload_safe_ptr, .switch_block_ref => true,
+        .param, .param_anytype, .as_node, .optional_payload_safe_ptr, .switch_block_ref => true,
         else => false,
     };
     if ((r.borrow != .none) != borrowed) return error.TypeMismatch;
@@ -44015,9 +44028,21 @@ const CallArguments = struct {
     local: LocalArguments = .empty,
     local_scalar: bool = false,
     records: std.ArrayList(RecordPointer) = .empty,
+    record_addresses: std.bit_set.Static(ir.max_arguments) = .empty,
     slice_temps: std.AutoHashMapUnmanaged(Inst.Ref, Descriptor) = .empty,
     descriptor_table: ?Table = null,
     writable_tables: std.ArrayList(?Table) = .empty,
+
+    fn aliasesRecord(a: *const CallArguments, s: *const Sema) !bool {
+        var slots = a.record_addresses.iterator(.{});
+        while (slots.next()) |i| {
+            var rest = slots;
+            while (rest.next()) |j| {
+                if (try s.sameRecordAddress(a.inputs[i], a.inputs[j])) return true;
+            }
+        }
+        return false;
+    }
 
     fn words(a: *CallArguments) []ir.Ref {
         return a.inputs[0..a.layout.count];
@@ -44310,6 +44335,7 @@ const CallArguments = struct {
                     } else try s.recordAddress(arg, ty.elem, writable, false, ty.alignment, depth);
                     try a.rememberRecord(s.arena, .{ .base = address.base, .writable = writable, .local = address.local, .local_address = address.local });
                     a.inputs[slot] = address.ptr;
+                    if (ty.elem == .record) a.record_addresses.set(slot);
                 },
                 else => return error.UnsupportedSignature,
             }
@@ -45409,10 +45435,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (value == .type_address) break :blk .{ .type_address = value.type_address };
-                if (!param.is_comptime and IndirectType.of(value) != null) {
-                    if (IndirectType.borrowsLocal(value)) frame.local.data = true;
-                    break :blk try named.inlineLocal(index, value);
+                // A self link stops layout at the address. Recover its nominal
+                // specialization only when forwarding it across a call.
+                if (!param.is_comptime and value == .optional_single) {
+                    const ptr = value.optional_single;
+                    if (ptr.ty.child == .incomplete and ptr.ty.passing == .read_only and !ptr.ty.nested and ptr.ty.alignment == null) {
+                        if (s.forwardedRecord(ptr.ty.child)) |r| value.optional_single.ty.child = .{ .record = r.record };
+                    }
                 }
+                if (!param.is_comptime) if (IndirectType.of(s, value)) |ty| {
+                    if (IndirectType.borrowsLocal(value)) frame.local.data = true;
+                    if (ty.layer != .slot and ty.elem == .record) if (s.forwardedRecord(ty.elem)) |r| {
+                        op.inferred = .{ .word = if (ty.layer == .optional) value.optional_single.ptr else value.record.ptr };
+                        break :blk .{ .inferred_record = .{ .ty = r, .passing = .read_only, .optional = ty.layer == .optional } };
+                    };
+                    break :blk try named.inlineLocal(index, value);
+                };
                 if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
                     break :blk try named.inlineLocal(index, value);
                 }
@@ -45549,6 +45587,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inferred_record = .{
                         .ty = try s.recordTypeArgument(r.ty) orelse if (address) return error.UnsupportedSignature else break :blk .fixed,
                         .passing = if (address) .forSingle(r.writable(arg), false) else .value,
+                        .optional = false,
                     } };
                 }
                 if (value == .slice_ptr) {
@@ -45733,7 +45772,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     const ty = binding.indirect_type;
                     var value = try s.inferArgument(i, arg, depth + 1);
                     if (ty.layer == .optional and value == .null_value) value = .{ .optional_single = try s.nullSingle(.{ .child = ty.elem, .passing = .read_only, .nested = false }) };
-                    if (!ty.matches(value)) return error.TypeMismatch;
+                    if (!ty.matches(s, value)) return error.TypeMismatch;
                     if (IndirectType.borrowsLocal(value)) frame.local.data = true;
                     instance[index] = try named.inlineLocal(index, value);
                     continue;
@@ -45921,7 +45960,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 continue;
             };
         }
-        if (sig.error_params.isSet(index) and op.inferred == .word) {
+        if (op.inferred == .word and (sig.error_params.isSet(index) or (instance.len != 0 and instance[index] == .inferred_record))) {
             frame.inputs[span.start] = op.inferred.word;
         } else if (named.widened.isSet(index)) {
             frame.inputs[span.start] = (try s.widenBytes(arg, depth + 1)).widened_bytes;
@@ -46131,15 +46170,18 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // Expand discarded slice results in the caller's frame. An arm can
     // borrow a temporary array here because the descriptor never escapes.
     const discard_slice = call_context.discard and kind == .emitted and sig.result == .slice and sig.result.slice.passing.isSlice();
-    const can_discard = discard_slice and decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
+    const can_expand = decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
+    // Independent parameters lose the common base and offset that let
+    // lowerComparison prove equality in the caller's frame.
+    const aliased = spec != null and frame.record_addresses.count() > 1 and can_expand and try frame.aliasesRecord(s);
     // A prefix query in the callee needs the caller's initialized array
     // bytes, not a parameter pointing into a different interpreter frame.
-    const local_arrays = s.evaluation.depth != 0 and action != .keep_frame and decl.decl.linkage == .normal and !std.mem.eql(u8, decl.symbol, s.caller.symbol) and for (instance) |arg| {
+    const local_arrays = s.evaluation.depth != 0 and can_expand and for (instance) |arg| {
         if (arg == .record_type and arg.record_type.record.hasInlineArray()) break true;
         if (arg == .inferred_record and arg.inferred_record.passing == .value and arg.inferred_record.ty.record.hasInlineArray()) break true;
     } else false;
-    if (local_arrays and expansion != null) inline_only = true;
-    if ((inline_only or can_discard or local_arrays) and expansion == null) {
+    if ((local_arrays or aliased) and expansion != null) inline_only = true;
+    if ((inline_only or (can_expand and discard_slice) or local_arrays or aliased) and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) {
             if (inline_only) return error.UnsupportedSignature;
@@ -47056,6 +47098,12 @@ const BaseAddress = struct { base: ir.Ref, offset: usize };
 fn staticAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {
     const addr = try s.baseAddress(ref) orelse return null;
     return if (s.values.items[addr.base].kind == .alloc) null else addr;
+}
+
+fn sameRecordAddress(s: *const Sema, left: ir.Ref, right: ir.Ref) !bool {
+    const a = try s.baseAddress(left) orelse return false;
+    const b = try s.baseAddress(right) orelse return false;
+    return a.base == b.base and a.offset == b.offset;
 }
 
 fn baseAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {

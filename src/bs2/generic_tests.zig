@@ -447,6 +447,31 @@ test "a type switch returns the name and value selected by a computed enum param
     , "start", 'B' + 19);
 }
 
+test "recursive self pointers specialize ordinary calls for the record, optional link and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\noinline fn count(comptime T: type, x: T) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => return 1 + visit(x.next),
+        \\        .optional => if (x) |p| return visit(p) else return 0,
+        \\        .pointer => return visit(x.*),
+        \\        else => return 100,
+        \\    }
+        \\}
+        \\inline fn visit(x: anytype) u8 { return count(@TypeOf(x), x); }
+        \\export fn main() u8 {
+        \\    const Node = struct { next: ?*const @This() };
+        \\    const a: Node = .{ .next = &.{ .next = null } };
+        \\    return visit(a);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 2);
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try tests.checkSource(&s, "const unrelated = 0;\n" ++ source, "main", 2);
+    try testing.expectEqual(4, s.committed.?.units.count());
+}
+
 test "inline generic reflection distinguishes an immutable slot from its optional pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2144,6 +2169,35 @@ test "inline peer forwarding retains the caller's local record across files" {
         },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "forwarded record pointers retain a proven alias without sharing it across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn different() u8 { return 2; }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    if (a != b) return different();
+        \\    return 40;
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) u8 {
+        \\    return inner(@TypeOf(a, b), a, b);
+        \\}
+        \\fn check(comptime A: type) u8 {
+        \\    const a = A{ .n = 3 };
+        \\    const b = A{ .n = 5 };
+        \\    const p: *const A = @fieldParentPtr("marker", &a.marker);
+        \\    return pair(&a, p)
+    ;
+    const end =
+        \\;
+        \\}
+        \\export fn start() u8 { return check(struct { n: u8, marker: void = {} }); }
+    ;
+    try tests.checkSource(&s, source ++ " + b.n" ++ end, "start", 45);
+    try testing.expect(!s.committed.?.units.contains("root.zig:different"));
+    try tests.checkSource(&s, source ++ " + pair(&b, p)" ++ end, "start", 42);
+    try testing.expect(s.committed.?.units.contains("root.zig:different"));
 }
 
 test "record type parameters preserve nominal identity on replay" {

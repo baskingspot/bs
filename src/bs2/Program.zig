@@ -4225,12 +4225,13 @@ pub const Argument = union(enum) {
     inferred_extended: Inst.Ref,
     inferred_vector: Vector,
     inferred_record: InferredRecord,
+    record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
     inferred_single: Result.Single,
     inferred_packed_pointer: PackedPointer,
 
-    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing };
+    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing, optional: bool };
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
@@ -4353,6 +4354,7 @@ pub const Argument = union(enum) {
         for (copy) |*arg| {
             if (arg.* == .inline_enum) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
+            if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
                 // A queued query may borrow a local layout cached by this file,
                 // never one synthesized in the temporary evaluation graph.
@@ -5372,6 +5374,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
+            .record_pointer_type => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
@@ -6106,7 +6109,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param) or (param.ty == .any_type and arg == .type_arg)) {
-            if (arg == .record_type) return;
+            if (arg == .record_type or arg == .record_pointer_type) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) _ = try arg.type_arg.identity();
             return;
@@ -6207,6 +6210,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            if (arg.inferred_record.optional) sig.optional_pointers.set(index);
             sig.aggregate_info[index] = .{ .record = arg.inferred_record.ty.record };
             sig.passing[index] = arg.inferred_record.passing;
             return;
@@ -6333,6 +6337,12 @@ pub const Signature = struct {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .record_type and !param.optional) {
                     return sig.setElement(index, .{ .record = ty.record_type.record });
+                }
+                if (ty == .record_pointer_type and !param.optional) {
+                    const ptr = ty.record_pointer_type;
+                    if (ptr.optional) sig.optional_pointers.set(index);
+                    sig.passing[index] = ptr.passing;
+                    return sig.setElement(index, .{ .record = ptr.ty.record });
                 }
                 if (ty == .type_arg and ty.type_arg == .vector) {
                     break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);
@@ -6603,7 +6613,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .record_slice => false,
+            .vector_array_arg, .record_slice, .record_pointer_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
