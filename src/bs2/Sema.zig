@@ -32891,30 +32891,39 @@ fn mergeWords(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, comptime n: usiz
 // function even when the arm also falls through. Carry a separate flag:
 // zero can itself be a successful return. A value arm also carries its
 // fallthrough operand after the flag and result.
-fn joinReturnArms(s: *Sema, pending: usize, comptime n: usize, returning: [n]ir.Ref, continuing: [n]ir.Ref) ![n]ir.Ref {
+fn joinReturnArms(s: *Sema, pending: usize, comptime n: usize, returning: [n]ir.Ref, continuing: [n]ir.Ref, live: Variables) ![n]ir.Ref {
+    const incoming = s.variables;
+    s.variables = live;
+    defer s.variables = incoming;
     var lhs = returning;
     var rhs = continuing;
     while (s.early_returns.items.len > pending) {
         const arm = s.early_returns.pop().?;
         lhs[1] = s.blocks.items[arm.yes].exit.jump.value;
-        rhs = try s.mergeWords(arm.split, arm.yes, try s.endArm(rhs[0]), n, lhs, rhs);
+        const no = try s.endArm(rhs[0]);
+        if (n == 2) {
+            // A return skips the tail's assignments. Its placeholders must dominate the split.
+            var plan = try assignment_join.plan(incoming, live, live);
+            for (plan.slots[0..plan.len], 0..) |slot, i| plan.lhs[i] = incoming.values()[slot].ref orelse return error.UnsupportedBody;
+            rhs = try s.mergeReturns(arm.split, arm.yes, no, &plan, lhs, rhs);
+        } else rhs = try s.mergeWords(arm.split, arm.yes, no, n, lhs, rhs);
     }
     return rhs;
+}
+
+fn armReturns(s: *Sema, pending: usize, taken: ir.Ref, width: ir.Width, live: Variables) ![2]ir.Ref {
+    return s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) }, live);
+}
+
+fn mergeReturns(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, plan: *assignment_join.Plan, a: [2]ir.Ref, b: [2]ir.Ref) ![2]ir.Ref {
+    try s.mergeDefinitions(split, yes, no, plan, &.{ .{ a[0], b[0] }, .{ a[1], b[1] } });
+    return .{ try s.merge(split, yes, no, .byte), try s.merge(split, yes, no, s.values.items[a[1]].width) };
 }
 
 fn resumeGuardedReturn(s: *Sema, flag: ir.Ref, result: ir.Ref) !void {
     const returned = try s.compare(.neq, flag, try s.coerce(.{ .literal = 0 }, byte), byte);
     try s.finishExit(result);
     try s.afterGuard(returned.runtime);
-}
-
-fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, width: ir.Width) !void {
-    var pair = try s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) });
-    const yes = try s.endArm(pair[0]);
-    try s.beginElse(split);
-    const skip = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) };
-    pair = try s.mergePair(split, yes, try s.endArm(skip[0]), pair, skip);
-    try s.resumeGuardedReturn(pair[0], pair[1]);
 }
 
 fn joinDecision(s: *Sema, split: ir.Ref, yes: ir.Ref, left: Variables, right: Variables, taken: ir.Ref, other: ir.Ref) !ir.Ref {
@@ -33147,21 +33156,31 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
             l.depth -= 1;
         };
         const fallback = second orelse return s.guardedStatements(block, edge.runtime, .{ .node = first }, taken, ty, depth);
-        if (try s.statementArm(block, first, taken, ty, depth, null)) |left| {
+        const before = s.early_returns.items.len;
+        const flag = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
+        if (try s.lowerArm(block, .{ .node = first }, taken, ty, depth, null)) |left| {
+            const guarded = before != s.early_returns.items.len;
+            const a = if (flag) |one| try s.armReturns(before, one, ty.storage(), left) else undefined;
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
-            const flag = if (label) |l| try l.decision(s, edge.runtime, left) else null;
-            const lhs = flag orelse if (label != null) try s.coerce(.{ .literal = 0 }, byte) else operand;
+            const decision = if (label) |l| try l.decision(s, edge.runtime, left) else null;
+            const lhs = decision orelse if (label != null) try s.coerce(.{ .literal = 0 }, byte) else operand;
             const yes = try s.endArm(operand);
             try s.beginElse(edge.runtime);
             if (fallback == branch_ast.ast.then_expr) try split.bindSuccess(s);
-            const right = try s.statementArm(block, fallback, other, ty, depth, null) orelse return unsupported;
-            if (label) |l| if (flag != null or l.crosses(edge.runtime)) {
+            const other_flag = if (flag != null) try s.coerce(.{ .literal = 1 }, byte) else null;
+            const right = try s.lowerArm(block, .{ .node = fallback }, other, ty, depth, null) orelse return unsupported;
+            if (label) |l| if (decision != null or l.crosses(edge.runtime)) {
+                if (guarded or before != s.early_returns.items.len) return unsupported;
                 const rhs = try l.decision(s, edge.runtime, right);
                 try l.forward(s, edge.runtime, yes, left, right, lhs, rhs);
                 return false;
             };
-            const no = try s.endArm(operand);
-            try s.joinAssignments(edge.runtime, yes, no, left, right);
+            if (guarded or before != s.early_returns.items.len) {
+                const b = try s.armReturns(before, other_flag orelse return unsupported, ty.storage(), right);
+                var plan = try assignment_join.plan(s.variables, left, right);
+                const pair = try s.mergeReturns(edge.runtime, yes, try s.endArm(operand), &plan, a, b);
+                try s.resumeGuardedReturn(pair[0], pair[1]);
+            } else try s.joinAssignments(edge.runtime, yes, try s.endArm(operand), left, right);
             return false;
         }
         try s.afterGuard(edge.runtime);
@@ -33187,9 +33206,13 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
     const flag = if (s.inline_depth != 0) try s.coerce(.{ .literal = 1 }, byte) else null;
     if (try s.lowerArm(block, source, body, ty, depth, null)) |left| {
         if (before != s.early_returns.items.len) {
-            const plan = try assignment_join.plan(s.variables, left, s.variables);
-            if (plan.len != 0) return error.UnsupportedBody;
-            try s.joinGuardedReturns(split, before, flag orelse return error.UnsupportedBody, ty.storage());
+            const a = try s.armReturns(before, flag orelse return error.UnsupportedBody, ty.storage(), left);
+            const yes = try s.endArm(a[0]);
+            try s.beginElse(split);
+            const b = try s.armReturns(before, flag.?, ty.storage(), s.variables);
+            var plan = try assignment_join.plan(s.variables, left, s.variables);
+            const pair = try s.mergeReturns(split, yes, try s.endArm(b[0]), &plan, a, b);
+            try s.resumeGuardedReturn(pair[0], pair[1]);
             return false;
         }
         var dest = s.inline_loop;
@@ -48319,7 +48342,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, else_ref:
             // Carry an expanded return through the join and exit before reading the pointer.
             const w = width orelse return error.UnsupportedExpression;
             const recovered = [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), ptr };
-            var words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, recovered);
+            var words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, recovered, s.variables);
             words = try s.mergeWords(split, yes, try s.endArm(words[0]), 3, supplied, words);
             try s.resumeGuardedReturn(words[0], words[1]);
             slot.ptr = words[2];

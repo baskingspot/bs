@@ -205,6 +205,46 @@ test "zero-bit error payload keeps calls and failures" {
     , "start", 42);
 }
 
+test "early returns in either inline arm carry assignments and run cleanups once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn pick(x: u8, log: *u32) ?u8 {
+        \\    defer mark(log, 4);
+        \\    var value: u8 = 3;
+        \\    if (x < 5) {
+        \\        defer mark(log, 1);
+        \\        if (x == 2) return 0;
+        \\        value = x + 10;
+        \\    } else {
+        \\        defer mark(log, 2);
+        \\        const n = maybe(x) catch return null;
+        \\        if (n > 8) return 80;
+        \\        value = n + 20;
+        \\    }
+        \\    mark(log, 3);
+        \\    return value;
+        \\}
+        \\fn maybe(x: u8) error{Bad}!u8 {
+        \\    if (x == 6) return error.Bad;
+        \\    return x + 1;
+        \\}
+        \\fn mark(log: *u32, n: u32) void { log.* = log.* * 10 + n; }
+        \\fn run(x: u8) u32 {
+        \\    var log: u32 = 0;
+        \\    const y = pick(x, &log) orelse 99;
+        \\    return log * 100 + y;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != 13411 or run(2) != 1400) return 1;
+        \\    if (run(5) != 23426 or run(6) != 2499 or run(8) != 2480) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, "inline " ++ body, "start", 42);
+    try tests.checkSource(&s, "noinline " ++ body, "start", 42);
+}
+
 test "error fallback copies the suffix only when its labeled arm runs" {
     var s = Session.init(gpa);
     defer s.deinit();
