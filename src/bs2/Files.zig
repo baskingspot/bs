@@ -365,7 +365,7 @@ pub const Decl = struct {
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
-            .address_array => |a| try writer.print("AP{d}:{d}:{d}", .{ a.len, @backingInt(a.elem.passing), @backingInt(a.elem.child) }),
+            .address_array => |a| try writer.print("AP{d}:{d}:{?d}", .{ a.len, @backingInt(a.elem.passing), if (a.elem.child) |int| @backingInt(int) else null }),
             .single_pointer => |ptr| {
                 try writer.print("S{d}{d}{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), @intFromBool(ptr.is_volatile), @intFromBool(ptr.allow_zero), if (ptr.alignment) |a| a.toByteUnits() else 0 });
                 switch (ptr.child) {

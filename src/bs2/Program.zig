@@ -1740,11 +1740,26 @@ pub const Element = union(enum) {
     type_value,
 
     pub const Address = struct {
-        child: Int,
+        child: ?Int, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
+
+        pub fn pointee(a: Address) Element {
+            return if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null };
+        }
+
+        pub fn fromSingle(ptr: TypeValue.SinglePointer) !Address {
+            if (ptr.optional or ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
+            const child: ?Int = switch (ptr.child) {
+                .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
+                .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .child = child, .passing = .forSingle(ptr.writable, false) };
+        }
 
         pub fn decode(ptr: pointer.Type) !Address {
             if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+            if (ptr.passing.isSingle() and ptr.elem == .anyopaque_type) return .{ .child = null, .passing = ptr.passing };
             return .{ .child = try intType(ptr.elem), .passing = ptr.passing };
         }
 
@@ -5462,6 +5477,10 @@ pub const Signature = struct {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
                 }
+                if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    return sig.setElement(index, .{ .address = try .fromSingle(ty.type_arg.single_pointer) });
+                }
             }
             const slice = try sig.resolveSlice(param.ty.slice);
             sig.scalars[index] = slice.elem.scalar;
@@ -5867,7 +5886,7 @@ pub const Signature = struct {
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .address) {
             sig.address_params.set(index);
-            sig.scalars[index] = .{ .integer = elem.address.child };
+            if (elem.address.child) |int| sig.scalars[index] = .{ .integer = int } else sig.incomplete.set(index);
             sig.writable_children.setValue(index, elem.address.passing == .writable);
         }
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
@@ -5942,7 +5961,7 @@ pub const Signature = struct {
         };
         const info = sig.aggregate_info[index];
         if (sig.address_params.isSet(index)) return .{
-            .elem = .{ .address = .{ .child = sig.scalars[index].integer, .passing = .forSingle(sig.writable_children.isSet(index), false) } },
+            .elem = .{ .address = .{ .child = if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer, .passing = .forSingle(sig.writable_children.isSet(index), false) } },
             .passing = sig.passing[index],
             .tagged_optional = false,
             .array_len = 0,
@@ -7123,6 +7142,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (passing.isSlice() and child.passing.isSlice()) {
                     nested = try Element.sliceElement(p, child);
                     if (nested.?.slice.nested and passing != .slice) return error.UnsupportedSignature;
+                } else if (passing.isSlice() and (child.passing == .writable or child.passing == .read_only)) {
+                    nested = .{ .address = try .decode(child) };
                 } else {
                     if (passing == .mutable_slice or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
                     passing = if (passing == .many) .many_string else .slice_string;

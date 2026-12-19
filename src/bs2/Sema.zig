@@ -367,7 +367,7 @@ const Cursor = struct {
     }
 
     fn element(slot: ir.Ref, ty: Program.Element.Address, local: bool) Cursor {
-        return .{ .slot = slot, .elem = .{ .scalar = .{ .integer = ty.child } }, .passing = ty.passing, .optional = false, .local_storage = local };
+        return .{ .slot = slot, .elem = ty.pointee(), .passing = ty.passing, .optional = false, .local_storage = local };
     }
 
     fn global(slot: ir.Ref, g: Program.Global) Cursor {
@@ -5870,6 +5870,7 @@ const LayoutQuery = struct {
                 }
                 const ty = try q.resolveType(child, 0);
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
+                if (ty == .single_pointer and !ty.single_pointer.optional) return .{ .address = try .fromSingle(ty.single_pointer) };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
                 if (ty == .vector) {
                     _ = ty.vector.storageLane() catch return error.UnsupportedVectorValue;
@@ -5993,6 +5994,8 @@ const LayoutQuery = struct {
             if (!ptr.passing.isSlice()) return .{ .address_array = .{ .len = len, .elem = try .decode(ptr) } };
         };
         const child = try q.resolveType(ty.elem_type, depth + 1);
+        if (ty.sentinel == .none and child == .single_pointer and !child.single_pointer.optional)
+            return .{ .address_array = .{ .len = len, .elem = try .fromSingle(child.single_pointer) } };
         const elem: Program.Scalar = if (child.is(.void_type)) .void_value else try child.scalar();
         return .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } };
     }
@@ -17888,8 +17891,9 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         const address = try s.recordAddress(rhs, cursor.elem, cursor.passing.writableSingle(), false, cursor.field_alignment, depth);
         return s.storeCursorAddress(cursor, address.ptr, address.local);
     }
-    if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int and cursor.elem == .scalar) {
-        const ptr = try s.addressFromInt(i, alignmentBytes(cursor.elem, cursor.field_alignment), depth, cursor.passing.allowZero());
+    if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int and (cursor.elem == .scalar or (cursor.elem == .incomplete and cursor.elem.incomplete == null))) {
+        const alignment = if (cursor.elem == .incomplete) 1 else alignmentBytes(cursor.elem, cursor.field_alignment);
+        const ptr = try s.addressFromInt(i, alignment, depth, cursor.passing.allowZero());
         return s.storeCursorAddress(cursor, ptr, s.mayBorrowLocal(ptr));
     };
     if (cursor.elem == .scalar and cursor.elem.scalar == .integer and cursor.elem.scalar.integer != Program.zero_bit) {
@@ -17902,7 +17906,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     const address = try FieldAddress.fromLocal(value);
     if (value == .pointer and value.pointer.allow_zero and !cursor.passing.allowZero()) return error.TypeMismatch;
     if (!address.matches(cursor.elem) or (cursor.passing.writableSingle() and !address.writable) or (address.is_volatile and !cursor.passing.isVolatile())) return error.TypeMismatch;
-    if (cursor.union_type == null) try checkAlignment(address.elem, address.alignment, cursor.field_alignment);
+    if (cursor.union_type == null and address.elem != .incomplete) try checkAlignment(address.elem, address.alignment, cursor.field_alignment);
     try s.storeCursorAddress(cursor, address.ptr, address.local or address.borrows_local);
 }
 
@@ -19677,6 +19681,17 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
     }
     const spec = try query.arraySpec(ty);
     const value = try s.loadBooleanLanes(input);
+    if (value == .indirect_vector or value == .empty_vector) {
+        const vector = if (value == .empty_vector) value.empty_vector else value.indirect_vector.ty;
+        if (vector.lane == .single_pointer) {
+            if (spec.len != vector.len) return error.ArrayLengthMismatch;
+            const elem: Program.Element = .{ .address = try .fromSingle(vector.lane.single_pointer) };
+            if (spec.sentinel != null or !spec.elem.same(elem)) return error.TypeMismatch;
+            const seq = try s.arrayStorage(spec.elem, spec.len, null);
+            if (vector.len != 0) try s.copyToFreshArray(seq.ptr, value.indirect_vector.ptr, try IndirectVector.sizeOf(vector));
+            return .{ .sequence = seq };
+        }
+    }
     if (value == .tuple or value == .tuple_storage) {
         const len = tupleLen(value);
         if (spec.len != len) return error.ArrayLengthMismatch;
@@ -22117,7 +22132,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         },
         .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), child, operand, null),
         .many => |many| {
-            const target: Program.Result.Slice = .{ .elem = .{ .scalar = .{ .integer = many.child } }, .passing = many.passing };
+            const target: Program.Result.Slice = .{ .elem = many.pointee(), .passing = many.passing };
             const address = (try s.manyArgument(operand, target, depth)).slice_ptr;
             if (address.local_storage) return error.UnsupportedBody;
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
@@ -32746,7 +32761,7 @@ const AddressJoin = struct {
         const a = addr.?;
         return .{
             .set = closedSet(try s.peerSet(sets.items)).?,
-            .payload = .{ .child = .{ .scalar = .{ .integer = a.child } }, .passing = a.passing, .nested = false },
+            .payload = .{ .child = a.pointee(), .passing = a.passing, .nested = false },
         };
     }
 
@@ -36002,7 +36017,7 @@ const CallArguments = struct {
                     const value = try s.infer(arg, depth + 1, null);
                     if (value != .pointer_word or value.pointer_word.optional) return error.TypeMismatch;
                     const word = value.pointer_word.value;
-                    try checkOptionalPointer(word.ty, .{ .child = .{ .scalar = .{ .integer = inner.child } }, .passing = inner.passing, .nested = false });
+                    try checkOptionalPointer(word.ty, .{ .child = inner.pointee(), .passing = inner.passing, .nested = false });
                     const storage = try s.stackSpace(ty.elem.layout());
                     try s.storeOptionalSingle(storage, word);
                     a.inputs[slot] = storage;
@@ -38516,6 +38531,7 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
         src.slice.nested == elem.slice.nested and src.slice.elem == elem.slice.elem and
         (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel)) return;
+    if (!writable and src == .address and elem == .address and src.address.passing == .writable and elem.address.passing == .read_only and src.address.child == elem.address.child) return;
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
 }
 

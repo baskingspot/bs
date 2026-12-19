@@ -11,6 +11,46 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer slice parameters preserve lane addresses and pointee permissions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(a: []const *u8) void { if (a.len != 0) a[1].* = 42; }
+        \\fn read(a: []const *const u8) u8 { return a[1].*; }
+        \\export fn start() u32 {
+        \\    var x: u8 = 1;
+        \\    var y: u8 = 2;
+        \\    take(&.{});
+        \\    const a = [_]*u8{ &x, &y };
+        \\    take(&a);
+        \\    return x + read(&a);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn take(a: []const *u8) void { _ = a; }
+        \\export fn start() u32 {
+        \\    const x: u8 = 1;
+        \\    take(&[_]*const u8{ &x });
+        \\    return 0;
+        \\}
+    , "start"));
+    try tests.checkSource(&s,
+        \\fn take(comptime T: type, a: []const T) u32 {
+        \\    if (a.len == 0) return 7;
+        \\    return @intCast(@intFromPtr(a[1]));
+        \\}
+        \\fn forward(v: anytype) u32 {
+        \\    const info = @typeInfo(@TypeOf(v)).vector;
+        \\    const a: [info.len]info.child = v;
+        \\    return take(info.child, &a);
+        \\}
+        \\export fn start() u32 {
+        \\    const v = @Vector(3, *anyopaque){ @ptrFromInt(4096), @ptrFromInt(8192), @ptrFromInt(12288) };
+        \\    return forward(v) + forward(@Vector(0, *const u8){});
+        \\}
+    , "start", 8199);
+}
+
 test "comptime vector remainder assignment checks every divisor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
