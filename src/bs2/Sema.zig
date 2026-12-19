@@ -49562,7 +49562,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     break :align_bytes layout.layout.alignment;
                 } else alignmentBytes(single.child, single.alignment);
                 const ptr = try s.addressFromInt(op, required, depth, single.allow_zero);
-                if (s.mayBorrowLocal(ptr) and !s.parameterAddress(op) and !s.sliceParameterAddress(ptr)) return error.UnsupportedBody;
+                if (s.mayBorrowLocal(ptr) and !s.parameterAddress(op) and !s.sliceParameterAddress(ptr)) {
+                    if (result != .single) return error.UnsupportedBody;
+                    try s.requirePackedLink(s.packedLink(ptr) orelse return error.UnsupportedBody);
+                }
                 break :blk ptr;
             };
             if (single.child == .record_address) {
@@ -49606,10 +49609,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         const ptr = try s.optionalSingleValue(if (result == .optional_single) result.optional_single else result.error_optional_single.payload, ref, depth);
         if (ptr.local_storage) {
             const receiver = if (result == .optional_single) s.packedLink(ptr.ptr) else null;
-            if (receiver) |shift| {
-                if (s.retention.packed_link) |prior| if (prior.shift != shift) return error.UnsupportedBody;
-                s.retention.packed_link = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .shift = shift };
-            } else try s.requireExternalResult(ptr.ptr);
+            if (receiver) |shift| try s.requirePackedLink(shift) else try s.requireExternalResult(ptr.ptr);
         }
         if (result == .error_optional_single) {
             try s.storeOptionalSingle(s.return_ptr.?, ptr);
@@ -53401,6 +53401,11 @@ fn packedLink(s: *Sema, address: ir.Ref) ?u8 {
     const lane = call_borrow.highLane(values, operand) orelse return null;
     const word = values[lane.word].kind;
     return if (lane.shift == count.constant and word == .parameter and word.parameter == 0) 0 else null;
+}
+
+fn requirePackedLink(s: *Sema, shift: u8) !void {
+    if (s.retention.packed_link) |prior| if (prior.shift != shift) return error.UnsupportedBody;
+    s.retention.packed_link = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .shift = shift };
 }
 
 // Delay the proof until a view actually escapes. A private pointer transform
@@ -59259,6 +59264,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             {
                 const source = s.values.items[original.incomplete_pointer.ptr].kind;
                 if (source == .load and s.values.items[source.load.ptr].kind == .parameter) packed_receiver_shift = 0;
+            }
+            if (original == .packed_ptr and original.packed_ptr.borrowed and spec == null and sig.count == 1 and
+                obj == .packed_value and obj.packed_value.ty.carrier.bits() == usize_type.bits() and sig.result == .single)
+            {
+                packed_receiver_shift = 0;
             }
             frame.putWord(try sig.place(&frame.layout, 0), if (obj == .packed_value) obj.packed_value.ref else obj.packed_words.ptr, false);
         } else if (obj == .packed_ptr and obj.packed_ptr.slot.ty != .tag) {

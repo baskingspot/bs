@@ -145,6 +145,42 @@ test "for captures pointers to packed slice elements at their backing stride" {
     , "start", 39);
 }
 
+test "a borrowed packed element can recover an aligned pointer by clearing its tag" {
+    const head =
+        \\const Bucket = struct { n: usize };
+        \\const Table = struct {
+        \\    n: usize,
+        \\    const Entry = packed struct(usize) {
+        \\        tag: u2, high: u62,
+        \\        fn target(e: Entry) *Bucket {
+        \\            return @ptrFromInt(@as(usize, e.high) <<
+    ;
+    const tail =
+        \\        ); }
+        \\    };
+        \\    fn entries(t: *Table) []Entry {
+        \\        return @as([*]Entry, @ptrCast(t))[1..][0..t.n];
+        \\    }
+        \\};
+        \\fn sum(t: *Table) u8 {
+        \\    var n: usize = 0;
+        \\    for (t.entries()) |*entry| n += entry.target().n;
+        \\    return @intCast(n);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: usize = 19;
+        \\    var b: usize = 23;
+        \\    var words = [_]usize{ 2, @intFromPtr(&a) | 1, @intFromPtr(&b) | 2 };
+        \\    const ptr: *Table = @ptrFromInt(@intFromPtr(&words));
+        \\    return sum(ptr);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ " 2" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 3" ++ tail, "start"));
+}
+
 test "nested packed fields use their factory's captured widths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
