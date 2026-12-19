@@ -1281,6 +1281,7 @@ pub fn storageWidth(ty: Int) ir.Width {
 
 pub const Payload = union(enum) {
     never,
+    zero_enum: *const Enum,
     void_value,
     boolean,
     integer: Int,
@@ -1306,7 +1307,7 @@ pub const Payload = union(enum) {
     pub fn scalar(ty: Payload) Scalar {
         return switch (ty) {
             // Only the presence bit matters. Use the private zero-bit carrier.
-            .never, .void_value => .{ .integer = zero_bit },
+            .never, .void_value, .zero_enum => .{ .integer = zero_bit },
             .boolean => .boolean,
             .integer => |int| .{ .integer = int },
             .float => |width| .{ .float = width },
@@ -1504,9 +1505,10 @@ pub const Record = struct {
             name: []const u8,
             ty: Int,
             inst: Inst.Index,
+            captured: ?*const Enum = null,
 
             fn eql(a: EnumTag, b: EnumTag) bool {
-                return a.ty == b.ty and std.mem.eql(u8, a.file, b.file) and std.mem.eql(u8, a.name, b.name);
+                return a.captured == b.captured and a.ty == b.ty and std.mem.eql(u8, a.file, b.file) and std.mem.eql(u8, a.name, b.name);
             }
         };
 
@@ -3216,6 +3218,7 @@ pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
 pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     // Tuple fields keep their nominal identity within this file revision.
+    zero_enum: *const Enum,
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: Layout },
     optional_comptime_int,
     optional: Payload,
@@ -3262,7 +3265,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .tuple_record, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3307,7 +3310,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
             .optional, .optional_wide => error.UnsupportedSignature,
-            .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
+            .zero_enum, .tuple_record, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -3330,7 +3333,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .tuple_record, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
+            .zero_enum, .tuple_record, .pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -3413,7 +3416,7 @@ pub const TupleField = struct {
     }
 
     pub fn layout(field: TupleField) !Layout {
-        if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.fixed != null or field.ty.is(.void_type) or field.ty == .zero_enum or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer) return .{ .size = 8, .alignment = 8 };
@@ -4194,6 +4197,10 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+                if (arg == .inline_enum and arg.inline_enum.tag == zero_bit and field.ty == body[0].toRef()) {
+                    const e = arg.inline_enum;
+                    return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
+                }
                 // Only a direct capture has the optional pointer's one-word layout.
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
@@ -4221,6 +4228,10 @@ pub const Factory = struct {
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
+            if (generic.captureSlot(p.zir, body[0])) |slot| {
+                const arg = try f.capture(p, slot);
+                if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };
+            }
             const child = try f.capturedArgument(p, body[0]);
             if (child.is(.void_type)) return .{ .optional = .void_value };
             if (child.is(.noreturn_type)) return .{ .optional = .never };

@@ -356,7 +356,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .tuple_record => return error.UnsupportedSignature,
+            .zero_enum, .tuple_record => return error.UnsupportedSignature,
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
@@ -388,6 +388,7 @@ pub const Decl = struct {
     }
 
     fn writeScalar(writer: *Io.Writer, ty: Program.Scalar) !void {
+        if (ty == .optional and ty.optional == .zero_enum) return error.UnsupportedSignature;
         if (ty == .optional and ty.optional == .never) return writer.writeAll("On");
         if (ty == .optional and ty.optional == .void_value) return writer.writeAll("Ov");
         if (ty == .optional) try writer.writeByte('O');

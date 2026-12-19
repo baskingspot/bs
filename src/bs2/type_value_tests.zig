@@ -3517,8 +3517,9 @@ test "aggregate peers keep only shared sentinels and fixed fields" {
     }
     const other: Peer = .{ .tuple = &.{ yes, yes } };
     const merged: []const Program.TupleField = &.{ yes, runtime };
-    try testing.expectEqualDeep(merged, (try Peer.resolve(&.{ tuple, other }, scratch)).tuple);
-    try testing.expectEqualDeep(merged, (try Peer.resolve(&.{ other, tuple }, scratch)).tuple);
+    // Compare nominal types by identity, without walking the declaring file.
+    try testing.expectEqualSlices(Program.TupleField, merged, (try Peer.resolve(&.{ tuple, other }, scratch)).tuple);
+    try testing.expectEqualSlices(Program.TupleField, merged, (try Peer.resolve(&.{ other, tuple }, scratch)).tuple);
 }
 
 test "a later vector lane can reconcile earlier signed and unsigned peers" {

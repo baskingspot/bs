@@ -26,6 +26,44 @@ test "generic calls preserve optional scalar tags and full word payloads" {
     , "start", 42);
 }
 
+test "one possible payload in optional" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { x: u0 };
+        \\fn tick(n: *u8) u0 { n.* += 1; return 0; }
+        \\export fn start() u8 {
+        \\    const a: ?S = .{ .x = 0 };
+        \\    comptime { if (a.?.x != 0) unreachable; }
+        \\    comptime { var c: ?S = .{ .x = 0 }; _ = &c; if (c.?.x != 0) unreachable; }
+        \\    var n: u8 = 41;
+        \\    var b: ?S = .{ .x = tick(&n) };
+        \\    if ((b orelse return 1).x != 0) unreachable;
+        \\    b = null;
+        \\    if (b != null) unreachable;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "one possible payload in error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { x: u0 };
+        \\export fn start() u8 {
+        \\    const a: anyerror!S = .{ .x = 0 };
+        \\    comptime { if ((a catch unreachable).x != 0) unreachable; }
+        \\    comptime { var c: anyerror!S = .{ .x = 0 }; _ = &c; if ((c catch unreachable).x != 0) unreachable; }
+        \\    var b: anyerror!S = .{ .x = 0 };
+        \\    if ((b catch return 1).x != 0) unreachable;
+        \\    b = error.Bad;
+        \\    _ = b catch return 42;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "orelse returns a contextual record before later cleanups" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -51,6 +89,86 @@ test "orelse returns a contextual record before later cleanups" {
         \\    return 5;
         \\}
     , "start", 123);
+}
+
+test "one possible payload returned through try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    foo: void,
+        \\    fn init() !@This() { return .{ .foo = {} }; }
+        \\};
+        \\fn check() !void {
+        \\    var z: S = undefined;
+        \\    (&z).* = try S.init();
+        \\}
+        \\export fn start() u8 { check() catch return 1; return 42; }
+    , "start", 42);
+}
+
+test "one possible payload evaluates tuple fields once in order and copies only presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tick(n: *u8, digit: u8) void { n.* = n.* * 10 + digit; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    var pair: ?struct { void, void } = null;
+        \\    if (pair != null) unreachable;
+        \\    pair = .{ tick(&n, 4), tick(&n, 2) };
+        \\    const old = pair;
+        \\    pair = null;
+        \\    if (old == null or pair != null) unreachable;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "one possible payload in optional tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, comptime v: T) u8 {
+        \\    const With = struct { value: T, n: u1 };
+        \\    var w: With = undefined;
+        \\    w = .{ .value = v, .n = 0 };
+        \\    const S = struct { x: ?T };
+        \\    var s: S = .{ .x = null };
+        \\    if (s.x == w.value) unreachable;
+        \\    s.x = w.value;
+        \\    if (s.x != v) unreachable;
+        \\    var two: ?struct { T, T } = undefined;
+        \\    two = .{ w.value, w.value };
+        \\    if (two == null or two.?[0] != v or two.?[1] != w.value) unreachable;
+        \\    two = null;
+        \\    if (two != null) unreachable;
+        \\    return 21;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { only };
+        \\    if (comptime check(void, {}) + check(E, .only) != 42) unreachable;
+        \\    return check(void, {}) + check(E, .only);
+        \\}
+    , "start", 42);
+}
+
+test "comptime optional comparison distinguishes singleton enum declarations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Other = enum { only };
+        \\fn check(comptime T: type, comptime v: T) bool {
+        \\    const S = struct { x: ?T };
+        \\    const s: S = .{ .x = v };
+        \\    return s.x == Other.only;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime check(enum { only }, .only)) return 1;
+        \\    return 2;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
 }
 
 test "optional qualified integer parameters through callbacks" {

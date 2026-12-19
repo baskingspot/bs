@@ -492,7 +492,7 @@ fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     if (!by_ref) return i;
     const inst = zir.instructions.get(@backingInt(i));
-    if (mutableStorage(inst.tag) or inst.tag == .field_ptr) return i;
+    if (mutableStorage(inst.tag) or inst.tag == .field_ptr or inst.tag == .make_ptr_const or inst.tag == .alloc_comptime_mut) return i;
     if (inst.tag != .ref) return null;
     return inst.data.un_tok.operand.toIndex();
 }
