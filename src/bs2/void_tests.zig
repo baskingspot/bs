@@ -5,6 +5,56 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "ignored statement results retain the expression and both discard notes across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn n() i32 { return 7; }\nexport fn start() u8 {\n    ";
+    const suffix = "; return 42; }";
+    inline for (.{
+        .{ "n()", 6, "i32" },
+        .{ "((1 + 1))", 9, "comptime_int" },
+        .{ "comptime n()", 5, "i32" },
+        .{ "comptime 17", 5, "comptime_int" },
+        .{ "const flag = true; flag", 24, "bool" },
+    }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ case[0] ++ suffix, "start"));
+        const d = s.diagnostic orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(3, d.location.line);
+        try testing.expectEqual(case[1], d.location.column);
+        try testing.expectEqualStrings("value of type '" ++ case[2] ++ "' ignored", d.reason.lowering);
+        try testing.expectEqual(2, d.notes.len);
+        for (d.notes) |note| {
+            try testing.expectEqual(d.location, note.location);
+            try testing.expectEqual(d.span, note.span);
+        }
+        try testing.expectEqualStrings("all non-void values must be used", d.notes[0].message);
+        try testing.expectEqualStrings("to discard the value, assign it to '_'", d.notes[1].message);
+        try tests.checkSource(&s, prefix ++ "_ = n()" ++ suffix, "start", 42);
+    }
+}
+
+test "ignored statement results distinguish unhandled errors from handled payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn read() anyerror!i32 { return 9; }\nexport fn start() u8 {\n    ";
+    const suffix = "; return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "defer read()" ++ suffix, "start"));
+    const unhandled = s.diagnostic orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("error union of type 'anyerror!i32' is ignored", unhandled.reason.lowering);
+    try testing.expectEqual(1, unhandled.notes.len);
+    try testing.expectEqualStrings("consider using 'try', 'catch', or 'if'", unhandled.notes[0].message);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "read() catch unreachable" ++ suffix, "start"));
+    const handled = s.diagnostic orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("value of type 'i32' ignored", handled.reason.lowering);
+    try testing.expectEqual(12, handled.location.column);
+    try testing.expectEqual(2, handled.notes.len);
+    try tests.checkSource(&s, prefix ++ "_ = read() catch unreachable" ++ suffix, "start", 42);
+
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad() !void { return error.Bad; } export fn start() u8 { bad(); return 0; }", "start"));
+    const inferred = s.diagnostic orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("error union of type '@typeInfo(@typeInfo(@TypeOf(root.bad)).@\"fn\".return_type.?).error_union.error_set!void' is ignored", inferred.reason.lowering);
+}
+
 test "a zero-stride slice retains its bounds and writable aligned view" {
     var s = Session.init(gpa);
     defer s.deinit();

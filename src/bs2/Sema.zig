@@ -3280,7 +3280,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 } else try s.discardValue(ref);
             },
             .ensure_result_used => {
-                if (try s.boundStatement(p.data(i).un_node.operand)) continue;
+                if (try s.boundStatement(i)) continue;
                 if (tree.fullFor(stmt) != null or tree.fullWhile(stmt) != null) {
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                     if (try s.lowerLoop(stmt, loop, .plain_void, null)) return error.UnsupportedBody;
@@ -3337,12 +3337,13 @@ fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
     if (s.type_result or (s.folded_return != null and s.outer == null)) {
         // A folded function has no frame to execute effects. A comptime
         // wrapper does, even when selecting a return for its parent.
-        const value = try s.evaluate(s.caller, inst, stmt);
-        if (value.result != .word or value.result.word != .plain_void) return error.TypeMismatch;
+        try s.comptimeStatementResult(stmt, inst);
         return false;
     }
     const call = try s.callResult(inst, 0, .{});
     if (call == .terminated) return true;
+    if (call == .literal) return s.ignoredValue(stmt, "comptime_int");
+    if (call == .type_value) return s.ignoredValue(stmt, "type");
     if (call != .emitted) return error.TypeMismatch;
     switch (call.emitted.ty) {
         .plain_void => return false,
@@ -3350,7 +3351,7 @@ fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
             try s.endTrap();
             return true;
         },
-        else => return error.TypeMismatch,
+        else => return s.ignoredCall(stmt, call.emitted),
     }
 }
 
@@ -7397,7 +7398,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (p.tag(inst) == .ensure_result_used) {
             errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
-            if (try s.boundStatement(p.data(inst).un_node.operand)) continue;
+            if (try s.boundStatement(inst)) continue;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
             if (p.tree.fullAsm(stmt)) |node| {
                 try s.assemblyStatement(block, stmt, node, depth);
@@ -12796,13 +12797,89 @@ fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
     }
 }
 
-// An already evaluated operand of ensure_result_used only needs a type
-// check. Unlike an explicit discard, even a zero-bit non-void value fails.
-fn boundStatement(s: *Sema, operand: Inst.Ref) !bool {
+fn ignoredDiagnostic(s: *Sema, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
+    // A comptime frame can disappear before the session clones its diagnostic.
+    const scratch = s.evaluation.scratch;
+    const message = scratch.print(fmt, args) catch |err| return err;
+    var d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
+    const notes = scratch.alloc(Diagnostic.Note, messages.len) catch |err| return err;
+    for (notes, messages) |*note, text| note.* = .{ .location = d.location, .span = d.span, .message = text };
+    d.notes = notes;
+    s.diagnostic = d;
+    return error.TypeMismatch;
+}
+
+fn ignoredValue(s: *Sema, node: Ast.Node.Index, name: []const u8) anyerror {
+    return s.ignoredDiagnostic(node, "value of type '{s}' ignored", .{name}, &.{ "all non-void values must be used", "to discard the value, assign it to '_'" });
+}
+
+fn ignoredResult(s: *Sema, node: Ast.Node.Index, result: Program.Result) anyerror {
+    const ty = switch (result) {
+        .scalar => |scalar| scalarTypeValue(scalar) catch |err| return err,
+        .wide => |int| Program.TypeValue{ .layout_int = int },
+        else => return error.TypeMismatch,
+    };
+    return s.ignoredValue(node, s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch);
+}
+
+fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
+    if (call.nominalPayload()) return error.TypeMismatch;
+    if (call.ty == .bare_error and call.ty.bare_error == null) return s.ignoredDiagnostic(node, "error set of type 'anyerror' is ignored", .{}, &.{});
+    if (call.ty != .error_void and call.ty != .error_scalar) return s.ignoredResult(node, call.ty);
+    if (call.ty.errors() != null) return error.TypeMismatch;
+
+    // Both inferred sets and anyerror use an open status at runtime.
+    const decl = s.bindings.items[call.binding orelse return error.TypeMismatch].decl;
+    const p = &decl.file.program;
+    const body = decl.decl.value_body orelse return error.TypeMismatch;
+    const func = (p.result(body) catch return error.TypeMismatch).toIndex() orelse return error.TypeMismatch;
+    if (!Program.generic.isRegular(p.zir, func) and p.tag(func) != .func_fancy) return error.TypeMismatch;
+    var set: []const u8 = "anyerror";
+    if (p.zir.getFnInfo(func).inferred_error_set) {
+        if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
+        const prefix = decl.file.typePrefix(s.arena) catch |err| return err;
+        set = s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) }) catch |err| return err;
+    }
+    const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
+    const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
+    const payload = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch;
+    return s.ignoredDiagnostic(node, "error union of type '{s}!{s}' is ignored", .{ set, payload }, &.{"consider using 'try', 'catch', or 'if'"});
+}
+
+fn ignoredPayload(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
+    if (call.nominalPayload()) return error.TypeMismatch;
+    return switch (call.ty) {
+        .error_scalar => |e| s.ignoredResult(node, .{ .scalar = e.payload }),
+        .error_wide => |e| s.ignoredResult(node, .{ .wide = e.payload }),
+        else => error.TypeMismatch,
+    };
+}
+
+// Check a bound operand without executing it again. Leave control flow
+// and other statement effects to their dedicated lowering paths.
+fn boundStatement(s: *Sema, check: Inst.Index) !bool {
+    const p = &s.file.program;
+    const data = p.data(check).un_node;
+    return s.statementOperand(ungroup(p.tree, data.src_node.toAbsolute(s.baseline)), data.operand);
+}
+
+fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
     if (operand == .void_value) return true;
-    const value = s.locals.getPtr(operand) orelse return false;
-    if (value.* != .void_value) return error.TypeMismatch;
-    return true;
+    const p = &s.file.program;
+    const value = s.locals.get(operand) orelse blk: {
+        if (operand.toIndex()) |i| switch (p.tag(i)) {
+            .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+            else => return false,
+        };
+        break :blk try s.infer(operand, 0, null);
+    };
+    switch (value) {
+        .void_value => return true,
+        .integer => |n| if (n == .value) return s.ignoredResult(node, .{ .scalar = .{ .integer = n.value.ty } }) else return s.ignoredValue(node, "comptime_int"),
+        .boolean => return s.ignoredValue(node, "bool"),
+        .type_value => return s.ignoredValue(node, "type"),
+        else => return error.TypeMismatch,
+    }
 }
 
 fn discardValue(s: *Sema, operand: Inst.Ref) !void {
@@ -13315,11 +13392,24 @@ fn evaluateDimension(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.No
     return std.math.cast(u64, number) orelse error.Overflow;
 }
 
+fn comptimeStatementResult(s: *Sema, stmt: Ast.Node.Index, root: Inst.Index) !void {
+    const value = try s.evaluate(s.caller, root, stmt);
+    if (value.result == .literal) return s.ignoredValue(stmt, "comptime_int");
+    if (value.result != .word) return error.TypeMismatch;
+    if (value.result.word != .plain_void) return s.ignoredResult(stmt, value.result.word);
+}
+
 fn comptimeVoidCall(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
+    const p = &s.file.program;
+    if (p.tag(block) == .block_comptime) {
+        const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
+        const body = p.zir.bodySlice(extra.end, extra.data.body_len);
+        if (body.len == 1 and p.tag(body[0]) == .break_inline and try s.statementOperand(stmt, p.data(body[0]).@"break".operand)) return;
+        if (try comptime_call.scalarExpression(p.tree, p.zir, stmt, block)) |root| return s.comptimeStatementResult(stmt, root);
+    }
     const call = try s.comptimeCall(stmt, block);
     if (call.unwrap != null) return error.TypeMismatch;
-    const value = try s.evaluate(s.caller, call.call, stmt);
-    if (value.result != .word or value.result.word != .plain_void) return error.TypeMismatch;
+    return s.comptimeStatementResult(stmt, call.call);
 }
 
 fn comptimeCall(s: *Sema, node: Ast.Node.Index, i: Inst.Index) !comptime_call.Call {
@@ -43968,7 +44058,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
     if (!call.ty.fallible()) return error.TypeMismatch;
     switch (use) {
-        .statement => if (call.ty.hasErrorPayload()) return error.TypeMismatch,
+        .statement => if (call.ty.hasErrorPayload()) return s.ignoredPayload(node, call),
         .payload, .nested => if (!call.ty.hasErrorPayload()) return error.TypeMismatch,
         .discard => {},
     }
@@ -45148,14 +45238,25 @@ fn catchArm(s: *Sema, block: Inst.Index, failed: Edge, body: []const Inst.Index,
 
 const CatchStatus = struct { ty: Program.Result, payload_enum: ?*const Enum, ref: ir.Ref };
 
+const CatchResultUse = union(enum) { statement: Ast.Node.Index, discard, returned };
+
+fn checkCatchResult(s: *Sema, call: Emitted, use: CatchResultUse) !void {
+    if (!call.ty.fallible()) return error.TypeMismatch;
+    if (call.ty.hasErrorPayload()) switch (use) {
+        .statement => |node| return s.ignoredPayload(node, call),
+        .returned => return error.TypeMismatch,
+        .discard => {},
+    };
+}
+
 // In `(a catch b) catch ...`, success bypasses b. Only b can supply a
 // failure to the next catch. A discarded payload needs no storage join.
-fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, discard: bool) !?CatchStatus {
+fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultUse) !?CatchStatus {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (unwrap.source != .chain) {
-        if (unwrap.source == .stored and s.knownSuccess(unwrap.operand) != null) return if (discard) null else error.TypeMismatch;
+        if (unwrap.source == .stored and s.knownSuccess(unwrap.operand) != null) return if (use == .discard) null else error.TypeMismatch;
         const call = if (unwrap.source == .stored) try s.savedUnion(unwrap.operand) else try s.emitCall(unwrap.operand, depth + 1);
-        if (!call.ty.fallible() or (!discard and call.ty.hasErrorPayload())) return error.TypeMismatch;
+        try s.checkCatchResult(call, use);
         if (call.ty != .error_never and s.emptyCatch(call)) return null;
         return .{ .ty = call.ty, .payload_enum = call.payload_enum, .ref = try s.errorStatus(call) };
     }
@@ -45164,7 +45265,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, discard: bool) !?
     const cond = try p.conditional(block);
     const inner = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     if (inner.capture or try p.result(cond.yes) != inner.payload) return error.UnsupportedBody;
-    const first = try s.catchStatus(inner, depth + 1, discard) orelse return null;
+    const first = try s.catchStatus(inner, depth + 1, use) orelse return null;
     const failed = try s.failureEdge(first.ty, first.ref);
     if (failed == .known and !failed.known) return null;
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
@@ -45174,7 +45275,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, discard: bool) !?
     s.runtime_depth += @intFromBool(failed == .runtime);
     defer s.runtime_depth -= @intFromBool(failed == .runtime);
     const call = try s.emitCall(next, depth + 1);
-    if (!call.ty.fallible() or (!discard and call.ty.hasErrorPayload())) return error.TypeMismatch;
+    try s.checkCatchResult(call, use);
     if (first.ty != .error_never) try checkStoredPayload(first.ty, first.payload_enum, call);
     var status = try s.errorStatus(call);
     if (failed == .runtime) {
@@ -45186,7 +45287,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, discard: bool) !?
     return .{ .ty = call.ty, .payload_enum = call.payload_enum, .ref = status };
 }
 
-fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u32, use: enum { statement, discard, returned }) !bool {
+fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u32, use: CatchResultUse) !bool {
     const p = &s.file.program;
     const cond = try p.conditional(block);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
@@ -45194,7 +45295,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const outer = s.trace_targets;
     defer s.trace_targets = outer;
     const saved = if (unwrap.source == .chain) try s.saveCallTrace() else try s.saveTrace(cond.no);
-    const status = try s.catchStatus(unwrap, depth, use == .discard) orelse return s.resumeTrace(saved, false);
+    const status = try s.catchStatus(unwrap, depth, use) orelse return s.resumeTrace(saved, false);
     // A successful retry consumes the earlier failure even when the final
     // handler exits. A failed retry keeps both calls visible to the handler.
     const guard = s.returnGuard(block.toRef()) != null;
@@ -46844,7 +46945,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .ensure_result_used => {
                 count += 1;
-                if (try s.boundStatement(p.data(inst).un_node.operand)) continue;
+                if (try s.boundStatement(inst)) continue;
                 if (p.loopOrTry(inst)) |inner| {
                     const node = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
                     const terminated = if (p.tag(inner) == .@"try" or p.tag(inner) == .try_ptr)
@@ -47540,7 +47641,8 @@ fn loopCall(s: *Sema, inst: Inst.Index) !void {
     const p = &s.file.program;
     const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
-    if ((try s.emitCall(inst, 0)).ty != .plain_void) return error.TypeMismatch;
+    const call = try s.emitCall(inst, 0);
+    if (call.ty != .plain_void) return s.ignoredCall(node, call);
 }
 
 fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, edge: iteration.Flow.Edge, result: Program.Result) !ir.Ref {
@@ -47550,7 +47652,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
         .call, .field_call, .builtin_call => if (p.callStatement(inst)) try s.loopCall(inst),
         .store_node => try s.assign(p.storeOperands(inst), null),
         .ensure_result_used => {
-            if (try s.boundStatement(p.data(inst).un_node.operand)) continue;
+            if (try s.boundStatement(inst)) continue;
             if (try s.lowerIf(inst, try p.ifStatement(inst), result, null)) return error.UnsupportedBody;
         },
         else => {},
@@ -48221,7 +48323,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         return s.capturedCatch(stmt, block.toRef(), result orelse return unsupported, depth, .statement);
     }
     if (p.tree.nodeTag(stmt) == .@"catch" and p.tag(block) == .block) {
-        return s.catchStatement(block, result, depth, .statement);
+        return s.catchStatement(block, result, depth, .{ .statement = stmt });
     }
     if (p.tree.nodeTag(stmt) == .@"orelse" and p.tag(block) == .block) {
         const cond = try p.conditional(block);
