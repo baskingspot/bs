@@ -36,6 +36,7 @@ const PackedPieces = @import("packed_value").Pieces;
 const PackedRange = @import("packed_value").Range;
 const PackedValue = @import("packed_value").Value;
 const pointer_type = @import("pointer_type");
+const ScalarPeers = @import("scalar_peers").Peers;
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -52798,19 +52799,19 @@ const ErrorPeers = struct {
     has_void: bool = false,
     payload_enum: ?*const Enum = null,
 
-    fn addUnion(ep: *ErrorPeers, arena: Allocator, ty: Program.Result, known: bool, peers: *Program.ScalarPeers) !void {
+    fn addUnion(ep: *ErrorPeers, arena: Allocator, ty: Program.Result, known: bool, peers: *ScalarPeers) !void {
         switch (ty) {
             .error_void => ep.has_void = true,
-            .error_scalar => |v| if (v.packed_decl == null) try peers.add(v.payload, known) else return error.UnsupportedSignature,
+            .error_scalar => |v| if (v.packed_decl == null) try peers.add(v.payload.peer(), known) else return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
         try ep.sets.append(arena, if (ty.errors()) |set| set.explicit() else .all);
     }
 
-    fn success(ep: ErrorPeers, peers: Program.ScalarPeers) !?Program.Scalar {
+    fn success(ep: ErrorPeers, peers: ScalarPeers) !?Program.Scalar {
         if (peers.boolean == null and peers.float_width == null and !peers.float_literal) return if (ep.has_void) .void_value else null;
         if (ep.has_void) return error.TypeMismatch;
-        return try peers.result() orelse error.UnsupportedSignature;
+        return try Program.Scalar.fromPeers(peers) orelse error.UnsupportedSignature;
     }
 };
 
@@ -53016,7 +53017,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         try s.locals.put(s.arena, param.inst.toRef(), value);
     }
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
-    var peers: Program.ScalarPeers = .empty;
+    var peers: ScalarPeers = .empty;
     var extended: ?Inst.Ref = null;
     var error_peers: ErrorPeers = .{};
     var address_payload: ?Program.Result.OptionalSingle = null;
@@ -53082,7 +53083,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 } else {
                     if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
                     if (type_peer or optional_peer) return error.TypeMismatch;
-                    try peers.add(v.ty, false);
+                    try peers.add(v.ty.peer(), false);
                     continue;
                 }
             };
@@ -53100,7 +53101,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
-            try peers.add(child.scalar(), false);
+            try peers.add(child.scalar().peer(), false);
             continue;
         }
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
@@ -53406,15 +53407,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
         switch (local) {
             .void_value => error_peers.has_void = true,
-            .undef => |ty| try peers.add(try ty.scalar(), true),
+            .undef => |ty| try peers.add((try ty.scalar()).peer(), true),
             .boolean => try peers.add(.boolean, false),
             .wide => |x| try peers.add(.{ .integer = x.ty }, s.knownWide(x) != null),
             .float => |ref| try peers.add(.{ .float = s.values.items[ref].width }, false),
-            .float_literal => peers.float_literal = true,
-            .integer => |n| try peers.add(if (n == .literal) null else .{ .integer = n.value.ty }, s.knownInt(n) != null),
+            .float_literal => try peers.add(.float_literal, true),
+            .integer => |n| try peers.add(if (n == .literal) .int_literal else .{ .integer = n.value.ty }, s.knownInt(n) != null),
             .packed_words => try peers.add(.{ .integer = multiwordType(local) orelse return error.UnsupportedSignature }, false),
             .wide_int => |v| try peers.add(.{ .integer = v.ty }, true),
-            .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else null, true),
+            .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else .int_literal, true),
             else => return error.UnsupportedSignature,
         }
     }
@@ -53448,12 +53449,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (singletons == args.len) return .{ .type_value = .{ .ref = if (has_null) .null_type else .undefined_type } };
     if (payload) |child| {
-        if (args.len > 1 and !std.meta.eql(child.scalar(), (try peers.result()).?)) return error.TypeMismatch;
+        if (args.len > 1 and !std.meta.eql(child.scalar(), (try Program.Scalar.fromPeers(peers)).?)) return error.TypeMismatch;
         return .{ .type_value = .{ .optional = child } };
     }
     if (has_null) {
         if (peers.boolean == null and peers.float_width == null) return error.UnsupportedSignature;
-        const child = try peers.result() orelse {
+        const child = try Program.Scalar.fromPeers(peers) orelse {
             if (peers.float_literal) return error.UnsupportedSignature;
             return .{ .type_value = .optional_comptime_int };
         };
@@ -53461,7 +53462,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
-    const scalar = try peers.result() orelse return .{ .type_value = .{ .ref = if (peers.float_literal) .comptime_float_type else .comptime_int_type } };
+    const scalar = try Program.Scalar.fromPeers(peers) orelse return .{ .type_value = .{ .ref = if (peers.float_literal) .comptime_float_type else .comptime_int_type } };
     if (scalar == .integer and scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
     return .{ .type_value = try scalarTypeValue(scalar) };
 }
@@ -71223,7 +71224,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (other != .fallible) return error.TypeMismatch;
         const right = other.fallible;
         var errors: ErrorPeers = .{};
-        var scalars: Program.ScalarPeers = .empty;
+        var scalars: ScalarPeers = .empty;
         try errors.addUnion(s.arena, left.ty, false, &scalars);
         try errors.addUnion(s.arena, right.ty, false, &scalars);
         const payload = (try errors.success(scalars)).?;

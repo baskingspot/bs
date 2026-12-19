@@ -21,6 +21,8 @@ const iteration = @import("iteration");
 const namespace = @import("local_namespace");
 const names = @import("names");
 const PackedLayout = @import("packed_value").Layout;
+const scalar_peers = @import("scalar_peers");
+const ScalarPeers = scalar_peers.Peers;
 const LineIndex = @import("source").LineIndex;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -1665,6 +1667,25 @@ pub const Scalar = union(enum) {
     float: ir.Width,
     optional: Payload,
     optional_context: bool, // ?*anyopaque, writable; zero encodes null
+
+    pub fn peer(ty: Scalar) scalar_peers.Peer {
+        return switch (ty) {
+            .boolean => .boolean,
+            .integer => |int| .{ .integer = int },
+            .float => |width| .{ .float = width },
+            .void_value, .optional, .optional_context => .unsupported,
+        };
+    }
+
+    pub fn fromPeers(peers: ScalarPeers) !?Scalar {
+        return switch (try peers.result()) {
+            .boolean => .boolean,
+            .integer => |int| .{ .integer = int },
+            .float => |width| .{ .float = width },
+            .int_literal, .float_literal => null,
+            .unsupported => unreachable,
+        };
+    }
 
     pub fn fromRef(ref: Inst.Ref) !Scalar {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
@@ -4532,13 +4553,13 @@ pub const AggregatePeer = union(enum) {
                 };
                 if (vector) {
                     if (shape.len != len) return error.TypeMismatch;
-                    try lanes.add(shape.elem, false);
+                    try lanes.add(shape.elem.peer(), false);
                 } else {
                     if (!std.meta.eql(merged.array.ty, shape)) return error.TypeMismatch;
                     if (merged.array.sentinel != peer.array.sentinel) merged.array.sentinel = null;
                 }
             }
-            if (vector) merged.vector.elem = (try lanes.result()).?;
+            if (vector) merged.vector.elem = (try Scalar.fromPeers(lanes)).?;
             return merged;
         }
         if (merged == .record) {
@@ -4573,10 +4594,9 @@ pub const AggregatePeer = union(enum) {
         for (operands, 0..) |operand, i| {
             const field = operand.tuple[index];
             const int = if (field.ty.is(.comptime_int_type)) null else field.ty.integer() catch return error.TypeMismatch;
-            if (int) |ty| if (peers.widest == null or ty.bits() > peers.widest.?.bits()) {
-                resolved.ty = field.ty;
-            };
-            try peers.add(if (int) |ty| .{ .integer = ty } else null, field.fixed != null);
+            const previous = peers.widest;
+            try peers.add(if (int) |ty| .{ .integer = ty } else .int_literal, field.fixed != null);
+            if (peers.widest != previous) resolved.ty = field.ty;
             // Compare mathematical values, not differently sized sign extensions.
             const value = if (field.fixed) |fixed| if (int != null and int.?.signedness() == .signed)
                 storageWidth(int.?).signedValue(@intCast(fixed.bits))
@@ -4584,7 +4604,7 @@ pub const AggregatePeer = union(enum) {
                 fixed.bits else null;
             if (i == 0) common = value else if (common != value) common = null;
         }
-        const dest = (try peers.result()).?.integer;
+        const dest = (try peers.result()).integer;
         resolved.fixed = if (common != null and dest.fits(common.?)) .{ .bits = common.? & storageWidth(dest).mask() } else null;
         return resolved;
     }
@@ -6182,67 +6202,6 @@ pub fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
     return b[1];
 }
 
-/// Shared by body queries and signature specialization. A null input is
-/// comptime_int. A null result is comptime_float if any literal was a float.
-pub const ScalarPeers = struct {
-    boolean: ?bool,
-    float_width: ?ir.Width,
-    float_literal: bool,
-    widest: ?Int,
-    signed_bits: u16,
-    unsigned_bits: u16,
-    known: bool,
-
-    pub const empty: ScalarPeers = .{ .boolean = null, .float_width = null, .float_literal = false, .widest = null, .signed_bits = 0, .unsigned_bits = 0, .known = false };
-
-    pub fn add(peers: *ScalarPeers, scalar: ?Scalar, known: bool) !void {
-        if (scalar != null and scalar.? == .float) {
-            if (peers.boolean == true) return error.TypeMismatch;
-            const width = scalar.?.float;
-            if (peers.float_width == null or @backingInt(width) > @backingInt(peers.float_width.?)) peers.float_width = width;
-            return;
-        }
-        const boolean = scalar != null and scalar.? == .boolean;
-        if (boolean and peers.float_width != null) return error.TypeMismatch;
-        if (peers.boolean) |prev| if (prev != boolean) return error.TypeMismatch;
-        peers.boolean = boolean;
-        peers.known = peers.known or known;
-        if (boolean or scalar == null) return;
-        if (scalar.? != .integer) return error.UnsupportedSignature;
-        const ty = scalar.?.integer;
-        // Known integers participate in integer width selection, but only
-        // runtime ranges constrain a float peer. Coercion checks the value.
-        if (!known) {
-            const bits = if (ty.signedness() == .signed) &peers.signed_bits else &peers.unsigned_bits;
-            bits.* = @max(bits.*, ty.bits());
-        }
-        if (peers.widest == null or ty.bits() > peers.widest.?.bits()) peers.widest = ty;
-    }
-
-    pub fn checkFloat(peers: ScalarPeers, comptime F: type) !void {
-        const precision = wide_literal.Number.floatPrecision(F);
-        if (peers.boolean == true or peers.unsigned_bits > precision or peers.signed_bits > precision + 1) return error.TypeMismatch;
-    }
-
-    pub fn result(peers: ScalarPeers) !?Scalar {
-        if (peers.float_width) |width| {
-            switch (width) {
-                inline .word, .dword, .qword => |w| try peers.checkFloat(ir.FloatType(w)),
-                .byte => unreachable,
-            }
-            return .{ .float = width };
-        }
-        if (peers.float_literal) {
-            if (peers.widest != null or peers.boolean == true) return error.TypeMismatch;
-            return null;
-        }
-        if (peers.boolean.?) return .boolean;
-        // Zig 0.17 keeps the first widest integer if any peer is known.
-        if (!peers.known and peers.signed_bits != 0 and peers.signed_bits <= peers.unsigned_bits) return error.UnsupportedMixedSign;
-        return .{ .integer = peers.widest orelse return null };
-    }
-};
-
 fn reifiedInt(p: *const Program, ty: generic.Type, sig: *const Signature) !Int {
     const query = ty.reify_int;
     const bin = p.storeOperands(query.inst);
@@ -6291,12 +6250,12 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             var it = query;
             var peers: ScalarPeers = .empty;
             while (it.next()) |i| switch (args[i]) {
-                .float_literal => peers.float_literal = true,
-                .literal, .spill => if (args[i].isLiteral()) try peers.add(null, true) else return error.UnsupportedSignature,
-                .fixed, .inferred, .value_arg => try peers.add(try sig.scalarParameter(i), args[i] == .value_arg),
+                .float_literal => try peers.add(.float_literal, true),
+                .literal, .spill => if (args[i].isLiteral()) try peers.add(.int_literal, true) else return error.UnsupportedSignature,
+                .fixed, .inferred, .value_arg => try peers.add((try sig.scalarParameter(i)).peer(), args[i] == .value_arg),
                 else => return error.UnsupportedSignature,
             };
-            break :blk try peers.result() orelse error.UnsupportedSignature;
+            break :blk try Scalar.fromPeers(peers) orelse error.UnsupportedSignature;
         },
         .any_type, .anyerror_payload, .slice, .computed_slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice => error.UnsupportedSignature,
     };

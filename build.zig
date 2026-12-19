@@ -204,6 +204,11 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("memory", memory);
     bs2.addImport("ir", ir);
     bs2.import_table.get("syscall_asm").?.addImport("ir", ir);
+    const scalar_peers = domains.add("compiler/scalar_peers");
+    scalar_peers.addImport("types", types);
+    scalar_peers.addImport("ir", ir);
+    scalar_peers.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
+    bs2.addImport("scalar_peers", scalar_peers);
     const assignment_join = domains.add("compiler/assignment_join");
     assignment_join.addImport("ir", ir);
     bs2.addImport("assignment_join", assignment_join);
@@ -227,6 +232,8 @@ pub fn build(b: *std.Build) void {
     // the frontend out of the other leaf and component tests.
     const codegen = domains.group("codegen_tests");
     codegen.addImport("ir", ir);
+    codegen.addImport("types", types);
+    codegen.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
     codegen.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
     codegen.addImport("target", platform);
     codegen.addImport("atom", atom);
