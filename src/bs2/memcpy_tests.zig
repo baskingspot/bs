@@ -39,6 +39,46 @@ test "record copies preserve optional byte views and cannot publish a caller's s
     try testing.expectError(error.UnsupportedBody, s.begin(record ++ copy ++ escape, "main"));
 }
 
+test "factory slice append copies a tagged byte view but rejects mutable payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        pub fn append(self: *@This(), items: []const T) void {
+        \\            const old = self.items.len;
+        \\            self.items.len = old + items.len;
+        \\            @memcpy(self.items[old..][0..items.len], items);
+        \\        }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\const Column = struct { register: u8, rule: Rule };
+        \\const State = struct { list: api.List(Column) };
+        \\const Raw = struct { items: []usize };
+        \\fn duplicate(s: *State, n: usize) void { s.list.append(s.list.items[n..]); }
+        \\export fn start() usize {
+        \\    var words = [_]usize{ 1, 0, 0, 2, 29, 0, 0, 7, 0, 0, 0, 0, 5 };
+        \\    var raw: Raw = .{ .items = words[0..2] };
+        \\    duplicate(@ptrCast(&raw), 1);
+        \\    return raw.items.len + words[8] + words[11] + words[12];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const Rule = union(enum) { offset: i64, expression: []const u8 };" },
+        .{ .path = "api.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 44);
+    files[0].bytes = root ++ "const Rule = union(enum) { offset: i64, expression: []u8 };";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "external byte storage relocates a record with an opaque optional error payload" {
     var s = Session.init(gpa);
     defer s.deinit();

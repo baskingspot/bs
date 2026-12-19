@@ -838,6 +838,7 @@ fn singleVariant(p: *const Program, arena: Allocator, inst: Inst.Index, name: []
         .has_slice = false,
         .has_pointer = false,
         .read_only_bytes = false,
+        .relocatable = false,
         .has_record_pointer = false,
         .tag_offset = null,
         .layout = (try Layout.unionStorage(payload, null)).layout,
@@ -885,13 +886,17 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
             variant.resolved = resolved;
         }
     }
-    return p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
+    const tagged = try p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
+    if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.specialization) |scope| {
+        tagged.factory = scope.parent;
+    };
+    return tagged;
 }
 
 pub const byte_tag: Layout = .{ .size = 1, .alignment = 1 };
 
 /// Reified variants belong to the analysis. Only the caller may cache a declared type.
-pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, variants: []Record.Tagged.Variant, tag_layout: ?Layout) !*const Record.Tagged {
+pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, variants: []Record.Tagged.Variant, tag_layout: ?Layout) !*Record.Tagged {
     var payload: Layout = .{ .size = 0, .alignment = 1 };
     var has_slice = false;
     var direct = true;
@@ -1337,6 +1342,13 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                     if (rows != null) return null;
                     switch (p.tag(init.toIndex() orelse return null)) {
                         .field_call => {},
+                        .splat => {
+                            _ = intType(leaf.elem) catch return null;
+                            for (body) |step| switch (p.tag(step)) {
+                                .splat_op_result_ty, .int, .negate, .as_node, .splat, .break_inline => {},
+                                else => return null,
+                            };
+                        },
                         .array_init => {
                             _ = intType(leaf.elem) catch return null;
                             if (len == 0) return null;
@@ -1693,11 +1705,12 @@ pub const Record = struct {
         parent: ?Inst.Index = null,
         name: []const u8,
         variants: []const Variant,
+        factory: ?*const Factory = null,
         has_slice: bool,
         has_pointer: bool,
         read_only_bytes: bool,
         // Const pointer alternatives can move with the union without being byte slices.
-        relocatable: bool = false,
+        relocatable: bool,
         // A storage-only record may carry an address without being a pointer variant.
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
@@ -1713,6 +1726,12 @@ pub const Record = struct {
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {
             if (t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
+            if (t.factory != other.factory) {
+                const x = t.factory orelse return false;
+                const y = other.factory orelse return false;
+                if (!x.sameNominal(y) or x.args.len != y.args.len) return false;
+                for (x.args, y.args) |a, b| if (!a.sameCapture(b)) return false;
+            }
             // The inline union captures exactly its payload type.
             return t.tag_offset != null or t.variants[0].ty == other.variants[0].ty;
         }
@@ -3744,7 +3763,7 @@ pub const Result = union(enum) {
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: Wrapper = .plain },
     error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, wrapper: Wrapper },
-    error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
+    error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet, optional: bool = false },
 
     const Wrapper = enum { plain, optional, optional_union };
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
@@ -3959,6 +3978,7 @@ pub const Result = union(enum) {
         if (a == .array) return a.array.same(b.array);
         if (a == .error_array and (a.error_array.wrapper != b.error_array.wrapper or !a.error_array.payload.same(b.error_array.payload))) return false;
         if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
+        if (a == .error_tagged and a.error_tagged.optional != b.error_tagged.optional) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
         if (a == .const_record_ptr) return a.const_record_ptr.same(b.const_record_ptr);
@@ -4020,7 +4040,8 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
+            .error_tagged => |t| if (t.optional) .qword else .byte,
             .error_vector => |v| if (v.optional) .qword else .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
             .error_array => |a| if (a.wrapper == .plain) .byte else .qword,
@@ -5343,6 +5364,11 @@ pub const Factory = struct {
         const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             if (arg == .record_type) return .{ .single = .init(.{ .record = arg.record_type.record }, ptr.passing) };
+            if (arg == .inline_union) {
+                const u = arg.inline_union;
+                const key = &u.file.program.zir.instructions.items(.data)[@backingInt(u.index)];
+                return .{ .single = .init(.{ .incomplete = key }, ptr.passing) };
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_struct and arg.inline_struct == .declared) {
                 const t = arg.inline_struct.declared;
                 return .{ .single = .init(try resolver.capturedStruct(t.file, t.inst), ptr.passing) };
@@ -8055,6 +8081,10 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
             if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), name)) |member| {
                 const child = namespace.container(&p.zir, p.zir.getDeclaration(member)) orelse return null;
                 if (p.data(child).extended.opcode != .union_decl) return null;
+                if (e.factory) |outer| if (namespace.captures(&p.zir, child).len != 0) {
+                    const specialized = try resolver.specializedTagged(name, child, outer);
+                    return specialized;
+                };
                 const tagged = try resolver.declaredTagged(resolver.file, name, child);
                 return tagged;
             }
@@ -8668,12 +8698,19 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
             break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };
         }
-        if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) switch (try p.optionalResult(i, resolver, context)) {
-            .optional_record => |record| break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional } },
-            .scalar => |scalar| break :blk .{ .error_scalar = .{ .payload = scalar, .errors = set } },
-            .optional_slice => |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
-            .optional_single => |ptr| break :blk .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
-            else => return error.UnsupportedSignature,
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            const child = p.data(i).un_node.operand;
+            if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+                if (try p.taggedResult(child, resolver)) |tagged|
+                    break :blk .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };
+            };
+            switch (try p.optionalResult(i, resolver, context)) {
+                .optional_record => |record| break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional } },
+                .scalar => |scalar| break :blk .{ .error_scalar = .{ .payload = scalar, .errors = set } },
+                .optional_slice => |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
+                .optional_single => |ptr| break :blk .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
+                else => return error.UnsupportedSignature,
+            }
         };
         if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
@@ -9677,6 +9714,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal, .decl_literal_no_coerce => {},
+        .optional_payload_safe => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .optional_payload_safe_ptr => {
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();

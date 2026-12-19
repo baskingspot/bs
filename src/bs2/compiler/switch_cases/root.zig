@@ -924,7 +924,11 @@ const Reader = struct {
             // Lower the whole scope on the selected edge so that a binding's
             // initializer or a statement call runs before the break operand.
             if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
-                if (r.zir.instructions.items(.tag)[@backingInt(child)] == .dbg_var_val or r.statementCall(child)) return .init(body, i.toRef(), index);
+                const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
+                // A terminal switch can supply the value through labeled
+                // breaks, bypassing the block's implicit void break.
+                const terminal = tag == .switch_block and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
+                if (tag == .dbg_var_val or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
             };
             const outer = reader.target == r.target;
             reader.target = i;
@@ -1053,7 +1057,7 @@ const Reader = struct {
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
                 if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+            .deref, .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.

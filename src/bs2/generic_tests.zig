@@ -778,6 +778,9 @@ test "a sibling table alias follows the returned factory's field namespace" {
         \\    return @intFromPtr(&p.version) - @intFromPtr(p);
         \\}
         \\export fn start() usize {
+        \\    var t: Cache.Table = .{};
+        \\    t.entries.len += 3;
+        \\    if (t.entries.len != 8 or t.index != 11) return 1;
         \\    const c = make();
         \\    if (c.table.index != 17 or c.version != 42) return 0;
         \\    var buf: [64]u8 align(8) = undefined;
@@ -791,8 +794,8 @@ test "a sibling table alias follows the returned factory's field namespace" {
         \\}
         \\fn custom(comptime K: type, comptime V: type) type {
         \\    return struct {
-        \\        entries: List,
-        \\        index: usize,
+        \\        entries: List = .{},
+        \\        index: usize = 11,
         \\        const Data = struct { key: K, value: V };
         \\        const List = storage.list(Data);
         \\    };
@@ -800,7 +803,7 @@ test "a sibling table alias follows the returned factory's field namespace" {
         },
         .{ .path = "storage.zig", .bytes =
         \\pub fn list(comptime T: type) type {
-        \\    return struct { bytes: [*]u8, len: usize, pub const Element = T; };
+        \\    return struct { bytes: [*]u8 = undefined, len: usize = 5, pub const Element = T; };
         \\}
         },
     };

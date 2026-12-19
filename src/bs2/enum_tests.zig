@@ -2030,6 +2030,29 @@ test "target architecture arguments retain std.Target.Cpu.Arch identity" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "root unwrap of an architecture switch tracks edits to the selected prong" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "pub fn reg(arch: @import(\"std\").Target.Cpu.Arch) ?u16 { return switch (arch) { .x86_64 => ";
+    const tail = ", else => null }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\const regs = @import("regs.zig");
+        \\const ip = regs.reg(builtin.target.cpu.arch).?;
+        \\export fn start() u16 { return ip; }
+        },
+        .{ .path = "regs.zig", .bytes = head ++ "16" ++ tail },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes = "pub const Cpu = struct { pub const Arch = enum { aarch64, x86_64 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[1].bytes = head ++ "0" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[1].bytes = head ++ "null" ++ tail;
+    try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
+}
+
 test "target byte order arguments retain std.lang.Endian identity" {
     var s = Session.init(gpa);
     defer s.deinit();

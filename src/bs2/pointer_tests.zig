@@ -2129,7 +2129,13 @@ test "a packed slice after an extern header preserves the element identity and b
         \\    fn entries(p: *Pool, n: usize) []Entry {
         \\        return @as([*]Entry, @ptrCast(p))[1..][0..n];
         \\    }
-        \\    const Entry = packed struct(usize) { flags: u2, high: u62 };
+        \\    const Entry = packed struct(usize) {
+        \\        flags: Kind, high: u62,
+        \\        const Kind = enum(u2) { free, used };
+        \\        comptime {
+        \\            if (@alignOf(Entry) < required) @compileError("alignment");
+        \\        }
+        \\    };
         \\};
         \\const Other = packed struct(usize) { flags: u2, high: u62 };
         \\fn get(p: *Pool, i: usize) error{Bad}!*
@@ -2142,9 +2148,11 @@ test "a packed slice after an extern header preserves the element identity and b
         \\    return @intFromPtr(get(p,
     ;
     const head = pool ++ "Pool.Entry" ++ body;
-    const tail = ") catch unreachable) - @intFromPtr(&data); }";
+    const end = ") catch unreachable) - @intFromPtr(&data); } const required = ";
+    const tail = end ++ "4;";
     try tests.checkSource(&s, head ++ "2" ++ tail, "start", 24);
     try tests.checkSource(&s, head ++ "3" ++ tail, "start", error.OutOfBounds);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "2" ++ end ++ "16;", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(pool ++ "Other" ++ body ++ "2" ++ tail, "start"));
 }
 
@@ -8439,6 +8447,43 @@ test "expanded calls check the erased input in the body even without a relocatio
         try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
     }
     try tests.checkSource(&s, head ++ "_ = h; return .{ null, msgs[0].bytes[0] + n }; }", "start", 32);
+}
+
+test "a checked dispatch can borrow a destination and bytes in one fresh message" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque, ops: *const Ops };
+        \\const Ops = struct { run: *const fn (?*anyopaque, *Batch) void };
+        \\const Address = union(enum) { small: u8, big: u32 };
+        \\const Message = struct { address: *const Address, data_ptr: [*]const u8, data_len: usize };
+        \\const Batch = struct { messages: []Message, bytes: []u8 };
+        \\fn run(_: ?*anyopaque, b: *Batch) void { b.bytes[0] = 42; }
+        \\inline fn dispatch(b: *Batch, h: Handle) void { h.ops.run(h.ptr, b); }
+        \\inline fn send(h: Handle, dest: *const Address, data: []const u8) error{Bad}!void {
+        \\    var msg = Message{ .address = dest, .data_ptr = data.ptr, .data_len = data.len };
+        \\    var temp = [_]u8{35};
+        \\    var b = Batch{ .messages = (&msg)[0..1], .bytes = &temp };
+        \\    dispatch(&b, h);
+    ;
+    const tail =
+        \\    if (b.bytes[0] != 42) return error.Bad;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const h = Handle{ .ptr = null, .ops = &.{ .run = run } };
+        \\    var dest = Address{ .small = 3 };
+        \\    send(h, &dest, &bytes) catch return 0;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    inline for (.{
+        "if (h.ptr != null) return error.Bad;",
+        "dispatch(&b, h);",
+        "msg.address = dest;",
+        "msg.data_ptr = data.ptr;",
+    }) |body| try testing.expectError(error.UnsupportedBody, s.begin(head ++ body ++ tail, "start"));
 }
 
 test "a checked dispatch can consume a caller-backed message slice through an expanded wrapper" {

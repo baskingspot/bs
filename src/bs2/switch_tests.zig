@@ -7,6 +7,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch assigns a captured array through a field pointer only on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { n: usize, data: *const [16]u8, bytes: []const u8 };
+        \\const Entry = struct { md5: [16]u8 = @splat(0) };
+        \\fn parse(ok: bool, p: *const [16]u8) !Value {
+        \\    if (ok) return .{ .data = p };
+        \\    return .{ .n = 7 };
+        \\}
+        \\fn set(e: *Entry, ok: bool, p: *const [16]u8) !void {
+        \\    const v = try parse(ok, p);
+        \\    e.md5 = switch (v) { .data => |data| data.*, else => return error.Bad };
+        \\}
+        \\export fn start() u8 {
+        \\    var e: Entry = .{};
+        \\    const bytes = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        \\    set(&e, true, &bytes) catch return 222;
+        \\    set(&e, false, &bytes) catch return e.md5[0] + e.md5[7] + e.md5[15];
+        \\    return 223;
+        \\}
+    , "start", 25);
+}
+
 test "return switch initializes a record or forwards a bare error call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -66,6 +90,50 @@ test "a terminal tagged switch breaks to its enclosing value arm or returns" {
         \\    if (check(.{ .rule = .{ .literal = 7 }, .value = .bad }) != 9) return 1;
         \\    if (check(.{ .rule = .{ .expr = 3 }, .value = .{ .ok = 15 } }) != 20) return 2;
         \\    if (check(.{ .rule = .{ .expr = 5 }, .value = .bad }) != 5) return 3;
+        \\    return 42;
+        \\}
+    , "run", 42);
+}
+
+test "a nested switch breaks to the captured union arm or returns before the join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bad() error{Bad} { return error.Bad; }
+        \\const Form = union(enum) { direct: u64, other: u64, index: u64, invalid };
+        \\const Entry = struct { form: Form };
+        \\const Format = enum { small, large };
+        \\fn read(entry: *const Entry, format: Format) !u64 {
+        \\    const n = switch (entry.form) {
+        \\        .direct, .other => |off| off,
+        \\        .index => |idx| out: {
+        \\            switch (format) {
+        \\                .small => {
+        \\                    const pos = 4 * idx;
+        \\                    if (pos > 20) return bad();
+        \\                    break :out pos + 3;
+        \\                },
+        \\                .large => {
+        \\                    const pos = 8 * idx;
+        \\                    if (pos > 20) return bad();
+        \\                    break :out pos + 1;
+        \\                },
+        \\            }
+        \\        },
+        \\        else => return bad(),
+        \\    };
+        \\    return n + 2;
+        \\}
+        \\fn check(f: Entry, fmt: Format) u64 {
+        \\    return read(&f, fmt) catch 99;
+        \\}
+        \\export fn run() u8 {
+        \\    if (check(.{ .form = .{ .index = 2 } }, .small) != 13) return 1;
+        \\    if (check(.{ .form = .{ .index = 2 } }, .large) != 19) return 2;
+        \\    if (check(.{ .form = .{ .index = 3 } }, .large) != 99) return 3;
+        \\    if (check(.{ .form = .{ .direct = 30 } }, .small) != 32) return 4;
+        \\    if (check(.{ .form = .{ .other = 40 } }, .large) != 42) return 5;
+        \\    if (check(.{ .form = .invalid }, .small) != 99) return 6;
         \\    return 42;
         \\}
     , "run", 42);

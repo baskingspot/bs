@@ -9,6 +9,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested field takes an anonymous record fallback from its optional peer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Name = struct { bytes: []const u8 };
+        \\const Result = struct { canonical_name: Name };
+        \\fn read(result: Result) u8 {
+        \\    return result.canonical_name.bytes[0];
+        \\}
+        \\fn get(present: bool, bytes: []const u8) u8 {
+        \\    var name: ?Name = null;
+        \\    if (present) name = Name{ .bytes = "\n" };
+        \\    return read(.{ .canonical_name = name orelse .{ .bytes =
+    ;
+    const suffix =
+        \\ } });
+        \\}
+        \\export fn start() u8 {
+        \\    return get(false, " ") + get(true, "!");
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " bytes" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " bytes.len" ++ suffix, "start"));
+}
+
 test "try replaces an optional record through a pointer only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1724,6 +1749,33 @@ test "integer addresses stored in optional pointers must stay external across lo
     ++ suffix, "start"));
 }
 
+test "context argument borrows a projected field and defaults opaque and slice fields to null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Owner = struct { pad: u64, item: api.Item };
+        \\fn read(ctx: api.Context, expected: usize) bool {
+        \\    if (ctx.address != null or ctx.bytes != null) return false;
+        \\    return @intFromPtr(ctx.item) == expected;
+        \\}
+        \\fn project(owner: *Owner) bool {
+        \\    return read(.{ .item = &owner.item }, @intFromPtr(&owner.item));
+        \\}
+        \\export fn start() u8 {
+        \\    var owner: Owner = undefined;
+        \\    return @intFromBool(project(&owner));
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Item = struct { n: u32 };
+        \\pub const Context = struct { item: ?*Item = null, address: ?*const anyopaque = null, bytes: ?[]const u8 = null };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "qualified optional pointer field snapshots the address and borrows the pointee" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2315,6 +2367,32 @@ test "conditional optional field initializes only the selected record payload" {
     try tests.checkSource(&s, source ++ "false" ++ tail, "start", 134);
 }
 
+test "optional field captures a record from one call and forwards its slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = struct { n: u8, bytes: []const u8 };
+        \\const Item = struct { value: u8, text: []const u8 };
+        \\const Out = struct { item: ?Item, after: u8 };
+        \\var calls: u8 = 0;
+        \\fn get(have: bool) ?Input {
+        \\    calls += 1;
+        \\    if (have) return .{ .n = 38, .bytes = "xy" };
+        \\    return null;
+        \\}
+        \\fn make(have: bool) Out {
+        \\    return .{ .item = if (get(have)) |v| .{ .value = v.n, .text = v.bytes } else null, .after = calls };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(false);
+        \\    if (a.item != null or a.after != 1) return 1;
+        \\    const b = make(true);
+        \\    if (b.after != 2 or b.item.?.text[1] != 'y') return 2;
+        \\    return b.item.?.value + b.after + @as(u8, @intCast(b.item.?.text.len));
+        \\}
+    , "start", 42);
+}
+
 test "nested field casts use the wide destination and check its bounds" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2434,6 +2512,30 @@ test "incomplete pointer captures an optional record before clearing it" {
         try testing.expectEqual(1234, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
         try testing.expectEqual(0, try mem.load(input + @sizeOf(File), 1));
     }
+}
+
+test "a by-value argument snapshots an unwrapped pointer before the callee writes through an alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\fn read(value: State, ptr: *State) u8 {
+        \\    ptr.first = 77;
+        \\    return value.first;
+        \\}
+        \\fn run(opt: ?*State) u8 {
+        \\    const p = opt orelse return 0;
+        \\    return read(p.*, p);
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{ .first = 9, .last = 34 };
+        \\    const old = run(&state);
+        \\    return old + state.first;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = "first: u8, last: u32," },
+    }, "start", 86);
 }
 
 test "nested optional storage snapshots a dereferenced record through an incomplete pointer" {

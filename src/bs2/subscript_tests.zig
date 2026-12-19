@@ -10,6 +10,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array splat defaults follow edits and leave explicit fields alone in record arguments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const FileEntry = struct { path: []const u8, md5: [16]u8 = @splat(";
+    const body =
+        \\) };
+        \\fn take(entry: FileEntry) u8 {
+        \\    return entry.path[0] + entry.md5[0] + entry.md5[7] + entry.md5[15];
+        \\}
+        \\export fn start() u8 {
+        \\    return take(.{ .path = "A" }) + take(.{ .path = "B", .md5 = @splat(7) });
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "0" ++ body, "start", 152);
+    try tests.checkSource(&s, prefix ++ "13" ++ body, "start", 191);
+}
+
 test "nested record arrays copy rows at runtime and comptime across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3864,6 +3881,32 @@ test "destructure preserves ignored effects, projection indices and selected exi
     , "main", 9678);
 }
 
+test "catch return destructures the successful tuple into an optional record" {
+    const head =
+        \\const Name = struct { bytes: []const u8 };
+        \\fn expand(bytes: []const u8) error{Bad}!struct { usize, Name } {
+        \\    if (bytes.len == 0) return error.Bad;
+        \\    return .{ bytes.len, .{ .bytes = bytes } };
+        \\}
+        \\fn read(bytes: []const u8) error{Invalid}!u8 {
+        \\    var name: ?Name = null;
+    ;
+    const tail =
+        \\    = expand(bytes) catch return error.Invalid;
+        \\    return name.?.bytes[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read("#") catch return 0;
+        \\    const b = read("") catch 7;
+        \\    return a + b;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "_, name" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "name, _" ++ tail, "start"));
+}
+
 test "orelse destructures an optional tuple only on the live edge" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5902,6 +5945,36 @@ test "guarded for break preserves the selected slice and peer slot across contin
     try tests.checkSource(&s, source, "main", 208);
     const end = comptime std.mem.find(u8, source, "v }").?;
     try testing.expectError(error.Lowering, s.begin(source[0..end] ++ "id, " ++ source[end..], "main"));
+}
+
+test "a destructured for capture writes the selected slice descriptor" {
+    const head = "fn match(keys: []const []const u8, ids: []const u8) u8 { var buffer: [2][]";
+    const body =
+        \\u8 = undefined;
+        \\    const values = buffer[0..keys.len];
+        \\    for (values) |*slot| slot.len = 0;
+        \\    const bytes = [_]u8{ 42, 43 };
+        \\    var total: u8 = 0;
+        \\    for (ids) |id| {
+        \\        const key, const slot = for (keys, values) |k, *v| {
+        \\            if (k[0] == id) break .{ k, v };
+        \\        } else continue;
+        \\        if (slot.len != 0) continue;
+        \\        const reply = bytes[0..key.len];
+        \\        slot.* = reply;
+        \\        total += values[1][0];
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn main() u8 {
+        \\    const keys = [_][]const u8{ "ab", "c" };
+        \\    return match(&keys, "cxc");
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "const " ++ body, "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "main"));
 }
 
 test "for exhaustion distinguishes null from false and zero breaks" {

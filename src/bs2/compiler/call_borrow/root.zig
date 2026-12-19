@@ -561,7 +561,7 @@ pub fn byteUses(f: ir.Function) ByteUses {
 // still index the caller's full argument list.
 pub const Expansion = struct {
     values: []const ir.Value,
-    first: usize = 0,
+    first: usize,
     blocks: []const ir.Block,
     arguments: []const ir.Ref,
     inputs: []const ir.Ref,
@@ -584,25 +584,38 @@ pub const Expansion = struct {
 
     // The nested expansion already proved the callback's receiver and
     // handle. Check all other instructions, block edges and the result.
-    pub fn onlyDispatch(f: Expansion, first: usize, dispatch: Dispatch, slot: usize) bool {
+    pub fn onlyDispatch(f: Expansion, dispatch: Dispatch, slots: []const usize) bool {
+        const first = f.first;
         if (dispatch.start < first or dispatch.end > first + f.values.len) return false;
         if (f.required.count() != 1 or f.inputs[f.required.findFirstSet().?] != dispatch.handle) return false;
-        const ptr = f.inputs[slot];
-        if (ptr == dispatch.handle) return false;
         var rest = f;
-        rest.required.set(slot);
-        // The slice pointer may only initialize private storage once.
+        for (slots) |slot| {
+            if (f.inputs[slot] == dispatch.handle or f.inputs[slot] >= first) return false;
+            rest.required.set(slot);
+        }
+        if (slots.len == 2 and f.inputs[slots[0]] == f.inputs[slots[1]]) return false;
+        // Each borrowed pointer may initialize one field of the same fresh
+        // record. Charge every other use, including edges and later stores.
         const before = f.values[0 .. dispatch.start - first];
-        for (before, 0..) |v, index| {
-            if (v.kind != .store or v.kind.store.value != ptr) continue;
-            const dst = v.kind.store.ptr;
-            if (dst < first or before[dst - first].kind != .alloc) return false;
-            rest.values = before[0..index];
-            if (!rest.unused()) return false;
-            rest.blocks = &.{};
-            rest.values = before[index + 1 ..];
-            break;
-        } else return false;
+        var owner: ?ir.Ref = null;
+        var offset: ?u32 = null;
+        var start: usize = 0;
+        for (slots) |slot| {
+            for (before[start..], start..) |v, index| {
+                if (v.kind != .store or v.kind.store.value != f.inputs[slot]) continue;
+                const dst = v.kind.store.ptr;
+                if (dst < first or before[dst - first].kind != .alloc or v.width != .qword) return false;
+                if (owner != null and (owner != dst or offset == v.kind.store.offset)) return false;
+                owner = dst;
+                offset = v.kind.store.offset;
+                rest.values = before[start..index];
+                if (!rest.unused()) return false;
+                rest.blocks = &.{};
+                start = index + 1;
+                break;
+            } else return false;
+        }
+        rest.values = before[start..];
         if (!rest.unused()) return false;
         rest.values = f.values[dispatch.end - first ..];
         return rest.unused();
@@ -611,7 +624,8 @@ pub const Expansion = struct {
     // The handle is copied, but the receiver must reach the callback by its
     // original address. Sema checks that any remaining arguments are passed
     // by value. Only their private construction may write memory here.
-    pub fn dispatches(f: Expansion, first: usize, site: ir.Ref, receiver: ir.Ref, handle: ir.Ref) bool {
+    pub fn dispatches(f: Expansion, site: ir.Ref, receiver: ir.Ref, handle: ir.Ref) bool {
+        const first = f.first;
         if (site < first or site - first >= f.values.len or receiver == handle) return false;
         for (f.values, first..) |v, index| switch (v.kind) {
             .alloc, .constant, .load, .merge, .trace_push => {},
@@ -626,18 +640,18 @@ pub const Expansion = struct {
             .call => |call| {
                 if (index != site or call.len < 2 or call.abi.extended_result != null) return false;
                 const args = f.arguments[call.start..][0..call.len];
-                if (args[1] != receiver or f.loadBase(first, args[0]) != handle) return false;
-                const table = f.loadBase(first, call.target orelse return false) orelse return false;
-                if (f.loadBase(first, table) != handle) return false;
+                if (args[1] != receiver or f.loadBase(args[0]) != handle) return false;
+                const table = f.loadBase(call.target orelse return false) orelse return false;
+                if (f.loadBase(table) != handle) return false;
             },
             else => return false,
         };
         return f.values[site - first].kind == .call;
     }
 
-    fn loadBase(f: Expansion, first: usize, ref: ir.Ref) ?ir.Ref {
-        if (ref < first) return null;
-        const v = f.values[ref - first];
+    fn loadBase(f: Expansion, ref: ir.Ref) ?ir.Ref {
+        if (ref < f.first) return null;
+        const v = f.values[ref - f.first];
         return if (v.kind == .load and v.width == .qword) v.kind.load.ptr else null;
     }
 };
@@ -830,6 +844,7 @@ test "expanded words keep caller refs across aliases, transfers and a bare resul
         .inputs = &.{ 21, 15, 21, 34 },
         .required = .empty,
         .values = &.{},
+        .first = 40,
         .arguments = &.{ 34, 15, 9 },
         .blocks = &.{.{ .end = 40, .exit = .{ .jump = .{ .target = 5, .value = 1, .len = 2 } } }},
         .result = 21,
@@ -854,18 +869,18 @@ test "a dispatch uses one handle for the table and context and the original rece
         .{ .width = .word, .kind = .{ .constant = 0 } },
     };
     var args = [_]ir.Ref{ 0, 12, 7 };
-    const body: Expansion = .{ .inputs = &.{ 7, 2 }, .required = .empty, .values = &values, .arguments = &args, .blocks = &.{}, .result = 13 };
+    const body: Expansion = .{ .inputs = &.{ 7, 2 }, .required = .empty, .values = &values, .first = 10, .arguments = &args, .blocks = &.{}, .result = 13 };
     for ([_]ir.Ref{ 4, 2 }) |table| for ([_]ir.Ref{ 4, 2 }) |context| for ([_]ir.Ref{ 6, 7 }) |receiver| {
         values[0].kind.load.ptr = table;
         values[2].kind.load.ptr = context;
         args[2] = receiver;
-        try testing.expectEqual(table == 2 and context == 2 and receiver == 7, body.dispatches(10, 13, 7, 2));
+        try testing.expectEqual(table == 2 and context == 2 and receiver == 7, body.dispatches(13, 7, 2));
     };
-    try testing.expect(!body.dispatches(10, 12, 7, 2));
+    try testing.expect(!body.dispatches(12, 7, 2));
     values[4] = values[3];
-    try testing.expect(!body.dispatches(10, 13, 7, 2));
+    try testing.expect(!body.dispatches(13, 7, 2));
     values[4] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 12 } } };
-    try testing.expect(!body.dispatches(10, 13, 7, 2));
+    try testing.expect(!body.dispatches(13, 7, 2));
 }
 
 test "a checked address is still used if its bits reach a call" {

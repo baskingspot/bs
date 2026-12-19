@@ -512,7 +512,7 @@ fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     if (!by_ref) return i;
     const inst = zir.instructions.get(@backingInt(i));
-    if (mutableStorage(inst.tag) or inst.tag == .field_ptr or inst.tag == .decl_ref or inst.tag == .make_ptr_const or inst.tag == .alloc_comptime_mut) return i;
+    if (mutableStorage(inst.tag) or inst.tag == .field_ptr or inst.tag == .optional_payload_safe_ptr or inst.tag == .decl_ref or inst.tag == .make_ptr_const or inst.tag == .alloc_comptime_mut) return i;
     if (inst.tag != .ref) return null;
     return inst.data.un_tok.operand.toIndex();
 }
@@ -579,7 +579,7 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     const stored = switch (tree.nodeTag(lhs)) {
         .identifier => true,
         .field_access => tag == .field_ptr,
-        .unwrap_optional => tag == .optional_payload_safe,
+        .unwrap_optional => tag == .optional_payload_safe or (by_ref and tag == .optional_payload_safe_ptr),
         .deref => tag == .deref,
         else => false,
     };

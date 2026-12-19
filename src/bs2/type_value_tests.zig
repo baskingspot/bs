@@ -4440,6 +4440,33 @@ test "a fallible tagged result borrows the exact const array" {
     try testing.expectError(error.UnsupportedBody, session.begin(head ++ "16" ++ body ++ "form.data[0] = 2; return a[0]; }", "start"));
 }
 
+test "a union method returns a reader's backing bytes but not a local buffer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Form = union(enum) {
+        \\    num: u64, str: [:0]const u8, ptr: *const [16]u8,
+        \\    fn text(v: Form) ![:0]const u8 {
+        \\        switch (v) { .str => |s| return s, else => return error.Bad }
+        \\    }
+        \\};
+        \\const Reader = struct { data: []const u8 };
+        \\fn make(r: *Reader) !Form { return .{ .str = r.data[0..2 :0] }; }
+        \\fn read() ![:0]const u8 {
+    ;
+    const tail =
+        \\    const v = try make(&r);
+        \\    return try v.text();
+        \\}
+        \\export fn start() u8 {
+        \\    const s = read() catch return 202;
+        \\    return s[1];
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "var r = Reader{ .data = \"aZ\\x00\" };" ++ tail, "start", 90);
+    try testing.expectError(error.UnsupportedBody, session.begin(head ++ "var buf = [_]u8{ 1, 2, 0 }; var r = Reader{ .data = &buf };" ++ tail, "start"));
+}
+
 test "a tagged byte slice requires and preserves its zero sentinel" {
     var session = Session.init(gpa);
     defer session.deinit();

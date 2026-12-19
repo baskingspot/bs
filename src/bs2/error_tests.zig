@@ -9,6 +9,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error optional tagged result preserves factory captures, presence and tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Machine(T: type) type { return struct {
+        \\    const Value = union(enum) { num: T, other, record: struct { addr: T, bytes: []const u8 } };
+        \\    pub fn read(n: u8) error{Bad}!?Value {
+        \\        if (n == 0) return error.Bad;
+        \\        if (n == 1) return null;
+        \\        if (n == 2) return .other;
+        \\        return .{ .num = 12345 };
+        \\    }
+        \\    pub fn forward(n: u8) error{Bad}!?Value {
+    ;
+    const tail =
+        \\    }
+        \\}; }
+        \\fn pick(n: u8) error{Bad}!u32 {
+        \\    const value = try Machine(u32).forward(n) orelse return 7;
+        \\    switch (value) {
+        \\        .num => |v| return v,
+        \\        else => return 9,
+        \\    }
+        \\}
+        \\fn check(n: u8) u32 { return pick(n) catch 3; }
+        \\export fn start() u32 {
+        \\    if (check(0) != 3) return 1;
+        \\    if (check(1) != 7) return 2;
+        \\    if (check(2) != 9) return 3;
+        \\    return check(3);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "return read(n);" ++ tail, "start", 12345);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return Machine(i32).read(n);" ++ tail, "start"));
+}
+
 test "anonymous error payload preserves wide fields through catch" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -267,7 +303,7 @@ test "an optional field takes a returned array slot but cannot publish a callee 
 test "optional error fields cache failures and lend the stored success payload" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const E = error{ Z, A, B };
         \\const Item = struct { n: u8 };
         \\const Cache = struct { pad: usize = 999, slot: ?(E!Item) = null };
@@ -278,7 +314,8 @@ test "optional error fields cache failures and lend the stored success payload" 
         \\}
         \\fn get(c: *Cache, n: u8) E!*Item {
         \\    if (c.slot == null) c.slot = load(n);
-        \\    return if (c.slot.?) |*item| item else |err| err;
+    ;
+    const tail =
         \\}
         \\fn read(c: *Cache, n: u8) u8 {
         \\    const p = get(c, n) catch |e| return if (e == error.B) 11 else if (e == error.Z) 22 else 33;
@@ -294,7 +331,10 @@ test "optional error fields cache failures and lend the stored success payload" 
         \\    if (c.pad != 999) return 94;
         \\    return 42;
         \\}
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, head ++ "return if (c.slot.?) |*item| item else |err| err;" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "const item = &(c.slot.? catch |err| return err); return item;" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "const item = &(c.slot.? catch |err| return if (err == error.B) error.Z else err); return item;" ++ tail, "start", 91);
 }
 
 test "optional errors from nested switch breaks skip the returned catch and run defers once" {
@@ -938,6 +978,42 @@ test "try destructures tuple results only on success" {
         \\    return 4;
         \\}
     , "start", 42);
+}
+
+test "try resolves a constructor from the returned tuple position" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Other = struct { bytes: []const u8 };
+        \\const Name = struct {
+        \\    bytes: []const u8,
+        \\    fn init(bytes: []const u8) error{Bad}!
+    ;
+    const suffix =
+        \\ {
+        \\        if (bytes.len == 0) return error.Bad;
+        \\        return .{ .bytes = bytes };
+        \\    }
+        \\};
+        \\fn expand(bytes: []const u8) error{Bad}!struct { usize, Name } {
+        \\    var n: usize = 0;
+        \\    for (0..bytes.len) |_| {
+        \\        if (bytes[n] == 0) {
+        \\            n += 1;
+        \\        } else {
+        \\            return .{ n, try .init(bytes[n + 1 ..]) };
+        \\        }
+        \\    }
+        \\    return error.Bad;
+        \\}
+        \\fn read(bytes: []const u8) u8 {
+        \\    const n, const name = expand(bytes) catch return 7;
+        \\    return name.bytes[0] + @as(u8, @intCast(n));
+        \\}
+        \\export fn start() u8 { return read("\x00#\"") + read("#"); }
+    ;
+    try tests.checkSource(&s, prefix ++ "Name" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "start"));
 }
 
 test "switch arms inherit the scalar type of each returned tuple element" {

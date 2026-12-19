@@ -2093,6 +2093,60 @@ test "methods on an options factory field share the projected storage" {
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "an expanded list method receives a union specialized by its caller's factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("machine.zig");
+        \\const State = struct { machine: lib.Machine(.{ .wide = true }) };
+        \\fn run(state: *State) u64 { return state.machine.run(4294967338); }
+        \\export fn start() u64 { var state: State = undefined; return run(&state); }
+        },
+        .{ .path = "machine.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Options = struct { wide: bool };
+        \\pub fn Machine(comptime options: Options) type {
+        \\    const Word = if (options.wide) u64 else u32;
+        \\    return struct {
+        \\        const Value = union(enum) { empty, data: Word };
+        \\        const Self = @This();
+        \\        list: api.List(Value),
+        \\        pub fn run(self: *Self, x: u64) u64 { return self.list.push(.{ .data = x }); }
+        \\    };
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Mode = enum { special };
+        \\pub fn Make(T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        fn last(self: *Self) *T { return &self.items[self.items.len - 1]; }
+        \\        fn add(self: *Self) error{Full}!*T {
+        \\            if (self.items.len == self.capacity) return error.Full;
+        \\            self.items.len += 1;
+        \\            return self.last();
+        \\        }
+        \\        pub fn push(self: *Self, item: T) u64 {
+        \\            switch (item) { .data => |x| return x + @sizeOf(T), else => {} }
+        \\            const ptr = self.add() catch return 7;
+        \\            ptr.* = item;
+        \\            return 0;
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+}
+
 test "layout option defaults follow architecture aliases and check the endian declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
