@@ -5664,7 +5664,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try p.breakTarget(last) == target)
                     {
                         var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target };
-                        if (try s.lowerLoop(stmt, block, result, &value)) return true;
+                        if (try s.lowerLoop(stmt, block, result, .{ .value = &value })) return true;
                         if (value.ty != null) {
                             try s.bindConst(target.toRef(), value.result());
                             try s.emitActions(s.value_base, cleanups.firstRun(p.zir, body[index + 1 ..]), false);
@@ -5673,7 +5673,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                 };
-                if (try s.lowerLoop(stmt, block, result, null)) return true;
+                // Only a final loop shares its exit with the enclosing void label.
+                const exit: ?LoopDestination = if (label) |scope| blk: {
+                    if (scope.continue_block != null or scope.statements.len == 0 or scope.statements[scope.statements.len - 1] != stmt) break :blk null;
+                    break :blk .{ .void_label = scope.target };
+                } else null;
+                if (try s.lowerLoop(stmt, block, result, exit)) return true;
                 continue;
             }
             if (s.deferred.items.len != 0 or result == .record or result.taggedPayload() != null or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
@@ -31357,7 +31362,7 @@ const LoopValue = struct {
 fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar) !Local {
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var value: LoopValue = .{ .depth = depth, .arg_type = arg_type };
-    if (try s.lowerLoop(node, block, s.body_result orelse .plain_void, &value)) return error.UnsupportedExpression;
+    if (try s.lowerLoop(node, block, s.body_result orelse .plain_void, .{ .value = &value })) return error.UnsupportedExpression;
     return value.result();
 }
 
@@ -31671,9 +31676,13 @@ fn writesComptimeValue(s: *Sema, updates: Program.LoopUpdates) bool {
     return false;
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
+const LoopDestination = union(enum) { value: *LoopValue, void_label: Inst.Index };
+
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, destination: ?LoopDestination) anyerror!bool {
     const p = &s.file.program;
+    const candidate = if (destination != null and destination.? == .value) destination.?.value else null;
     const outer_block = if (candidate) |v| v.outer else null;
+    const void_label = if (destination != null and destination.? == .void_label) destination.?.void_label else null;
     var value = if (outer_block == null) candidate else null;
     var buf: [2]Ast.Node.Index = undefined;
     const syntax = p.tree.fullFor(stmt);
@@ -31750,7 +31759,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .program = p,
         .baseline = s.baseline,
         .snapshot = captures.snapshot,
-        .outer_block = outer_block,
+        .outer_block = outer_block orelse void_label,
     }, updates, s) catch |err| {
         if (err == error.TooManyLoopValues) s.reason = .{ .loop_limit = carried.len };
         return err;
@@ -31789,11 +31798,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     if (writes.outer_break) {
         // A plain break would need a distinct edge to the fallback.
-        if (writes.local_break) return error.UnsupportedBody;
-        value = candidate;
-        flow.form = .value;
-        // A final while (true) cannot reach the label's implicit void break.
-        updates.fallback = if (always) null else try p.result(p.blockBody(outer_block.?));
+        if (writes.local_break or handler != null or transfer != null) return error.UnsupportedBody;
+        if (outer_block) |target| {
+            value = candidate;
+            flow.form = .value;
+            updates.fallback = if (always) null else try p.result(p.blockBody(target));
+        }
     }
     if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
     const breaks = writes.local_break or writes.outer_break or transfer != null;
@@ -31921,7 +31931,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .limit = limit,
         .step = parts[1],
         .target = updates.continue_block,
-        .exit = if (value) |v| v.outer orelse updates.block else if (writes.local_break) updates.block else null,
+        .exit = if (writes.outer_break) outer_block orelse void_label else if (writes.local_break) updates.block else null,
         .value = value,
         .flow = flow,
     };
@@ -33356,7 +33366,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         return true;
     }
     const terminal = iteration.loopExit(p.tree, inner);
-    const exits = (to_label or terminal == .@"break") and s.loop_continue != null and
+    const exits = inner.len != 0 and p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) == .@"break" and s.loop_continue != null and
         p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit;
     if (exits or terminal == .@"continue") {
         const loop = s.loop_continue orelse return error.UnsupportedBody;

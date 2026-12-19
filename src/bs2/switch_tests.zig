@@ -703,6 +703,34 @@ test "nested switch returns unwind once instead of stepping the retry loop" {
     }
 }
 
+test "a final loop can leave a void label from a switch arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn finish(count: *u8) void { count.* += 5; }
+        \\fn poll(enabled: bool, input: u8) u8 {
+        \\    var count: u8 = 1;
+        \\    if (enabled) attempt: {
+        \\        var n = input;
+        \\        while (true) {
+        \\            switch (n) {
+        \\                0 => { finish(&count); break :attempt; },
+        \\                1 => { count += 2; n -= 1; continue; },
+        \\                else => return 17,
+        \\            }
+        \\        }
+        \\    }
+        \\    return count + 10;
+        \\}
+        \\export fn start() u8 {
+        \\    if (poll(false, 0) != 11) return 1;
+        \\    if (poll(true, 0) != 16) return 2;
+        \\    if (poll(true, 1) != 18) return 3;
+        \\    return poll(true, 2);
+        \\}
+    , "start", 17);
+}
+
 test "a switch arm runs its effects before breaking with a loop value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

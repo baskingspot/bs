@@ -182,11 +182,13 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 continue;
             if (loop.outer_target == updates.block) has_break = true;
             if (loop.outer_target == updates.continue_block) w.has_continue = true;
-            _ = try w.walk(input, .loop(loop), bindings, depth + 1);
+            var nested = input.*;
+            nested.outer_block = null;
+            _ = try w.walk(&nested, .loop(loop), bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
                 var handler = Body.loop(loop);
                 handler.parts = .{ loop.exhaustion, &.{} };
-                _ = try w.walk(input, handler, bindings, depth + 1);
+                _ = try w.walk(&nested, handler, bindings, depth + 1);
             }
         },
         .switch_block, .switch_block_ref, .switch_block_err_union => {
