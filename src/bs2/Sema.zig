@@ -27882,7 +27882,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
                 .ptr = addr.ptr,
                 // A single pointer may point into an array or name the
                 // header of a larger allocation with trailing bytes.
-                .extent = if (mode.isMany() and (addr.matches(elem) or elem.same(.byte))) null else try s.coerce(.{ .literal = 1 }, usize_type),
+                .extent = if (mode.isMany()) null else try s.coerce(.{ .literal = 1 }, usize_type),
                 .alignment = addr.alignment,
                 .writable = addr.writable,
                 .allow_zero = addr.allow_zero,

@@ -776,6 +776,19 @@ test "an aligned record pointer advances by whole words after a many pointer cas
     try tests.checkSource(&s, prefix ++ "align(8) " ++ body, "start", 16);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "align(8) const " ++ body, "start"));
+    try tests.checkSource(&s,
+        \\const Header = extern struct { count: usize };
+        \\fn entries(h: *Header) []usize {
+        \\    return @as([*]usize, @ptrCast(h))[1..1 + h.count];
+        \\}
+        \\export fn start() usize {
+        \\    var words = [_]usize{ 3, 11, 17, 25 };
+        \\    const h: *Header = @ptrFromInt(@intFromPtr(&words));
+        \\    const items = entries(h);
+        \\    items[2] += items[1];
+        \\    return words[3] + items.len;
+        \\}
+    , "start", 45);
 }
 
 test "optional record result checks the byte slice alignment and mutability" {
