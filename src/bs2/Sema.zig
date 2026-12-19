@@ -608,10 +608,17 @@ const UnionType = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&ty.file.program.zir, ref, null, &fields);
-        const def = try s.typeDefinition(ty.file, path, &reached);
+        const scope = if (ty.reified()) null else try PointerLayout.lexicalScope(&ty.file.program, ty.owner, path);
+        var origin: Files.Origin = .empty;
+        const def: Files.MemberType = if (scope != null)
+            try s.files.memberType(s.arena, ty.file, scope, path, &reached, &origin)
+        else blk: {
+            const root = try s.typeDefinition(ty.file, path, &reached);
+            break :blk .direct(root.file, root.ref);
+        };
         if (ty.kind == .@"extern") try checkExternField(&def.file.program, def.ref);
         const inst = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.UnsupportedUnionType;
-        const ns: Files.Namespace = .init(s.files.by_path.getIndex(def.file.path).?, inst, null);
+        const ns = def.container(s.files, inst);
         const record = try def.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedUnionType;
         try s.visit(reached.items);
         return record;
@@ -25786,6 +25793,32 @@ const PointerLayout = struct {
         return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
     }
 
+    // A qualified payload can start in an enclosing type, and its record
+    // fields can refer back past the namespace that declares the record.
+    fn lexicalScope(p: *const Program, owner: Inst.Index, path: names.Path) !?names.Container {
+        if (path.start != .decl or p.decls.contains(path.start.decl)) return null;
+        var stack: [64]Inst.Index = undefined;
+        const chain = ancestry(p, .main_struct_inst, owner, &stack) orelse return null;
+        var n = chain.len;
+        while (n > 0) {
+            n -= 1;
+            const scope: names.Container = .{ .owner = chain[n], .scope = .file };
+            if (try siblingDecl(p, scope, path) != null) return scope;
+        }
+        return null;
+    }
+
+    fn ancestry(p: *const Program, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index) ?[]Inst.Index {
+        if (stack.len == 0) return null;
+        for (p.zir.typeDecls(parent)) |idx| {
+            const child = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse continue;
+            stack[0] = child;
+            if (child == owner) return stack[0..1];
+            if (ancestry(p, child, owner, stack[1..])) |rest| return stack[0 .. rest.len + 1];
+        }
+        return null;
+    }
+
     // memberType's prefix starts at the lookup, which may be an alias. Only
     // qualify an enum under the container that actually declares it.
     fn siblingEnumName(s: *Sema, file: *const Files.File, scope: ?names.Container, member: Files.MemberType, index: Inst.Index) !?[]const u8 {
@@ -25885,7 +25918,8 @@ const PointerLayout = struct {
         return .{ .set = set, .child = bin.rhs, .storage = try Layout.errorUnion(layout, Program.ErrorSet.layout) };
     }
 
-    fn storage(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
+    fn storage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
+        var scope = enclosing;
         const p = &file.program;
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
             const resolved = try errorStorage(s, file, scope, i, depth, reached);
@@ -25958,7 +25992,13 @@ const PointerLayout = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
-        const sibling = try siblingDecl(p, scope, path);
+        var sibling = try siblingDecl(p, scope, path);
+        if (sibling == null and scope != null) {
+            if (try lexicalScope(p, scope.?.owner, path)) |outer| {
+                scope = outer;
+                sibling = try siblingDecl(p, scope, path);
+            }
+        }
         const ns: ?Files.Namespace = if (sibling) |idx| blk: {
             if (child != ref) break :blk null;
             const alias = p.zir.getDeclaration(idx);

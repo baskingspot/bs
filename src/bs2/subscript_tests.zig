@@ -86,6 +86,38 @@ test "indexed union slice field uses the descriptor length and the whole union s
     try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
 }
 
+test "nested union slice field follows enclosing payload declarations across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const View = struct { items: []Group.Slot };
+        \\const Group = struct {
+        \\    const Slot = union { small: u32, node: List.Pair };
+        \\    const List = struct { const Pair = struct { prev: Index, next: Index }; };
+        \\    const Index = enum(
+    ;
+    const tail = ") { none, _ }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Raw = struct { items: []u64 };
+        \\const View = @import("view.zig").View;
+        \\fn stride(raw: *const anyopaque) usize {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    return @intFromPtr(&v.items[1].small) - @intFromPtr(&v.items[0].small);
+        \\}
+        \\export fn start() usize {
+        \\    var data = [_]u64{ 0, 0, 0, 0, 0, 0 };
+        \\    const raw = Raw{ .items = &data };
+        \\    return stride(&raw);
+        \\}
+        },
+        .{ .path = "view.zig", .bytes = api ++ "u32" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[1].bytes = api ++ "u64" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+}
+
 test "inferred arrays of record slices keep separate lengths and access" {
     var s = Session.init(gpa);
     defer s.deinit();
