@@ -29,6 +29,37 @@ test "catch break leaves a selected branch and runs the label's defer once" {
     , "start", 64);
 }
 
+test "nested catch breaks carry payload writes and skip both tails after cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(fail: bool) error{Failed}!void {
+        \\    if (fail) return error.Failed;
+        \\}
+        \\fn run(input: ?u8) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        defer x += 1;
+        \\        if (input) |n| if (n > 0) {
+        \\            defer x *= 2;
+        \\            x += n;
+        \\            check(n == 1) catch break :done;
+        \\            x += 4;
+        \\            check(n == 2) catch break :done;
+        \\            x += 8;
+        \\        };
+        \\        x += 16;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(null) != 18 or run(0) != 18) return 1;
+        \\    if (run(1) != 5 or run(2) != 15) return 2;
+        \\    return run(3);
+        \\}
+    , "start", 49);
+}
+
 test "a labeled arm assigns the array before yielding its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

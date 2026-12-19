@@ -405,6 +405,53 @@ test "continue and break discard only the current iteration's frames" {
     ), "start", 42);
 }
 
+test "a nested catch break restores the trace after the label's cleanup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn check(b: bool) error{Bad}!void { if (b) return error.Bad; }
+        \\fn run(fail: bool) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        defer x += @as(u8, @intCast(@errorReturnTrace().?.index)) * 3;
+        \\        if (@errorReturnTrace()) |t| if (t.index == 0) {
+        \\            check(fail) catch break :done;
+        \\            x += 4;
+        \\        };
+        \\        x += 2;
+        \\    }
+        \\    return x + @as(u8, @intCast(@errorReturnTrace().?.index));
+        \\}
+        \\export fn start() u8 { return run(true) * 10 + run(false); }
+    ), "start", 47);
+}
+
+test "both arms of an error capture can break past the handler's trace restore" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn check(b: bool) error{Bad}!void { if (b) return error.Bad; }
+        \\fn read(n: u8) error{Absent}!u8 { if (n == 0) return error.Absent; return n; }
+        \\fn run(n: u8) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        if (read(n)) |value| {
+        \\            x += value;
+        \\            check(value == 1) catch break :done;
+        \\            x += 4;
+        \\        } else |_| {
+        \\            x += 8;
+        \\            check(n == 0) catch break :done;
+        \\            x += 16;
+        \\        }
+        \\        x += 32;
+        \\    }
+        \\    return x + @as(u8, @intCast(@errorReturnTrace().?.index));
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) * 2 + run(2); }
+    ), "start", 52);
+}
+
 test "nested catch restores the enclosing trace and rethrow preserves both frames" {
     var s = Session.init(gpa);
     defer s.deinit();

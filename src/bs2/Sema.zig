@@ -29802,7 +29802,8 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
         const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
         if (fallbackTag(p.tree, node) == .@"break" and try p.voidTarget(cond.no[cond.no.len - 1]) == label.target) {
             if (failed != .runtime) return error.UnsupportedBody;
-            try label.exit(s, failed.runtime, cond.no, saved);
+            if (s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
+            try label.exit(s, failed.runtime, cond.no, label.trace orelse saved);
             return s.resumeTrace(saved, false);
         }
     }
@@ -31053,10 +31054,7 @@ const InlineLoop = struct {
             if (arm.split < first) break;
             _ = owner.pending.pop();
             if (local) s.values.items[arm.taken].kind.constant = 0;
-            var plan = try assignment_join.plan(s.variables, arm.vars, s.variables);
-            const no = try s.endArm(taken);
-            try s.mergeDefinitions(arm.split, arm.yes, no, &plan, &.{.{ arm.taken, taken }});
-            taken = try s.merge(arm.split, arm.yes, no, .byte);
+            taken = try s.joinDecision(arm.split, arm.yes, arm.vars, s.variables, arm.taken, taken);
         }
         return taken;
     }
@@ -31620,6 +31618,13 @@ fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, wi
     try s.resumeGuardedReturn(pair[0], pair[1]);
 }
 
+fn joinDecision(s: *Sema, split: ir.Ref, yes: ir.Ref, left: Variables, right: Variables, taken: ir.Ref, other: ir.Ref) !ir.Ref {
+    var plan = try assignment_join.plan(s.variables, left, right);
+    const no = try s.endArm(other);
+    try s.mergeDefinitions(split, yes, no, &plan, &.{.{ taken, other }});
+    return s.merge(split, yes, no, .byte);
+}
+
 fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
     var plan = try assignment_join.plan(s.variables, left, right);
     if (plan.len == 0) {
@@ -31723,6 +31728,13 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         if (result == null) return unsupported;
         break :blk try s.errorBranch(branch_ast, &cond, depth);
     } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
+    // A break bypasses the normal restoration of every enclosing error arm.
+    const label = s.catch_label;
+    const previous = if (label) |l| l.trace else null;
+    if (label) |l| l.trace = previous orelse saved;
+    defer if (label) |l| {
+        l.trace = previous;
+    };
     return s.resumeTrace(saved, try s.statementBranches(block, branch_ast, cond, split, result, depth));
 }
 
@@ -31829,13 +31841,26 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
         }
         // Inversion changes emission order, but only the then arm may load the payload.
         if (first == branch_ast.ast.then_expr) try split.bindSuccess(s);
+        // Only these conditional arms can forward a break across their join.
+        const label = s.catch_label;
+        if (label) |l| l.depth += 1;
+        defer if (label) |l| {
+            l.depth -= 1;
+        };
         const fallback = second orelse return s.guardedStatements(block, edge.runtime, .{ .node = first }, taken, ty, depth);
         if (try s.statementArm(block, first, taken, ty, depth, null)) |left| {
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
+            const flag = if (label) |l| try l.decision(s, edge.runtime, left) else null;
+            const lhs = flag orelse if (label != null) try s.coerce(.{ .literal = 0 }, byte) else operand;
             const yes = try s.endArm(operand);
             try s.beginElse(edge.runtime);
             if (fallback == branch_ast.ast.then_expr) try split.bindSuccess(s);
             const right = try s.statementArm(block, fallback, other, ty, depth, null) orelse return unsupported;
+            if (label) |l| if (flag != null or l.crosses(edge.runtime)) {
+                const rhs = try l.decision(s, edge.runtime, right);
+                try l.forward(s, edge.runtime, yes, left, right, lhs, rhs);
+                return false;
+            };
             const no = try s.endArm(operand);
             try s.joinAssignments(edge.runtime, yes, no, left, right);
             return false;
@@ -31876,6 +31901,12 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
                 return false;
             }
         }
+        if (s.catch_label) |label| if (try label.decision(s, split, left)) |taken| {
+            const yes = try s.endArm(taken);
+            try s.beginElse(split);
+            try label.forward(s, split, yes, left, s.variables, taken, null);
+            return false;
+        };
         const operand = s.blocks.items[split].exit.branch.lhs;
         const yes = try s.endArm(operand);
         try s.beginElse(split);
@@ -32031,25 +32062,54 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     return false;
 }
 
-// A catch in a statically selected arm can skip the rest of the enclosing
-// label. Save the cleaned-up failure edge until fallthrough reaches it.
+// A caught failure runs its cleanups once. Carry the decision through
+// enclosing conditionals and reopen the exit to bypass each outer tail.
 const CatchLabel = struct {
     target: Inst.Index,
     base: usize,
     depth: u32,
+    trace: ?ir.Ref = null,
     pending: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref, left: Variables }) = .empty,
 
-    fn exit(label: *CatchLabel, s: *Sema, split: ir.Ref, body: []const Inst.Index, saved: ?ir.Ref) !void {
-        if (s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
+    fn exit(label: *CatchLabel, s: *Sema, split: ir.Ref, body: ?[]const Inst.Index, saved: ?ir.Ref) !void {
         s.runtime_depth += 1;
         const incoming = s.variables;
         s.variables = try incoming.clone(s.arena);
         defer s.variables = incoming;
-        try s.runActions(label.base, cleanups.firstRun(s.file.program.zir, body), false);
+        if (body) |failure| try s.runActions(label.base, cleanups.firstRun(s.file.program.zir, failure), false);
         if (saved) |index| try s.restoreTrace(index, null);
-        const yes = try s.endArm(s.blocks.items[split].exit.branch.lhs);
+        const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, byte));
         try label.pending.append(s.arena, .{ .split = split, .yes = yes, .left = s.variables });
         try s.beginElse(split);
+    }
+
+    fn crosses(label: *CatchLabel, split: ir.Ref) bool {
+        const last = label.pending.getLastOrNull() orelse return false;
+        return last.split > split;
+    }
+
+    fn decision(label: *CatchLabel, s: *Sema, split: ir.Ref, arm: Variables) !?ir.Ref {
+        if (!label.crosses(split)) return null;
+        const incoming = s.variables;
+        defer s.variables = incoming;
+        s.variables = arm;
+        if (arm.count() < incoming.count()) return error.UnsupportedBody;
+        s.variables.shrinkRetainingCapacity(incoming.count());
+        var taken = try s.coerce(.{ .literal = 0 }, byte);
+        while (label.crosses(split)) {
+            const edge = label.pending.pop().?;
+            s.runtime_depth -= 1;
+            const yes = s.blocks.items[edge.yes].exit.jump.value;
+            taken = try s.joinDecision(edge.split, edge.yes, edge.left, s.variables, yes, taken);
+        }
+        return taken;
+    }
+
+    fn forward(label: *CatchLabel, s: *Sema, split: ir.Ref, yes: ir.Ref, left: Variables, right: Variables, flag: ir.Ref, other: ?ir.Ref) !void {
+        const rhs = other orelse try s.coerce(.{ .literal = 0 }, byte);
+        const taken = try s.joinDecision(split, yes, left, right, flag, rhs);
+        const edge = try s.runtimeCompare(.neq, taken, try s.coerce(.{ .literal = 0 }, byte), byte);
+        try label.exit(s, edge.runtime, null, null);
     }
 };
 
