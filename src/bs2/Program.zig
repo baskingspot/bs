@@ -20,6 +20,7 @@ const ir = @import("ir");
 const iteration = @import("iteration");
 const namespace = @import("local_namespace");
 const names = @import("names");
+const PackedLayout = @import("packed_value").Layout;
 const LineIndex = @import("source").LineIndex;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -473,6 +474,23 @@ pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.In
     return .{ .record_pointer = .{ .target = path, .writable = ptr.passing == .writable } };
 }
 
+fn packedRecordField(p: *const Program, f: aggregate.Field, inst: Inst.Index) !?Record.FieldType {
+    if (f.fixed or f.default_body != null) return null;
+    const child = p.zir.getStructDecl(inst);
+    if (child.layout != .@"packed" or child.field_names.len == 0) return null;
+    if (child.field_align_body_lens != null or child.field_comptime_bits != null) return error.UnsupportedSignature;
+    var layout: PackedLayout = .{ .overlay = false };
+    var it = child.iterateFields();
+    while (it.next()) |field| {
+        const ref = try p.scalarBody(field.type_body);
+        _ = try layout.place(try p.typeValue(if (ref == .bool_type) .u1_type else ref).integer());
+    }
+    const backing = if (child.backing_int_type_body) |body| try p.typeValue(try p.scalarBody(body)).integer() else null;
+    const int = try layout.finish(backing);
+    if (int.bits() == 0 or int.bits() > 64) return error.UnsupportedSignature;
+    return .{ .packed_record = .{ .file = p.file_path, .inst = inst, .int = int } };
+}
+
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (try p.optionalRecordPointer(f, container)) |ty| return ty;
@@ -591,7 +609,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
         .tuple_decl, .reify_tuple => return .{ .record = try p.tupleRecord(inst, container) },
         .enum_decl => return p.enumField("", inst),
-        .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
+        .struct_decl => {
+            if (try p.packedRecordField(f, inst)) |ty| return ty;
+            return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature };
+        },
         .union_decl => {
             const decl = p.zir.getUnionDecl(inst);
             if (decl.kind == .tagged_enum or decl.kind == .@"extern") return .{ .tagged = try p.unionField("", inst) };
@@ -622,18 +643,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                 };
             }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
-            if (!f.fixed and f.default_body == null) {
-                if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
-                    const child = p.zir.getStructDecl(capture.instruction);
-                    if (child.layout == .@"packed" and child.field_names.len == 1 and child.backing_int_type_body == null) {
-                        var it = child.iterateFields();
-                        const body = it.next().?.type_body;
-                        if (body.len != 1) return error.UnsupportedSignature;
-                        const int = try intType(try p.result(body));
-                        if (int.bits() > 64 or int.bits() != @backingInt(storageWidth(int))) return error.UnsupportedSignature;
-                        return .{ .packed_record = .{ .file = p.file_path, .inst = capture.instruction, .int = int } };
-                    }
-                }
+            if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .struct_decl) {
+                if (try p.packedRecordField(f, capture.instruction)) |ty| return ty;
             }
             if (@TypeOf(resolver) != @TypeOf(null)) {
                 const ty = try resolver.capturedField(container, f.ty);

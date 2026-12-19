@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned records store packed fields at their padded width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        bits: packed struct { lo: i3, hi: i2 },
+        \\        guard: u8,
+        \\        fn init(cond: bool) @This() {
+        \\            return .{ .guard = 173, .bits = .{ .lo = -3, .hi = if (cond) 1 else -2 } };
+        \\        }
+        \\    };
+        \\    const a = S.init(true);
+        \\    const b = S.init(false);
+        \\    if (a.bits.lo != -3 or a.bits.hi != 1 or b.bits.lo != -3 or b.bits.hi != -2) return 0;
+        \\    return b.guard;
+        \\}
+    , "start", 173);
+}
+
 test "selected result locations initialize packed locals across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

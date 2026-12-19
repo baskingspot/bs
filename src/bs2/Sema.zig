@@ -22202,6 +22202,17 @@ fn bindUndefinedPacked(s: *Sema, ref: Inst.Ref, ty: Inst.Ref) !bool {
 }
 
 fn packedSlot(s: *Sema, ptr: Inst.Ref) !?PackedInit.Slot {
+    const p = &s.file.program;
+    if (ptr.toIndex()) |i| if (p.tag(i) == .struct_init_field_ptr) {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        const base = field.lhs.toIndex() orelse return null;
+        if (p.tag(base) != .opt_eu_base_ptr_init) return null;
+        const parent = try s.resultField(p.data(base).un_node.operand) orelse return null;
+        if (parent.ty != .packed_record) return null;
+        const child = try s.packedChild(parent.ty.packed_record);
+        const slot = try child.member(p.zir.nullTerminatedString(field.field_name_start));
+        return slot;
+    };
     if (try s.packedTarget(ptr, 0)) |target| return target.slot;
     if (try s.packedVariable(ptr)) |target| return target.slot;
     return null;
