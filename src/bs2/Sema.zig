@@ -5221,7 +5221,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
-    const aggregate_return = s.return_union != null or s.return_aggregate != null or s.folded_record_owner != null or result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null;
+    const aggregate_return = s.return_packed != null or s.return_union != null or s.return_aggregate != null or s.folded_record_owner != null or result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null;
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
@@ -5594,6 +5594,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (bin.lhs != ret.operand or p.tag(bin.rhs.toIndex() orelse return unsupported) != .struct_init_empty_result) return unsupported;
                     break :blk null;
                 } else (try components.take(ret.operand)).toIndex() orelse return unsupported;
+                if (s.return_packed) |ty| {
+                    if (ty.* != .record or result.scalar != .integer) return error.TypeMismatch;
+                    const value = try s.packedInput(ty.record, if (validation) |v| v.toRef() else store.?.rhs, &components, depth + 1, null);
+                    if (components.values.count() != 0) return unsupported;
+                    try s.endReturn(value);
+                    return true;
+                }
                 if (s.return_union != null or s.return_aggregate != null or s.folded_record_owner != null) {
                     const value = if (s.return_aggregate) |ty|
                         try s.typedAggregate(ty, if (validation) |v| v.toRef() else store.?.rhs, &components) orelse return unsupported
@@ -11772,8 +11779,11 @@ const NamedParams = struct {
         const e = params.enclosing orelse return null;
         const p = &params.file.program;
         const index = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ref)) orelse return null;
-        if (try p.isThisAlias(index)) return .{ .record = try p.recordType(e.owner) orelse return null };
-        if (namespace.container(&p.zir, p.zir.getDeclaration(index))) |child| {
+        const container = if (try p.isThisAlias(index)) blk: {
+            if (!isPacked(p, e.owner.toRef())) return .{ .record = try p.recordType(e.owner) orelse return null };
+            break :blk e.owner;
+        } else namespace.container(&p.zir, p.zir.getDeclaration(index));
+        if (container) |child| {
             if (params.call != null and params.file == params.sema.file and p.data(child).extended.opcode == .union_decl and p.zir.getUnionDecl(child).kind == .@"extern")
                 return .{ .union_type = try params.sema.localUnionDecl(child) };
             if (isPacked(p, child.toRef())) {
@@ -11837,7 +11847,7 @@ const NamedParams = struct {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
                 if (try params.memberInteger(f, ref)) |ty| return .{ .integer = ty };
             };
-            if (scope.source != null and scope.factory == null and p.tag(i) == .decl_val) {
+            if (scope.factory == null and p.tag(i) == .decl_val and (scope.source != null or isPacked(p, scope.owner.toRef()))) {
                 if (try params.siblingResult(ref)) |ty| return ty;
             }
             if (scope.source == null and scope.factory == null and p.tag(i) == .decl_val) {

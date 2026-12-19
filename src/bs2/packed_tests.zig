@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed Self returns a nested union between nonzero neighbors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u64 {
+        \\    const Read = packed struct { key: i32 };
+        \\    const Payload = packed union { read: Read, bits: u32 };
+        \\    const Request = packed struct {
+        \\        low: u3, payload: Payload, high: u29,
+        \\        const Self = @This();
+        \\        fn init(read: Read) Self {
+        \\            return .{ .low = 5, .payload = Payload{ .read = read }, .high = 0x12345678 };
+        \\        }
+        \\    };
+        \\    const request = Request.init(.{ .key = -2 });
+        \\    if (request.payload.bits != 0xfffffffe) return 0;
+        \\    return @bitCast(request);
+        \\}
+    , "probe", 0x91a2b3c7fffffff5);
+}
+
 test "packed union defaults query the enclosing layout and overlay nested fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
