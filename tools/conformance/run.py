@@ -560,10 +560,14 @@ class ServerSession:
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
-    def receive(self, deadline):
+    def receive(self, deadline, expected=None):
         hdr = self._read(8, deadline)
         tag = int.from_bytes(hdr[:4], "little")
-        return tag, self._read(int.from_bytes(hdr[4:], "little"), deadline)
+        size = int.from_bytes(hdr[4:], "little")
+        # A test's stdout can look like a header announcing a huge payload.
+        if expected is not None and (tag, size) != expected:
+            raise ValueError(f"unexpected runner frame: tag {tag}, length {size}")
+        return tag, self._read(size, deadline)
 
     def test_names(self, deadline):
         self.send(CLIENT_QUERY_TEST_METADATA)
@@ -667,6 +671,7 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
     """Runs tests `start` onward one at a time through the server protocol,
     except those named in `skip`, into `by_index`; a crash or timeout marks
     the test and a new process takes the rest. Returns (status, log)."""
+    errors = []
     while start < len(names):
         s = ServerSession(bin_path, workdir)
         current = None
@@ -681,25 +686,24 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
                 index = i.to_bytes(4, "little")
                 s.send(CLIENT_RUN_TEST, index)
                 deadline = time.monotonic() + args.run_timeout
-                if s.receive(deadline) != (SERVER_TEST_STARTED, b""):
-                    return "incomplete", f"expected test_started for {names[i]}\n" + s.kill()
-                current = i
+                s.receive(deadline, (SERVER_TEST_STARTED, 0))
                 if pending is not None:
-                    by_index[pending[0]] = pending[1]
-                tag, body = s.receive(deadline)
-                if tag != SERVER_TEST_RESULTS or len(body) != 12 or body[:4] != index:
-                    return "incomplete", f"invalid test_results for {names[i]}\n" + s.kill()
+                    by_index[current] = pending
+                    pending = None
+                current = i
+                _, body = s.receive(deadline, (SERVER_TEST_RESULTS, 12))
+                if body[:4] != index:
+                    raise ValueError("wrong test index")
                 flags = int.from_bytes(body[4:], "little")
                 if flags & 3 == 3:
-                    raise ValueError(f"invalid test status for {names[i]}")
+                    raise ValueError("invalid test status")
                 st = ("pass", "fail", "skip")[flags & 3]
                 # Bit 2 marks fuzz tests. Logged errors and leaks invalidate even a skip.
                 if flags >> 33:
                     st = "leak"
                 elif flags >> 3:
                     st = "fail"
-                pending = i, [st, None]
-                current = None
+                pending = [st, None]
             # A test can print a result and exit(0). The exit command has no
             # reply, so require a round trip after the last result first.
             if s.test_names(time.monotonic() + args.run_timeout) != names:
@@ -707,22 +711,24 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
             if err := s.finish():
                 return "incomplete", err
             if pending is not None:
-                by_index[pending[0]] = pending[1]
+                by_index[current] = pending
             break
-        except ValueError as e:
-            return "incomplete", f"{e}\n" + s.kill()
-        except (EOFError, TimeoutError, OSError) as e:
-            timed = isinstance(e, TimeoutError)
+        except (ValueError, EOFError, TimeoutError, OSError) as e:
             serr = s.kill()
             if current is None:
                 return "incomplete", "the test runner did not answer on --listen=-\n" + tail(serr)
-            code = s.proc.returncode
-            by_index[current] = [
-                "timeout" if timed else "crash",
-                describe_exit(code, timed, args.run_timeout) + "\n" + tail(serr, 1500),
-            ]
+            # Only a started test with no reply can be charged with a crash.
+            # Discard an unconfirmed reply but still run the remaining tests.
+            if isinstance(e, ValueError) or pending is not None:
+                errors.append(f"{names[current]}: {str(e) or 'unconfirmed result'}\n" + tail(serr, 1500))
+            else:
+                timed = isinstance(e, TimeoutError)
+                by_index[current] = [
+                    "timeout" if timed else "crash",
+                    describe_exit(s.proc.returncode, timed, args.run_timeout) + "\n" + tail(serr, 1500),
+                ]
             start = current + 1
-    return "ok", None
+    return ("incomplete", "\n".join(errors)) if errors else ("ok", None)
 
 
 def run_unit_default(bin_path, owns, args, workdir, skip=frozenset()):
