@@ -1932,7 +1932,11 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
     const value = try s.evaluate(owner, block, node);
     if (value.returned) {
         if (s.evaluation.depth == 0 and owner.file.program.inlineBody(owner.decl) == null) return error.RuntimeArgument;
-        try s.endReturn((try s.materializeWord(value)).value);
+        if (value.result == .record) {
+            const dest = s.return_ptr orelse return error.UnsupportedBody;
+            try s.storeFrozenRecord(dest, value.result.record);
+            try s.endReturn(dest);
+        } else try s.endReturn((try s.materializeWord(value)).value);
         return true;
     }
     const bits = value.bits;
@@ -2138,10 +2142,16 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                 const exit = try s.comptimeExit(statements, body);
                 if (exit.ret) |ret| {
                     const ty = parent.body_result orelse return error.UnsupportedBody;
-                    if ((ty != .scalar and ty != .plain_void) or ty.indirectLayout() != null) return error.UnsupportedBody;
+                    if (ty == .record) {
+                        for (ty.record.fields) |field| if (!field.fixed and field.ty != .scalar and field.ty != .void_value) return error.UnsupportedBody;
+                        s.return_ptr = try s.stackSpace(ty.record.layout);
+                        result.* = .{ .record = ty.record };
+                    } else {
+                        if ((ty != .scalar and ty != .plain_void) or ty.indirectLayout() != null) return error.UnsupportedBody;
+                        result.* = .{ .direct = .{ .word = ty } };
+                    }
                     try s.lowerReturn(ret.toIndex().?, ty);
                     outputs.returned = true;
-                    result.* = .{ .direct = .{ .word = ty } };
                     return s.finish(ty.storage());
                 }
                 if (exit.ended) return s.finish(.qword);

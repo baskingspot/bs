@@ -11,6 +11,25 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline comptime return initializes the caller's record slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const pair = "const Pair = struct { a: u8, b: u8 }; ";
+    const source =
+        \\fn make() Pair {
+        \\    comptime {
+        \\        var result: Pair = undefined;
+        \\        result.a = 3;
+        \\        result.b = 7;
+        \\        return result;
+        \\    }
+        \\}
+        \\export fn start() u8 { const x = make(); return x.a * 10 + x.b; }
+    ;
+    try tests.checkSource(&s, pair ++ "inline " ++ source, "start", 37);
+    try testing.expectError(error.RuntimeArgument, s.begin(pair ++ source, "start"));
+}
+
 test "only a value block's continuing path supplies the comptime result" {
     var s = Session.init(gpa);
     defer s.deinit();
