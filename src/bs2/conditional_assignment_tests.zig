@@ -7,6 +7,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch break leaves a selected branch and runs the label's defer once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(fail: bool) error{Failed}!void {
+        \\    if (fail) return error.Failed;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        defer x += 1;
+        \\        if (true) { check(n == 1) catch break :done; }
+        \\        x += 10;
+        \\        check(n == 2) catch break :done;
+        \\        x += 20;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return run(1) * 4 + run(2) * 2 + run(3); }
+    , "start", 64);
+}
+
 test "a labeled arm assigns the array before yielding its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

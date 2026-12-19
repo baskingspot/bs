@@ -1628,6 +1628,7 @@ field_names_result: bool,
 folded_return: ?*?Inst.Ref = null,
 value_block: ?Inst.Index = null,
 value_base: usize,
+catch_label: ?*CatchLabel = null,
 inline_loop: ?*InlineLoop = null,
 inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
@@ -29582,6 +29583,14 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const failed = try s.failureEdge(status.ty, status.ref);
     if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
+    if (s.catch_label) |label| {
+        const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+        if (fallbackTag(p.tree, node) == .@"break" and try p.voidTarget(cond.no[cond.no.len - 1]) == label.target) {
+            if (failed != .runtime) return error.UnsupportedBody;
+            try label.exit(s, failed.runtime, cond.no, saved);
+            return s.resumeTrace(saved, false);
+        }
+    }
     return s.resumeTrace(saved, try s.catchArm(block, failed, cond.no, result.?, depth, true));
 }
 
@@ -31788,6 +31797,28 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     return false;
 }
 
+// A catch in a statically selected arm can skip the rest of the enclosing
+// label. Save the cleaned-up failure edge until fallthrough reaches it.
+const CatchLabel = struct {
+    target: Inst.Index,
+    base: usize,
+    depth: u32,
+    pending: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref, left: Variables }) = .empty,
+
+    fn exit(label: *CatchLabel, s: *Sema, split: ir.Ref, body: []const Inst.Index, saved: ?ir.Ref) !void {
+        if (s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
+        s.runtime_depth += 1;
+        const incoming = s.variables;
+        s.variables = try incoming.clone(s.arena);
+        defer s.variables = incoming;
+        try s.runActions(label.base, cleanups.firstRun(s.file.program.zir, body), false);
+        if (saved) |index| try s.restoreTrace(index, null);
+        const yes = try s.endArm(s.blocks.items[split].exit.branch.lhs);
+        try label.pending.append(s.arena, .{ .split = split, .yes = yes, .left = s.variables });
+        try s.beginElse(split);
+    }
+};
+
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     const body = p.blockBody(block);
@@ -31801,7 +31832,23 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
     if (p.tag(last) == .@"break" and try p.breakTarget(last) == block) {
         if (p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
         const explicit = statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
-        return s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth + 1, &scope);
+        const previous = s.catch_label;
+        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth };
+        s.catch_label = &label;
+        defer {
+            s.catch_label = previous;
+            s.runtime_depth = label.depth;
+        }
+        const pending = s.early_returns.items.len;
+        const terminated = try s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth + 1, &scope);
+        if (label.pending.items.len == 0) return terminated;
+        if (terminated or pending != s.early_returns.items.len) return error.UnsupportedBody;
+        s.variables.shrinkRetainingCapacity(outer);
+        while (label.pending.pop()) |edge| {
+            const no = try s.endArm(s.blocks.items[edge.split].exit.branch.lhs);
+            try s.joinAssignments(edge.split, edge.yes, no, edge.left, s.variables);
+        }
+        return false;
     }
     return s.scopedStatements(statements, body, result, depth + 1, &scope);
 }
