@@ -8960,11 +8960,11 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| blk: {
             if (!field.fixed and initializer == .undef) break :blk .undefined_default;
-            if (initializer.toIndex()) |i| if (p.tag(i) == .block and !record.fileOwned() and file == s.file) {
+            if (initializer.toIndex()) |i| if ((p.tag(i) == .block or error_flow.isCall(p.tag(i))) and !record.fileOwned() and file == s.file) {
                 var buf: [2]Ast.Node.Index = undefined;
                 const node = p.data(i).pl_node.src_node.toAbsolute(record.baseline);
                 // Keep simple conditionals on the replayable scalar path.
-                if (p.tree.blockStatements(&buf, node) != null) {
+                if (p.tag(i) != .block or p.tree.blockStatements(&buf, node) != null) {
                     if (s.replaying) return error.UnsupportedExpression;
                     const result = try s.evaluate(s.caller, default[default.len - 1], node);
                     break :blk try s.coerceScalar(try evaluatedScalar(result), ty);

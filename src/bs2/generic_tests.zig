@@ -1246,6 +1246,25 @@ test "default pointers share a factory constant after return and follow edits to
     }
 }
 
+test "factory scalar defaults evaluate qualified calls and check overridden values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Limits = struct { fn limit(comptime T: type) comptime_int { return (1 << @bitSizeOf(T)) -
+    ;
+    const factory =
+        \\; } };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T = Limits.limit(u8),
+        \\        fn read() T { const x: @This() =
+    ;
+    const suffix = "; return x.n; } }; } export fn start() u16 { return Box(u16).read(); }";
+    try tests.checkSource(&s, prefix ++ " 1" ++ factory ++ " .{}" ++ suffix, "start", 255);
+    try tests.checkSource(&s, prefix ++ " 3" ++ factory ++ " .{}" ++ suffix, "start", 253);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ " 257" ++ factory ++ " .{ .n = 12 }" ++ suffix, "start"));
+}
+
 test "factory table defaults borrow empty sibling arrays with their element alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
