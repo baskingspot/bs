@@ -1111,6 +1111,34 @@ test "optional enum returns reject another declaration with the same tags" {
     try testing.expectError(error.TypeMismatch, s.begin(fallible ++ "fn forward() !?B { return pick(); }", "start"));
 }
 
+test "borrowed enum factories read their sibling pointer defaults across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: [*]const u32 = &ids,
+        \\        fn read() u8 {
+        \\            const x: @This() = .{};
+        \\            return @intCast(x.data[@backingInt(T.ok)]);
+        \\        }
+        \\        const ids = [2]u32{ 42,
+    ;
+    const suffix =
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = @Enum(u8, .exhaustive, &.{"ok"}, &.{0});
+        \\    const B = @Enum(u8, .exhaustive, &.{"ok"}, &.{1});
+        \\    if (Box(A).read() != 42) return 1;
+        \\    return Box(B).read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "79" ++ suffix, "start", 79);
+    try tests.checkSource(&s, prefix ++ "15" ++ suffix, "start", 15);
+}
+
 test "returned structs borrow enum identities through a forwarding factory" {
     var s = Session.init(gpa);
     defer s.deinit();

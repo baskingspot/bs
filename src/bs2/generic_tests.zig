@@ -1150,6 +1150,35 @@ test "a factory check demands the nested record in its specialization" {
     try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
 }
 
+test "a factory alias names the current specialization until edited to a distinct record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T = 7,
+        \\        const Current =
+    ;
+    const suffix =
+        \\        fn read() T {
+        \\            const x: Current = .{};
+        \\            if (Current == Box(u8)) return x.n;
+        \\            return x.n + 1;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (Box(u16).read() != 8) return 1;
+        \\    return Box(u8).read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "@This();" ++ suffix, "start", 7);
+    try tests.checkSource(&s, prefix ++ "struct { n: T = 7 };" ++ suffix, "start", 8);
+    try tests.checkSource(&s, prefix ++ "@This();" ++ suffix, "start", 7);
+    try tests.checkSource(&s, prefix ++ "@This(); fn read() T { return @sizeOf(Current); } }; }" ++
+        "export fn start() u8 { if (Box(u16).read() != 2) return 0; return Box(u8).read(); }", "start", 1);
+}
+
 test "factory many-pointer defaults address the sibling array across returns and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -7413,6 +7413,11 @@ const LayoutQuery = struct {
                 if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
+                if (q.scalar == null and q.sema.file == q.file and p.tag(i) == .decl_val) {
+                    if (q.sema.caller.context(q.sema.symbols)) |c| {
+                        if (try c.factory.isSelf(p, ref)) try q.sema.bindLocal(ref);
+                    }
+                }
                 const record = if (q.scalar == null and q.sema.file == q.file) try q.sema.bodyRecord(i) else try p.recordType(i);
                 if (record) |r| return q.recordLayout(r);
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
@@ -9115,6 +9120,12 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
 }
 
 fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Index) !?Local {
+    if (e.factory != null and try p.isThisAlias(index)) {
+        const scope = try s.arena.create(Program.Enclosing);
+        scope.* = e;
+        scope.factory_file = e.factory_file orelse s.file;
+        return .{ .factory = scope };
+    }
     if (p == &s.file.program and e.source == null) reflected: {
         const decl = p.zir.getDeclaration(index);
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :reflected;
@@ -26182,8 +26193,10 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
-    // Two constructors must point at the same constant, even in different functions.
-    const prefix = (try s.recordTypeArgument(record) orelse return error.UnsupportedSignature).symbol;
+    // Use the same namespace as a direct &member. A borrowed specialization
+    // has a scope here but cannot be instantiated for persistent linkage.
+    const scope = s.caller.enclosing;
+    const prefix = if (scope != null and scope.?.factory == f) scope.?.prefix else (try s.recordTypeArgument(record) orelse return error.UnsupportedSignature).symbol;
     if (field.ty == .many) {
         const many = field.ty.many;
         const literal = try p.constantArray(decl) orelse return error.UnsupportedBody;
