@@ -60154,15 +60154,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
     }
     if (action == .keep_frame and (expansion != null or kind != .emitted)) return error.UnsupportedSignature;
-    // Returned namespaces and callbacks can keep the factory arguments.
-    if (kind == .type_value or kind == .function) {
+    // A callback keeps its specialization. A type computation needs its
+    // arguments after expansion only if it returns a method namespace.
+    if (kind == .function) {
         instance = try s.symbols.dupe(Program.Argument, instance);
         sig.instance = instance;
     }
     if (kind == .type_value and decl.enclosing == null and slots == 0) factory_call: {
         if (inline_only and !call_context.name_only and !borrowsEnum(instance)) break :factory_call;
         const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
-        const returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
+        var returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
         // A runtime extern wrapper needs the nominal capture frozen by expand.
         if (inline_only and !call_context.name_only and callee.zir.getStructDecl(returned.owner).layout == .@"extern") break :factory_call;
         if (s.query_depth == 0) try s.chargeBranch(i);
@@ -60189,6 +60190,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             try s.checkNamespace(decl.file, e.*);
         } else {
             try checkFactoryArgs(instance);
+            returned.args = try s.symbols.dupe(Program.Argument, instance);
             e.* = try s.factoryScope(decl.file, returned);
         }
         // Like an inline call, the returned namespace depends on the whole
@@ -61210,22 +61212,21 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             if (input_count != 0) return error.UnsupportedSignature;
             // A reflected prototype borrows this frame. Only the types
             // computed from it can survive as frozen captures.
-            var frozen: ?[]Program.Argument = null;
+            const frozen = try s.symbols.dupe(Program.Argument, decl.instance);
             for (decl.instance, 0..) |arg, index| {
                 if (arg != .inline_local or named.inline_locals[index].* != .function_type) continue;
                 for (namespace.captures(&p.zir, inst)) |capture| {
                     const item = capture.unwrap();
                     if (item == .instruction and item.instruction == params[index]) return error.UnsupportedCapture;
                 }
-                if (frozen == null) frozen = try s.symbols.dupe(Program.Argument, decl.instance);
-                frozen.?[index] = .fixed;
+                frozen[index] = .fixed;
             }
             const origin: Program.Factory.Origin = if (decl.enclosing) |scope|
                 .{ .local = .{ .prefix = decl.symbol, .source = scope.source orelse return error.UnsupportedSignature } }
             else
                 .{ .file = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnsupportedSignature };
             const e = try s.symbols.create(Files.Decl.Enclosing);
-            var factory: Program.Factory = .init(origin, inst, params, frozen orelse decl.instance);
+            var factory: Program.Factory = .init(origin, inst, params, frozen);
             try child.freezeNominal(&factory);
             for (factory.args, 0..) |arg, index| {
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;
