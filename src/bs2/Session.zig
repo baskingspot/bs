@@ -45,7 +45,6 @@ pub const TestSelection = union(enum) {
     filters: []const []const u8,
     /// Valid only for the same root source and language that produced this ZIR.
     root_decl: frontend.Zir.Inst.Index,
-    none,
 };
 
 gpa: Allocator,
@@ -264,7 +263,6 @@ const Snapshot = struct {
             if (owner == null) try q.exports(s, file);
             const a = s.arena.allocator();
             const tests = switch (selection) {
-                .none => return,
                 .filters => |filters| try runner.discoverNamespace(a, zir, index, file.path, container, owner, filters),
                 .root_decl => |decl| blk: {
                     if (index != 0 or owner != null) return;

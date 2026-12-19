@@ -240,7 +240,6 @@ const Root = struct {
         defer root.gpa.free(image);
         const tests = session.committed.?.tests.?;
         switch (selection) {
-            .none => if (tests.len != 0) return error.DiscoveryMismatch,
             .root_decl => |decl| if (tests.len != 1 or !tests[0].isRoot() or tests[0].decl != decl) return error.DiscoveryMismatch,
             .filters => {
                 if (root.target) |target| {
@@ -340,17 +339,12 @@ const Individual = struct {
         defer scratch.deinit();
         const tests = try runner.discoverFile(scratch.allocator(), zir, 0, Dir.path.basename(root.path), &.{});
         if (tests.len != count) return error.DiscoveryMismatch;
-        // Only successful links retain indexed files. Prime once without test bodies.
-        if (count > 1 and root.session.committed == null) {
-            const prime = try root.link(count, .none);
-            if (prime == .blocked and prime.blocked == error.OutOfMemory) return error.OutOfMemory;
-        }
-        // A large generated root can keep one range busy long after the
-        // others finish. Let spare workers compile exact retries, keeping
-        // only immutable syntax shared and emitting rows in discovery order.
+        // Even a tiny test can reach a large library graph. Let spare
+        // workers take exact selections until the last range finishes.
+        // Each session retains its own syntax even after a rejected test.
         var rows: []Retries.Row = &.{};
         defer for (rows) |*row| row.out.deinit();
-        if (root.jsonl != null and count > 1 and root.syntax.tree.source.len >= parallel_root_bytes) {
+        if (root.jsonl != null and count > 1) {
             rows = try scratch.allocator().alloc(Retries.Row, count);
             for (rows) |*row| row.* = .{ .out = .init(root.gpa) };
             var queue: Retries = .{ .tests = tests, .rows = rows };
@@ -986,16 +980,11 @@ test "execute isolates linked siblings across traps and retries blocked files" {
         \\test "blocked" { @compileError("blocked"); }
         },
     };
+    var serial = Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer serial.deinit();
     for (cases) |case| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = case.bytes });
-        try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, case.path);
-    }
-    // Cross the parallel retry threshold without moving any diagnostic.
-    const padded = try arena.allocator().alloc(u8, parallel_root_bytes);
-    for (cases[1..]) |case| {
-        @memcpy(padded[0..case.bytes.len], case.bytes);
-        @memset(padded[case.bytes.len..], ' ');
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = padded });
+        try report.measure(arena.allocator(), testing.allocator, serial.io(), tmp.dir, case.path);
     }
     var out = Io.Writer.Allocating.init(arena.allocator());
     try sweep(testing.io, tmp.dir, "", &.{ "single.zig", "sub/single.zig", "mixed.zig" }, .execute, true, &out.writer);
