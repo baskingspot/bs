@@ -638,6 +638,45 @@ test "a fallible sibling record uses an imported factory alias as a field" {
     }, "start", 20);
 }
 
+test "a fallible record result follows a file alias to an imported specialization across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("records.zig");
+        \\const Box = lib.Box;
+        \\const Store = struct {
+        \\    const Reader = struct {
+        \\        box: Box,
+        \\        const OpenError = error{Missing};
+        \\    };
+        \\    const Item = struct {
+        \\        n: u8,
+        \\        fn open(item: Item) Reader.OpenError!Reader {
+        \\            if (item.n == 0) return error.Missing;
+        \\            return .{ .box = .{ .value = item.n } };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const item: Store.Item = .{ .n = 42 };
+        \\    const reader = item.open() catch return 11;
+        \\    return reader.box.value + @sizeOf(Box);
+        \\}
+    ;
+    const factory =
+        \\fn Make(comptime a: usize, comptime b: usize) type {
+        \\    return struct { value: u8, extra: [a + b]u8 = undefined };
+        \\}
+        \\pub const Box = Make(
+    ;
+    inline for (.{ .{ "2", 46 }, .{ "7", 51 } }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "records.zig", .bytes = factory ++ edit[0] ++ ", 1);" },
+        }, "start", edit[1]);
+    }
+}
+
 test "nested factory constants select sibling types in the parent specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
