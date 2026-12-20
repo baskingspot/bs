@@ -309,6 +309,44 @@ pub const StderrLoan = struct {
     }
 };
 
+const FieldAddress = struct {
+    base: Ref,
+    offset: u64,
+
+    fn read(values: []const ir.Value, ptr: Ref, offset: u32) FieldAddress {
+        const kind = values[ptr].kind;
+        if (values[ptr].width == .qword and kind == .binary and kind.binary.op == .add and kind.binary.bits == 0) {
+            const rhs = values[kind.binary.rhs].kind;
+            if (rhs == .constant) return .{ .base = kind.binary.lhs, .offset = rhs.constant +| offset };
+        }
+        return .{ .base = ptr, .offset = offset };
+    }
+};
+
+// The graph unions writes across paths. Omit a copied word only when a
+// straight-line initializer clears it before the fresh record is observed.
+fn overwritten(values: []const ir.Value, start: Ref, i: Ref, end: Ref) bool {
+    const st = values[i].kind.store;
+    if (st.is_volatile or values[i].width != .qword or values[st.value].kind != .load) return false;
+    const field: FieldAddress = .read(values, st.ptr, st.offset);
+    if (field.base < start or values[field.base].kind != .alloc) return false;
+    if (field.offset +| 8 > values[field.base].kind.alloc.size) return false;
+    for (values[field.base + 1 .. @min(end, field.base +| 64)], field.base + 1..) |v, j| switch (v.kind) {
+        .constant, .binary => {},
+        .load => |load| {
+            if (FieldAddress.read(values, load.ptr, load.offset).base >= field.base) return false;
+        },
+        .store => |other| {
+            const dst: FieldAddress = .read(values, other.ptr, other.offset);
+            if (dst.base != field.base or other.is_volatile) return false;
+            if (j > i and dst.offset == field.offset and v.width == .qword)
+                return values[other.value].kind == .constant;
+        },
+        else => return false,
+    };
+    return false;
+}
+
 pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anytype, indirect: []const borrow.Callbacks.Call) !?*const Frame {
     if (f.naked != null or f.values.len > loan - local) return null;
     var steps: std.ArrayList(Step) = .empty;
@@ -374,6 +412,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     if (l.offset == 0 and f.values[l.ptr].kind == .binary) try steps.append(scratch, .{ .op = .load, .dst = st.value, .src = l.ptr });
                 }
                 try steps.append(scratch, .{ .op = .move, .dst = i, .src = st.value });
+                if (i >= repeat_end and overwritten(f.values, if (bi == 0) 0 else f.blocks[bi - 1].end, i, f.blocks[bi].end)) continue;
                 // A header and its trailing payload use the same SSA base.
                 // Pair each possible allocation with its own interior, never
                 // the stack alternative with the fallback (or vice versa).

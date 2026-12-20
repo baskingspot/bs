@@ -5997,6 +5997,32 @@ test "a temporary slice table can lend its children but not its own address" {
     try tests.checkSource(&s, valid, "start", 42);
 }
 
+test "clearing copied optional slices removes only the overwritten stack loans" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const V = struct { n: usize, pre: ?[]const u8, build: ?[]const u8 };
+        \\fn parse(bytes: []const u8) V { return .{ .n = bytes.len, .pre = bytes, .build = bytes }; }
+        \\fn strip() V {
+        \\    var a: [3]u8 = .{ 1, 2, 3 };
+        \\    const ver = parse(&a);
+        \\    var stripped = ver;
+    ;
+    const tail =
+        \\    return stripped;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = strip();
+        \\    if (v.n != 3 or v.pre != null or v.build != null) return 0;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "stripped.pre = null; stripped.build = null;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "stripped.pre = null;" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "stripped.build = null;" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const saved = stripped; stripped.pre = null; stripped.build = null; return saved; } export fn start() usize { return strip().n; }", "start"));
+}
+
 test "nested calls cannot return or publish a stack borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
