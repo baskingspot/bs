@@ -974,6 +974,7 @@ const UnionValue = struct {
         if (v.ty.comptime_payload or v.payload.* == .type_value or v.payload.* == .function or v.payload.* == .union_slice) return;
         // Keep the local borrow on the payload instead of erasing it in storage.
         if (!writable and v.payload.* == .record and v.payload.record.borrows_local) return;
+        if (!writable and v.payload.* == .optional_single and v.payload.optional_single.local_storage) return;
         var slot = try s.unionSlot(v.ty, null);
         slot.writable = writable;
         try s.storeUnion(slot, .{ .union_value = v.* });
@@ -19285,10 +19286,11 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         }
         if (opcode == .union_decl) {
             const ty = try s.namedUnion(def.file, i);
-            if (ty.kind != .tagged) return error.UnsupportedSignature;
+            if (ty.kind != .tagged and ty.kind != .@"extern") return error.UnsupportedSignature;
             if (def.file != s.file or def.file != owner) {
                 for (ty.fields.values()) |field| if (field.toIndex()) |inst| {
                     if (def.file.program.tag(inst) == .ptr_type) continue;
+                    if (ty.kind == .@"extern" and try ty.optionalRecord(s, field) != null) continue;
                     if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;
                 };
             }
@@ -20935,7 +20937,9 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     }
     if (try owner.optionalRecord(s, ty)) |dest| {
         const value = try s.optionalSingleValue(dest, operand, depth + 1);
-        if (value.local_storage) return error.UnsupportedUnionType;
+        // An expanded call keeps the pointer's borrow. storeUnion rejects
+        // copying it into storage that would lose that information.
+        if (value.local_storage and owner.kind != .@"extern") return error.UnsupportedUnionType;
         payload.* = .{ .optional_single = value };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
@@ -67991,6 +67995,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             else
                 try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
             if (u.value == .incomplete_pointer or (u.value == .tagged_field and u.value.tagged_field.borrows_local)) frame.local.data = true;
+            if (u.value == .union_value and u.value.union_value.payload.* == .optional_single and u.value.union_value.payload.optional_single.local_storage) frame.local.data = true;
             if (u.value == .union_slot and u.value.union_slot.borrows_local) frame.local.data = true;
             if (u.value == .optional_union_slot and u.value.optional_union_slot.borrows_local) frame.local.data = true;
             inline_only = true;

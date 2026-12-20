@@ -4466,6 +4466,31 @@ test "extern union integer bits expose nullable record addresses at comptime" {
     try testing.expectError(error.ComptimeError, session.compile(head ++ "0" ++ tail, "start"));
 }
 
+test "imported extern union arguments carry nullable record pointers and integer bits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() usize {
+        \\    const r = api.R{ .n = 42 };
+        \\    if (api.addr(.{ .ptr = &r }) != @intFromPtr(&r)) return 1;
+        \\    if (api.addr(.{ .ptr = null }) != 0) return 2;
+        \\    return api.addr(.{ .bits = 0x1238 });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const R = extern struct { n: usize };
+        \\pub const U = extern union { ptr: ?*const R, bits: usize };
+        \\pub const Other = extern union { ptr: ?*const R, bits: usize };
+        \\pub fn addr(u: U) usize { return @intFromPtr(u.ptr); }
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 0x1238);
+    files[0].bytes = "const api = @import(\"api.zig\"); export fn start() usize { return api.addr(api.Other{ .bits = 8 }); }";
+    try testing.expectError(error.TypeMismatch, session.compileFiles(&files, "start"));
+}
+
 test "extern union checks all payloads even when the initializer selects an ABI field" {
     var session = Session.init(gpa);
     defer session.deinit();
