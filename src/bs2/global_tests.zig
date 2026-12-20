@@ -811,6 +811,35 @@ test "constant record arrays track constructor edits and nominal element types" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " Q { return Q{ .x = x, .y = y }; }", "start"));
 }
 
+test "constant record arrays retain slices of different sized call results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    data: []const u8,
+        \\    name: []const u8,
+        \\    fn init(comptime text: []const u8, name: []const u8) Row {
+        \\        return .{ .data = &pick(text), .name = name };
+        \\    }
+        \\};
+        \\fn pick(comptime text: []const u8) [text.len / 2]u8 {
+        \\    var result: [text.len / 2]u8 = undefined;
+        \\    for (&result, 0..) |*b, i| b.* = text[i * 2 + 1];
+        \\    return result;
+        \\}
+        \\const rows = [_]Row{ Row.init("abcd", "bd"), Row.init("uvwxyz", "vxz") };
+        \\export fn start() u8 {
+        \\    var total: u8 = 0;
+        \\    for (rows) |row| {
+        \\        if (row.data.len != row.name.len) return 1;
+        \\        for (row.data, row.name) |a, b| if (a != b) return 2;
+        \\        total += @intCast(row.data.len);
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 5);
+}
+
 test "constant record arrays round negative float fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

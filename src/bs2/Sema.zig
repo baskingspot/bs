@@ -7507,8 +7507,13 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
         // A literal edited into a call needs fresh analysis in source order.
         if (array.elem == .record and s.replaying) return error.UnsupportedExpression;
+        // Freeze the whole table so slice pointers retain their relocations.
+        const root = (try p.result(decl.value_body.?)).toIndex().?;
+        if (array.elem == .record and decl.kind == .@"const" and !literal.pointer and array.sentinel == null and
+            p.tag(root) == .array_init and array.elem.record.hasBorrow(.slice))
+            break :blk try s.blockArray(bound, root, query);
         // Evaluate in the declaring scope, once per caller and revision.
-        const key = .{ bound.file, (try p.result(decl.value_body.?)).toIndex().? };
+        const key = .{ bound.file, root };
         if (s.arrays.get(key)) |cached| break :blk cached;
         const stride = array.elem.layout().size;
         const bytes = try s.symbols.alloc(u8, (try array.layout()).size);
@@ -47207,6 +47212,20 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
         try s.optionalSliceValue(slice, operand, depth + 1)
     else
         try s.sequenceAs(operand, slice, depth + 1);
+    // The call returns an array by value. Seal its bytes before the
+    // constructor returns, without promoting a slice of a local variable.
+    if (s.evaluation.depth != 0 and ptr == s.return_ptr and seq.local_storage and
+        !ty.slice.writable and !ty.slice.optional and slice.elem.same(.byte))
+    seal: {
+        const p = &s.file.program;
+        if (p.tag(operand.toIndex() orelse break :seal) != .ref) break :seal;
+        const call = referenceBase(p, operand).toIndex() orelse break :seal;
+        if (!error_flow.isCall(p.tag(call))) break :seal;
+        const len = try seq.fixedLen(s);
+        const layout = try seq.elem.layout().array(len);
+        seq.ptr = if (len == 0) try s.stackSpace(layout) else try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
+        seq.local_storage = false;
+    }
     if (ptr == s.return_ptr and ty.slice.optional and seq.local_storage) {
         if (seq.borrowFlag()) |local| {
             try s.trapOnStatus(local, null);

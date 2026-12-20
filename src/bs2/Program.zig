@@ -8345,6 +8345,7 @@ pub const Signature = struct {
                     const slot = std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature;
                     const arg = instance[slot];
                     if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_local) return resolver.inlineArrayLength(slot);
+                    if (arg == .string) return arg.string.len;
                     if (arg != .inferred_array) return error.UnsupportedSignature;
                     return arg.inferred_array.ty.len;
                 }
