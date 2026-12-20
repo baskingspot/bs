@@ -436,6 +436,10 @@ pub const Decl = struct {
                         .declared => |dcl| try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) }),
                         .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
                         .boolean => |v| try name.writer.writeByte(if (v) 't' else 'f'),
+                        .literal => |v| switch (v) {
+                            .small => |n| try name.writer.print("L{d};", .{n}),
+                            .spill => |n| try n.writeKey(&name.writer),
+                        },
                         .integer => |v| try name.writer.print("i{d}:{d};", .{ @backingInt(v.ty), v.number }),
                         .tag => |t| try name.writer.print("e{d}:{s}{d}:{s}{d}:{s}", .{ t.file.len, t.file, t.owner.len, t.owner, t.member.len, t.member }),
                         .optional_tag => |t| try name.writer.print("?e{d}:{s}{d}:{s}={?d};", .{ t.file.len, t.file, t.owner.len, t.owner, t.bits }),

@@ -5226,6 +5226,7 @@ pub const Option = struct {
         declared: StructFields.Declaration,
         factory_type: *const Enclosing,
         boolean: bool,
+        literal: wide_literal.Number,
         integer: struct { ty: Int, number: Int.Literal },
         tag: struct { file: []const u8, owner: []const u8, member: []const u8 },
         optional_tag: struct { file: []const u8, owner: []const u8, bits: ?u64 },
@@ -5236,6 +5237,7 @@ pub const Option = struct {
     fn same(a: Option, b: Option) bool {
         if (!std.mem.eql(u8, a.name, b.name)) return false;
         return switch (a.value) {
+            .literal => |n| b.value == .literal and n.order(b.value.literal) == .eq,
             .factory_type => |e| b.value == .factory_type and std.mem.eql(u8, e.prefix, b.value.factory_type.prefix),
             .tag => |t| b.value == .tag and std.mem.eql(u8, t.file, b.value.tag.file) and
                 std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
@@ -6077,6 +6079,7 @@ pub const Argument = union(enum) {
                     field.name = try arena.dupe(u8, field.name);
                     switch (field.value) {
                         .declared, .factory_type => return error.UnsupportedSignature,
+                        .literal => |n| field.value.literal = try n.clone(arena),
                         .tag => |*t| {
                             t.file = try arena.dupe(u8, t.file);
                             t.owner = try arena.dupe(u8, t.owner);
@@ -7480,7 +7483,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .tag, .optional_tag, .bytes, .optional_bytes, .declared, .factory_type => unreachable,
+        .literal, .tag, .optional_tag, .bytes, .optional_bytes, .declared, .factory_type => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }

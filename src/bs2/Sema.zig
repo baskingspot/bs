@@ -13567,7 +13567,7 @@ const LayoutQuery = struct {
             if (try q.importedUnion(ref, depth)) |info| return info;
         }
         if (q.scalar == null) if (ref.toIndex()) |i| {
-            if (error_flow.isCall(p.tag(i))) try q.sema.bindLocal(ref);
+            if (error_flow.isCall(p.tag(i)) or p.tag(i) == .decl_val) try q.sema.bindLocal(ref);
             if (try q.sema.findLocal(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
                 if (error_flow.isCall(p.tag(i))) if (try q.sema.localRecord(operand)) |record| return q.recordLayout(record);
                 const t = local.struct_type.declared;
@@ -14942,6 +14942,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
                 } else return error.MissingMember;
                 if (first == selectors.len) return switch (value) {
                     .boolean => |v| .{ .boolean = v },
+                    .literal => |v| if (v == .small) .{ .integer = .{ .number = v.small, .ty = null } } else error.UnsupportedCapture,
                     .integer => |v| .{ .integer = .{ .number = v.number, .ty = v.ty } },
                     else => error.UnsupportedCapture,
                 };
@@ -87272,6 +87273,10 @@ fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Pro
     const fields = try s.symbols.alloc(Program.Option, record.values.len);
     for (fields, record.values, 0..) |*field, value, index| {
         field.name = site.fieldName(index);
+        if (literalNumber(value)) |n| {
+            field.value = .{ .literal = try n.clone(s.symbols) };
+            continue;
+        }
         field.value = switch (value) {
             .factory => |e| .{ .factory_type = try s.freezeFactoryScope(e) orelse return error.UnsupportedSignature },
             .sequence => |seq| blk: {
@@ -91802,6 +91807,7 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
         if (p.integer(ref)) |n| return .{ .integer = .{ .literal = n } } else |_| {}
     }
     if (ref.toIndex()) |i| {
+        if (p.tag(i) == .array_type or p.tag(i) == .array_type_sentinel) return s.scalarMember(t, decl);
         if (t.file != s.file) return error.UnsupportedUnionType;
         if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedUnionType;
         for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
@@ -91854,6 +91860,7 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
             .factory_type => |e| .{ .factory = e },
             .declared => |d| .{ .nominal_type = .{ .file = d.file, .index = d.inst } },
             .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
+            .literal => |v| numberLocal(v),
             .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
             .tag => |t| blk: {
                 const file = s.files.by_path.get(t.file) orelse return error.MissingFile;

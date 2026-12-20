@@ -21367,6 +21367,35 @@ test "a type parameter supplies both the array extent and a captured anonymous c
     , "start", 42);
 }
 
+test "factory aliases project a type from a parameter record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Params = struct { module: type, count: comptime_int, limit: comptime_int };
+        \\fn Box(comptime params: Params) type {
+        \\    const a = params.module;
+        \\    const Row = a.Row;
+        \\    return struct {
+        \\        data: Row,
+        \\        const count = params.count;
+        \\        const limit = params.limit;
+        \\    };
+        \\}
+        \\const B = Box(.{ .module = @import("rows.zig"), .count = 2, .limit = 0x10000000000000000000000000000000007 });
+        \\export fn start() u8 {
+        \\    if (B.count != 2 or B.limit != (1 << 136) + 7) return 1;
+        \\    return @sizeOf(B);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "rows.zig", .bytes = "pub const Row = [3]u32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[1].bytes = "pub const Row = [5]u64;";
+    try tests.checkFiles(&s, &files, "start", 40);
+}
+
 test "generic vector matrix pointers retain both dimensions and access mode" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
