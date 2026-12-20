@@ -31866,7 +31866,7 @@ fn alignAggregate(s: *Sema, value: *Local, a: AlignedLocal) !void {
             break :blk &slot.ptr;
         },
         .sequence => |*seq| blk: {
-            if (!seq.array or !seq.local_storage) return error.UnsupportedBody;
+            if (!seq.array or (!seq.local_storage and s.values.items[seq.ptr].kind != .constant)) return error.UnsupportedBody;
             if (a.is_const) seq.writer = .none;
             seq.alignment = a.alignment;
             break :blk &seq.ptr;
@@ -36813,7 +36813,9 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     }
     if (array.sentinel) |bits| try s.storeSentinel(ptr, elem, @intCast(operands.len), bits);
     const len = try s.coerce(.{ .literal = operands.len }, usize_type);
-    return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true, .sentinel = array.sentinel, .local_storage = true, .nonlocal_children = nonlocal_children, .owns_pointer_slots = elem == .address } };
+    // stackSpace gives zero-byte arrays a constant address. A sentinel
+    // can still require frame storage even when the logical length is zero.
+    return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true, .sentinel = array.sentinel, .local_storage = storage.size != 0, .nonlocal_children = nonlocal_children, .owns_pointer_slots = elem == .address } };
 }
 
 fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {

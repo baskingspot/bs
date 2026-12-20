@@ -11674,6 +11674,27 @@ test "factory method accepts a captured wide parameter" {
     , "start", 27);
 }
 
+test "empty array literal initializes a wide slice in a factory return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        words: []const T,
+        \\        last: T,
+        \\        fn init(x: T) Self {
+        \\            return Self{ .words = &[_]T{}, .last = x };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const v = View(u128).init(@as(u128, 19) << 64);
+        \\    return v.words.len + @as(usize, @intCast(v.last >> 64));
+        \\}
+    , "start", 19);
+}
+
 test "factory record with a slice of wide words" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
