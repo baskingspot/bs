@@ -9848,6 +9848,21 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\fn check(x: u8) usize {
             \\    return run(x) catch |err| switch (err) { error.Broken => 11, error.Short => 13, error.Canceled => 17 };
             \\}
+            \\fn projected(x: u8) usize {
+            \\    const table = api.Table{ .call = call };
+            \\    const result = api.dispatch(&table, x) catch return 17;
+            \\    const n = result.write catch |err| {
+            \\        if (err == error.Short) return 13;
+            \\        return 11;
+            \\    };
+            \\    return n;
+            \\}
+            \\export fn projection() u8 {
+            \\    if (projected(0) !=
+        ++ " " ++ success ++ ") return 1;" ++
+            \\    if (projected(1) != 13 or projected(2) != 11 or projected(3) != 17) return 2;
+            \\    return 42;
+            \\}
             \\export fn start() u8 {
             \\    if (check(0) !=
         ++ " " ++ success ++ ") return 1;" ++
@@ -9865,6 +9880,7 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             .{ .path = "api.zig", .bytes = api },
         };
         try tests.checkFiles(&s, &files, "start", 42);
+        try tests.checkFiles(&s, &files, "projection", 42);
         files[0].bytes = head ++ caught ++ tail;
         try tests.checkFiles(&s, &files, "start", 42);
     }

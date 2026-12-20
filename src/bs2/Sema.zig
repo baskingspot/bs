@@ -59510,6 +59510,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         return false;
     }
     if (p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedBody;
+    if (unwrap.source == .stored) try s.bindCatchOperand(unwrap.operand, depth);
     const call, const codes = if (unwrap.source == .stored) try s.savedWithErrorNames(unwrap.operand) else try s.callWithErrorNames(unwrap.operand, depth);
     if (is_statement and call.ty != .error_void) return error.TypeMismatch;
     const status = try s.errorStatus(call);
@@ -59696,6 +59697,7 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         return .{ .edge = .{ .known = true } };
     }
     if (unwrap.source == .expression) return error.UnsupportedExpression;
+    if (unwrap.source == .stored) try s.bindCatchOperand(unwrap.operand, depth);
     if (unwrap.capture) {
         var body = branch_data.no;
         if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
@@ -59715,11 +59717,6 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     }
     if (unwrap.source == .chain) return s.catchSliceFallback(unwrap, depth);
     if (unwrap.source == .stored) {
-        const ref = unwrap.operand.toRef();
-        if (!s.locals.contains(ref)) switch (p.tag(unwrap.operand)) {
-            .field_ptr, .optional_payload_safe, .deref => try s.bindConst(ref, try s.localAt(ref, depth + 1) orelse return error.UnsupportedExpression),
-            else => {},
-        };
         if (s.knownSuccess(unwrap.operand)) |payload| {
             try s.bindConst(unwrap.payload, payload);
             return .{ .edge = .{ .known = true } };
@@ -59734,6 +59731,16 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         break :blk try s.materializeWord(value);
     } else try s.emitCall(unwrap.operand, depth + 1);
     return s.catchBranch(unwrap.payload, unwrap.trap, call);
+}
+
+fn bindCatchOperand(s: *Sema, i: Inst.Index, depth: u32) !void {
+    const ref = i.toRef();
+    if (s.locals.contains(ref)) return;
+    switch (s.file.program.tag(i)) {
+        .field_ptr_load => try s.bindConst(ref, try s.infer(ref, depth + 1, null)),
+        .field_ptr, .optional_payload_safe, .deref => try s.bindConst(ref, try s.localAt(ref, depth + 1) orelse return error.UnsupportedExpression),
+        else => {},
+    }
 }
 
 // In `(opt orelse lookup()) catch fallback`, only the lookup can fail.
@@ -59849,6 +59856,7 @@ fn checkCatchResult(s: *Sema, call: Emitted, use: CatchResultUse) !void {
 fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, use: CatchResultUse) !?CatchStatus {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (unwrap.source != .chain) {
+        if (unwrap.source == .stored) try s.bindCatchOperand(unwrap.operand, depth);
         if (unwrap.source == .stored and s.knownSuccess(unwrap.operand) != null) return if (use == .discard) null else error.TypeMismatch;
         const call = switch (unwrap.source) {
             .stored => try s.savedUnion(unwrap.operand),

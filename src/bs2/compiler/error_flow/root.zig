@@ -581,7 +581,7 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
     const stored = switch (tree.nodeTag(lhs)) {
         .identifier => true,
-        .field_access => tag == .field_ptr,
+        .field_access => tag == .field_ptr or tag == .field_ptr_load,
         .unwrap_optional => tag == .optional_payload_safe or (by_ref and tag == .optional_payload_safe_ptr),
         .deref => tag == .deref,
         else => false,
