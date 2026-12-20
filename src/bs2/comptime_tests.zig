@@ -11,6 +11,24 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred comptime variable keeps the integer width of a generic argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn count(comptime limit: u8, initial: u8) u8 {
+        \\    comptime var remaining = limit;
+        \\    remaining +%= 2;
+        \\    var total = initial;
+        \\    inline while (remaining > 0) : (remaining -= 1) {
+        \\        total += remaining;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return count(255, 7) + count(1, 2); }
+    ;
+    try tests.checkSource(&s, source, "start", 16);
+}
+
 test "inline for reads nonuniform records returned into a comptime array" {
     var s = Session.init(gpa);
     defer s.deinit();

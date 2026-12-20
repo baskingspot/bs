@@ -10739,6 +10739,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             try s.locals.put(s.arena, ref, value);
                             continue;
                         }
+                        if (value == .integer and value.integer == .value) {
+                            const initial = value.integer.value;
+                            if (s.values.items[initial.ref].kind != .constant) return error.RuntimeArgument;
+                            break :blk .{ .ty = .{ .integer = initial.ty }, .ref = initial.ref, .comptime_depth = s.runtime_depth };
+                        }
                         try s.bindComptimeInteger(ref, literalNumber(value) orelse return unsupported);
                         continue;
                     }
