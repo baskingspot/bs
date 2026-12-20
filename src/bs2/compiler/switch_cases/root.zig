@@ -131,6 +131,7 @@ pub const Coverage = struct {
     ranges: []const Range,
     duplicate: ?Duplicate,
     reversed: ?usize = null,
+    unresolved: ?struct { item: usize, end: bool = false } = null,
     missing_default: bool = false,
 
     pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
@@ -710,6 +711,7 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         var omitted: usize = 0;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
+            errdefer coverage.unresolved = .{ .item = used + n - @intFromBool(has_under) };
             const value = if (named) switch (item.unwrap()) {
                 .error_value => |name| blk: {
                     const key = zir.nullTerminatedString(name);
@@ -754,8 +756,12 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
         if (omitted != 0 and items.len == 0) continue;
         const arm = try reader.pendingArm(raw, c.index, capture);
         if (has_under) under = arm;
-        for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
+        const singles = items.len - c.range_infos.len;
+        for (c.range_infos, items[singles..], used + singles..) |pair, *range, index| {
+            var end = false;
+            errdefer coverage.unresolved = .{ .item = index, .end = end };
             range.first = try reader.integer(pair[0], labels);
+            end = true;
             range.last = try reader.integer(pair[1], labels);
         }
         used += items.len;
@@ -1563,7 +1569,7 @@ const Reader = struct {
     fn itemRef(r: Reader, body: []const Inst.Index, kind: enum { name, integer, enumeration }) !Inst.Ref {
         const ref = try r.result(body, .break_inline);
         for (body[0 .. body.len - 1]) |inst| switch (r.zir.instructions.items(.tag)[@backingInt(inst)]) {
-            .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
+            .dbg_stmt, .decl_ref, .decl_val, .ref, .load, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
             .int, .int_big, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
             .from_backing_int_arg_ty, .from_backing_int => if (kind != .enumeration) return error.UnsupportedExpression,
             .backing_int => if (kind != .integer) return error.UnsupportedExpression,

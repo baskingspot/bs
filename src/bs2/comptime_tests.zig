@@ -11,6 +11,61 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime requirements blame the use, the runtime operand and the enclosing demand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.RuntimeArgument, s.supply(
+        \\export fn a(x: u8, n: u8) u8 { return switch (x) { 2, n => 4, else => 5 }; }
+        \\export fn b(x: f32) void { _ = @as(comptime_int, x); }
+        \\export fn c(x: u16) void { comptime var n: comptime_float = 0; n = x; }
+        \\export fn d(x: i32) void { _ = @shuffle(u8, [1]u8{1}, [1]u8{2}, [1]i16{if (0 < x) 0 else -1}); }
+        \\export fn e(x: bool) void { _ = @shuffle(u8, [1]u8{1}, [1]u8{2}, [1]i32{if (x) 0 else -1}); }
+        \\export fn g() void { comptime { const x: u32 = 2; const p: ?*const u32 = &x; _ = @intFromPtr(p); } }
+    ));
+    var buf: [1024]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var i: usize = 0;
+    while (s.diagnosticAt(i)) |d| : (i += 1) try d.write(&w);
+    try testing.expectEqualStrings(
+        \\obj.zig:1:55: error: unable to resolve comptime value
+        \\obj.zig:1:55: note: switch prong values must be comptime-known
+        \\obj.zig:2:50: error: unable to resolve comptime value
+        \\obj.zig:2:50: note: value casted to 'comptime_int' must be comptime-known
+        \\obj.zig:3:68: error: unable to resolve comptime value
+        \\obj.zig:3:68: note: value casted to 'comptime_float' must be comptime-known
+        \\obj.zig:4:78: error: unable to evaluate comptime expression
+        \\obj.zig:4:80: note: operation is runtime due to this operand
+        \\obj.zig:4:71: note: '@shuffle' mask must be comptime-known
+        \\obj.zig:5:77: error: unable to resolve comptime value
+        \\obj.zig:5:72: note: '@shuffle' mask must be comptime-known
+        \\obj.zig:6:82: error: unable to evaluate comptime expression
+        \\obj.zig:6:94: note: operation is runtime due to this operand
+        \\obj.zig:6:22: note: 'comptime' keyword forces comptime evaluation
+        \\
+    , w.buffered());
+}
+
+test "comptime requirements accept known numeric cells, narrow masks and null addresses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\comptime {
+        \\    const p: ?*const u8 = null;
+        \\    if (@intFromPtr(p) != 0) @compileError("null address");
+        \\}
+        \\fn pick(x: u8) u8 {
+        \\    comptime var i: comptime_int = 0.0;
+        \\    i = @as(f32, 7);
+        \\    const index: ?i8 = null;
+        \\    const v = @shuffle(u8, [2]u8{5, 23}, [1]u8{11}, [2]i8{if (i > 4) 1 else 0, index orelse -1});
+        \\    return switch (x) { i => v[0], else => v[1] };
+        \\}
+        \\export fn start() u8 { return pick(7) + pick(0); }
+    , "start", 34);
+}
+
 test "a computed result type can select comptime_int for dependent parameters" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1248,6 +1248,7 @@ const Graph = struct {
         } else try ctx.budget.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         sema.factory_constants = &g.factory_constants;
+        if (request == .wrapper and request.wrapper.request == .expression) sema.comptime_site = request.wrapper.request.expression.node;
         const body = (switch (request) {
             .wrapper => |w| if (w.request == .record)
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)

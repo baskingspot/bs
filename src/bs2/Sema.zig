@@ -2462,6 +2462,8 @@ field_types: std.StringHashMapUnmanaged(Program.TypeValue) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 anonymous_blocks: std.StringHashMapUnmanaged(Program.Anonymous),
 comptime_argument: bool,
+comptime_site: ?Ast.Node.Index = null,
+shuffle_mask: ?Ast.Node.Index = null,
 evaluations: std.ArrayList(struct { order: u32, reached: Target }),
 expansions: u32,
 closed_calls: std.AutoHashMapUnmanaged(ClosedCall, ClosedCall.Result),
@@ -9610,7 +9612,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const target = p.data(ptr).un_node.operand;
                     if (try s.bindComptimeArray(ref, target, init_store.rhs)) continue;
                     if (try s.bindComptimeVector(ref, target, init_store.rhs)) continue;
-                    if (try s.bindComptimeNumber(.{ .ref = target }, init_store)) continue;
+                    if (s.bindComptimeNumber(.{ .ref = target }, init_store) catch |err| {
+                        if (err != error.RuntimeArgument or s.diagnostic != null or local.comptime_token == null) return err;
+                        return s.typeDiagnostic(init_node, "unable to resolve comptime value", .{}, &.{"'comptime' keyword forces comptime evaluation"});
+                    }) continue;
                     if (target == .type_type) {
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
                         continue;
@@ -26298,8 +26303,12 @@ fn checkNumericCast(s: *Sema, i: Inst.Index, target: Program.TypeValue, operand:
             return error.UnsupportedTruncate;
         },
         .runtime_cast => s.typeDiagnostic(arg, "unable to cast runtime value to '{s}'", .{@tagName(to)}, &.{}),
-        .needs_int, .needs_float => s.typeDiagnostic(arg, "unable to resolve comptime value", .{}, &.{if (issue == .needs_int) "value casted to 'comptime_int' must be comptime-known" else "value casted to 'comptime_float' must be comptime-known"}),
+        .needs_int, .needs_float => s.runtimeNumber(arg, issue == .needs_int),
     };
+}
+
+fn runtimeNumber(s: *Sema, node: Ast.Node.Index, integer: bool) anyerror {
+    return s.typeDiagnostic(node, "unable to resolve comptime value", .{}, &.{if (integer) "value casted to 'comptime_int' must be comptime-known" else "value casted to 'comptime_float' must be comptime-known"});
 }
 
 fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!Local {
@@ -26504,9 +26513,13 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 return s.loadLanes(v.ptr, .{ .integer = usize_type }, v.ty.len, false);
             }
             const bits = s.pointerInteger(value) catch |err| {
+                const node = p.data(i).un_node.src_node.toAbsolute(s.baseline);
+                if (err == error.RuntimeArgument) {
+                    try s.runtimeOperation(s.file, node, s.constructorSpan(node, 0));
+                    try s.comptimeReason(s.caller, s.comptime_site orelse s.caller.decl.src_node);
+                }
                 if (err != error.TypeMismatch) return err;
                 const ty = try s.projectionOperand(operand, value) orelse return err;
-                const node = p.data(i).un_node.src_node.toAbsolute(s.baseline);
                 return s.typeDiagnostic(s.builtinArgNode(node, 0), "expected pointer, found '{s}'", .{try s.typeSpelling(ty)}, &.{});
             };
             return .{ .integer = bits };
@@ -28170,7 +28183,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 try checkSingleton(kind, try s.bindingValue(cast.operand, depth + 1));
                 return singletonValue(kind);
             }
-            if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(try s.infer(cast.operand, depth + 1, null), f128, false) };
+            if (target.is(.comptime_float_type)) {
+                const value = try s.infer(cast.operand, depth + 1, null);
+                const x = s.constantFloat(value, f128, false) catch |err| {
+                    if (err == error.RuntimeArgument) return s.runtimeNumber(p.data(i).pl_node.src_node.toAbsolute(s.baseline), false);
+                    return err;
+                };
+                return .{ .float_literal = x };
+            }
             if (target.extendedFloat()) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 return s.coerceExtended(target.ref, value);
@@ -28220,7 +28240,11 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "expected type '{s}', found '{s}'", .{ try s.typeSpelling(target), found }, &.{});
                 }
                 if (target == .layout_int) if (s.runtimeInteger(input)) |from| return s.coerceWords(input, target.layout_int, from);
-                return s.integerResult(target, arg_type, try s.coercedInteger(input, if (target == .layout_int) target.layout_int else null));
+                const number = s.coercedInteger(input, if (target == .layout_int) target.layout_int else null) catch |err| {
+                    if (err == error.RuntimeArgument and target.is(.comptime_int_type)) return s.runtimeNumber(p.data(i).pl_node.src_node.toAbsolute(s.baseline), true);
+                    return err;
+                };
+                return s.integerResult(target, arg_type, number);
             }
             if (target.wordPair()) |int| {
                 return .{ .wide = try s.wideOperand(try s.infer(cast.operand, depth + 1, null), int) };
@@ -29116,7 +29140,11 @@ fn shuffleVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const b = try s.shuffleOperand(args.b, lane, depth + 1);
     const m = args.mask.toIndex() orelse return error.TypeMismatch;
     const root = if (p.tag(m) == .block_comptime) try comptime_call.scalarExpression(p.tree, p.zir, p.data(m).pl_node.src_node.toAbsolute(s.baseline), m) orelse return error.UnsupportedBody else m;
-    const mask = try s.shuffleMask(root, depth + 1);
+    const site = s.builtinArgNode(p.data(i).pl_node.src_node.toAbsolute(s.baseline), 3);
+    const mask = s.shuffleMask(root, site, depth + 1) catch |err| {
+        if (err == error.RuntimeArgument and s.diagnostic == null) try s.unresolvedValue(site, shuffle_reason);
+        return err;
+    };
     const refs = try s.arena.alloc(ir.Ref, mask.len);
     const a_len = if (a) |v| vectorLen(v) else 0;
     const b_len = if (b) |v| vectorLen(v) else 0;
@@ -29163,21 +29191,28 @@ fn operandLen(s: *Sema, value: Local) !u32 {
     };
 }
 
-fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
+const shuffle_reason = "'@shuffle' mask must be comptime-known";
+
+fn shuffleMask(s: *Sema, root: Inst.Index, node: Ast.Node.Index, depth: u32) ![]const ?i32 {
     const p = &s.file.program;
-    const lane = try Program.intType(.i32_type);
+    const previous = s.shuffle_mask;
+    defer s.shuffle_mask = previous;
+    s.shuffle_mask = node;
     // Array loads lose constant values, and Debug poison is itself a valid
     // i32. Keep undefined distinct from every signed index until selection.
     if (p.tag(root) == .array_init) {
         const literal = try p.arrayInit(root);
         if (literal.operands.len == 0 or literal.operands.len > max_vector_lanes) return error.UnsupportedVectorValue;
-        if (try s.literalVector(literal.ty)) |v| {
-            if (v.len != literal.operands.len or try vectorInteger(v) != lane) return error.TypeMismatch;
-        } else {
+        const lane = if (try s.literalVector(literal.ty)) |v| blk: {
+            if (v.len != literal.operands.len) return error.TypeMismatch;
+            break :blk try vectorInteger(v);
+        } else blk: {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             const array = try query.arrayValue(literal.ty, literal.operands, p.data(root).pl_node.src_node.toAbsolute(s.baseline));
-            if (!array.elem.same(.{ .scalar = .{ .integer = lane } })) return error.TypeMismatch;
-        }
+            if (array.elem != .scalar or array.elem.scalar != .integer) return error.TypeMismatch;
+            break :blk array.elem.scalar.integer;
+        };
+        if (!lane.canCoerceTo(try Program.intType(.i32_type))) return error.TypeMismatch;
         const indices = try s.arena.alloc(?i32, literal.operands.len);
         for (indices, literal.operands) |*index, operand| {
             if (operand == .undef) {
@@ -29189,6 +29224,7 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
         }
         return indices;
     }
+    const lane = try Program.intType(.i32_type);
     // std.simd.repeat computes its shuffle indices as iota % @splat(len).
     if (p.tag(root) == .mod_rem and !s.locals.contains(root.toRef())) {
         const bin = p.storeOperands(root);
@@ -32451,7 +32487,7 @@ fn bindComptimeInteger(s: *Sema, ref: Inst.Ref, literal: Number) !void {
 
 fn bindComptimeNumber(s: *Sema, ty: Program.TypeValue, store: Inst.Bin) !bool {
     if (ty.is(.comptime_int_type)) {
-        try s.bindComptimeInteger(store.lhs, try s.comptimeInteger(try s.infer(store.rhs, 0, null)));
+        try s.bindComptimeInteger(store.lhs, try s.coercedInteger(try s.infer(store.rhs, 0, null), null));
         return true;
     }
     if (!ty.is(.comptime_float_type) and !ty.extendedFloat()) return false;
@@ -54677,6 +54713,10 @@ fn sliceDestination(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
 // projection through a pointer uses the pointee's access, not the binding's.
 fn assignmentFailure(s: *Sema, stmt: Ast.Node.Index, dest: Inst.Ref, err: anyerror) anyerror {
     const p = &s.file.program;
+    if (err == error.RuntimeArgument and s.diagnostic == null and p.tree.nodeTag(stmt) == .assign) if (s.locals.get(dest)) |cell| {
+        if (cell == .comptime_integer or (cell == .comptime_float_cell and cell.comptime_float_cell.ty == .comptime_float_type))
+            return s.runtimeNumber(p.tree.nodeData(stmt).node_and_node[1], cell == .comptime_integer);
+    };
     if (err == error.TypeMismatch and s.diagnostic == null and s.failed_expr == null) if (s.reason) |reason| if (reason == .lowering) {
         s.report(s.file, p.tree.nodeToSpan(stmt), reason);
         return err;
@@ -54791,6 +54831,12 @@ fn inferredGlobalField(s: *Sema, dest: Inst.Ref) !?TupleField {
     s.baseline = decl.src_node;
     const fields = try s.inferredTupleFields(&.{try s.infer(operand, 0, null)}) orelse return null;
     return if (fields[0].fixed != null) fields[0] else null;
+}
+
+fn unresolvedValue(s: *Sema, node: Ast.Node.Index, reason: []const u8) !void {
+    const span = s.file.program.tree.nodeToSpan(node);
+    s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
+    try s.addNote(&s.diagnostic.?, s.file, span, reason);
 }
 
 fn runtimeOperation(s: *Sema, file: *const Files.File, node: Ast.Node.Index, operand: Ast.Span) !void {
@@ -55111,7 +55157,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             },
             .comptime_integer => |cell| {
                 if (conditional != null or cell.runtime_depth != s.runtime_depth or cell.inherited != null) return error.UnsupportedBody;
-                cell.value.* = try s.comptimeInteger(try s.infer(store.rhs, 0, null));
+                cell.value.* = try s.coercedInteger(try s.infer(store.rhs, 0, null), null);
                 return;
             },
             .comptime_pair => |cell| {
@@ -83200,6 +83246,7 @@ fn floatInteger(s: *Sema, x: f128, ty: ?Int, explicit: bool) !Number {
 
 fn coercedInteger(s: *Sema, local: Local, to: ?Int) !Number {
     if (s.knownFloat(local)) |x| return s.floatInteger(x, to, false);
+    if (to == null and local == .float) return error.RuntimeArgument;
     return s.comptimeInteger(local);
 }
 
@@ -85213,6 +85260,15 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
         switch (err) {
             error.InvalidSwitchUnderscore => try s.invalidSwitchUnderscore(node),
             error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
+            error.RuntimeArgument => if (s.diagnostic == null) {
+                const unresolved = coverage.unresolved orelse return err;
+                const item = switch_cases.itemNode(p.tree, node, unresolved.item) orelse return err;
+                const site = if (p.tree.nodeTag(item) == .switch_range) blk: {
+                    const first, const last = p.tree.nodeData(item).node_and_node;
+                    break :blk if (unresolved.end) last else first;
+                } else item;
+                try s.unresolvedValue(site, "switch prong values must be comptime-known");
+            },
             error.ReversedSwitchRange => {
                 const range = switch_cases.itemNode(p.tree, node, coverage.reversed.?) orelse return err;
                 try s.enumDiagnostic(range, "range start value is greater than the end value", .{});
@@ -88370,6 +88426,20 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const value_branch = try s.valueBranch(i, cond, depth);
     const edge = value_branch.edge;
+    if (edge == .runtime) if (s.shuffle_mask) |mask| {
+        const site = if (p.tree.fullIf(node)) |b| ungroup(p.tree, b.ast.cond_expr) else node;
+        switch (p.tree.nodeTag(site)) {
+            .equal_equal, .bang_equal, .less_than, .less_or_equal, .greater_than, .greater_or_equal => {
+                const lhs, const rhs = p.tree.nodeData(site).node_and_node;
+                const branch_lhs = s.blocks.items[edge.runtime].exit.branch.lhs;
+                const operand = if (s.values.items[branch_lhs].kind == .constant) rhs else lhs;
+                try s.runtimeOperation(s.file, site, p.tree.nodeToSpan(operand));
+            },
+            else => s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = "unable to resolve comptime value" }),
+        }
+        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(mask), shuffle_reason);
+        return error.RuntimeArgument;
+    };
     var flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
     // AstGen appends a void break even if the fallback's final statement
     // exits on every path. Require statement lowering to prove no fallthrough.
