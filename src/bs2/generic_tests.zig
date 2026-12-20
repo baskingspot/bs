@@ -18639,6 +18639,38 @@ test "expanded slice result with a copied handle and local tuple checks publicat
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]);" ++ tail, "start"));
 }
 
+test "forwarded fallible slice can read a local tuple without returning it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var output = [_]u8{ 42, 17 };
+        \\export fn start() u8 {
+        \\    const bytes = make(7) catch return 0;
+        \\    _ = make(9) catch return bytes[0];
+        \\    return 1;
+        \\}
+        \\fn make(n: u8) ![]u8 {
+        \\    var a = [_]u8{ n, 9 };
+        \\    return forward(.{a[0..]});
+        \\}
+        \\fn forward(args: anytype) error{Invalid}![]u8 {
+        \\    return select(args);
+        \\}
+        \\fn select(args: anytype) error{Invalid}![]u8 {
+        \\    if (args[0][0] == args[0][1]) return error.Invalid;
+    ;
+    try tests.checkSource(&s, head ++ "return &output; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "return args[0]; }", "start"));
+    const through_call = head ++
+        \\    return pick(args[0]);
+        \\}
+        \\fn pick(bytes: []u8) error{Invalid}![]u8 {
+        \\    if (bytes.len == 0) return error.Invalid;
+    ;
+    try tests.checkSource(&s, through_call ++ "return &output; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(through_call ++ "return bytes; }", "start"));
+}
+
 test "expanded fallible record checks byte loans across loop iterations and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

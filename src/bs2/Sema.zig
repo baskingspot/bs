@@ -71134,7 +71134,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         try checkAlignment(dest.elem, src.alignment, dest.alignment);
                         try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
                         if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
-                        if (call.borrows_local) return error.UnsupportedBody;
+                        if (call.borrows_local) {
+                            // A helper may read local bytes but write an unrelated slice
+                            // to the caller's result slot. Check every resolved write.
+                            if (s.inline_parent != null or s.evaluation.depth != 0 or s.query_depth != 0 or
+                                call.result_ptr != s.return_ptr or !src.passing.isSlice() or !src.elem.same(.byte)) return error.UnsupportedBody;
+                            if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+                        }
                     } else return error.TypeMismatch;
                     try s.checkPropagation(result, call, node);
                     return s.returnFallibleCall(call, result);
