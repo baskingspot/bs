@@ -365,7 +365,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 repeat_end = @max(repeat_end, f.blocks[p.back].end);
                 continue;
             },
-            .constant, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
+            .constant, .pause, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
             .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
             .atomic_load => |ptr| if (v.width == .qword) .{ .op = .load, .dst = i, .src = ptr } else continue,
             .store => |st| blk: {

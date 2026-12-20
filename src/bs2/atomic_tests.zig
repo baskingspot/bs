@@ -8,6 +8,71 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "volatile pause emits the x86 spin hint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile("export fn start() u8 { asm volatile (\"pause\"); return 42; }", "start");
+    defer gpa.free(image);
+    try testing.expectEqual(1, std.mem.count(u8, image, "\xf3\x90"));
+}
+
+test "local counter passes itself to its final callback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        fn init(v: T) @This() { return .{ .raw = v }; }
+        \\        inline fn sub(p: *@This()) T { return @atomicRmw(T, &p.raw, .Sub, 1, .release); }
+        \\        inline fn read(p: *const @This()) T { return @atomicLoad(T, &p.raw, .acquire); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Counter = struct {
+        \\        n: Cell(usize),
+        \\        done: *const fn (*Self) void,
+        \\        const Self = @This();
+        \\        fn finish(c: *Self) void { c.n.raw = 42; }
+        \\        fn dec(c: *Self) void {
+        \\            if (c.n.sub() == 1) {
+        \\                _ = c.n.read();
+        \\                (c.done)(c);
+        \\            }
+        \\        }
+        \\    };
+        \\    var c: Counter = .{ .n = Cell(usize).init(1), .done = Counter.finish };
+        \\    c.dec();
+        \\    return @intCast(c.n.raw);
+        \\}
+    , "start", 42);
+}
+
+test "generic atomic exchange preserves the old and new field values" {
+    const source =
+        \\fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        fn init(v: T) Self { return .{ .raw = v }; }
+        \\        inline fn change(self: *Self, v: T) T { return @atomicRmw(T, &self.raw, .Xchg, v, .seq_cst); }
+        \\        inline fn read(self: *const Self) T { return @atomicLoad(T, &self.raw, .acquire); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+    ;
+    inline for (.{
+        "const E = enum(usize) { a, b }; var c = Cell(E).init(.b); if (c.change(.a) != .b or c.read() != .a) return 1;",
+        "var c = Cell(f32).init(-2.5); if (c.change(4.5) != -2.5 or c.read() != 4.5) return 2;",
+        "var c = Cell(bool).init(false); if (c.change(true) or !c.read()) return 3;",
+        "var c = Cell(?*u8).init(null); if (c.change(@as(?*u8, @ptrFromInt(3))) != null or c.read() == null) return 4;",
+    }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s, source ++ body ++ "return 42; }", "start", 42);
+    }
+}
+
 test "atomic loads follow pointer fields in nested records" {
     var s = Session.init(gpa);
     defer s.deinit();

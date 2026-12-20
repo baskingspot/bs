@@ -20397,6 +20397,7 @@ pub const NamedParams = struct {
             return result;
         }
         const arg = f.capture(&params.file.program, slot) catch return null;
+        if (arg == .type_arg and arg.type_arg == .single_pointer) if (try arg.type_arg.single_pointer.optionalScalar()) |ty| return ty;
         return opaqueOptionalPointer(arg);
     }
 
@@ -22319,8 +22320,13 @@ pub const NamedParams = struct {
         if (params.enclosing) |e| if (e.factory) |f| return f.selfType(params.sema.symbols, p, operand, params);
         const i = (try p.typeOperand(operand)).toIndex() orelse return null;
         if (p.tag(i) == .decl_val) {
-            if (params.enclosing) |e| if (e.source == null and namespace.structIndex(&p.zir, owner.toRef()) != null and !isPacked(p, owner.toRef())) {
-                if (try packedOrMember(p, e, i.toRef())) |member| if (try p.isThisAlias(member)) return params.aliasRecord(member);
+            if (params.enclosing) |e| if (namespace.structIndex(&p.zir, owner.toRef()) != null and !isPacked(p, owner.toRef())) {
+                if (e.source == null) {
+                    if (try packedOrMember(p, e, i.toRef())) |member| if (try p.isThisAlias(member)) return params.aliasRecord(member);
+                } else if (params.file == params.sema.file) {
+                    const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), try p.declName(i.toRef()));
+                    if (member != null and try p.isThisAlias(member.?)) return params.sema.bodyRecord(owner);
+                }
             };
             if (params.enclosing != null) if (try p.recordType(owner)) |r| {
                 if (std.mem.cutScalarLast(u8, r.name, ':')) |parts| if (std.mem.eql(u8, parts[1], try p.declName(i.toRef()))) return r;
@@ -46426,6 +46432,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .error_void_storage => |slot| try s.storeVoidResult(ptr, offset + field.offset, try s.voidFieldErrors(record, slot), init_field.operand, depth),
             .layout_only => {
+                if (record.factory) |f| if (f.nominal) |n| {
+                    const ty = try s.factoryNominal(n);
+                    if (ty != .enum_type) return error.UnsupportedBody;
+                    try s.storeTag(ptr, offset + field.offset, ty.enum_type, init_field.operand, depth);
+                    continue;
+                };
                 if (record.factory != null or record.reified != null) return error.UnsupportedBody;
                 const member_index = try record.fieldIndex(field.name);
                 const info = try PointerLayout.recordMember(s, record, member_index);
@@ -50288,6 +50300,7 @@ fn poisonElement(s: *Sema, dst: ir.Ref, elem: Program.Element) !void {
 const AtomicCell = struct {
     ptr: Pointer,
     boolean: bool = false,
+    float: bool = false,
     enumeration: ?*const Enum = null,
     packed_type: ?PackedType = null,
 
@@ -50413,9 +50426,9 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
     if (address) |local| switch (local) {
         .pointer => |ptr| return .{ .ptr = ptr },
         .enum_slot => |slot| return .{ .enumeration = slot.ty, .ptr = try .enumStorage(slot) },
-        .scalar_ptr => |addr| if (addr.ty == .boolean) return .{ .boolean = true, .ptr = .{
+        .scalar_ptr => |addr| if (addr.ty == .boolean or addr.ty == .float) return .{ .boolean = addr.ty == .boolean, .float = addr.ty == .float, .ptr = .{
             .ptr = addr.ptr,
-            .ty = byte,
+            .ty = addr.ty.storage().integer(),
             .writable = addr.writable,
             .field_alignment = addr.alignment,
             .local_storage = addr.local_storage,
@@ -50518,6 +50531,13 @@ fn atomicPointerCell(s: *Sema, ref: Inst.Ref, elem: Inst.Ref, write: bool, depth
     const field = r.ty.fields[try r.ty.fieldIndex(p.zir.nullTerminatedString(access.field_name_start))];
     if (field.fixed) return null;
     const ty = switch (field.ty) {
+        .optional_single => |actual| blk: {
+            const target = try s.boundType(elem);
+            if (actual.tagged() or target != .single_pointer) return error.TypeMismatch;
+            const expected = try target.single_pointer.optionalScalar() orelse return error.TypeMismatch;
+            if (!std.meta.eql(expected, actual)) return error.TypeMismatch;
+            break :blk actual;
+        },
         .record_pointer => |link| blk: {
             if (!link.optional or link.is_volatile or link.optional_child != null) return error.TypeMismatch;
             const owner = Files.Namespace.init(s.files.by_path.getIndex(r.ty.file).?, r.ty.inst, r.ty.name);
@@ -50626,6 +50646,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const cell = try s.atomicCell(args.ptr, depth);
     const ptr = cell.ptr;
     const width = try cell.width();
+    if (cell.float) return error.TypeMismatch;
     if (cell.enumeration != null and width == .qword) return error.UnsupportedEnum;
     const expected = try cell.operand(s, args.expected_value, depth);
     const value = if (cell.packed_type) |ty|
@@ -50717,10 +50738,8 @@ fn rmwOrder(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, depth: u32) !void {
     if (!atomic_rules.Access.rmw.permits(order)) return s.invalidAtomic(node, 4, "@atomicRmw atomic ordering must not be unordered");
 }
 
-fn floatRmw(s: *Sema, ptr: @FieldType(Local, "scalar_ptr"), args: Inst.AtomicRmw, node: Ast.Node.Offset, operation: std.lang.AtomicRmwOp, depth: u32) !Local {
-    const width = ptr.ty.float;
+fn floatRmw(s: *Sema, ptr: Pointer, width: ir.Width, args: Inst.AtomicRmw, node: Ast.Node.Offset, operation: std.lang.AtomicRmwOp, depth: u32) !Local {
     if (!ptr.writable) return error.TypeMismatch;
-    try checkAlignment(.{ .scalar = ptr.ty }, ptr.alignment, null);
     const op = atomic_rules.rmw(.float, operation) orelse return s.invalidAtomic(node, 2, "@atomicRmw with float only allowed with .Xchg, .Add, .Sub, .Max, and .Min");
     try s.rmwOrder(node, args.ordering, depth);
     if (width == .word and op != .Xchg) return error.UnsupportedExpression;
@@ -50783,9 +50802,6 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         } };
     };
     const op = if (Args == Inst.AtomicRmw) try s.atomicEnum(std.lang.AtomicRmwOp, args.operation, data.src_node, 2, depth) else {};
-    if (Args == Inst.AtomicRmw) if (s.pointerLocal(args.ptr)) |addr| {
-        if (addr == .scalar_ptr and addr.scalar_ptr.ty == .float) return s.floatRmw(addr.scalar_ptr, args, data.src_node, op, depth);
-    };
     if (Args != Inst.AtomicStore and elem != .none) if (try s.atomicPointerCell(args.ptr, elem, Args == Inst.AtomicRmw, depth)) |slot| {
         var value = slot;
         if (Args == Inst.AtomicLoad) {
@@ -50807,6 +50823,13 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     const cell = try s.atomicCell(args.ptr, depth);
     const ptr = cell.ptr;
     const width = try cell.width();
+    if (cell.float) {
+        if (Args == Inst.AtomicRmw) return s.floatRmw(ptr, width, args, data.src_node, op, depth);
+        if (Args == Inst.AtomicStore) return error.TypeMismatch;
+        const ty = try (try s.boundType(elem)).scalar();
+        if (ty != .float or ty.float != width) return error.TypeMismatch;
+        return .{ .float = try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }) };
+    }
     if (Args == Inst.AtomicLoad) {
         if (cell.packed_type != null) {
             try cell.checkPackedType(s, args.elem_type);
@@ -90510,6 +90533,10 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.
         const src = if (node.inputs.len == 0) null else try s.assemblyInput(p.zir.extraData(Inst.Asm.Input, cursor).data.operand, depth + 1);
         switch (try syscall_asm.statement(p.tree, node, src != null)) {
             .empty => return,
+            .pause => {
+                _ = try s.add(.{ .width = .byte, .kind = .pause });
+                return;
+            },
             .addl => {
                 const ty = output_type.?;
                 if (ty.bits() != 32 or src.?.ty.bits() != 32) return error.UnsupportedAssembly;

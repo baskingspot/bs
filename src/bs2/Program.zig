@@ -1691,7 +1691,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             else
                 Signature.fixedArrayLen(&.{}, p, leaf, len, null) catch return null;
             break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = .{ .leaf = fixed, .rows = null } } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
-        } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null or query_fields) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
+        } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null or query_fields) and f.ty.toIndex() != null and
+            (p.tag(f.ty.toIndex().?) == .field_call or (query_fields and p.tag(f.ty.toIndex().?) == .call)))
             .{ .record = try resolver.factoryRecord(arena, value, f) }
         else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             if (context) |c| if (f.type_body.len == 3 and f.type_body[1] == f.ty.toIndex().?) {
@@ -1716,6 +1717,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (container.layout != .@"extern") return null;
             switch (ty) {
                 .many, .layout_only => {},
+                .optional_single => |ptr| if (ptr.tagged()) return null,
                 .callback => if (f.fixed or ty.callback != .known) return null,
                 .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
@@ -4863,6 +4865,11 @@ pub const TypeValue = union(enum) {
             return ptr.addressElement();
         }
 
+        pub fn optionalScalar(ptr: SinglePointer) !?Result.OptionalSingle {
+            if (!ptr.optional or ptr.child != .scalar) return null;
+            return .{ .child = .{ .scalar = ptr.child.scalar }, .passing = (try ptr.addressElement()).passing, .nested = false };
+        }
+
         pub fn addressElement(ptr: SinglePointer) !Element.Address {
             if (ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
             const child: ?Int = switch (ptr.child) {
@@ -6453,6 +6460,7 @@ pub const Factory = struct {
                     const ptr = arg.type_arg.single_pointer;
                     if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
                     if (ptr.child == .scalar and field.default_body == null) {
+                        if (try ptr.optionalScalar()) |ty| return .{ .optional_single = ty };
                         const addr = try ptr.address();
                         return .{ .single = .{ .child = ptr.child.scalar, .passing = addr.passing } };
                     }
@@ -11071,10 +11079,13 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         const ref = param.ref;
         const optional = if (ref.toIndex()) |idx| p.tag(idx) == .optional_type else false;
         const base = if (optional) try p.typeOperand(p.data(ref.toIndex().?).un_node.operand) else ref;
-        const self = names.isThis(&p.zir, base) or blk: {
+        const ptr = try pointer.decode(&p.zir, ref);
+        const operand = if (ptr) |ty| ty.elem else ref;
+        const candidate = if (ptr != null and ptr.?.passing.isSingle()) operand else base;
+        const self = names.isThis(&p.zir, candidate) or blk: {
             const container = owner orelse break :blk false;
-            if (p.tag(base.toIndex() orelse break :blk false) != .decl_val) break :blk false;
-            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(base)) orelse break :blk false;
+            if (p.tag(candidate.toIndex() orelse break :blk false) != .decl_val) break :blk false;
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(candidate)) orelse break :blk false;
             break :blk try p.isThisAlias(member);
         };
         if (self or namespace.structIndex(&p.zir, base) != null) {
@@ -11083,7 +11094,8 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             // Comparing a prototype needs its nominal parameter, not the
             // record's layout. Only callbackParams places it for a call.
             if (optional) sig.optional_records.set(i);
-            sig.passing[i] = .value;
+            sig.passing[i] = if (ptr) |ty| ty.passing else .value;
+            if (ptr != null) _ = try layout.place(.{ .passing = sig.passing[i] });
             sig.named_params.set(i);
             sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, .{
                 .file = p.file_path,
@@ -11114,9 +11126,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             _ = try sig.place(&layout, i);
             continue;
         }
-        const ptr = try pointer.decode(&p.zir, ref);
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
-        const operand = if (ptr) |ty| ty.elem else ref;
         if (owner) |container| if (sig.passing[i].isSingle()) if (try p.siblingOpaque(container, operand)) |child| {
             sig.setElement(i, .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(child)] });
             _ = try sig.place(&layout, i);

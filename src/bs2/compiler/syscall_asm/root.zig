@@ -88,7 +88,7 @@ pub fn clientRequest(tree: Ast, node: Ast.full.Asm) !void {
     try checkClobbers(tree, node, &.{"memory"});
 }
 
-pub const Statement = enum { empty, addl };
+pub const Statement = enum { empty, pause, addl };
 
 fn literal(tree: Ast, token: Ast.TokenIndex) ![]const u8 {
     if (tree.tokenTag(token) != .string_literal) return error.UnsupportedAssembly;
@@ -312,6 +312,8 @@ pub fn statement(tree: Ast, node: Ast.full.Asm, register: bool) !Statement {
     const template = try literal(tree, tree.nodeMainToken(node.ast.template));
     const out = if (node.outputs.len == 1) tree.nodeMainToken(node.outputs[0]) else null;
     const in = if (node.inputs.len == 1) tree.nodeMainToken(node.inputs[0]) else null;
+    if (out == null and in == null and node.volatile_token != null and node.ast.clobbers == .none and
+        std.mem.eql(u8, template, "pause")) return .pause;
     if (template.len == 0) {
         if (node.volatile_token == null) return error.UnsupportedAssembly;
         if (node.ast.clobbers != .none) checkClobbers(tree, node, &.{}) catch try checkClobbers(tree, node, &.{"memory"});

@@ -727,6 +727,7 @@ pub const Value = struct {
     kind: union(enum) {
         parameter: u8,
         constant: u64,
+        pause,
         return_address,
         /// Read the current thread's self pointer without a TLS symbol relocation.
         thread_pointer,
@@ -1329,6 +1330,7 @@ pub const Function = struct {
                     if (a.size == 0) return error.InvalidSize;
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
+                .pause => if (v.width != .byte) return error.WidthMismatch,
                 .data, .tls_address, .return_address, .thread_pointer => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
                     if (index != 0 or prefix != parameters or floats.snapshots().count() != 0) return error.InvalidRef;
@@ -1896,6 +1898,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
+                    .pause => 0,
                     .syscall, .client_request, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
                     .comptime_branch => |nested| blk: {
                         if (budget.branches) |counter| {
