@@ -28996,6 +28996,14 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     ptr.present = null;
                     return .{ .optional_single = ptr };
                 }
+                if (ptr.ty.child == .address and ptr.ty.passing == .read_only) {
+                    const a = ptr.ty.child.address;
+                    return .{ .pointer_word = .{
+                        .value = .{ .ty = .{ .child = a.pointee(), .passing = a.passing, .nested = false }, .ptr = try s.wordAt(ptr.ptr, 0), .local_storage = ptr.local_storage },
+                        .optional = a.optional,
+                        .borrowed_slot = ptr.ptr,
+                    } };
+                }
                 return ptr.payload();
             }
             if (value == .optional_record) return .{ .record = value.optional_record };
@@ -33984,7 +33992,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const operand = p.data(inst).un_node.operand;
             if (s.sliceAliasAddress(operand)) |addr| return try addr.load(s);
             const local = s.pointerLocal(operand) orelse switch (p.tag(operand.toIndex() orelse return null)) {
-                .as_node, .deref, .field_ptr_load, .optional_payload_safe => return try s.infer(base, depth + 1, null),
+                .as_node, .deref, .field_ptr_load, .optional_payload_safe, .optional_payload_unsafe => return try s.infer(base, depth + 1, null),
                 else => return null,
             };
             if (local == .constant_pointer) return local.constant_pointer.*;
@@ -35122,6 +35130,14 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         return .{ .ty = ty, .ptr = poison_word, .present = if (ty.tagged()) poison_word else null };
     }
     if (ref == .null_value) return s.nullSingle(ty);
+    if (ty.child == .address and ty.passing == .read_only) {
+        const addr = ref.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(addr) != .ref or s.locals.contains(ref)) return error.TypeMismatch;
+        const a = ty.child.address;
+        const ptr = try s.singleArgument(referenceBase(p, ref), depth + 1, .scalar(.{ .integer = a.child orelse return error.UnsupportedSignature }, a.passing));
+        const slot = try s.stackScalar(.{ .integer = usize_type }, ptr.ptr, 8);
+        return .{ .ty = ty, .ptr = slot, .local_storage = true };
+    }
     if (ty.child == .row) {
         const seq = try s.optionalSliceValue(.{ .elem = ty.child.row.element(), .passing = if (ty.writable()) .mutable_array else .const_array }, ref, depth);
         if (try seq.fixedLen(s) != ty.child.row.len()) return error.TypeMismatch;
@@ -69099,9 +69115,18 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
             return .{ .known = equal == (op == .eq) };
         };
-        if ((left == .indirect_type and left.indirect_type.outer_refs != 0) or (right == .indirect_type and right.indirect_type.outer_refs != 0)) {
-            _ = try typeId(if (left == .indirect_type) right else left);
-            const equal = left == .indirect_type and right == .indirect_type and left.indirect_type.same(right.indirect_type);
+        if (left == .indirect_type or right == .indirect_type) {
+            const ty = if (left == .indirect_type) left.indirect_type else right.indirect_type;
+            const peer = if (left == .indirect_type) right else left;
+            const equal = switch (peer) {
+                .indirect_type => |other| ty.same(other),
+                .record_pointer_type => |r| ty.same(.{ .elem = .{ .record = r.ty.record }, .layer = if (r.optional) .optional else .payload, .writable = r.passing == .writable }),
+                .record_type => false,
+                else => blk: {
+                    _ = try typeId(peer);
+                    break :blk false;
+                },
+            };
             return .{ .known = equal == (op == .eq) };
         }
         if (left == .enum_array_type or right == .enum_array_type) {
@@ -71144,10 +71169,16 @@ const IndirectType = struct {
     fn of(s: *Sema, value: Local) ?IndirectType {
         if (value == .record) {
             const r = value.record;
-            // Local addresses need their nominal receiver and a fresh binding
-            // in the callee. The caller's writer is not a callee local.
-            if (r.writer != null or r.local_projection) return null;
+            // A captured local has no independent symbol. Forward its
+            // resolved type inline, never the caller's writer binding.
+            if (r.writer != null) return null;
             if (r.borrow != .read_only or r.field_alignment != null or r.ty.factory != null or r.ty.reified != null) return null;
+            if (r.local_projection) {
+                if (r.ty.fileOwned()) return null;
+                const zir = &s.files.by_path.get(r.ty.file).?.program.zir;
+                const owner = namespace.structIndex(zir, r.ty.inst.toRef()) orelse return null;
+                if (zir.getStructDecl(owner).captures.len == 0) return null;
+            }
             if (r.ty.fileOwned() and s.forwardedRecord(.{ .record = r.ty }) == null) return null;
             return .{ .elem = .{ .record = r.ty }, .layer = .payload };
         }
@@ -71171,7 +71202,7 @@ const IndirectType = struct {
         if (child != .optional_single) return null;
         const ty = child.optional_single.ty;
         if (ty.nested or ty.passing != .read_only or ty.alignment != null) return null;
-        if (ty.child != .record and ty.child != .slice) return null;
+        if (ty.child != .record and ty.child != .slice and ty.child != .address) return null;
         return .{ .elem = ty.child, .layer = if (value == .optional_single) .optional else .slot };
     }
 
@@ -75172,7 +75203,7 @@ const FieldAddress = struct {
             .allow_zero = a.allow_zero,
             .field_alignment = a.alignment,
         } };
-        if (a.elem.scalar == .boolean or a.elem.scalar == .float) return .{ .scalar_ptr = .{
+        if (a.elem.scalar == .boolean or a.elem.scalar == .float or a.elem.scalar == .optional) return .{ .scalar_ptr = .{
             .ty = a.elem.scalar,
             .ptr = a.ptr,
             .writable = a.writable,
@@ -75677,8 +75708,11 @@ fn referenceLiteral(s: *Sema, site: Inst.Index, ty: Inst.Ref, operand: Inst.Ref,
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (literalAddressIndex(p, operand)) |initializer| {
-        if (try s.wrappedReference(try p.typeOperand(ty), operand, depth)) |value| return value;
-        const dest = try s.addressType(ty) orelse return error.TypeMismatch;
+        const target = try p.typeOperand(ty);
+        if (try s.wrappedReference(target, operand, depth)) |value| return value;
+        const index = target.toIndex() orelse return error.TypeMismatch;
+        const optional = p.tag(index) == .optional_type;
+        const dest = try s.addressType(if (optional) p.data(index).un_node.operand else target) orelse return error.TypeMismatch;
         if (dest.elem != .record) return error.TypeMismatch;
         if (dest.writable) {
             if (p.tag(initializer) != .struct_init_ref) return error.TypeMismatch;
@@ -75692,16 +75726,40 @@ fn referenceLiteral(s: *Sema, site: Inst.Index, ty: Inst.Ref, operand: Inst.Ref,
             return s.explainPointer(node, .{ .from = from, .to = to }, null, error.TypeMismatch);
         }
         const address = try s.literalAddress(initializer, dest.elem.record, depth);
+        if (optional) return .{ .optional_single = try s.coerceOptionalPointer(.recordPointer(dest.elem.record, false), address, false) };
         return address;
     }
     const i = operand.toIndex() orelse return null;
     if (p.tag(i) != .ref or s.locals.contains(operand)) return null;
     const inner = referenceBase(p, operand);
-    const tag = p.tag(inner.toIndex() orelse return null);
-    if (tag != .ref and tag != .struct_init_ref) return null;
+    const tag = if (inner.toIndex()) |idx| p.tag(idx) else null;
+    const literal = inner == .null_value or inner == .zero or inner == .one or inner == .negative_one or tag == .int or tag == .int_big;
+    if (!literal and tag != .ref and tag != .struct_init_ref) return null;
+    const index = ty.toIndex() orelse return null;
+    if (p.tag(index) != .ptr_type or p.data(index).ptr_type.size != .one or p.data(index).ptr_type.flags.has_align) return null;
     const dest = try pointer.decode(&p.zir, ty) orelse return null;
+    if (dest.passing == .writable and literal) return error.TypeMismatch;
     if (dest.passing != .read_only) return null;
+    if (dest.elem.toIndex()) |child| if (p.tag(child) == .optional_type) {
+        // Only literals acquire the destination's optional storage. An
+        // existing object's address must keep its identity and layout.
+        if (try p.optionalPointer(dest.elem)) |opt| {
+            if (opt != .optional_single or (inner != .null_value and tag != .ref)) return null;
+            const ptr = try s.optionalSingleValue(opt.optional_single, inner, depth + 1);
+            const word = try PointerWord.borrow(.{ .optional_single = ptr }, inner);
+            return word;
+        }
+        if (!literal) return null;
+        const payload = try p.optionalPayload(dest.elem) orelse return null;
+        const ptr = try s.stackOptional(try s.optionalValue(payload, inner, depth + 1));
+        return .{ .scalar_ptr = .{ .ty = .{ .optional = payload }, .ptr = ptr, .writable = false, .local_storage = true } };
+    };
+    if (literal) return null;
     const value = try s.referenceLiteral(site, dest.elem, inner, depth + 1) orelse return null;
+    if (value == .scalar_ptr) {
+        const word = try PointerWord.borrow(value, inner);
+        return word;
+    }
     const payload = try s.arena.create(Local);
     payload.* = value;
     return .{ .constant_pointer = payload };
@@ -80301,7 +80359,7 @@ const ArgumentBinding = struct {
         }
         if (!param.is_comptime and value == .pointer_word) {
             const word = &value.pointer_word;
-            if (word.size != .one or word.optional or !word.value.integerPeer()) return error.UnsupportedSignature;
+            if (word.size != .one or !word.value.ty.passing.isSingle() or word.value.ty.nested or word.value.ty.child != .scalar) return error.UnsupportedSignature;
             // Materialize the pointer itself in the caller so a returned byte view
             // borrows the argument, not a temporary in the expanded callee.
             word.binding = null;
@@ -86453,6 +86511,12 @@ const ReflectedList = union(enum) {
                 return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
             },
             .record_fields => |r| {
+                // The resolved slot retains the captured pointee even when
+                // reflection runs outside the declaring function.
+                if (!r.attrs) if (r.record) |record| {
+                    if (index < record.fields.len and record.fields[index].ty == .indirect_optional)
+                        return .{ .indirect_type = .{ .elem = record.fields[index].ty.indirect_optional, .layer = .slot } };
+                };
                 const attrs: RecordAttributes = .{ .owner = r.owner, .index = index, .record = r.record, .factory = if (r.record) |record| record.factory else null };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
             },

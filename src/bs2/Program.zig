@@ -10133,6 +10133,11 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     }
     if (ptr.passing.isVolatile()) return error.UnsupportedSignature;
     const pointee = try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem));
+    if (parameter == null and !nested and alignment == null and ptr.passing == .read_only) {
+        if (try pointer.decode(&p.zir, pointee)) |inner| if (inner.passing == .read_only or inner.passing == .writable) {
+            return .{ .optional_single = .{ .child = .{ .address = try .decode(inner) }, .passing = ptr.passing, .nested = false } };
+        };
+    }
     if (parameter == null and !nested and alignment == null and ptr.passing == .writable) {
         if (try pointer.decode(&p.zir, pointee)) |inner| if (inner.passing.isSlice())
             return .optionalDescriptor((try Element.sliceType(inner)).slice);

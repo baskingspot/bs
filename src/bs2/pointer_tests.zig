@@ -10,6 +10,67 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "ordinary optional addresses keep the optional at its declared depth" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scalar(p: anytype) u8 {
+        \\    if (@TypeOf(p) == *?u32 or @TypeOf(p) == *const ?u16) unreachable;
+        \\    return @intCast(p.* orelse 7);
+        \\}
+        \\export fn start() u8 { return scalar(@as(*const ?u32, &null)) + scalar(@as(*const ?u32, &23)); }
+    , "start", 30);
+    try tests.checkSource(&s,
+        \\fn outer(p: anytype) u8 { return if (p) |q| q.*.* else 1; }
+        \\export fn start() u8 { return outer(@as(?*const *const u8, &&17)) + outer(@as(?*const *const u8, null)); }
+    , "start", 18);
+    try tests.checkSource(&s,
+        \\fn middle(p: anytype) u8 { return if (p.*) |q| q.* else 2; }
+        \\export fn start() u8 { return middle(@as(*const ?*const u8, &&31)) + middle(@as(*const ?*const u8, &null)); }
+    , "start", 33);
+    try tests.checkSource(&s,
+        \\fn inner(p: anytype) u8 { return p.*.* orelse 3; }
+        \\export fn start() u8 { return inner(@as(*const *const ?u8, &&43)) + inner(@as(*const *const ?u8, &&null)); }
+    , "start", 46);
+}
+
+test "ordinary optional addresses retain local record identity and nested borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u8 {
+        \\    const P = @TypeOf(p);
+        \\    const Ptr = @typeInfo(P).optional.child;
+        \\    return visit(P, Ptr, p.?);
+        \\}
+        \\fn visit(comptime P: type, comptime Ptr: type, ptr: anytype) u8 {
+        \\    const r = ptr.*;
+        \\    if (P == Ptr or Ptr == @TypeOf(r)) unreachable;
+        \\    const Fields = @typeInfo(@TypeOf(r)).@"struct".field_types;
+        \\    if (Fields[0] != @TypeOf(r.first) or Fields[1] == Ptr) unreachable;
+        \\    if (Fields[0] == Fields[1] or Fields[1] != @TypeOf(r.next)) unreachable;
+        \\    if (r.next.* != null) return 1;
+        \\    const item = r.first.*.?.*;
+        \\    return item.text.*.?.*[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { text: *const ?*const []const u8 };
+        \\    const Other = struct { text: *const ?*const []const u8 };
+        \\    const List = struct { first: *const ?*const Item, next: *const ?*const Other };
+        \\    const list: ?*const List = &.{ .first = &&.{ .text = &&"abc" }, .next = &null };
+        \\    return read(list);
+        \\}
+    , "start", 'b');
+}
+
+test "ordinary optional addresses reject incompatible storage and writable literals" {
+    inline for (.{ "@as(*?u32, &null)", "@as(*const ?u16, &@as(?u32, 1))", "@as(?*const *u8, &&17)", "@as(*const ?*u8, &&17)" }) |expr| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p = " ++ expr ++ "; _ = p; return 0; }", "start"));
+    }
+}
+
 test "generic nested addresses preserve the pointer child" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
