@@ -2419,6 +2419,31 @@ test "a computed tuple lends a handle and a pointer only while the callback cons
     }
 }
 
+test "a computed tuple preserves sentinel and plain slices without publishing their storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\var saved: usize = 0;
+        \\fn callback(_: [:0]const u8, _: []const u8) void {}
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 3, 7, 9 };
+        \\    return run(callback, .{"!", buf[0..]});
+        \\}
+        \\fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u8 {
+        \\    if (@TypeOf(args[0]) != [:0]const u8 or @TypeOf(args[1]) != []const u8) return 1;
+    ;
+    const end = "return args[0][0] + args[1][2]; }";
+    try tests.checkSource(&s, body ++ end, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(body ++ "saved = @intFromPtr(args[1].ptr);" ++ end, "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+}
+
 test "a reified argument tuple preserves nominal pointer qualifiers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

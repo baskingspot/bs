@@ -1152,8 +1152,12 @@ const TupleStorage = struct {
             return (FieldAddress{ .elem = .{ .record = try s.tupleFieldRecord(field.ty) }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
         }
         if (field.ty == .pointer or field.ty == .array_pointer) {
-            if (t.initial.len == 0) return error.UnsupportedExpression;
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
+            if (t.initial.len == 0) {
+                if (field.ty != .pointer or field.ty.pointer.size != .slice) return error.UnsupportedExpression;
+                const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8, .numeric_field = true } } });
+                return .{ .sequence = .sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len) };
+            }
             if (field.ty == .pointer and field.ty.pointer.size != .slice) {
                 var many = t.initial[index].slice_ptr;
                 many.local_storage = t.local_slices[index];
@@ -5852,6 +5856,14 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .scalar => |scalar| try scalarTypeValue(scalar),
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
+            .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
+                .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, .slice, slice.alignment) }
+            else
+                return error.UnsupportedSignature,
+            .sentinel_slice => |slice| if (!slice.optional and slice.end == .zero_byte)
+                .{ .pointer = try pointer.Info.fromPassing(byte, .slice_z, null) }
+            else
+                return error.UnsupportedSignature,
             .record_pointer => |ptr| blk: {
                 const r = ptr.captured orelse return error.UnsupportedSignature;
                 break :blk .{ .tuple_pointer = .{ .file = r.file, .inst = r.inst, .mutable = ptr.writable, .alignment = ptr.alignment } };
@@ -16808,7 +16820,13 @@ const NamedParams = struct {
                 .captured = try s.tupleFieldRecord(item.ty),
                 .writable = item.ty.tuple_pointer.mutable,
                 .alignment = item.ty.tuple_pointer.alignment,
-            } } else .{ .scalar = try item.ty.scalar() };
+            } } else if (item.ty == .pointer) blk: {
+                const ptr = item.ty.pointer;
+                if (ptr.size != .slice or !ptr.attrs.is_const or ptr.attrs.allow_zero) return error.UnsupportedSignature;
+                if (ptr.sentinel == null) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .writable = false, .alignment = ptr.attrs.alignment } };
+                if (ptr.sentinel != 0 or ptr.child != byte or ptr.attrs.alignment != null) return error.UnsupportedSignature;
+                break :blk .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
+            } else .{ .scalar = try item.ty.scalar() };
             field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
         }
         const shape = try s.fieldLayout(schema, .tuple);
