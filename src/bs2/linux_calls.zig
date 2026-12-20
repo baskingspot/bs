@@ -18,6 +18,7 @@ pub const Joined = struct {
     entry: u32,
     clone: u32,
     join: u32,
+    storage: ?ir.Ref = null,
     output: ?Location = null,
 
     // The sole output address must be the first word of the clone packet.
@@ -55,10 +56,27 @@ pub const Joined = struct {
         status: ir.Ref,
 
         pub fn prove(spawn: Spawn, f: ir.Function, bindings: anytype, roots: []const call_borrow.Frame.Loan) ?Joined {
-            // A second loan needs its own proof. Never pair a saved status
-            // with another expansion's result or a storage/descriptor loan.
-            if (roots.len != 1 or roots[0] != .expanded_result or roots[0].expanded_result != spawn.slot) return null;
-            return Joined.prove(f, bindings, spawn.slot, spawn.status);
+            if (roots.len == 0 or roots.len > 2) return null;
+            const result = roots[roots.len - 1];
+            if (result != .expanded_result or result.expanded_result != spawn.slot) return null;
+            const joined = Joined.prove(f, bindings, spawn.slot, spawn.status) orelse return null;
+            if (roots.len == 1) return joined;
+
+            // A record passed by address also borrows its storage. It must
+            // belong to the caller and go directly into this clone packet.
+            if (roots[0] != .storage) return null;
+            const storage = roots[0].storage;
+            if (storage >= spawn.slot or f.values[storage].kind != .alloc) return null;
+            const clone = bindings[joined.clone].call_ref.?;
+            for (f.values[joined.packet + 1 .. clone]) |v| {
+                if (v.kind != .store or v.width != .qword) continue;
+                const st = v.kind.store;
+                if (st.ptr != joined.packet or st.value != storage) continue;
+                var proof = joined;
+                proof.storage = storage;
+                return proof;
+            }
+            return null;
         }
     };
 
@@ -174,6 +192,40 @@ test "thread join follows the success edge and private handle copy" {
     values[9].kind.store.value = 5;
     try f.validate();
     try std.testing.expect(Joined.prove(f, &bindings, 0, 4) == null);
+}
+
+test "thread join covers the record stored in the packet, not a sibling loan" {
+    const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const values = [_]ir.Value{
+        alloc, // context
+        alloc, // sibling
+        alloc, // handle
+        .{ .width = .qword, .kind = .{ .data = 2 } },
+        .{ .width = .qword, .kind = .{ .data = 3 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .value = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
+        .{ .width = .qword, .kind = .{ .copy = 6 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 7, .len = 1 } } },
+    };
+    var args = [_]ir.Ref{ 3, 4, 4, 4, 4, 4, 4, 2 };
+    const blocks = [_]ir.Block{
+        .{ .end = 9, .exit = .{ .branch = .{ .op = .eq, .signed = false, .lhs = 7, .rhs = 8, .yes = 2, .no = 1 } } },
+        .{ .end = 9, .exit = .{ .ret = 7 } },
+        .{ .end = 10, .exit = .{ .ret = 8 } },
+    };
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &blocks, .result = .qword };
+    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 6 }, .{ .call_ref = 9 } };
+    const spawn: Joined.Spawn = .{ .slot = 2, .status = 7 };
+    const result: call_borrow.Frame.Loan = .{ .expanded_result = 2 };
+    const context: call_borrow.Frame.Loan = .{ .storage = 0 };
+    try f.validate();
+    try std.testing.expectEqual(0, spawn.prove(f, &bindings, &.{ context, result }).?.storage.?);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ .{ .storage = 1 }, result }) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ .{ .descriptor = 0 }, result }) == null);
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result, result }) == null);
+    args[3] = 3;
+    try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result }) == null);
 }
 
 test "thread join needs a private output, matching packet word and later load" {

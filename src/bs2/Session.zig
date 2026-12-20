@@ -1883,7 +1883,10 @@ const Snapshot = struct {
 
     fn joinedThread(s: *const Snapshot, u: *const Unit, frame: call_borrow.Frame.Summary, frames: []const call_borrow.Frame.Summary) bool {
         const proof = u.retention.joined orelse return false;
-        if (frame.unknown or frame.loan_escapes or frame.guarded_escape or frame.escape_destination != proof.packet) return false;
+        if (frame.unknown or frame.guarded_escape or frame.escape_destination != proof.packet) return false;
+        if (proof.storage) |storage| {
+            if (frame.sole_escape != storage) return false;
+        } else if (frame.loan_escapes) return false;
         const clone = u.relocations[proof.clone];
         const join = u.relocations[proof.join];
         const entry = u.relocations[proof.entry];

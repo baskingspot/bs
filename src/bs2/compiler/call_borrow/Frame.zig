@@ -940,6 +940,8 @@ pub const Summary = struct {
     first_escaped_alloc: Ref = std.math.maxInt(Ref),
     // Only a single direct destination can be discharged by a scoped owner.
     escape_destination: ?Ref = null,
+    // The only escaped allocation, when it contains no further stack links.
+    sole_escape: ?Ref = null,
     expanded_copy_end: Ref = 0,
 
     const empty: Summary = .{
@@ -1802,11 +1804,23 @@ const Scan = struct {
                         s.allocations[allocation].reach = .escaped;
                     };
                 };
-                if (node.loan_roots.len != 0 and s.summary.escapes and try s.loanEscapes(node.loan_roots)) s.summary.loan_escapes = true;
+                s.summary.sole_escape = null;
+                if (node.loan_roots.len != 0 and s.summary.escapes and try s.loanEscapes(node.loan_roots)) {
+                    s.summary.loan_escapes = true;
+                    s.summary.sole_escape = s.soleEscape();
+                }
                 return;
             }
         }
         return error.TooComplex;
+    }
+
+    fn soleEscape(s: *const Scan) ?Ref {
+        const first = s.summary.first_escaped_alloc;
+        if (first >= s.allocations.len or s.allocations[first].reach != .escaped) return null;
+        for (s.memory[first].items) |entry| if (entry.from.base >= local) return null;
+        for (s.allocations, 0..) |a, i| if (i != first and a.reach == .escaped) return null;
+        return first;
     }
 };
 

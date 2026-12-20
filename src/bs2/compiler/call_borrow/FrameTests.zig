@@ -624,6 +624,28 @@ test "a descriptor backed by an incoming field is independent of an unrelated st
     }
 }
 
+test "a storage loan escapes alone only without sibling or nested stack addresses" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1, 2 }) |destination| {
+        const body = try analyze(a, &.{
+            slot, // borrowed context
+            slot, // another local
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = destination, .offset = 8, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 5);
+        var node: Frame.Node = .init(body, &.{});
+        node.loan_roots = &.{.{ .storage = 0 }};
+        const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
+        try testing.expect(summary.loan_escapes);
+        try testing.expectEqual(@as(?ir.Ref, if (destination == 1) 0 else null), summary.sole_escape);
+    }
+}
+
 test "a published container reaches a loan through a later store only when the pointees alias" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
