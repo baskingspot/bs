@@ -60472,6 +60472,13 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     if (outer) |f| {
         var params: NamedParams = .{ .sema = s, .file = source, .enclosing = null, .call = reached };
         if (try params.capturedAlias(f, decl, body)) |arg| if (arg == .factory_type) return arg.factory_type.*;
+        if (!s.replaying and body.len >= 4 and p.tag(body[body.len - 2]) == .field_call) {
+            const call = Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], try p.result(body)) catch return null;
+            try p.checkDecl(decl);
+            const owner = try s.factoryMethodScope(source, f.*, call.inst);
+            const result = try s.scopedTypeCall(source, owner, decl, call.inst, 0) orelse return null;
+            return if (result == .factory) result.factory.* else null;
+        }
     }
     if (body.len != 4 or p.tag(body[2]) != .call) return null;
     const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;

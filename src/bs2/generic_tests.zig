@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method calls through an imported factory alias retain the enclosing argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const data = @import("units.zig");
+        \\fn Table(comptime n: u7) type {
+        \\    return struct {
+        \\        const Entry = data.Row(n);
+        \\        fn read(x: u32) u32 { return Entry.scale(x); }
+        \\    };
+        \\}
+        \\export fn start() u32 { return Table(3).read(5) + Table(2).read(7); }
+    };
+    var units: Session.Source = .{ .path = "units.zig", .bytes =
+        \\pub fn Row(comptime count: comptime_int) type {
+        \\    return struct { pub fn scale(x: u32) u32 { return x * count; } };
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, units }, "start", 29);
+    units.bytes =
+        \\pub fn Row(comptime count: comptime_int) type {
+        \\    return struct { pub fn scale(x: u32) u32 { return x + count; } };
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ root, units }, "start", 17);
+}
+
 test "array elements follow an imported factory alias in each specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
