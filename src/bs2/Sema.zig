@@ -29001,11 +29001,18 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
     return if (boolean) .{ .boolean = try s.boolValue(ref, depth) } else .{ .integer = try s.expression(ref, depth, arg_type) };
 }
 
-fn constantRecordAddress(s: *Sema, path: names.Path) !Local {
+fn constantMemberAddress(s: *Sema, path: names.Path) !Local {
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, path, &walk, null);
-    if (bound.field != null or bound.receiver != null or bound.decl.type_body == null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
+    if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
     try bound.file.program.checkDecl(bound.decl);
+    if (bound.decl.type_body == null) {
+        var target = path;
+        target.fields = try s.arena.dupe([]const u8, path.fields);
+        const binding = try s.qualifiedData(target, s.next_order, bound, walk.reached) orelse return error.UnsupportedExpression;
+        if (binding.dependency.kind != .data or binding.dependency.sequence_form != .array) return error.UnsupportedExpression;
+        return arrayAddress((try s.dataLocal(binding)).sequence);
+    }
     const decl = try s.dataDecl(bound);
     return try s.readRecordConstant(bound, &walk, decl.symbol) orelse error.UnsupportedExpression;
 }
@@ -29024,7 +29031,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             };
             const value = try s.localMemberValue(i, field) orelse {
                 var fields: [names.max_fields][]const u8 = undefined;
-                if (try s.selectedMemberPath(field, &fields, depth)) |path| return s.constantRecordAddress(path);
+                if (try s.selectedMemberPath(field, &fields, depth)) |path| return s.constantMemberAddress(path);
                 const base = try s.localAt(field.lhs, depth + 1) orelse base: {
                     if (try s.siblingTypeRecord(field.lhs, depth)) |obj| return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                     if (s.evaluation.depth != 0) if (field.lhs.toIndex()) |lhs| if (p.tag(lhs) == .decl_ref) {
@@ -29042,7 +29049,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     }
                     if (try s.tryFunctionArgument(ref)) |key| return .{ .function_pointer = try s.runtimeCallback(.{ .returned = key }) };
                     const path = names.readLexical(&p.zir, ref, null, &fields) catch return error.UnsupportedExpression;
-                    return s.constantRecordAddress(path);
+                    return s.constantMemberAddress(path);
                 };
                 const obj: Local = if (base == .incomplete_pointer and base.incomplete_pointer.identity != null) blk: {
                     const factory = s.factory_pointers.get(base.incomplete_pointer.identity.?) orelse break :blk base;
@@ -36650,14 +36657,17 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             return null;
         }
         if (bound != .pointer) return bound;
-        const info = bound.pointer;
-        const slot = try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), local == .optional_pointer_type);
-        slot.field_alignment = info.attrs.alignment;
-        slot.sentinel_bits = info.sentinel;
-        break :blk slot;
+        break :blk try s.pointerCursor(bound.pointer, local == .optional_pointer_type);
     };
     try s.initCursor(cursor, store);
     return null;
+}
+
+fn pointerCursor(s: *Sema, info: pointer.Info, optional: bool) !*Cursor {
+    const slot = try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), optional);
+    slot.field_alignment = info.attrs.alignment;
+    slot.sentinel_bits = info.sentinel;
+    return slot;
 }
 
 fn initCursor(s: *Sema, cursor: *Cursor, store: Inst.Bin) !void {
@@ -49180,7 +49190,7 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
             s.runtime_depth -= 1;
         };
         var tuple = try s.tupleDestinations(sw, cases, ds.variables);
-        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .sw = sw, .cases = cases });
+        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .selection = .{ .sw = sw, .cases = cases } });
         if (next <= index) return error.UnsupportedBody;
         if (guard != null) {
             // A catch in a live arm may still leave this label. Carry its
@@ -49374,12 +49384,17 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         }
         if (edge == .runtime or edge.known) try split.bindSuccess(s);
         const first = try s.tupleStores(block, if (edge == .known and !edge.known) cond.no else cond.yes, ds.variables);
+        const alternative = if (edge == .runtime) try s.tupleStores(block, cond.no, ds.variables) else null;
+        const peers: ?TuplePeers = if (alternative) |other| blk: {
+            for (first.fields, other.fields) |a, b| if (a.lhs != b.lhs) return error.UnsupportedBody;
+            break :blk .{ .conditional = .{ .block = block, .other = other.fields } };
+        } else null;
         const outer = s.variables.count();
         const inferred = selection.error_token != null and first.block == null and first.inferredConstants(p);
         const next = if (inferred)
             try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, first.fields, .function)
         else
-            try s.prepareDestructure(ds.variables, suffix, first.fields, null);
+            try s.prepareDestructure(ds.variables, suffix, first.fields, peers);
         if (edge == .known) {
             if (inferred) {
                 for (first.fields) |field| try s.bindDestructure(field, depth, .function);
@@ -49391,8 +49406,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
                 if (s.blocks.items.len != edge.runtime + 1) return error.UnsupportedBody;
                 s.blocks.items[edge.runtime].end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
             }
-            const second = try s.tupleStores(block, cond.no, ds.variables);
-            for (first.fields, second.fields) |a, b| if (a.lhs != b.lhs) return error.UnsupportedBody;
+            const second = alternative.?;
             s.runtime_depth += 1;
             defer s.runtime_depth -= 1;
             if (inferred) {
@@ -49722,7 +49736,12 @@ const SwitchPeers = struct {
     }
 };
 
-fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const Inst.Index, fields: []Destructure.FieldStore, peers: ?SwitchPeers) !usize {
+const TuplePeers = union(enum) {
+    selection: SwitchPeers,
+    conditional: struct { block: Inst.Index, other: []const Destructure.FieldStore },
+};
+
+fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const Inst.Index, fields: []Destructure.FieldStore, peers: ?TuplePeers) !usize {
     const p = &s.file.program;
     const next = try Destructure.bindings(&p.zir, p.tree, nodes, suffix, fields, .function);
     var source = peers;
@@ -49783,7 +49802,20 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
         const optional = if (operand == .none) try s.inferredPointerExit(field.rhs) else try s.localOptionalPointer(operand);
         if (operand == .none and optional == null) {
             if (source == null) return error.UnsupportedBody;
-            const ty = try source.?.fieldType(s, nodes, index);
+            const ty = switch (source.?) {
+                .selection => |*sw| try sw.fieldType(s, nodes, index),
+                .conditional => |pair| blk: {
+                    // Query both types without emitting either operand before its arm.
+                    const shape = try s.typeQuery(pair.block, .{ .operands = &.{ field.rhs, pair.other[index].rhs } });
+                    if (shape != .type_value) return error.UnsupportedBody;
+                    if (shape.type_value == .pointer and shape.type_value.pointer.size == .slice) {
+                        const slot = try s.pointerCursor(shape.type_value.pointer, false);
+                        try s.locals.put(s.arena, field.lhs, .{ .cursor = slot });
+                        continue;
+                    }
+                    break :blk try s.localScalar(shape.type_value);
+                },
+            };
             try s.variables.put(s.arena, field.lhs, .{ .ty = ty, .ref = null });
             continue;
         }

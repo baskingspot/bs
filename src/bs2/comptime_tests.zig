@@ -4134,6 +4134,18 @@ test "imported tuple block projections retain array backing and bounds" {
     ;
     var files = [_]Session.Source{ .{ .path = Files.root, .bytes = use }, .{ .path = "table.zig", .bytes = head ++ "256..260" ++ tail } };
     try tests.checkFiles(&s, &files, "start", 395);
+    files[0].bytes =
+        \\const t = @import("table.zig");
+        \\fn pick(flag: bool, n: usize) u16 {
+        \\    var a = [_]u16{ 1, 2 };
+        \\    var b = [_]u4{ 3, 4 };
+        \\    const codes, const bits = if (flag) .{ &t.codes, b[0..n] } else .{ a[0..n], &t.bits };
+        \\    return codes[codes.len - 1] + bits[bits.len - 1];
+        \\}
+        \\export fn start() u16 { return pick(true, 1) + pick(false, 2); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 385 + 3 + 2 + 12);
+    files[0].bytes = use;
     files[1].bytes = head ++ "508..512" ++ tail;
     try tests.checkFiles(&s, &files, "start", 521);
     files[1].bytes = head ++ "509..513" ++ tail;

@@ -2024,6 +2024,34 @@ test "conditional destructure joins reflected fields with defaults" {
     , "start", 97);
 }
 
+test "conditional destructure peers slices with array pointers in field order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const wide = [_]u16{ 300, 400 };
+        \\const small = [_]u4{ 7, 8 };
+        \\fn step(n: *usize) usize { n.* += 1; return n.*; }
+        \\fn change(values: []u16) void { values[0] = 1; }
+        \\fn read(dynamic: bool) usize {
+        \\    var a = [_]u16{ 500, 600, 700 };
+        \\    var b = [_]u4{ 2, 3, 4 };
+        \\    var n: usize = 0;
+        \\    const x, const y = if (dynamic) pick: {
+        \\        break :pick .{ a[0..step(&n)], b[0..step(&n)] };
+        \\    } else pick: {
+        \\        n += 3;
+        \\        break :pick .{ &wide, &small };
+        \\    };
+    ;
+    const tail =
+        \\    return x[0] + y[y.len - 1] + x.len * 10 + n;
+        \\}
+        \\export fn start() usize { return read(true) + read(false); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 515 + 331);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "change(x);" ++ tail, "start"));
+}
+
 test "conditional destructure joins an inferred count and a fixed array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
