@@ -575,6 +575,7 @@ const Variable = struct {
                     (try s.enumValue(s.baseline, e, value)).enum_value.ref;
                 return s.successWord(slot.payload_ptr, tag, v.ty.integer);
             }
+            errdefer s.errorPayloadRange(rhs, slot.ty);
             if (slot.payload_ptr) |ptr| {
                 try s.storeScalar(ptr, 0, ty.payload, rhs, 0);
                 return s.add(try s.constant(0, v.ty.integer));
@@ -2267,6 +2268,7 @@ diagnostic: ?Diagnostic,
 failed_decl: ?Failure,
 failed_expr: ?Failure,
 failed_stmt: ?Failure,
+failed_range: ?RangeFailure,
 rejected: ?struct { ref: Inst.Ref, value: Local },
 
 // Unlike location (the lowering cursor), this identifies a declaration
@@ -2457,6 +2459,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .failed_decl = null,
         .failed_expr = null,
         .failed_stmt = null,
+        .failed_range = null,
         .rejected = null,
     };
 }
@@ -8550,6 +8553,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (try s.registerNamespaces(inst)) continue;
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            errdefer s.castPayloadRange(i);
             if (try s.optionalSuccess(cast, &components, .value)) |payload| {
                 try s.locals.put(s.arena, ref, .{ .union_success = payload });
                 continue;
@@ -23578,6 +23582,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
         },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            errdefer s.castPayloadRange(i);
             if (s.locals.get(cast.operand)) |src| if (src == .vector_storage) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type and p.data(dest).ptr_type.size == .one) {
                     const ptr = p.data(dest).ptr_type;
@@ -29385,7 +29390,7 @@ fn splitOptionalOperand(s: *Sema, payload: Program.Payload, value: Local) !Local
     }
     return .{
         .ty = payload,
-        .ref = if (value == .null_value) try s.coerce(.{ .literal = 0 }, payload.scalar().storage().integer()) else try s.payloadBits(payload, value),
+        .ref = if (value == .null_value) try s.coerce(.{ .literal = 0 }, payload.scalar().storage().integer()) else try s.wrappedPayloadBits(payload, value, .optional),
         .status = try s.coerce(.{ .literal = @intFromBool(value == .null_value) }, byte),
     };
 }
@@ -29395,7 +29400,26 @@ fn optionalOperand(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
     if (value == .null_value or (payload == .never and value == .optional_noreturn)) return s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
     if (payload == .zero_enum and value == .optional_enum and value.optional_enum.ty == payload.zero_enum) return value.optional_enum.ref;
     if (value == .optional and std.meta.eql(value.optional.ty, payload)) return value.optional.ref;
-    return s.packPayload(try s.payloadBits(payload, value));
+    return s.packPayload(try s.wrappedPayloadBits(payload, value, .optional));
+}
+
+fn wrappedPayloadBits(s: *Sema, payload: Program.Payload, value: Local, context: RangeContext) !ir.Ref {
+    if (payload == .integer and value == .integer) return s.coerceInContext(value.integer, payload.integer, context);
+    if (payload == .integer and value == .spill and value.spill.ty == null) return s.spillRange(value, payload.integer, context);
+    return s.payloadBits(payload, value);
+}
+
+fn spillRange(s: *Sema, value: Local, ty: Int, context: RangeContext) error{OutOfRange} {
+    s.reason = .{ .wide_out_of_range = .{ .bits = ty.bits(), .signed = ty.signedness() == .signed } };
+    s.failed_range = .{ .context = context, .ty = ty, .number = .{ .spill = value.spill.number } };
+    return error.OutOfRange;
+}
+
+fn coerceInContext(s: *Sema, operand: Operand, ty: Int, context: RangeContext) !ir.Ref {
+    return s.coerce(operand, ty) catch |err| {
+        if (err == error.OutOfRange and operand == .literal) s.failed_range = .{ .context = context, .ty = ty, .number = .{ .small = operand.literal } };
+        return err;
+    };
 }
 
 fn payloadBits(s: *Sema, payload: Program.Payload, value: Local) !ir.Ref {
@@ -29433,7 +29457,7 @@ fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror
     // A constant initializer's loop counter is SSA while lowering. Check
     // each actual value when the interpreter executes the conversion.
     if (s.evaluation.depth != 0 and s.caller.decl.kind == .@"const" and s.in_loop) return s.intCast(operand, ty.integer, true);
-    return s.coerce(operand, ty.integer);
+    return s.coerceInContext(operand, ty.integer, .{ .scalar = ref });
 }
 
 pub fn zeroSizeAddress(alignment: usize) u64 {
@@ -52784,7 +52808,8 @@ fn optionalSuccess(s: *Sema, cast: Inst.As, stores: *aggregate.Stores, form: enu
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
     const rhs = bin.rhs.toIndex() orelse return null;
     if (p.tag(rhs) != .optional_type) return null;
-    if (try s.typeBinding(bin.lhs) != .error_set) return error.TypeMismatch;
+    const set = try s.typeBinding(bin.lhs);
+    if (set != .error_set) return error.TypeMismatch;
     const child = try s.localTypeOperand(p.data(rhs).un_node.operand);
     if (namespace.structIndex(&p.zir, child)) |owner| if (comptimeField(p, owner.toRef())) {
         const payload = try s.arena.create(Local);
@@ -52804,6 +52829,9 @@ fn optionalSuccess(s: *Sema, cast: Inst.As, stores: *aggregate.Stores, form: enu
     const payload = try s.arena.create(Local);
     payload.* = try s.optionalAggregateValue(ty, cast.operand, stores) orelse blk: {
         if (ty != .type_value or ty.type_value != .optional) return error.UnsupportedSignature;
+        errdefer if (s.failed_range) |*failed| if (failed.context == .optional and s.diagnostic == null) {
+            failed.context = .{ .error_optional = set.error_set };
+        };
         break :blk .{ .optional = try s.optionalValue(ty.type_value.optional, cast.operand, 0) };
     };
     return payload;
@@ -52901,7 +52929,7 @@ fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) 
             break :blk .{ v.call.value, v.identity };
         },
         .error_literal, .error_identity, .captured_error => .{ try s.coerce(.{ .literal = 1 }, usize_type), try s.errorIdentity(value) },
-        else => .{ try s.packPayload(try s.payloadBits(try .fromScalar(payload), value)), try s.coerce(.{ .literal = 0 }, usize_type) },
+        else => .{ try s.packPayload(try s.wrappedPayloadBits(try .fromScalar(payload), value, .{ .error_union = .all })), try s.coerce(.{ .literal = 0 }, usize_type) },
     };
     const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
     try s.storePair(ptr, 0, word, identity);
@@ -53169,7 +53197,10 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mod
         if (mode == .implicit and ty == .error_void and local == .void_value) break :blk try s.coerce(.{ .literal = 0 }, byte);
         if (mode == .explicit or ty != .error_scalar or ty.error_scalar.payload != .integer) return error.TypeMismatch;
         if (dest_type.payload_enum) |e| break :blk try s.packPayload((try s.enumValue(s.baseline, e, local)).enum_value.ref);
-        break :blk try s.packPayload(try s.coerce(try s.integerOperand(ref, local), ty.error_scalar.payload.integer));
+        if (local == .spill and local.spill.ty == null) return s.spillRange(local, ty.error_scalar.payload.integer, .forUnion(ty));
+        const operand = try s.integerOperand(ref, local);
+        const bits = try s.coerceInContext(operand, ty.error_scalar.payload.integer, .forUnion(ty));
+        break :blk try s.packPayload(bits);
     };
     return .{ .fallible = .{ .ty = ty, .value = word, .payload_enum = dest_type.payload_enum } };
 }
@@ -54317,6 +54348,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endAggregateReturn(result);
     }
     if (result.wideOptional()) {
+        errdefer s.scalarDiagnostic(expr);
         return s.returnWideOptional(try s.wideOptionalValue(result.scalar.optional, ref, depth));
     }
     const ty = if (result == .scalar) result.scalar else result.error_scalar.payload;
@@ -54341,7 +54373,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
         break :blk try s.undefinedLane(ty);
     } else s.scalarValue(ty, ref, depth) catch |err| {
-        if (result == .scalar) s.scalarDiagnostic(expr);
+        if (result == .error_scalar) s.errorPayloadRange(ref, result);
+        if (result == .scalar or s.failed_range != null) s.scalarDiagnostic(expr);
         return err;
     };
     if (result == .scalar) return s.endReturn(value);
@@ -58428,13 +58461,86 @@ fn scalarResult(s: *Sema, call: Emitted) !Local {
     return Local.typed(call.ty.scalar, call.value);
 }
 
+// Only the final literal coercion belongs to the wrapper. A failing inner
+// cast has its own operand and must keep its scalar diagnostic.
+const RangeFailure = struct { context: RangeContext, ty: Int, number: Number };
+
+const RangeContext = union(enum) {
+    scalar: Inst.Ref,
+    optional,
+    error_union: error_sets.Set,
+    error_optional: error_sets.Set,
+
+    fn forUnion(result: Program.Result) RangeContext {
+        return .{ .error_union = if (result.errors()) |set| set.explicit() else .all };
+    }
+};
+
+fn errorPayloadRange(s: *Sema, ref: Inst.Ref, result: Program.Result) void {
+    const failed = if (s.failed_range) |*f| f else return;
+    if (failed.context != .scalar or failed.context.scalar != ref) return;
+    // expression can also materialize an integral float as a literal.
+    if (s.locals.get(ref)) |local| {
+        if (literalNumber(local) == null) return;
+    } else if (ref.toIndex()) |i| switch (s.file.program.tag(i)) {
+        .float, .float128 => return,
+        else => {},
+    };
+    failed.context = .forUnion(result);
+}
+
+fn hasPayloadRange(s: *const Sema) bool {
+    const failed = s.failed_range orelse return false;
+    return failed.context != .scalar;
+}
+
+fn castPayloadRange(s: *Sema, i: Inst.Index) void {
+    if (!s.hasPayloadRange()) return;
+    s.conversionFailure(s.file, s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline));
+}
+
+fn argumentPayloadRange(s: *Sema, op: *const CallOperand, decl: Files.Decl) void {
+    if (!s.hasPayloadRange()) return;
+    const node = op.node(s);
+    s.conversionFailure(s.file, node);
+    const d = if (s.diagnostic) |*d| d else return;
+    if (d.reason != .lowering or d.span.main != s.file.program.tree.nodeToSpan(node).main or !std.mem.eql(u8, d.file, s.file.path)) return;
+    const tree = &decl.file.program.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return;
+    var it = proto.iterate(tree);
+    for (0..op.index) |_| _ = it.next() orelse return;
+    const param = it.next() orelse return;
+    s.addNote(d, decl.file, tree.nodeToSpan(param.type_expr orelse return), "parameter type declared here") catch return;
+}
+
+fn payloadRangeDiagnostic(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span) !void {
+    const failed = s.failed_range orelse return;
+    if (d.reason != .out_of_range and d.reason != .wide_out_of_range) return;
+    if (failed.context == .scalar and failed.number == .small) return;
+    const scratch = s.evaluation.scratch;
+    const ty = diagnosticInt(failed.ty);
+    const number = switch (failed.number) {
+        .small => |n| try scratch.print("{d}", .{n}),
+        .spill => |n| try n.value.toStringAlloc(scratch, 10, .lower),
+    };
+    const message = switch (failed.context) {
+        .scalar => try scratch.print("type '{f}' cannot represent integer value '{s}'", .{ ty, number }),
+        .optional => try scratch.print("expected type '?{f}', found 'comptime_int'", .{ty}),
+        .error_union => |set| try scratch.print("expected type '{s}!{f}', found 'comptime_int'", .{ try s.errorSetName(set), ty }),
+        .error_optional => |set| try scratch.print("expected type '{s}!?{f}', found 'comptime_int'", .{ try s.errorSetName(set), ty }),
+    };
+    if (failed.context == .optional or failed.context == .error_union) try s.addNote(d, file, span, try scratch.print("type '{f}' cannot represent value '{s}'", .{ ty, number }));
+    d.reason = .{ .lowering = message };
+}
+
 fn scalarDiagnostic(s: *Sema, expr: Ast.Node.Index) void {
     if (s.diagnostic != null) return;
     const tree = &s.file.program.tree;
     const node = ungroup(tree.*, expr);
     s.conversionFailure(s.file, node);
     const d = if (s.diagnostic) |*d| d else return;
-    if (!d.reason.isTypeMismatch()) return;
+    if (!d.reason.isTypeMismatch() and !s.hasPayloadRange()) return;
     // Preserve the primary failure if scratch space for a note runs out on unwind.
     if (d.reason == .narrowing) {
         const message = d.reason.narrowing.note(s.evaluation.scratch) catch return;
@@ -58450,7 +58556,9 @@ fn conversionFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) vo
     if (s.diagnostic != null) return;
     const reason = s.reason orelse return;
     if (!reason.isConversion()) return;
-    s.report(file, file.program.tree.nodeToSpan(node), reason);
+    const span = file.program.tree.nodeToSpan(node);
+    s.report(file, span, reason);
+    s.payloadRangeDiagnostic(&s.diagnostic.?, file, span) catch return;
 }
 
 pub fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
@@ -64792,6 +64900,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     for (skip..sig.count) |index| {
         var op = args.operand(i, index, skip);
+        errdefer s.argumentPayloadRange(&op, decl);
         try op.voidEffect(s, depth);
         const arg = op.ref;
         if (spec) |g| {
@@ -67689,6 +67798,10 @@ fn diagnosticInt(ty: Int) Reason.Integer {
 
 fn scalarFailure(s: *Sema, err: anyerror, expected: Program.Scalar, ref: Inst.Ref) anyerror {
     if (s.diagnostic != null or s.error_file != null) return err;
+    if (expected == .integer and (err == error.Overflow or err == error.OutOfRange or err == error.UnsupportedExpression)) {
+        const local = if (s.rejected) |r| (if (r.ref == ref) r.value else null) else s.locals.get(ref);
+        if (local) |value| if (value == .spill and value.spill.ty == null) return s.spillRange(value, expected.integer, .{ .scalar = ref });
+    }
     switch (err) {
         error.UnsupportedCondition, error.UnsupportedExpression, error.TypeMismatch => {
             if (s.scalarMismatch(expected, ref)) |reason| {
@@ -71533,6 +71646,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         .int => return .{ .literal = d.int },
         .int_big => {
             const value = numberLocal(try p.integerLiteral(s.arena, ref));
+            if (value == .spill) s.rejected = .{ .ref = ref, .value = value };
             return if (value == .integer) value.integer else error.Overflow;
         },
         .int_from_ptr => {
@@ -71664,6 +71778,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .shl, .shr, .shl_exact, .shr_exact, .shl_sat => {
             const result = try s.inferShift(i, depth);
+            if (result == .spill) s.rejected = .{ .ref = ref, .value = result };
             return if (result == .integer) result.integer else error.Overflow;
         },
         .abs => return s.integerAbs(try s.expression(d.un_node.operand, depth + 1, null)),

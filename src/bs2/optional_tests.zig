@@ -9,6 +9,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime integer range errors distinguish the wrapper from its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const x: ";
+    const suffix = "; _ = x; return 0; }";
+    inline for (.{
+        .{ "?u8", "256", "u8", "256" },
+        .{ "anyerror!u8", "256", "u8", "256" },
+        .{ "?i5", "-17", "i5", "-17" },
+        .{ "error{Bad}!u3", "0x8", "u3", "8" },
+        .{ "?usize", "-1", "usize", "-1" },
+        .{ "?u8", "0x10000000000000000000000000000000000", "u8", "87112285931760246646623899502532662132736" },
+    }) |case| {
+        const before = prefix ++ case[0] ++ " = ";
+        try testing.expectError(error.OutOfRange, s.compile(before ++ case[1] ++ suffix, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(before.len, d.span.main);
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("expected type '" ++ case[0] ++ "', found 'comptime_int'", d.reason.lowering);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqual(d.span, d.notes[0].span);
+        try testing.expectEqualStrings("type '" ++ case[2] ++ "' cannot represent value '" ++ case[3] ++ "'", d.notes[0].message);
+    }
+    inline for (.{ "u8 = 256", "?u8 = @as(u8, 256)", "anyerror!u8 = @as(u8, 256)" }) |init| {
+        const source = prefix ++ init ++ suffix;
+        try testing.expectError(error.OutOfRange, s.compile(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(std.mem.find(u8, source, "256").?, d.span.main);
+        try testing.expectEqual(256, d.reason.out_of_range.value);
+        try testing.expectEqual(0, d.notes.len);
+    }
+
+    const shifted = prefix ++ "anyerror!u8 = 1 << 135" ++ suffix;
+    try testing.expectError(error.OutOfRange, s.compile(shifted, "start"));
+    try testing.expectEqual(std.mem.find(u8, shifted, "<<").?, s.diagnostic.?.span.main);
+    try testing.expectEqualStrings("type 'u8' cannot represent value '43556142965880123323311949751266331066368'", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "u8 = 1 << 135" ++ suffix, "start"));
+    try testing.expectEqualStrings("type 'u8' cannot represent integer value '43556142965880123323311949751266331066368'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(0, s.diagnostic.?.notes.len);
+
+    const nested = "export fn start() u8 { const x = @as(anyerror!?u8, 256); return (x catch null) orelse 0; }";
+    try testing.expectError(error.OutOfRange, s.compile(nested, "start"));
+    try testing.expectEqual(std.mem.find(u8, nested, "256").?, s.diagnostic.?.span.main);
+    try testing.expectEqualStrings("expected type 'anyerror!?u8', found 'comptime_int'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(0, s.diagnostic.?.notes.len);
+
+    inline for (.{
+        .{ "fn f() ?i5 { return -17; } export fn start() i8 { return f() orelse 0; }", "-17", "?i5", "function return type declared here" },
+        .{ "fn f(x: anyerror!u8) u8 { return x catch 0; } export fn start() u8 { return f(256); }", "256", "!u8", "parameter type declared here" },
+    }) |case| {
+        try testing.expectError(error.OutOfRange, s.compile(case[0], "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(std.mem.find(u8, case[0], case[1]).?, d.span.main);
+        try testing.expectEqual(2, d.notes.len);
+        try testing.expectEqual(std.mem.find(u8, case[0], case[2]).?, d.notes[1].span.main);
+        try testing.expectEqualStrings(case[3], d.notes[1].message);
+    }
+}
+
 test "payload checks locate the operator, capture condition or try operand" {
     var s = Session.init(gpa);
     defer s.deinit();
