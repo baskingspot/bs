@@ -5711,6 +5711,7 @@ pub const Factory = struct {
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
             const child: Element = switch (arg) {
                 .inline_enum => |e| .{ .enumeration = e },
+                .record_type => |r| .{ .record = r.record },
                 .type_arg => |ty| switch (ty) {
                     .pointer => |ptr_ty| .{ .slice = try .fromInfo(ptr_ty) },
                     .array => |array| array.asRow(),
@@ -10028,6 +10029,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             } else if (arg == .type_arg and arg.type_arg == .vector_array) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
                 try sig.vectorArrayParameter(index, p, arg.type_arg.vector_array, .value);
+            } else if (arg == .type_arg and arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar) {
+                const ptr = arg.type_arg.single_pointer;
+                if (ptr.optional) sig.optional_pointers.set(index);
+                try sig.singleParameter(index, ptr);
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.pointerParameter(index, ptr);

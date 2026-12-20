@@ -21,6 +21,43 @@ test "file constant passes a returned comparator as a comptime argument" {
     , "start", 42);
 }
 
+test "factory method takes a captured single pointer by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime T: type) type {
+        \\    return struct {
+        \\        delta: u64,
+        \\        fn add(self: *@This(), item: T) void { item.* += self.delta; }
+        \\    };
+        \\}
+        \\export fn start() u64 {
+        \\    var cell: Cell(*u64) = .{ .delta = 17 };
+        \\    var n: u64 = 25;
+        \\    cell.add(&n);
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "factory nested header stores many pointers to captured records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { data: [33]u8 };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        const Header = struct { values: [*]V, size: u32 };
+        \\        fn measure(_: @This()) usize { return @sizeOf(Header) * 10 + @alignOf(Header); }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const table: Table(Entry) = .{};
+        \\    return table.measure();
+        \\}
+    , "start", 168);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
