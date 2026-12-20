@@ -17671,28 +17671,33 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (parent.source == null and parent.factory == null and !target.explicit_container and target.start == .decl and target.fields.len != 0 and
             try s.caller.lookup(target.start.decl) == .missing) walk.container = parent.container();
     };
-    if (target.start == .decl and target.fields.len == 1) probe: {
+    if (target.start == .decl and target.fields.len != 0) probe: {
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        const root = switch (try s.caller.lookup(target.start.decl)) {
-            .file => |index| blk: {
-                if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
-                    try s.visit(walk.reached.items);
-                    return .{ .factory = try s.boundFactoryScope(factory) };
-                }
-                break :blk s.file.declaration(index);
-            },
-            .sibling => |index| blk: {
-                // Stop before the member so the factory call runs in the alias target's file.
-                const body = p.zir.getDeclaration(index).value_body orelse break :probe;
-                if (p.tag((try p.result(body)).toIndex() orelse break :probe) != .field_ptr_load) break :probe;
-                var origin: Files.Origin = .empty;
-                const imported = s.files.bindScoped(.scalar, s.arena, s.file, walk.container, .decl(target.start.decl), &reached, &origin) catch |err| switch (err) {
-                    error.MissingFile, error.OutOfMemory => return err,
-                    else => break :probe,
-                };
-                break :blk imported.file.declaration(imported.index orelse break :probe);
-            },
-            .missing => break :probe,
+        const last = target.fields.len - 1;
+        const root = blk: {
+            if (last == 0) switch (try s.caller.lookup(target.start.decl)) {
+                .file => |index| {
+                    if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
+                        try s.visit(walk.reached.items);
+                        return .{ .factory = try s.boundFactoryScope(factory) };
+                    }
+                    break :blk s.file.declaration(index);
+                },
+                .sibling => |index| {
+                    const body = p.zir.getDeclaration(index).value_body orelse break :probe;
+                    if (p.tag((try p.result(body)).toIndex() orelse break :probe) != .field_ptr_load) break :probe;
+                },
+                .missing => break :probe,
+            };
+            // Stop before the member so the factory call runs in the alias target's file.
+            var prefix = target;
+            prefix.fields = target.fields[0..last];
+            var origin: Files.Origin = .empty;
+            const imported = s.files.bindScoped(.scalar, s.arena, s.file, walk.container, prefix, &reached, &origin) catch |err| switch (err) {
+                error.MissingFile, error.OutOfMemory => return err,
+                else => break :probe,
+            };
+            break :blk imported.file.declaration(imported.index orelse break :probe);
         };
         const source = &root.file.program;
         if (root.decl.kind == .@"const" and root.decl.type_body == null and root.decl.linkage == .normal) {
@@ -17700,7 +17705,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 try source.checkDecl(root.decl);
                 if (try s.fileTypeCall(root, call)) |ty| if (ty == .factory) {
                     if (reached.items.len != 0) try s.visit(reached.items);
-                    return s.loadLocalMember(i, base, ty, target.fields[0]);
+                    return s.loadLocalMember(i, base, ty, target.fields[last]);
                 };
             };
         }

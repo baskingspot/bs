@@ -153,6 +153,25 @@ test "nested factory constants forward captured integers across imports" {
     try tests.checkFiles(&s, &.{ root, rows }, "start", 64);
 }
 
+test "an imported factory alias forwards arguments to a member constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.Small.width; }
+    };
+    const factory =
+        \\fn Make(comptime n: u11) type { return Inner(n, 4); }
+        \\fn Inner(comptime n: u11, comptime extra: u8) type {
+        \\    return struct { pub const width = n * 2 + extra; };
+        \\}
+    ;
+    var lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub const Small = Make(19);\n" ++ factory };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+    lib.bytes = "pub const Small = Make(5);\n" ++ factory;
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 14);
+}
+
 test "comptime block loops update enclosing typed integers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
