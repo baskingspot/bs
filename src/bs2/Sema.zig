@@ -75400,8 +75400,13 @@ fn optionalVector(local: Local) ?Program.Vector {
     };
 }
 
-fn queryAggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+fn queryAggregatePeer(s: *Sema, local: Local, errors: *ErrorPeers) !?Program.AggregatePeer {
     if (local == .optional_record) return .{ .record = local.optional_record.ty };
+    if (local == .fallible and local.fallible.ty == .error_record and local.fallible.ty.error_record.wrapper == .plain) {
+        const record = local.fallible.ty.error_record;
+        try errors.sets.append(s.arena, if (record.errors) |set| set.explicit() else .all);
+        return .{ .record = record.payload };
+    }
     return s.aggregatePeer(local);
 }
 
@@ -76273,7 +76278,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = (try s.aggregateLoadType(local)).? };
         }
-        if (args.len > 1 and index == singletons) if (try s.queryAggregatePeer(local)) |lhs| {
+        if (args.len > 1 and index == singletons) if (try s.queryAggregatePeer(local, &error_peers)) |lhs| {
             if (nulls != 0 and lhs != .record) return error.TypeMismatch;
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len - index <= 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len - index);
@@ -76288,11 +76293,17 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
                     continue;
                 }
                 nullable = nullable or next == .optional_record or optionalVector(next) != null;
-                operands[count] = try s.queryAggregatePeer(next) orelse return error.TypeMismatch;
+                operands[count] = try s.queryAggregatePeer(next, &error_peers) orelse return error.TypeMismatch;
                 count += 1;
             }
             const result = try Program.AggregatePeer.resolve(operands[0..count], s.evaluation.scratch);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            if (error_peers.sets.items.len != 0) {
+                if (nullable) return error.TypeMismatch;
+                const slot = try s.arena.create(Local);
+                slot.* = .{ .record_type = try s.recordTypeArgument(result.record) orelse return error.UnsupportedSignature };
+                return .{ .error_union_type = .{ .set = .{ .explicit = try s.peerSet(error_peers.sets.items) }, .payload = slot } };
+            }
             if (nullable and result == .record) return .{ .optional_record_type = result.record };
             if (nullable) return .{ .type_value = (try optionalScalarType(try vectorTypeValue(result.vector.len, result.vector.elem))).? };
             return switch (result) {
@@ -87382,9 +87393,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // A saved result may be captured later. The ordinary inferred ABI
     // collapses failures to one status, so collect the exits before binding it.
     if (call_context.local_result and codes == null and spec == null and sig.result.errors() == null and
-        (sig.result == .error_tagged or sig.result == .error_scalar))
+        (sig.result == .error_tagged or sig.result == .error_scalar or (sig.result == .error_record and sig.result.error_record.wrapper == .plain)))
     capture: {
-        if (sig.result == .error_scalar) {
+        if (sig.result != .error_tagged) {
             if (decl.decl.linkage != .normal) break :capture;
             const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
             if (!callee.zir.getFnInfo(func).inferred_error_set) break :capture;
@@ -88035,7 +88046,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 ty.* = switch (binding) {
                     .error_set => |set| .{ .bare_error = closedSet(set) },
                     .error_union_type => |eu| blk: {
-                        if (eu.set != .explicit or eu.payload.* != .type_value) return error.UnsupportedSignature;
+                        if (eu.set != .explicit) return error.UnsupportedSignature;
+                        if (eu.payload.* == .record_type) break :blk .{ .error_record = .{
+                            .payload = eu.payload.record_type.record,
+                            .errors = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature,
+                        } };
+                        if (eu.payload.* != .type_value) return error.UnsupportedSignature;
                         if (eu.payload.type_value.is(.void_type)) break :blk .{ .error_void = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature };
                         if (eu.payload.type_value.wordPair()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = closedSet(eu.set.explicit) } };
                         break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));

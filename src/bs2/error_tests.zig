@@ -11337,6 +11337,38 @@ test "an expanded union argument lends a mutable slice without publishing it" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "a saved inferred record and its payload peer through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\fn read(n: u8) !Item {
+        \\    if (n == 0) return error.Zero;
+        \\    if (n == 1) return error.One;
+        \\    return .{ .n = n };
+        \\}
+        \\fn sum(comptime T: type, a: T, b: T) u8 {
+        \\    const x = a catch return 3;
+        \\    const y = b catch |err| return if (err == error.One) 2 else 1;
+        \\    return x.n + y.n;
+        \\}
+        \\inline fn check(a: anytype, b: anytype) u8 {
+        \\    return sum(@TypeOf(a, b), a, b);
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    const value = read(n);
+        \\    return check(
+    ;
+    const tail =
+        \\{ .n = 20 }, value);
+        \\}
+        \\export fn start() u8 { return run(18) + 2 * run(0) + run(1); }
+    ;
+    try tests.checkSource(&s, source ++ "Item" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
+}
+
 test "a saved tagged result keeps inferred error names through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();
