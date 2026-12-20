@@ -8300,12 +8300,17 @@ pub const Signature = struct {
                 const lane = try arrayTypeValue(instance, p, params, bin.rhs);
                 return .{ .vector = .{ .len = std.math.cast(u32, count) orelse return error.UnsupportedSignature, .lane = try lane.vectorLane() } };
             }
-            if (@TypeOf(resolver) != @TypeOf(null) and (p.namedSignatureType(i) or generic.captureSlot(p.zir, i) != null)) return switch (try resolver.signatureType(child)) {
-                .vector => |v| .{ .vector = v },
-                .integer => |int| .{ .scalar = try .fromElementRef(try intRef(int)) },
-                .record => |record| if (record.hasBorrow(.any)) error.UnsupportedSignature else .{ .record = record },
-                else => error.UnsupportedSignature,
-            };
+            if (@TypeOf(resolver) != @TypeOf(null) and (p.namedSignatureType(i) or generic.captureSlot(p.zir, i) != null)) {
+                const record = switch (try resolver.signatureType(child)) {
+                    .vector => |v| return .{ .vector = v },
+                    .integer => |int| return .{ .scalar = try .fromElementRef(try intRef(int)) },
+                    .record => |r| r,
+                    .file_record => try resolver.fileRecord(child, .value) orelse return error.UnsupportedSignature,
+                    else => return error.UnsupportedSignature,
+                };
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                return .{ .record = record };
+            }
         };
         return .{ .scalar = if (elem.is(.void_type)) .void_value else try elem.scalar() };
     }

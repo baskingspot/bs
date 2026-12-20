@@ -31,6 +31,34 @@ test "type switch distinguishes factory captures and rejects equivalent labels" 
     try testing.expectError(error.DuplicateSwitchValue, s.begin(source ++ "1);", "start"));
 }
 
+test "a method returns a record array sized by a comptime sum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = struct {
+        \\    const Data = @import("data.zig").Data;
+        \\    data: Data,
+        \\    fn repeat(item: Item, comptime count: usize) [1 + count]Item {
+        \\        var items: [1 + count]Item = @splat(item);
+        \\        items[0].data.n = 2;
+        \\        return items;
+        \\    }
+        \\    fn total(item: Item) usize {
+        \\        const a = repeat(item, 0);
+        \\        const b = repeat(item, 2);
+        \\        return a[0].data.n + b[2].data.n + b.len;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    return Item.total(.{ .data = .{ .n = 37 } });
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "data.zig", .bytes = "pub const Data = struct { n: u8 };" },
+    }, "start", 42);
+}
+
 test "a comptime anytype factory captures a struct from a namespace path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
