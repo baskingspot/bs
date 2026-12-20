@@ -97,7 +97,7 @@ const digit: ir.Function = .{
     .result = .byte,
 };
 
-const Input = enum { whole, masked, truncated };
+const Input = enum { whole, indexed, masked, truncated };
 
 fn checkDigit(input: Input) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -123,12 +123,17 @@ fn checkDigit(input: Input) !void {
         .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
         .{ .width = .byte, .kind = .{ .call = .{ .start = 1, .len = 1 } } },
     };
+    if (input == .indexed) {
+        values[0].kind.alloc.size = 8;
+        values[3] = .{ .width = .qword, .kind = .{ .copy = 1 } };
+        values[4].kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 3, .pointer_check = .offset } };
+    }
     const caller: ir.Function = .{
         .values = &values,
         .arguments = &.{ switch (input) {
             .whole => 0,
             .masked => 2,
-            .truncated => 4,
+            .truncated, .indexed => 4,
         }, 5 },
         .blocks = &.{.{ .end = 7, .exit = .{ .ret = 1 } }},
         .result = .qword,
@@ -148,15 +153,17 @@ fn checkDigit(input: Input) !void {
         .init(try Frame.analyze(a, a, caller, bindings, &.{}), targets),
     });
     for (summaries) |summary| try testing.expect(!summary.unknown);
-    try testing.expectEqual(input == .whole, summaries[2].closed());
-    try testing.expectEqual(input == .whole, summaries[2].consumes(false));
-    try testing.expectEqual(input != .whole, summaries[3].published(null).isSet(0));
+    const whole = input == .whole or input == .indexed;
+    try testing.expectEqual(whole, summaries[2].closed());
+    try testing.expectEqual(whole, summaries[2].consumes(false));
+    try testing.expectEqual(!whole, summaries[3].published(null).isSet(0));
 }
 
 test "frame arithmetic: checked digit cannot return a whole address" {
     var scratch: [4]u64 = undefined;
     try testing.expectError(error.OutOfRange, digit.execute(&.{0x100}, &.{}, &scratch, 1));
     try checkDigit(.whole);
+    try checkDigit(.indexed);
 }
 
 test "frame arithmetic: checked digit returns bits extracted by its caller" {
