@@ -9899,10 +9899,12 @@ fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
         return optional_enum;
     }
     if (arg != .inline_union) return null;
-    const u = arg.inline_union;
-    const tagged = try resolver.capturedTagged(u.file, u.index) orelse
+    return .{ .optional_tagged = try capturedTaggedResult(arg.inline_union, resolver) };
+}
+
+fn capturedTaggedResult(u: @FieldType(Argument, "inline_union"), resolver: anytype) !*const Record.Tagged {
+    return try resolver.capturedTagged(u.file, u.index) orelse
         (try resolver.unionElementType(u.file, u.index)).union_storage.tagged orelse return error.UnsupportedSignature;
-    return .{ .optional_tagged = tagged };
 }
 
 fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Signature, "wrapper"), resolver: anytype, context: ?Context) !?Result {
@@ -10636,6 +10638,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         };
         if (context) |c| if (c.factory.nominal == null) if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
             const arg = try c.factory.capture(p, slot);
+            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
+                break :blk .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
             if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
                 if (arg.type_arg.is(.void_type)) break :blk .{ .error_void = set };
                 break :blk try Result.errorScalar(try arg.type_arg.scalar(), set);

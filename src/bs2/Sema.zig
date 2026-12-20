@@ -38170,6 +38170,10 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
         !(view.elem.same(.byte) and elem.record.kind == .@"extern") and
         (view.elem != .record or !view.elem.record.sameType(elem.record))) return error.TypeMismatch;
     const between_slices = mode.isSlice() and source == .sequence and !source.sequence.array_ptr;
+    if (view.extent != null and view.elem == .incomplete) {
+        view.elem = try s.sliceElement(view.elem);
+        try s.observeElement(view.elem);
+    }
     const alignment = alignmentBytes(elem, target.alignment);
     if (alignment > alignmentBytes(view.elem, view.alignment)) {
         if (!flags.align_cast) return error.TypeMismatch;

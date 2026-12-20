@@ -5297,6 +5297,50 @@ test "local tagged union argument reaches a nested factory field" {
     , "start", 41);
 }
 
+test "a queue method returns the byte count of its captured union slice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn count(bytes: []u8) usize { return bytes.len; }
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        fn size(buffer: []Elem) usize { return count(@ptrCast(buffer)); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { other: u32, ready: void };
+        \\    var buffer: [3]U = undefined;
+        \\    return @intCast(Queue(U).size(&buffer));
+        \\}
+    , "start", 24);
+}
+
+test "a queue method returns a captured local tagged union or a named error" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const ClosedError = error{Closed};
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        closed: bool,
+        \\        fn get(q: *@This()) ClosedError!Elem {
+        \\            if (q.closed) return error.Closed;
+        \\            return .ready;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { other: void, ready: void };
+        \\    var q: Queue(U) = .{ .closed = false };
+        \\    const item = q.get() catch return 0;
+        \\    if (item != .ready) return 1;
+        \\    q.closed = true;
+        \\    _ = q.get() catch |err| switch (err) { error.Closed => return 42 };
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "local tagged union switch selects the active scalar payload" {
     var session = Session.init(gpa);
     defer session.deinit();
