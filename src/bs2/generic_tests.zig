@@ -29,6 +29,19 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "Struct reads names from a populated comptime array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Make(comptime n: usize) type {
+        \\    var names: [n][]const u8 = undefined;
+        \\    for (&names, 0..) |*name, i| name.* = if (i == 0) "left" else "right";
+        \\    return @Struct(.@"extern", null, &names, &@splat(u32), &@splat(.{}));
+        \\}
+        \\export fn start() usize { return @sizeOf(Make(2)); }
+    , "start", 8);
+}
+
 test "computed array result rebuilds fixed tuple fields in the dimension graph" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

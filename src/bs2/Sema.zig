@@ -21600,10 +21600,8 @@ fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
 }
 
 fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
-    return if (s.inlineArrayOperand(operand)) |a| blk: {
-        if (a.slots != .names) return error.TypeMismatch;
-        break :blk try InlineArray.freeze([]const u8, s.arena, a.slots.names);
-    } else if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
+    if (s.inlineArrayOperand(operand)) |a| return a.labels(s.arena);
+    return if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
 }
 
 fn reflectedLabels(s: *Sema, list: ReflectedList) ![]const []const u8 {
@@ -45241,6 +45239,11 @@ const InlineArray = struct {
             .names => |items| items.len,
             .types => |items| items.len,
         };
+    }
+
+    fn labels(a: InlineArray, arena: Allocator) ![]const []const u8 {
+        if (a.slots != .names) return error.TypeMismatch;
+        return freeze([]const u8, arena, a.slots.names);
     }
 
     fn freeze(comptime T: type, arena: Allocator, slots: []const ?T) ![]const T {
@@ -75426,6 +75429,7 @@ fn reifiedDefault(field: *const Reified.Field) TupleField {
 }
 
 fn structLabels(s: *Sema, ref: Inst.Ref) ![]const []const u8 {
+    if (s.inlineArrayOperand(ref)) |a| return a.labels(s.arena);
     const p = &s.file.program;
     if (try s.reflectedOperand(ref)) |list| return s.reflectedLabels(list);
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
