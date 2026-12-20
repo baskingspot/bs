@@ -65325,6 +65325,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             },
             .captured_error, .error_identity, .error_literal, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
+            .packed_value => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
@@ -65432,7 +65433,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 .local_address = r.local_projection,
             });
         },
-        inline .captured_error, .enum_value => |e| {
+        inline .captured_error, .enum_value, .packed_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
             needs_expansion = true;
         },

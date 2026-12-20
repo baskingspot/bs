@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred tuple arguments preserve packed fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u16) { low: u8, high: u8 };
+        \\fn combine(args: anytype) u8 {
+        \\    const flags = args[1];
+        \\    return args[0] + flags.high;
+        \\}
+        \\fn read(bits: u16) u8 {
+        \\    const flags: Flags = @bitCast(bits);
+        \\    return combine(.{ @as(u8, 2), flags });
+        \\}
+        \\export fn start() u8 { return read(0x2803); }
+    , "start", 42);
+}
+
 test "a fallible generic preserves the packed payload through catch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
