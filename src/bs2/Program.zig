@@ -9304,7 +9304,10 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 
 fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
-    if (arg == .inline_enum) return try resolver.enumResult(arg.inline_enum, true);
+    if (arg == .inline_enum) {
+        const optional_enum = try resolver.enumResult(arg.inline_enum, true);
+        return optional_enum;
+    }
     if (arg != .inline_union) return null;
     const u = arg.inline_union;
     const tagged = try resolver.capturedTagged(u.file, u.index) orelse

@@ -318,7 +318,7 @@ test "integer comparison plans agree with exact order across word and literal bo
     for (widths) |bits| for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| {
         if (bits == 0 and sign == .signed) continue;
         const ty = try Int.init(sign, bits);
-        const r = Range.init(ty);
+        const r: Range = .init(ty);
         for ([_]i128{ r.first, -1, 0, 1, r.last }) |n| {
             if (n >= r.first and n <= r.last) inputs.appendAssumeCapacity(.{ .ty = ty, .n = n });
         }

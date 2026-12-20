@@ -39,8 +39,8 @@ const Zoir = frontend.Zoir;
 const function_coercion = @import("function_coercion");
 const import_path = @import("import_path");
 const integer_ir = @import("integer_ir");
-const Operand = integer_ir.Operand;
 const commonType = integer_ir.commonType;
+const Operand = integer_ir.Operand;
 const Typed = integer_ir.Typed;
 const ir = @import("ir");
 const iteration = @import("iteration");
@@ -48997,7 +48997,8 @@ const PointerLayout = struct {
             for (ctx.formals, ctx.args) |param, arg| {
                 if (param.inst.toRef() != ref) continue;
                 if (!param.isTypeArgument() or arg != .type_arg) return error.UnsupportedSignature;
-                return try arg.type_arg.scalar();
+                const scalar = try arg.type_arg.scalar();
+                return scalar;
             }
             return null;
         }
@@ -65248,7 +65249,8 @@ fn selectedField(s: *Sema, owner: Inst.Index, name: []const u8, depth: u32) anye
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const index = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), try p.declName(ref)) orelse return null;
     const scope = try s.armScope(&s.caller.enclosing.?, null, owner);
-    return try s.armAlias(s.file, scope.*, p.zir.getDeclaration(index), depth);
+    const alias = try s.armAlias(s.file, scope.*, p.zir.getDeclaration(index), depth);
+    return alias;
 }
 
 fn armAlias(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, depth: u32) anyerror!*const Local {
