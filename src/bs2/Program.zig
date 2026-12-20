@@ -9199,9 +9199,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     if (try p.resultRecord(ptr.elem, resolver, context)) |r|
                         return .{ .slice = .{ .elem = .{ .record = r }, .passing = ptr.passing } };
                 }
-                if (@TypeOf(resolver) != @TypeOf(null) and named and ptr.passing == .slice) {
+                if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and (named or qualified) and ptr.passing == .slice) {
                     const child = try resolver.signatureType(ptr.elem);
-                    if (child != .union_type) return error.UnsupportedSignature;
+                    if (child == .enum_type) {
+                        _ = try child.enum_type.runtimeTag();
+                        return .{ .slice = .{ .elem = .{ .enumeration = child.enum_type }, .passing = .slice } };
+                    }
+                    if (!named or child != .union_type) return error.UnsupportedSignature;
                     const elem = try resolver.unionElementType(child.union_type.file, child.union_type.owner);
                     return .{ .slice = .{ .elem = elem, .passing = .slice } };
                 }

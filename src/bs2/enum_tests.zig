@@ -99,6 +99,20 @@ test "qualified enum slices preserve tag values during iteration" {
     , "start", 0);
 }
 
+test "qualified enum slice results retain their stride and tag identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u32) { first = 13, second = 42, _ }; };
+        \\fn tail(a: []const Node.Index) []const Node.Index { return a[1..]; }
+        \\export fn start() u8 {
+        \\    const a = tail(&.{ .first, .second });
+        \\    if (a.len != 1) return 2;
+        \\    return @intCast(@intFromEnum(a[0]));
+        \\}
+    , "start", 42);
+}
+
 test "a type switch returning an enum keeps the selected capture" {
     var s = Session.init(gpa);
     defer s.deinit();
