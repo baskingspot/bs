@@ -21791,6 +21791,8 @@ pub const NamedParams = struct {
                     var walk: ScalarWalk = .{};
                     return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = capture.instruction.toRef() }, &walk) };
                 }
+                if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl)
+                    return .{ .enum_type = try s.fileEnum(params.file, capture.instruction, null) };
                 if (capture == .instruction and params.file == s.file and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl)
                     return .{ .union_type = try s.localUnionDecl(capture.instruction) };
                 if (try params.capturedRecord(p.data(i).extended.small)) |record| return .{ .record = record };

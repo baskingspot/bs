@@ -2714,6 +2714,37 @@ test "iterator advances a many pointer field by the captured element size" {
     , "start", 42);
 }
 
+test "selected local record methods take captured enum and record parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Shelf(comptime enabled: bool) type {
+        \\    const Mode = enum(u8) { idle = 3, busy =
+    ;
+    const body =
+        \\    };
+        \\    const Change = struct { count: u8 };
+        \\    const State = if (enabled) struct {
+        \\        mode: Mode = .idle,
+        \\        fn set(self: *@This(), mode: Mode) void { self.mode = mode; }
+        \\        fn read(self: *const @This(), change: Change) u8 {
+        \\            return @intFromEnum(self.mode) + change.count;
+        \\        }
+        \\    } else struct {};
+        \\    return struct { state: State = .{} };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = Shelf(true);
+        \\    var shelf: S = .{};
+        \\    shelf.state.set(.busy);
+        \\    return shelf.state.read(.{ .count =
+    ;
+    const tail = " }); }";
+    try tests.checkSource(&s, head ++ "35" ++ body ++ "7" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "15" ++ body ++ "7" ++ tail, "start", 22);
+    try tests.checkSource(&s, head ++ "15" ++ body ++ "9" ++ tail, "start", 24);
+}
+
 test "factory captures the selected local struct across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
