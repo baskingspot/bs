@@ -38035,7 +38035,7 @@ fn bindRecordArray(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !bool {
     if (len > Comptime.max_values) return error.NoSpaceLeft;
     const values = try s.arena.alloc(?Local, len);
     @memset(values, null);
-    try s.locals.put(s.arena, dest, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .records = .{ .owner = owner, .values = values } } } });
+    try s.locals.put(s.arena, dest, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .records = .{ .owner = .{ .file = s.file, .inst = owner }, .values = values } } } });
     return true;
 }
 
@@ -38055,14 +38055,23 @@ const InlineArray = struct {
         names: []?[]const u8,
         types: []?Type,
         numbers: []Number,
-        records: struct { owner: Inst.Index, values: []?Local },
+        records: struct { owner: Program.StructFields.Declaration, values: []?Local },
     },
 
-    fn numberSlice(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool) !Local {
-        if (s.evaluation.depth == 0 or s.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
+    fn recordType(arg: Program.Argument) ?Program.StructFields.Declaration {
+        if (arg != .inline_struct or arg.inline_struct != .declared) return null;
+        const decl = arg.inline_struct.declared;
+        return if (comptimeField(&decl.file.program, decl.inst.toRef())) decl else null;
+    }
+
+    fn borrow(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool, record: ?Program.StructFields.Declaration) !Local {
+        if ((s.evaluation.depth == 0 and !s.comptime_argument) or s.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
         const value = try s.localAt(arg, depth + 1) orelse return error.TypeMismatch;
-        if (value != .comptime_array or value.comptime_array.slots != .numbers) return error.TypeMismatch;
+        if (value != .comptime_array) return error.TypeMismatch;
         var view = value.comptime_array;
+        if (record) |decl| {
+            if (view.slots != .records or !std.meta.eql(view.slots.records.owner, decl)) return error.TypeMismatch;
+        } else if (view.slots != .numbers) return error.TypeMismatch;
         if (!view.slice and !isAddress(&s.file.program, arg.toIndex().?)) return error.TypeMismatch;
         if (!view.writable and writable) return error.TypeMismatch;
         view.slice = true;
@@ -38922,8 +38931,8 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             if (!elem.array.writable or elem.array.slots != .records) return error.TypeMismatch;
             if (s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             const rows = elem.array.slots.records;
-            const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(rows.owner).field_names.len);
-            rows.values[elem.index] = try s.typeRecord(p, rows.owner, try stores.record(&p.zir, inst, fields), 0);
+            const fields = try s.arena.alloc(aggregate.InitField, rows.owner.schema().field_names.len);
+            rows.values[elem.index] = try s.typeRecord(&rows.owner.file.program, rows.owner.inst, try stores.record(&p.zir, inst, fields), 0);
             return;
         }
         if (try s.packedTarget(dest, 0)) |target| {
@@ -51453,7 +51462,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
-        if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
+        if (try s.inlineDeclaration(ref)) |fields| return .{ .struct_type = fields };
     };
     const value = try s.packedOperand(ref, depth);
     if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
@@ -54136,7 +54145,7 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
     return .{ .record = record, .symbol = symbol };
 }
 
-fn packedDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
+fn inlineDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     switch (s.file.program.tag(ref.toIndex() orelse return null)) {
         .extended, .decl_val, .field_ptr_load => {},
         else => return null,
@@ -54146,7 +54155,7 @@ fn packedDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     const p = &ty.file.program;
     if (ty.pointer_mutable != null or p.data(ty.index).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(ty.index);
-    if (decl.layout != .@"packed" or decl.field_names.len == 0) return null;
+    if (decl.field_names.len == 0 or (decl.layout != .@"packed" and !comptimeField(p, ty.index.toRef()))) return null;
     if (walk.named_type) try s.visit(walk.reached.items);
     return .{ .declared = .{ .file = ty.file, .inst = ty.index } };
 }
@@ -54199,7 +54208,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             return s.typeArgument(call, result, returns_names, saved, depth + 1);
         }
     };
-    if (try s.packedDeclaration(ref)) |fields| return .{ .inline_struct = fields };
+    if (try s.inlineDeclaration(ref)) |fields| return .{ .inline_struct = fields };
     if (names.isThis(&p.zir, ref)) {
         const owner = if (s.caller.enclosing) |scope| scope.owner else .main_struct_inst;
         if (namespace.structIndex(&p.zir, owner.toRef()) != null)
@@ -56253,6 +56262,7 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
     defer child.values.shrinkRetainingCapacity(mark);
     for (proto.outer, args) |param, arg| switch (arg) {
         .type_arg => |ty| try child.locals.put(s.arena, param.toRef(), .{ .type_value = ty }),
+        .inline_struct => |fields| try child.locals.put(s.arena, param.toRef(), .{ .struct_type = fields }),
         .literal => |n| try child.locals.put(s.arena, param.toRef(), .{ .integer = .{ .literal = n } }),
         .void_value => try child.locals.put(s.arena, param.toRef(), .void_value),
         .inferred => |ty| try child.locals.put(s.arena, param.toRef(), .typed(ty, try child.add(.{ .width = ty.storage(), .kind = .{ .parameter = 0 } }))),
@@ -56264,7 +56274,9 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
 fn comptimePrototype(sig: *const Program.Signature, p: *const Program, proto: Program.generic.Prototype) !bool {
     const info = p.zir.getFnInfo(proto.func);
     for (info.param_body[0..info.total_params_len]) |param| {
-        if (p.tag(param) != .param or sig.comptimeInt(try proto.parameter(p.zir, param))) return true;
+        if (p.tag(param) != .param) return true;
+        const ty = try proto.parameter(p.zir, param);
+        if (sig.comptimeInt(ty) or (ty == .parameter and InlineArray.recordType(sig.instance[ty.parameter]) != null)) return true;
     }
     return false;
 }
@@ -60992,10 +61004,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 param.ty = try frame.selectType(s, &sig, param.ty.choice, ordinary);
                 inline_only = true;
             }
-            if (param.ty == .slice and sig.comptimeInt(if (param.ty.slice.parameter) |n| .{ .parameter = n } else .{ .ref = param.ty.slice.elem })) {
+            if (param.ty == .slice) slice_param: {
                 const slice = param.ty.slice;
+                const record = if (slice.parameter) |n| InlineArray.recordType(instance[n]) else null;
+                if (record == null and !sig.comptimeInt(if (slice.parameter) |n| .{ .parameter = n } else .{ .ref = slice.elem })) break :slice_param;
                 if (param.optional or slice.sentinel != null or slice.aligned != null or op.value != null) return error.UnsupportedSignature;
-                instance[index] = try named.inlineLocal(index, try InlineArray.numberSlice(s, arg, depth, slice.writable));
+                instance[index] = try named.inlineLocal(index, try InlineArray.borrow(s, arg, depth, slice.writable, record));
                 inline_only = true;
                 continue;
             }
@@ -61003,7 +61017,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const ptr = param.ty.pointer;
                 if (param.optional or ptr.aligned != null or ptr.many_sentinel != null or op.value != null) return error.UnsupportedSignature;
                 const elem = s.elementTarget(arg) orelse return error.TypeMismatch;
-                const array = try InlineArray.numberSlice(s, elem.lhs, depth, ptr.writable);
+                const array = try InlineArray.borrow(s, elem.lhs, depth, ptr.writable, null);
                 const idx = try s.tupleIndex(elem.rhs, depth, array.comptime_array.len());
                 instance[index] = try named.inlineLocal(index, .{ .comptime_element = .{ .array = array.comptime_array, .index = idx } });
                 inline_only = true;
@@ -62188,6 +62202,9 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
         }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_local) {
             const local = named.inline_locals[index].*;
+            // The helper shares its caller's comptime slots even when a
+            // selected comptime arm runs in the caller's runtime frame.
+            if (local == .comptime_array) child.comptime_argument = named.sema.comptime_argument;
             if (local == .anonymous and local.anonymous.scope != null) child.borrows_comptime_record = true;
             try child.locals.put(child.arena, param.toRef(), local);
             continue;
@@ -62972,6 +62989,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             _ = try seq.fixedLen(s);
             for (s.values.items[start..]) |v| switch (v.kind) {
                 .data, .constant, .binary => {},
+                .copy => |ref| if (s.values.items[ref].kind != .constant) return error.RuntimeArgument,
                 else => return error.RuntimeArgument,
             };
             return .{ .sequence = seq };
@@ -64112,7 +64130,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto) return error.UnsupportedDeclaration;
     const scope: ?*Program.Enclosing = if (comptimeField(p, owner.toRef())) null else blk: {
-        if (p != &s.file.program or s.evaluation.depth == 0 or decl.captures.len == 0) return error.UnsupportedDeclaration;
+        if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
         e.* = try s.localScope(s.localOrdinal(owner) catch return error.UnsupportedDeclaration);
         if (e.factory == null) return error.UnsupportedDeclaration;
@@ -64145,8 +64163,9 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
                 if (ptr.elem != field.type_body[0].toRef() or (ptr.passing != .slice and ptr.passing != .mutable_slice)) return error.UnsupportedDeclaration;
                 const slot = Program.generic.captureSlot(p.zir, field.type_body[0]) orelse return error.UnsupportedDeclaration;
                 const arg = try e.factory.?.capture(p, slot);
-                if (arg != .type_arg or !arg.type_arg.is(.comptime_int_type)) return error.UnsupportedDeclaration;
-                value.* = try InlineArray.numberSlice(s, ref, depth, ptr.passing == .mutable_slice);
+                const record = InlineArray.recordType(arg);
+                if (record == null and (arg != .type_arg or !arg.type_arg.is(.comptime_int_type))) return error.UnsupportedDeclaration;
+                value.* = try InlineArray.borrow(s, ref, depth, ptr.passing == .mutable_slice, record);
             } else {
                 const arg = try e.factory.?.capturedParameter(p, field.type_body) orelse return error.UnsupportedDeclaration;
                 if (arg != .void_value) return error.UnsupportedDeclaration;

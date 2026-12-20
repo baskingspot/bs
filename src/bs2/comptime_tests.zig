@@ -339,6 +339,53 @@ test "comptime arrays store records with string and arbitrary precision fields" 
     , "start", 42);
 }
 
+test "a comptime switch lends a record slice and its callback prototype across files" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Item = struct { n: comptime_int };
+        \\const Other = struct { n: comptime_int };
+        \\fn less(_: void, a: Item, b: Item) bool { return a.n < b.n; }
+        \\inline fn pick(T: type) []const u8 {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => blk: {
+        \\            var a: [2]Item = undefined;
+        \\            a[0] = .{ .n = -3 };
+        \\            a[1] = .{ .n = 4 };
+        \\            const before = a;
+        \\            @import("helper.zig").edit(
+    ;
+    const tail =
+        \\, &a, {}, less);
+        \\            if (a[1].n != 1 << 87 or before[1].n != 4) @compileError("wrong result");
+        \\            break :blk "*";
+        \\        },
+        \\        else => @compileError("wrong arm"),
+        \\    };
+        \\}
+        \\export fn start() u8 { return pick(u8)[0]; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "Item" ++ tail },
+        .{ .path = "helper.zig", .bytes =
+        \\pub fn edit(comptime T: type, a: []T, ctx: anytype, comptime cmp: fn (@TypeOf(ctx), T, T) bool) void {
+        \\    write(T, a, ctx, cmp);
+        \\}
+        \\fn write(comptime T: type, a: []T, ctx: anytype, comptime cmp: fn (@TypeOf(ctx), T, T) bool) void {
+        \\    _ = cmp;
+        \\    const Context = struct { items: []T, sub: @TypeOf(ctx) };
+        \\    use(Context{ .items = a, .sub = ctx });
+        \\    if (a[0].n != -3) @compileError("wrong input");
+        \\    a[a.len - 1] = .{ .n = 1 << 87 };
+        \\}
+        \\fn use(c: anytype) void { if (c.items.len != 2) @compileError("wrong len"); }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "comptime record arrays copy fields without rebasing pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
