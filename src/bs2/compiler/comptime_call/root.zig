@@ -226,11 +226,13 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
                 break :conditional;
             }
             if (inner == node) return null;
-            if (tree.nodeTag(inner) != .@"orelse") return null;
+            if (tree.nodeTag(inner) != .@"catch" and tree.nodeTag(inner) != .@"orelse") return null;
             const lhs, const rhs = tree.nodeData(inner).node_and_node;
             var buf: [1]Ast.Node.Index = undefined;
             if (tree.fullCall(&buf, lhs) == null) return null;
-            if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
+            if (tree.nodeTag(inner) == .@"catch") {
+                if (tree.tokenTag(tree.nodeMainToken(inner) + 1) == .pipe or tree.nodeTag(rhs) != .unreachable_literal) return null;
+            } else if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
         .switch_block_err_union, .array_init => {},

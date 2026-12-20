@@ -361,6 +361,26 @@ test "nested catch selects a narrow payload for compound addition" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "comptime catch returns a view of the filled buffer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\fn fill(text: []const u8, out: []u8) error{Short}!View {
+        \\    if (text.len == 0 or out.len < 2) return error.Short;
+        \\    out[1] = text[0];
+        \\    return .{ .bytes = out[1..2] };
+        \\}
+        \\fn make(comptime text: []const u8) u8 {
+        \\    comptime var buf: [3]u8 = undefined;
+        \\    const view = comptime fill(text, &buf) catch unreachable;
+        \\    return view.bytes[0];
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime make(\"*\"); }", "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "\nexport fn start() u8 { return comptime make(\"\"); }", "start"));
+}
+
 test "comptime catch in assertion writes through a slice to a local array" {
     const source =
         \\fn fill(out: []u8) error{Empty}!u3 {

@@ -19720,6 +19720,13 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            // A nested catch must use the interpreter frame that owns the call's mutable arguments.
+            if (s.evaluation.depth != 0) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (p.tree.nodeTag(node) == .@"comptime" and p.tree.nodeTag(p.tree.nodeData(node).node) == .@"catch") {
+                    if (try comptime_call.scalarExpression(p.tree, p.zir, node, i)) |root| return s.infer(root.toRef(), 0, null);
+                }
+            }
             if (body.len == 2 and body[0].toRef() == result and try runtimeDeclValue(s.caller, result)) {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                 s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "unable to resolve comptime value" });
