@@ -2703,7 +2703,7 @@ test "a recursive tagged union follows its list factory's layout across edits" {
         .{ .path = "tree.zig", .bytes =
         \\const lib = @import("list.zig");
         \\const Array = lib.List(Value);
-        \\pub const Value = union(enum) { none, array: Array };
+        \\pub const Value = union(enum) { number: u64, array: Array, none };
         },
         .{ .path = "list.zig", .bytes = list ++ " }; }" },
     };
@@ -2727,6 +2727,17 @@ test "a recursive tagged union follows its list factory's layout across edits" {
     try tests.checkFiles(&s, &files, "start", 40);
     files[2].bytes = list ++ " }; }";
     try tests.checkFiles(&s, &files, "start", 32);
+    files[0].bytes =
+        \\const Value = @import("tree.zig").Value;
+        \\var words = [_]u64{ 17, 0, 0, 0, 0, 0, 0, 1 };
+        \\export fn start() u64 {
+        \\    const bytes: []u8 = @ptrCast(&words);
+        \\    const ptr: []Value = @ptrCast(@alignCast(bytes));
+        \\    @memcpy(ptr[1..2], ptr[0..1]);
+        \\    return ptr[1].number;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 17);
 }
 
 test "a union payload forwards its type alongside the wrapper's fixed arguments" {
@@ -3188,6 +3199,8 @@ test "a list method receives a union specialized by its caller's factory" {
         \\            self.items.ptr = fresh.ptr;
         \\            self.capacity = fresh.len;
         \\            const ptr = self.add() catch return 7;
+        \\            @memcpy(self.items[1..2], self.items[0..1]);
+        \\            if (words[2] != 17) return 8;
         \\            ptr.* = item;
         \\            const bytes: []u8 = @ptrCast(&words);
         \\            if (words[0] != 17 or bytes[8] != 1 or bytes[24] != 1 or self.items.len != 2) return 9;

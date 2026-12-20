@@ -45318,6 +45318,11 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             // A factory's slice field may carry only the element declaration.
             // Recover its views before matching the source and checking retention.
             if (seq.elem == .incomplete and p.tag(inst) == .memcpy) {
+                if (try s.sliceUnionElement(seq.elem.incomplete)) |elem| {
+                    if (underaligned(elem, seq.alignment)) return error.TypeMismatch;
+                    seq.elem = elem;
+                    break :blk elem;
+                }
                 const info = try s.incompleteElementLayout(seq.*);
                 const record = try info.layout.materialize(s, info.ns, .value);
                 if (!record.readOnlyBytes()) return error.UnsupportedBody;
@@ -45352,8 +45357,8 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         },
         .union_storage => |u| blk: {
             const tagged = u.tagged orelse return error.UnsupportedBody;
-            if (p.tag(inst) != .memcpy or tagged.mayBorrowPointer()) return error.UnsupportedBody;
-            break :blk tagged.has_slice;
+            if (p.tag(inst) != .memcpy) return error.UnsupportedBody;
+            break :blk tagged.has_slice or tagged.mayBorrowPointer();
         },
         .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
         else => return error.UnsupportedBody,
