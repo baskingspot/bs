@@ -8859,7 +8859,7 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
+                    return sig.setElement(index, try Element.fromPointerInfo(ty.type_arg.pointer));
                 }
                 if (ty == .type_arg and ty.type_arg == .array and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -10226,15 +10226,16 @@ fn optionalComptimeInt(p: *const Program, ref: Inst.Ref) bool {
 
 fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
     if (!ptr.passing.isSlice() or ptr.passing.allowZero()) return null;
-    const i = ptr.elem.toIndex() orelse return null;
-    if (p.tag(i) == .optional_type) {
+    if (ptr.elem.toIndex()) |i| if (p.tag(i) == .optional_type) {
         const elem = try p.optionalElement(ptr.elem) orelse return null;
         return if (elem == .address) elem else null;
-    }
+    };
     if (ptr.passing.terminated()) return null;
     const child = try pointer.decode(&p.zir, ptr.elem) orelse return null;
-    if (child.passing != .writable and child.passing != .read_only) return null;
-    return .{ .address = try .decode(child) };
+    return switch (child.passing) {
+        .writable, .read_only, .many, .mutable_many => .{ .address = try .decode(child) },
+        else => null,
+    };
 }
 
 pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {

@@ -874,6 +874,23 @@ test "pointer slice parameters preserve lane addresses and pointee permissions" 
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn matches(comptime T: type, xs: []const T, p: T) bool { return xs[0] != p and xs[1] == p; }
+        \\fn check(xs: []const [*]u8, p: [*]u8) bool { return matches([*]u8, xs, p); }
+        \\export fn start() u8 {
+        \\    var bytes: [2]u8 = .{ 1, 2 };
+        \\    const xs: [2][*]u8 = .{ &bytes, bytes[1..].ptr };
+        \\    return @intFromBool(check(&xs, bytes[1..].ptr));
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn take(comptime T: type, _: []const T) void {}
+        \\export fn start() u8 {
+        \\    const xs = [_][*]const u8{ @ptrFromInt(17), @ptrFromInt(42) };
+        \\    take([*]u8, &xs);
+        \\    return 0;
+        \\}
+    , "start"));
+    try tests.checkSource(&s,
         \\fn take(a: []const *u8) void { if (a.len != 0) a[1].* = 42; }
         \\fn read(a: []const *const u8) u8 { return a[1].*; }
         \\export fn start() u32 {
