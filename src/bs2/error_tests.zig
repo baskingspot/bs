@@ -19,26 +19,62 @@ test "mutable catch binding can leave an outer label across a value block" {
         \\    if (n == 1) return error.Bad;
         \\    return .{ .n = n };
         \\}
-        \\fn run(n: u8) error{Bad}!u8 {
+        \\fn stat(item: Item) error{Bad}!u8 {
+        \\    if (item.n == 4) return error.Bad;
+        \\    return item.n;
+        \\}
+        \\fn run(n: u8, hits: *u8) error{Bad}!u8 {
         \\    outer: {
         \\        const value = blk: {
         \\            var item = get(n) catch |err| switch (err) {
         \\                error.Missing => break :outer,
         \\                else => |e| return e,
         \\            };
+        \\            defer hits.* += 1;
         \\            item.n += 2;
-        \\            break :blk item.n;
+        \\            break :blk try stat(item);
         \\        };
         \\        return value;
         \\    }
         \\    return 17;
         \\}
         \\export fn start() u8 {
-        \\    if ((run(0) catch return 1) != 17) return 2;
-        \\    if (run(1)) |_| return 3 else |e| if (e != error.Bad) return 4;
-        \\    return run(40) catch 5;
+        \\    var hits: u8 = 0;
+        \\    if ((run(0, &hits) catch return 1) != 17) return 2;
+        \\    if (run(1, &hits)) |_| return 3 else |e| if (e != error.Bad) return 4;
+        \\    if (hits != 0) return 5;
+        \\    if (run(2, &hits)) |_| return 6 else |e| if (e != error.Bad) return 7;
+        \\    if (hits != 1) return 8;
+        \\    const value = run(40, &hits) catch return 9;
+        \\    if (hits != 2) return 10;
+        \\    return value;
         \\}
     , "start", 42);
+}
+
+test "a scoped deferred pointer store rechecks the caller's loan after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    run();
+        \\    return @intFromBool(saved != 0);
+        \\}
+        \\fn save(out: *usize, bytes: []const u8) void {
+        \\    { defer out.* = @intFromPtr(bytes.ptr); }
+        \\}
+        \\fn run() void {
+    ;
+    const safe = head ++ "save(&saved, \"static\"); }";
+    const escaped = head ++ "var buf = [_]u8{42}; save(&saved, &buf); }";
+    try tests.checkSource(&s, safe, "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.compile(escaped, "start"));
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.compile(escaped, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, safe, "start", 1);
 }
 
 test "returned catch switch checks a scratch loan inside the expanded call" {

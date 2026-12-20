@@ -9287,7 +9287,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag != .@"defer" and tag != .@"errdefer") break;
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
-            if (depth != 0 and !scopedAction(p.tree, stmt)) return unsupported;
+            if (depth != 0 and !scopedAction(p.tree, stmt)) {
+                const action = p.tree.nodeData(stmt).node;
+                if (!iteration.assignment(p.tree, action) or p.tree.nodeTag(p.tree.nodeData(action).node_and_node[0]) != .deref) return unsupported;
+                // A deferred store through an alias can outlive both local
+                // storage and loans from the caller, even via @intFromPtr.
+                try s.requireFrameCheck();
+                s.retention.lent_inputs = .full;
+            }
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and (p.tag(inst) == .block or p.tag(inst) == .loop)) {
@@ -47346,7 +47353,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                         .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedUnionType,
                         else => return error.UnsupportedUnionType,
                     };
-                    try s.checkCursorReturn();
+                    try s.requireFrameCheck();
                     try s.copyToFreshArray(try s.fieldPtr(ptr, base), value.ptr, r.layout.size);
                     return false;
                 }
@@ -70087,7 +70094,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (s.locals.get(p.data(i).un_node.operand)) |binding| if (binding == .record_pointer_slot) {
                         const value = try s.loadRecordSlot(binding.record_pointer_slot);
                         const addr = try s.borrowedAddress(value, single.child, single.writable, single.alignment);
-                        try s.checkCursorReturn();
+                        try s.requireFrameCheck();
                         break :blk addr.ptr;
                     };
                 };
@@ -70155,7 +70162,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (receiver) |shift| {
                 try s.requirePackedLink(shift);
             } else if (s.in_loop and result == .optional_single and (ptr.ty.passing.isMany() or ptr.ty.child == .record or ptr.ty.child == .incomplete)) {
-                try s.checkCursorReturn();
+                // Only the completed frame sees every write to the cursor on loop back edges.
+                try s.requireFrameCheck();
             } else try s.requireExternalResult(ptr.ptr);
         }
         if (result == .error_optional_single) {
@@ -75205,8 +75213,7 @@ fn requirePackedLink(s: *Sema, shift: u8) !void {
     s.retention.packed_link = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .shift = shift };
 }
 
-// Only the completed frame sees every write to the cursor on loop back edges.
-fn checkCursorReturn(s: *Sema) !void {
+fn requireFrameCheck(s: *Sema) !void {
     if (s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
     if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
 }
