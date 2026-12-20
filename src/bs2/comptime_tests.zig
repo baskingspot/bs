@@ -85,6 +85,24 @@ test "comptime record array from calls feeds an inline loop" {
     , "start", 42);
 }
 
+test "comptime array resolves declaration literal calls in the element namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct {
+        \\    index: usize, weight: u32,
+        \\    fn make(i: usize, w: u32) Entry { return .{ .index = i, .weight = w }; }
+        \\};
+        \\export fn start() u32 {
+        \\    const rows = comptime [_]Entry{ .make(1, 3), .make(0, 2) };
+        \\    const values = [_]u32{ 6, 10 };
+        \\    var sum: u32 = 0;
+        \\    inline for (rows) |row| sum += values[row.index] * row.weight;
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
 test "array length captures a frozen union inside a tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

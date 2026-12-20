@@ -19523,7 +19523,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
                     .int, .ptr_type, .array_type, .dbg_stmt, .array_init => {},
                     .validate_struct_init_result_ty, .struct_init_field_type => if (record == null) return error.UnsupportedBody,
-                    .decl_val => {
+                    .decl_val, .decl_literal_no_coerce => {
                         if (step.toRef() == array.elem_type) continue;
                         if (n == literal.operands.len) return error.UnsupportedBody;
                         const call = literal.operands[n].toIndex() orelse return error.UnsupportedBody;
