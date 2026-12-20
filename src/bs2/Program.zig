@@ -8277,6 +8277,10 @@ pub const Signature = struct {
             .elem = .{ .slice = try .fromInfo(elem.type_arg.pointer) },
             .passing = .forSlice(!slice.writable, false),
         };
+        if (slice.sentinel == null and elem == .type_arg and elem.type_arg == .single_pointer) return .{
+            .elem = .{ .address = try elem.type_arg.single_pointer.addressElement() },
+            .passing = .forSlice(!slice.writable, false),
+        };
         if (elem != .type_arg or elem.type_arg != .optional_many) return sig.resolveSlice(slice);
         const ptr = elem.type_arg.optional_many;
         const sentinel = slice.sentinel orelse return .optionalMany(ptr, !slice.writable, null);

@@ -5836,6 +5836,21 @@ test "aligned pointer tables check the stored address before granting the sentin
     }
 }
 
+test "fallible generic slices preserve single pointer elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: i32 = 42;
+        \\var a: [1]*i32 = undefined;
+        \\fn get(comptime T: type) error{Bad}![]T { return a[0..]; }
+        \\export fn start() u8 {
+        \\    const xs = get(*i32) catch return 1;
+        \\    xs[0] = &n;
+        \\    return @intCast(xs[0].*);
+        \\}
+    , "start", 42);
+}
+
 test "fallible generic slice keeps its null pointer sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
