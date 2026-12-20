@@ -855,6 +855,32 @@ test "layout query passes reflected recursive union slice as fallible result typ
     , "start", 42);
 }
 
+test "recursive union runtime specializations follow the reflected slice child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = union(enum) { n: usize, children: []const A };
+        \\const B = union(enum) { n: usize, children: []const C };
+        \\const C = union(enum) { n: usize, children: []const B };
+        \\fn walk(comptime T: type, depth: usize) error{Bad}!T {
+        \\    const base: usize = if (T == C) 33 else 1;
+        \\    if (depth == 0) return @unionInit(T, "n", base);
+        \\    inline for (@typeInfo(T).@"union".field_types, 0..) |F, i| {
+        \\        if (i == 1) {
+        \\            const child = try walk(@typeInfo(F).pointer.child, depth - 1);
+        \\            return @unionInit(T, "n", child.n + 1);
+        \\        }
+        \\    }
+        \\    return error.Bad;
+        \\}
+        \\export fn start() usize {
+        \\    const a = walk(A, 3) catch return 1;
+        \\    const b = walk(B, 5) catch return 2;
+        \\    return a.n + b.n;
+        \\}
+    , "start", 42);
+}
+
 test "layout query returns empty slice of recursive union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

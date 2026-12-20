@@ -7690,7 +7690,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     if (inputs == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
-    for (s.caller.instance) |arg| if (arg == .inline_enum or arg.packedDeclaration()) {
+    for (s.caller.instance) |arg| if (arg == .inline_enum or arg == .inline_union or arg.packedDeclaration()) {
         // A declaration can keep its ZIR index while its tags or fields change.
         try s.visit(&.{});
         if (arg == .inline_enum) try s.resolved_enums.put(s.arena, arg.inline_enum.key, arg.inline_enum);
@@ -8256,7 +8256,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .factory_type => |e| .{ .factory = e },
-            .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
+            .inline_union => |u| if (u.storage) |storage| .{ .tagged_type = storage } else .{ .nominal_type = .{ .file = u.file, .index = u.index } },
             .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
@@ -10500,7 +10500,7 @@ const NominalType = struct {
 
     fn isTaggedUnion(t: NominalType) bool {
         const p = &t.file.program;
-        return t.pointer_mutable == null and p.data(t.index).extended.opcode == .union_decl and
+        return t.pointer_mutable == null and p.tag(t.index) == .extended and p.data(t.index).extended.opcode == .union_decl and
             p.zir.getUnionDecl(t.index).kind == .tagged_enum and namespace.captures(&p.zir, t.index).len == 0;
     }
 
@@ -78155,14 +78155,14 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 selected = value.function;
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj == .nominal_type and obj.nominal_type.file == s.file and obj.nominal_type.pointer_mutable == null) {
-                scope = .{ .local = try s.localOrdinal(obj.nominal_type.index) };
+            if (obj == .union_type or (obj == .nominal_type and obj.nominal_type.isTaggedUnion())) {
+                const ty = s.nominalIdentity(obj) orelse return error.UnsupportedExpression;
+                scope = try s.containerMethodScope(ty.file.path, ty.index);
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj == .union_type) {
-                const ty = s.nominalIdentity(obj) orelse return error.UnsupportedExpression;
-                scope = try s.containerMethodScope(ty.file.path, ty.index);
+            if (obj == .nominal_type and obj.nominal_type.file == s.file and obj.nominal_type.pointer_mutable == null) {
+                scope = .{ .local = try s.localOrdinal(obj.nominal_type.index) };
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
@@ -80454,6 +80454,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
                 if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
                 continue;
+            }
+            // An uncaptured union has a declaration key. A recursive call
+            // can target the same specialization without expanding its body.
+            if (ordinary and g.wrapper == .fallible and g.result == .parameter and g.result.parameter == index and instance[index] == .inline_local) {
+                if (s.nominalIdentity(named.inline_locals[index].*)) |t| if (t.isTaggedUnion()) {
+                    instance[index] = .{ .inline_union = .{ .file = t.file, .index = t.index } };
+                    continue;
+                };
             }
             // The element's declaration index is valid only in this revision.
             if (instance[index] == .type_arg and instance[index].type_arg == .record_array) inline_only = true;

@@ -5656,7 +5656,7 @@ pub const Argument = union(enum) {
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .factory_type or arg.* == .explicit_error_record) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .inline_union or arg.* == .factory_type or arg.* == .explicit_error_record) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
@@ -8166,7 +8166,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param) or (param.ty == .any_type and (arg == .type_arg or arg == .record_type))) {
-            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg.packedDeclaration()) return;
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg == .inline_union or arg.packedDeclaration()) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) try arg.type_arg.checkBuiltin();
             return;
