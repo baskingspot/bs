@@ -35738,6 +35738,7 @@ fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
     const child = switch (p.tag(i)) {
         .elem_type => {
             const ptr = s.resultLocationPtr(i) catch return null;
+            if (s.contextual_record) |ctx| if (ptr == ctx.target) return ctx.ty;
             const field = try s.resultField(ptr, 0) orelse return null;
             return if (field.ty == .record) field.ty.record else null;
         },
@@ -41075,6 +41076,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             };
             field.ty = .{ .optional_record = try info.optionalPayload(s) };
         }
+        const previous_record = s.contextual_record;
+        defer s.contextual_record = previous_record;
+        if (init_field.result_location != .none) switch (field.ty) {
+            .record, .optional_record => |child| s.contextual_record = .{ .target = init_field.result_location, .ty = child },
+            else => {},
+        };
         switch (field.ty) {
             .type_fields => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .descriptor_ptr => |child| {
@@ -41128,9 +41135,6 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .record => |child| {
                 const p = &s.file.program;
-                const previous = s.contextual_record;
-                defer s.contextual_record = previous;
-                if (init_field.result_location != .none) s.contextual_record = .{ .target = init_field.result_location, .ty = child };
                 if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
                     if (RecordFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |conditional| {
                         if (try conditional.emit(s, try s.fieldPtr(ptr, offset + field.offset), child, i, depth)) borrows_local = true;

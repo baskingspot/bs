@@ -48,6 +48,30 @@ test "mutable orelse break bypasses the payload loop on null" {
     , "start", 10);
 }
 
+test "optional record field supplies the namespace for a conditional initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Other = struct { n: u8 };
+        \\const Link = struct {
+        \\    n: u8,
+        \\    fn init(n: u8)
+    ;
+    const body =
+        \\    { return .{ .n = n }; }
+        \\};
+        \\const Result = struct { link: ?Link = null };
+        \\fn parse(input: ?u8) u8 {
+        \\    const result: Result = .{ .link = if (input) |n| .init(n) else null };
+        \\    if (result.link) |l| return l.n;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return parse(41) + parse(null); }
+    ;
+    try tests.checkSource(&s, head ++ " Link" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ body, "start"));
+}
+
 test "optional nested record pointer joins a local fallback by declaration" {
     var s = Session.init(gpa);
     defer s.deinit();
