@@ -169,6 +169,29 @@ test "switch initializes a record without losing a local borrow" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return row.bytes;" ++ tail, "start"));
 }
 
+test "tagged union literal resolves a qualified enum in an anonymous payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Header = struct { const Kind = enum(u8) { a = 7, b = 40, _ }; };
+        \\const Other = enum(u8) { b = 40 };
+        \\const U = union(enum) {
+        \\    empty,
+        \\    found: struct { text: []const u8, kind: Header.Kind },
+        \\};
+        \\fn read(value: U) u8 {
+        \\    return switch (value) {
+        \\        .empty => 0,
+        \\        .found => |v| @intCast(@backingInt(v.kind) + v.text.len),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .found = .{ .text = "ab", .kind =
+    ;
+    try tests.checkSource(&s, source ++ "Header.Kind.b } }); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other.b } }); }", "start"));
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

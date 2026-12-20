@@ -948,9 +948,9 @@ const UnionType = struct {
             ns.name = try std.mem.join(s.arena, ":", path.names);
         }
         if (ns.name == null and ty.file == s.file) {
-            if (p.zir.getStructDecl(inst).captures.len != 0) {
-                if (try s.bodyRecord(inst)) |record| return .{ .record = record };
-            }
+            // An anonymous payload may need the body's resolver for a
+            // qualified field type even when it captures no locals.
+            if (try s.bodyRecord(inst)) |record| return .{ .record = record };
             return null;
         }
         const layout = try PointerLayout.resolve(s, ns, 0);
