@@ -13,6 +13,29 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "empty literals resolve @This aliases in their declaring structs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const A = struct {
+        \\    const Kind = @This();
+        \\    n: u8 = 8,
+        \\    fn get() u8 { const a = Kind{}; return a.n; }
+        \\};
+        \\const B = struct {
+        \\    const Kind =
+    ;
+    const tail =
+        \\;
+        \\    m: u8 = 37,
+        \\    fn get() u8 { const b = Kind{}; return b.m; }
+        \\};
+        \\export fn run() u8 { return B.get() - A.get(); }
+    ;
+    try tests.checkSource(&s, head ++ "@This()" ++ tail, "run", 29);
+    try tests.checkSource(&s, head ++ "struct { m: u8 = 51, }" ++ tail, "run", 43);
+}
+
 fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
     var session = Session.init(gpa);
     defer session.deinit();

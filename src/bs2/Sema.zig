@@ -31315,6 +31315,19 @@ fn localTypeOperand(s: *Sema, ty: Inst.Ref) !Inst.Ref {
     const ref = try p.typeOperand(ty);
     const i = ref.toIndex() orelse return ref;
     if (try s.localContainer(ref)) |child| return child.toRef();
+    if (p.tag(i) == .decl_val and s.file == s.caller.file) {
+        const scope = s.caller.enclosing orelse return ref;
+        if (scope.source != null or scope.factory != null) return ref;
+        const binding = try s.caller.lookup(try p.declName(ref));
+        if (binding != .sibling or !try p.isThisAlias(binding.sibling)) return ref;
+        // Rebinding the alias can leave both the method and layout unchanged.
+        if (s.methodOwnerName()) |name| {
+            try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(name).?));
+        } else |_| {
+            try s.visit(&.{});
+        }
+        return scope.owner.toRef();
+    }
     if (p.tag(i) != .extended) return ref;
     const ext = p.data(i).extended;
     const scope = s.caller.enclosing orelse return if (ext.opcode == .this) Inst.Index.main_struct_inst.toRef() else ref;

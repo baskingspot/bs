@@ -8939,6 +8939,31 @@ test "comptime payloads separate successful data, propagated errors and failed u
     try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { comptime { const x = try get(1); _ = x; } }"));
 }
 
+test "file record literals follow @This aliases across default edits" {
+    const head =
+        \\const Box = struct {
+        \\    const Item = @This();
+        \\    n: u8 =
+    ;
+    const tail =
+        \\,
+        \\    fn make() !Item {
+        \\        var value = Item{};
+        \\        value.n += 3;
+        \\        return value;
+        \\    }
+        \\};
+        \\export fn run() u8 {
+        \\    const box = Box.make() catch return 1;
+        \\    return box.n;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "17" ++ tail, "run", 20);
+    try tests.checkSource(&s, head ++ "39" ++ tail, "run", 42);
+}
+
 test "local record literals use the same @This alias as the error payload" {
     var s = Session.init(gpa);
     defer s.deinit();
