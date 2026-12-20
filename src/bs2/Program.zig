@@ -8559,7 +8559,7 @@ pub const Signature = struct {
         }
         const result_ptr = sig.boundPointer(spec.result);
         const bound_payload = if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and spec.result == .parameter)
-            try resolver.boundPayload(spec.result.parameter, sig.instance[spec.result.parameter])
+            try resolver.boundPayload(decl.src_node, spec, sig.instance[spec.result.parameter])
         else
             null;
         if (spec.result == .type_call or result_ptr != null or bound_payload != null) {

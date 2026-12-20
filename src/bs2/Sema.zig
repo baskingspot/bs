@@ -21577,7 +21577,12 @@ const NamedParams = struct {
         return ty.pointer;
     }
 
-    pub fn boundPayload(params: *NamedParams, slot: usize, arg: Program.Argument) !?Program.Result {
+    pub fn boundPayload(params: *NamedParams, baseline: Ast.Node.Index, spec: Program.generic.Signature, arg: Program.Argument) !?Program.Result {
+        const slot = spec.result.parameter;
+        if (arg == .inline_struct and arg.inline_struct == .tuple) {
+            const fields = arg.inline_struct.tuple.fields orelse return error.UnsupportedSignature;
+            return .{ .record = try params.parameterTuple(spec.params[slot].inst, baseline, fields) };
+        }
         if (arg == .inline_struct) return try params.runtimeResult(.{ .struct_type = arg.inline_struct });
         if (arg == .type_arg and arg.type_arg == .single_pointer)
             return try params.runtimeResult(.{ .type_value = arg.type_arg });

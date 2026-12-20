@@ -4153,6 +4153,25 @@ test "generic fallible results distinguish optional slice storage from failure" 
     , "start", 42);
 }
 
+test "generic fallible results use the bound tuple layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    return .{ 7, 35 };
+        \\}
+        \\export fn start() u32 {
+        \\    const T = struct { u8, u32 };
+        \\    const a = make(T, false) catch return 1;
+        \\    const b = make(struct { u32, u8 }, false) catch return 2;
+        \\    if (b[0] != 7 or b[1] != 35) return 3;
+        \\    _ = make(T, true) catch return a[0] + a[1];
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results use the specialized slice, array and vector layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
