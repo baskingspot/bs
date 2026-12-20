@@ -11,6 +11,21 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "integer type width from a fallible comptime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn chunks(comptime T: type, n: T, d: T) !T {
+        \\    if (d == 0) return error.Zero;
+        \\    return @divCeil(n, d);
+        \\}
+        \\export fn start() u8 {
+        \\    const Word = @Int(.unsigned, @min(chunks(comptime_int, 33, 8) catch unreachable, 7) * 8);
+        \\    return @bitSizeOf(Word);
+        \\}
+    , "start", 40);
+}
+
 test "a factory iterator retains its captured union element type" {
     var s = Session.init(gpa);
     defer s.deinit();
