@@ -18539,7 +18539,13 @@ fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Numb
     const p = &ty.key.file.program;
     const literal = enum_decl.result(&p.zir, body) catch null;
     if (literal) |ref| return .{ .small = try p.integer(ref) };
-    const value = try s.enumBody(ty.key, ty.name, body);
+    const value = s.enumBody(ty.key, ty.name, body) catch |err| {
+        if (s.reason != null or (err != error.DepthExceeded and !LayoutLoop.candidate(err))) return err;
+        if (s.diagnostic) |d| if (d.reason != .comptime_failure or d.reason.comptime_failure != error.DepthExceeded) return err;
+        const name = ty.name orelse return err;
+        if (try LayoutLoop.diagnoseEnum(s.evaluation.symbols, ty.key.file, ty.key.index, name, body)) |d| s.diagnostic = d;
+        return err;
+    };
     return switch (value.result) {
         .literal => |n| n,
         .word => |word| if (word == .scalar and word.scalar == .integer) .{ .small = decode(word.scalar.integer, value.bits) } else error.TypeMismatch,

@@ -9,6 +9,7 @@ const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
 const namespace = @import("local_namespace");
+const names = @import("names");
 
 const File = @import("Files.zig").File;
 const Program = @import("Program.zig");
@@ -122,6 +123,67 @@ fn fields(w: *LayoutLoop, p: *const Program, name: []const u8, owner: Inst.Index
     return null;
 }
 
+const EnumLoop = union(enum) {
+    field: Ast.Span,
+    member: struct { name: []const u8, use: Ast.Span, init: Ast.Span, query: Ast.Span },
+};
+
+// Only follow the first unconditional read in the failing field. A namespace
+// declaration, unlike a tag (even a missing one), needs no field resolution.
+fn enumLoop(p: *const Program, owner: Inst.Index, name: []const u8, body: []const Inst.Index, budget: usize) ?EnumLoop {
+    const root_decl = p.decls.get(name) orelse return null;
+    if (namespace.container(&p.zir, root_decl) != owner) return null;
+    const decl = p.zir.getEnumDecl(owner);
+    if (decl.decls.len > budget or body.len < 2) return null;
+    const base = p.declName(body[0].toRef()) catch return null;
+    const tree = p.tree;
+    if (p.tag(body[1]) == .field_ptr_load) {
+        if (!std.mem.eql(u8, base, name)) return null;
+        const field = p.zir.extraData(Inst.Field, p.data(body[1]).pl_node.payload_index).data;
+        if (field.lhs != body[0].toRef()) return null;
+        const member = p.zir.nullTerminatedString(field.field_name_start);
+        if ((names.findMember(&p.zir, .checked, decl.decls, member) catch return null) != null) return null;
+        const node = expression_site.instruction(p.zir, decl.fields_baseline_src_node, body[1].toRef()) orelse return null;
+        return .{ .field = tree.nodeToSpan(node) };
+    }
+    if (p.tag(body[0]) != .decl_val) return null;
+    const index = (names.findMember(&p.zir, .checked, decl.decls, base) catch return null) orelse return null;
+    const variable = tree.fullVarDecl(p.zir.getDeclaration(index).src_node) orelse return null;
+    var query = variable.ast.type_node.unwrap() orelse return null;
+    var remaining = budget - decl.decls.len;
+    while (tree.nodeTag(query) == .field_access) {
+        if (remaining == 0) return null;
+        remaining -= 1;
+        query = tree.nodeData(query).node_and_token[0];
+    }
+    var buf: [2]Ast.Node.Index = undefined;
+    const args = tree.builtinCallParams(&buf, query) orelse return null;
+    if (args.len != 1 or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(query)), "@typeInfo")) return null;
+    if (!std.mem.eql(u8, identifier(tree, args[0]) orelse return null, name)) return null;
+    return .{ .member = .{
+        .name = base,
+        .use = tree.tokenToSpan(p.data(body[0]).str_tok.src_tok.toAbsolute(tree.firstToken(decl.fields_baseline_src_node))),
+        .init = tree.nodeToSpan(variable.ast.init_node.unwrap() orelse return null),
+        .query = tree.nodeToSpan(query),
+    } };
+}
+
+pub fn diagnoseEnum(arena: std.mem.Allocator, file: *const File, owner: Inst.Index, name: []const u8, body: []const Inst.Index) !?Diagnostic {
+    const loop = enumLoop(&file.program, owner, name, body, 1024) orelse return null;
+    const ty = try arena.print("{s}.{s}", .{ try file.typePrefix(arena), name });
+    if (loop == .field) return Sema.sourceDiagnostic(file, loop.field, .{ .lowering = try arena.print("type '{s}' depends on itself for field usage here", .{ty}) });
+    const m = loop.member;
+    const member = try arena.print("{s}.{s}", .{ ty, m.name });
+    var d = Diagnostic.forFile(file.path, .{ .lowering = "dependency loop with length 3" });
+    d.notes = try arena.dupe(Diagnostic.Note, &.{
+        Sema.sourceNote(&d, file, m.use, try arena.print("type '{s}' uses value of declaration '{s}' here", .{ ty, member })),
+        Sema.sourceNote(&d, file, m.init, try arena.print("value of declaration '{s}' uses type of declaration '{s}' here", .{ member, member })),
+        Sema.sourceNote(&d, file, m.query, try arena.print("type of declaration '{s}' depends on type '{s}' for type information query here", .{ member, ty })),
+        .{ .file = null, .location = d.location, .span = d.span, .message = "eliminate any one of these dependencies to break the loop" },
+    });
+    return d;
+}
+
 pub fn diagnose(arena: std.mem.Allocator, file: *const File, name: []const u8) !?Diagnostic {
     var walk: LayoutLoop = .{};
     const loop = walk.visit(&file.program, name, 0) orelse return null;
@@ -164,4 +226,31 @@ test "layout loop trims the incoming path and stops at pointers and the work bou
     try testing.expectEqualStrings("B", loop[1].name);
     walk.remaining = 1;
     try testing.expect(walk.visit(&p, "Head", 0) == null);
+}
+
+test "enum loop distinguishes namespace reads and stops at the work bound" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var failure: ?Diagnostic = null;
+    var p = try Program.parse(testing.allocator, arena.allocator(), "root.zig",
+        \\const Kind = enum(u8) {
+        \\    const n: @typeInfo(Kind).@"enum".tag_type = 4;
+        \\    const k = 5;
+        \\    a = Kind.k, b = Kind.missing, c = n,
+        \\};
+    , .{ .first = &failure });
+    defer p.deinit();
+    const owner = namespace.container(&p.zir, p.decls.get("Kind").?).?;
+    var it = p.zir.getEnumDecl(owner).iterateFields();
+    try testing.expect(enumLoop(&p, owner, "Kind", it.next().?.value_body.?, 4) == null);
+    const direct = it.next().?.value_body.?;
+    try testing.expect(enumLoop(&p, owner, "Kind", direct, 1) == null);
+    try testing.expectEqual('.', p.tree.source[enumLoop(&p, owner, "Kind", direct, 2).?.field.main]);
+    const indirect = it.next().?.value_body.?;
+    try testing.expect(enumLoop(&p, owner, "Kind", indirect, 3) == null);
+    const member = enumLoop(&p, owner, "Kind", indirect, 4).?.member;
+    try testing.expectEqualStrings("n", p.tree.source[member.use.start..member.use.end]);
+    try testing.expectEqualStrings("4", p.tree.source[member.init.start..member.init.end]);
+    try testing.expectEqualStrings("@typeInfo(Kind)", p.tree.source[member.query.start..member.query.end]);
 }

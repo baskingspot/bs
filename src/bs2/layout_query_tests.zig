@@ -19,6 +19,26 @@ test "layout loop diagnostics follow field edits and ignore unused declarations"
     try testing.expect(s.diagnostic == null);
 }
 
+test "enum loop only diagnoses a demanded field value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Unused = enum(u8) { bad = Unused.bad };
+        \\const E = enum(u8) {
+        \\    const n: @typeInfo(E).@"enum".tag_type = 0;
+        \\    a =
+    ;
+    const tail = ", };\nexport fn start() u8 { return @intFromEnum(E.a); }";
+    try tests.checkSource(&s, head ++ " if (false) E.missing else 2" ++ tail, "start", 2);
+    try testing.expectError(error.DepthExceeded, s.begin(head ++ " E.missing" ++ tail, "start"));
+    try testing.expectEqualStrings("type 'root.E' depends on itself for field usage here", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.ExpectedName, s.begin(head ++ " n" ++ tail, "start"));
+    try testing.expectEqualStrings("dependency loop with length 3", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(4, s.diagnostic.?.notes.len);
+    try tests.checkSource(&s, head ++ " 3" ++ tail, "start", 3);
+    try testing.expect(s.diagnostic == null);
+}
+
 test "extern layout diagnoses the field type before computing its storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
