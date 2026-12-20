@@ -15160,6 +15160,32 @@ test "editing only the sentinel binding retypes the caller's anonymous array" {
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 2001);
 }
 
+test "local record type arguments lay out float slices, inline record slices and sibling unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type) usize {
+        \\    var n: usize = 0;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        switch (@typeInfo(F)) {
+        \\            .pointer => |p| n += @sizeOf(p.child),
+        \\            else => n += @sizeOf(F),
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize {
+        \\    const R = struct {
+        \\        samples: []f64,
+        \\        rows: []const struct { label: []const u8 },
+        \\        choice: Choice,
+        \\        const Choice = union(enum) { n: u8, real: f64, text: []const u8 };
+        \\    };
+        \\    return size(R);
+        \\}
+    , "start", 48);
+}
+
 test "local record type arguments retain integer slice sentinels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

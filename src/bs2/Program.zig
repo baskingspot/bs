@@ -388,6 +388,8 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
         break :blk Element.sliceType(child) catch return null;
     } else if (view.elem == .void_type and !view.passing.isMany())
         .{ .scalar = .void_value }
+    else if (!view.passing.isMany())
+        .{ .scalar = Scalar.fromElementRef(view.elem) catch return null }
     else
         .{ .scalar = .{ .integer = intType(view.elem) catch return null } };
     if (view.passing.isMany()) return .{ .many = .{ .elem = elem, .passing = view.passing } };
@@ -800,6 +802,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     try resolver.siblingStruct(container, elem.toRef()) == container)
                     return .{ .record_slice = .{ .target = null, .writable = ptr.passing == .mutable_slice, .optional_element = true } };
                 if (f.type_body.len != 3 or ptr.elem != elem.toRef()) return error.UnsupportedSignature;
+                if (namespace.structIndex(&p.zir, ptr.elem)) |child| {
+                    const record = try p.recordType(child) orelse return error.UnsupportedSignature;
+                    return .{ .slice = .{ .elem = .{ .record = record }, .writable = ptr.passing == .mutable_slice } };
+                }
                 if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.file.program and resolver.file == resolver.sema.file) if (generic.captureSlot(p.zir, elem)) |slot| {
                     const capture = p.zir.getStructDecl(container).captures[slot].unwrap();
                     if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl) {
@@ -1009,9 +1015,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     const name = try p.declName(f.ty);
     if (container != .main_struct_inst) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
         // A union payload can demand this record before it has a qualified
-        // name. Its own enum still takes precedence over file declarations.
+        // name. Its own types still take precedence over file declarations.
         if (prefix.len == 0) if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| {
             if (p.data(child).extended.opcode == .enum_decl) return p.enumField("", child);
+            if (p.data(child).extended.opcode == .union_decl and f.default_body == null) return .{ .tagged = try p.unionField("", child) };
         };
         if (f.default_body == null) {
             if (try p.alignedSelfDecl(member)) |ty| return ty;

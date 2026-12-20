@@ -91503,8 +91503,14 @@ const RecordAttributes = struct {
                 return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };
             if (ty == .tag and Program.generic.captureSlot(p.zir, inst) != null)
                 return .{ .enum_type = try s.fieldEnum(record, ty) };
-            if (ty == .slice and ty.slice.elem == .enumeration and Program.generic.captureSlot(p.zir, inst) != null)
-                return aggregatePointerType(ty.slice.elem, .slice, null, .{ .is_const = !ty.slice.writable, .is_volatile = false, .allow_zero = false });
+            if (ty == .slice and !ty.slice.optional) {
+                const elem = ty.slice.elem;
+                const attrs: pointer.Attributes = .{ .is_const = !ty.slice.writable, .is_volatile = false, .allow_zero = false };
+                if (elem == .scalar and (elem.scalar == .float or elem.scalar == .boolean))
+                    return pointerTypeValue(try .init(try scalarTypeValue(elem.scalar), .slice, attrs, null));
+                if ((elem == .record and elem.record.inst == inst) or (elem == .enumeration and Program.generic.captureSlot(p.zir, inst) != null))
+                    return aggregatePointerType(elem, .slice, null, attrs);
+            }
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);

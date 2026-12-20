@@ -8529,8 +8529,10 @@ test "indexed booleans guard indexed record fields" {
     defer s.deinit();
     try run(&s,
         \\const P = struct { x: u8, y: u32 };
+        \\const Filter = struct { flags: []const bool };
         \\fn pick(xs: []const P, flags: []const bool) u32 {
-        \\    return if (flags[1]) xs[1].y else xs[2].y;
+        \\    const filter = Filter{ .flags = flags };
+        \\    return if (!flags[0] and filter.flags[1]) xs[1].y else xs[2].y;
         \\}
         \\export fn main() u32 {
         \\    const a = [_]P{ .{ .x = 3, .y = 7 }, .{ .x = 5, .y = 42 } };
