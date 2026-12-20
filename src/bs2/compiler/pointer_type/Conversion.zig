@@ -16,7 +16,7 @@ pub const Type = struct {
         return if (t.ptr.alignment) |a| a.toByteUnits() else t.natural;
     }
 
-    fn child(t: Type, arena: Allocator) ![]const u8 {
+    pub fn child(t: Type, arena: Allocator) ![]const u8 {
         if (t.ptr.kind != .array) return t.elem;
         return arena.print("[{d}{s}]{s}", .{ t.ptr.len.?, try t.sentinel(arena), t.elem });
     }

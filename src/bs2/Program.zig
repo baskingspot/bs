@@ -5292,11 +5292,16 @@ pub fn signatureMember(p: *const Program, scope: names.Container, ref: Inst.Ref)
     return member;
 }
 
-pub fn prototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing, comptime form: enum { bare, optional }) !?generic.Prototype {
+const PrototypeForm = enum { bare, optional };
+
+pub fn prototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing, comptime form: PrototypeForm) !?generic.Prototype {
     const scope = (enclosing orelse return null).container();
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const index = try p.signatureMember(scope, ref) orelse return null;
-    const decl = p.zir.getDeclaration(index);
+    return p.prototypeDecl(p.zir.getDeclaration(index), form);
+}
+
+pub fn prototypeDecl(p: *const Program, decl: Decl, comptime form: PrototypeForm) !?generic.Prototype {
     if (decl.kind != .@"const" or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
     if (body.len != (if (form == .optional) 3 else 2) or !p.isPrototype(body[0].toRef())) return null;

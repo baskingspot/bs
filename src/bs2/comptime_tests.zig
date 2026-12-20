@@ -479,6 +479,10 @@ fn checkConvention(comptime declaration: []const u8, column: u32, message: []con
     try testing.expectEqual(1, d.location.line);
     try testing.expectEqual(column, d.location.column);
     try testing.expectEqualStrings(message, d.reason.lowering);
+    if (std.mem.indexOf(u8, declaration, "...") != null) {
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqualStrings("supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'", d.notes[0].message);
+    }
 }
 
 test "variadic function values require a compatible convention on demand" {

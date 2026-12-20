@@ -1412,6 +1412,7 @@ const Local = union(enum) {
     info_type,
     type_info: *const Local,
     function_type: *const FunctionType,
+    optional_function_type: *const FunctionType,
     function_pointer_type: FunctionPointerType,
     function_info: *const FunctionType,
     convention: FunctionType.Convention,
@@ -13709,6 +13710,11 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
         }
         if (ref == .anyerror_type) return .{ .error_set = try s.namedErrorSet(target) };
+        if (bound.file == s.file and bound.index != null) if (try owner.prototypeDecl(bound.decl, .optional)) |proto| {
+            try s.visit(walk.reached.items);
+            try s.reads.append(s.arena, .declSource(owner, bound.index.?));
+            return .{ .optional_function_type = try s.declaredPrototype(bound.file.declaration(bound.index.?), proto, &.{}) };
+        };
         if (bound.index != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and body.len == 2 and
             ref == body[0].toRef() and owner.tag(body[0]) == .block)
         {
@@ -24480,6 +24486,19 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 return .{ .sequence = .{ .ptr = ptr, .elem = .{ .extended = v.lane.ref }, .len = try s.coerce(.{ .literal = v.len }, usize_type), .array = true } };
             }
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
+            if (binding == .optional_function_type) {
+                if (cast.operand == .null_value) return .null_value;
+                const expected_fn = binding.optional_function_type;
+                const found = try s.caller.lookup(try p.declName(cast.operand));
+                if (found != .file) return error.UnsupportedExpression;
+                const actual = try s.externFunctionType(cast.operand) orelse return error.UnsupportedExpression;
+                if (actual != .function_type) return error.TypeMismatch;
+                if (!try expected_fn.same(actual.function_type.*, s, i)) {
+                    try s.functionMismatch(cast.operand.toIndex().?, expected_fn, actual.function_type, .optional);
+                    return error.TypeMismatch;
+                }
+                return s.presentValue(.{ .extern_function = try s.externFunction(s.file.declaration(found.file)) });
+            }
             if (binding == .function_type) {
                 if (try s.coerceExtern(cast.operand, binding.function_type, i)) |fp| return .{ .extern_function = fp };
                 const key = try s.functionArgument(cast.operand, depth + 1);
@@ -34415,7 +34434,7 @@ fn functionElement(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, p
         if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
         if (bound.decl.linkage == .@"export") {
             const sig = try s.declSignature(bound);
-            try s.functionMismatch(operand.toIndex().?, expected, try s.callbackPrototype(&sig), null);
+            try s.functionMismatch(operand.toIndex().?, expected, try s.callbackPrototype(&sig), .bare);
             return error.UnsupportedSignature;
         }
         break :blk try s.fileCallback(bound);
@@ -61240,7 +61259,7 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
 fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototype, args: []const Program.Argument) !*const FunctionType {
     if (s.inline_depth >= 16) return error.DepthExceeded;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
-    child.beginFunction();
+    if (decl.file.program.tree.nodeTag(decl.decl.src_node) == .fn_decl) child.beginFunction();
     child.inline_depth = s.inline_depth + 1;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
@@ -61359,6 +61378,7 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
             if (p.tree.tokenTag(token) != .ellipsis3) continue;
             const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(cc)});
             s.report(file, p.tree.tokenToSpan(token), .{ .lowering = message });
+            try s.addNote(&s.diagnostic.?, file, p.tree.tokenToSpan(token), "supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'");
             return error.UnsupportedCallConv;
         }
         unreachable;
@@ -66098,6 +66118,23 @@ fn notMember(s: *Sema, i: Inst.Index, ty: *const Program.Record, decl: Files.Dec
     return error.TypeMismatch;
 }
 
+fn checkVarArg(s: *Sema, op: CallOperand, value: Local) !void {
+    if (value == .float_literal or (value == .integer and value.integer != .value))
+        return s.typeDiagnostic(op.node(s), "integer and float literals passed to variadic function must be casted to a fixed-size number type", .{}, &.{});
+    if (value.arrayValue())
+        return s.typeDiagnostic(op.node(s), "arrays must be passed by reference to variadic function", .{}, &.{});
+    const ty: extern_type.Type = switch (value) {
+        .integer => |n| .{ .integer = n.value.ty.bits() },
+        .void_value => .void,
+        else => return,
+    };
+    const issue = extern_type.check(.parameter, ty) orelse return;
+    const name = if (value == .void_value) "void" else try s.typeSpelling(.{ .small = value.integer.value.ty });
+    const message = try s.evaluation.symbols.print("cannot pass '{s}' to variadic function", .{name});
+    try s.reportExternIssue(s.file, s.file.program.tree.nodeToSpan(op.node(s)), message, .{ .reason = issue });
+    return error.TypeMismatch;
+}
+
 // A null result leaves a fully prepared inline body in storage.pending.
 fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, args: *CallOperands, storage: *CallStorage, resolved: *const ResolvedCall) anyerror!?CallResult {
     const p = &s.file.program;
@@ -66804,9 +66841,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const table = (frame.lower(s, &sig, &op, span, depth, codes) catch |err| {
                 if (err != error.TypeMismatch or s.diagnostic != null or builtin_call or index < skip or op.value != null) return err;
                 const passing = sig.passing[index];
-                if (!passing.isMany() and !passing.isSlice() and passing != .mutable_array and passing != .const_array) return err;
-                const param = sig.parameter(index);
-                const failure = s.viewFailureAt(op.node(s), arg, param.sequenceType(), if (passing.isArray()) param.array_len else null, err);
+                const failure = if (passing.isSingle()) blk: {
+                    const rejected = s.rejected orelse return err;
+                    if (rejected.ref != arg or !rejected.value.arrayValue()) return err;
+                    const seq = rejected.value.sequence;
+                    const param = sig.parameter(index);
+                    const from = s.conversionType(seq.elem, .{ .kind = .array, .writable = false, .len = try seq.fixedLen(s), .sentinel = seq.exactSentinel(s) }) catch return err;
+                    const to = s.conversionType(param.elem, .{ .kind = .single, .writable = passing.writableSingle(), .alignment = param.alignment, .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero() }) catch return err;
+                    break :blk s.typeDiagnostic(op.node(s), "expected type '{s}', found '{s}'", .{ try to.name(s.arena), try from.child(s.arena) }, &.{});
+                } else blk: {
+                    if (!passing.isMany() and !passing.isSlice() and passing != .mutable_array and passing != .const_array) return err;
+                    const param = sig.parameter(index);
+                    break :blk s.viewFailureAt(op.node(s), arg, param.sequenceType(), if (passing.isArray()) param.array_len else null, err);
+                };
                 if (s.diagnostic == null) return failure;
                 var buf: [1]Ast.Node.Index = undefined;
                 const proto = callee.tree.fullFnProto(&buf, decl.decl.src_node) orelse return failure;
@@ -66829,14 +66876,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
         }
     }
-    if (sig.variadic) for (args.refs[sig.count..]) |ref| {
+    if (sig.variadic) for (args.refs[sig.count..], sig.count..) |ref, index| {
         const value = try s.inferArgument(i, ref, depth + 1);
         // Zig checks the expression, but only an emitted call needs a C ABI slot.
         if (s.query_depth != 0) continue;
+        try s.checkVarArg(.{ .call = i, .ref = ref, .index = index, .value = null }, value);
         const slot = (try frame.layout.place(.{ .passing = .value })).start;
         frame.inputs[slot] = switch (value) {
             .integer => |operand| blk: {
-                if (operand != .value) return error.TypeMismatch;
                 _ = try Program.varArgInt(operand.value.ty);
                 break :blk operand.value.ref;
             },
@@ -69511,12 +69558,16 @@ fn callbackMismatch(s: *Sema, operand: Inst.Ref, expected: *const Program.Signat
     const i = operand.toIndex() orelse return;
     const dst = s.callbackPrototype(expected) catch |err| return if (err == error.OutOfMemory) err else {};
     const src = s.callbackPrototype(actual) catch |err| return if (err == error.OutOfMemory) err else {};
-    try s.functionMismatch(i, dst, src, .{ .wanted = expected, .actual = actual });
+    try s.functionMismatch(i, dst, src, .{ .pointers = .{ .wanted = expected, .actual = actual } });
 }
 
-const CallbackPointers = struct { wanted: *const Program.Signature, actual: *const Program.Signature };
+const FunctionCast = union(enum) {
+    bare,
+    optional,
+    pointers: struct { wanted: *const Program.Signature, actual: *const Program.Signature },
+};
 
-fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actual: *const FunctionType, pointers: ?CallbackPointers) !void {
+fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actual: *const FunctionType, cast: FunctionCast) !void {
     const p = &s.file.program;
     if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return;
     const scratch = s.evaluation.scratch;
@@ -69534,6 +69585,7 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
             break;
         }
     }
+    const pointers = if (cast == .pointers) cast.pointers else null;
     const alignment_note = if (pointers) |ptr|
         try function_coercion.alignmentNote(scratch, ptr.actual.codeAlignmentBytes(), ptr.wanted.codeAlignmentBytes())
     else
@@ -69541,7 +69593,7 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     const note = alignment_note orelse try comparison.note(scratch) orelse return;
     const from = try comparison.actual.spell(s.arena);
     const to = try comparison.wanted.spell(s.arena);
-    const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else "";
+    const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else if (cast == .optional) "?" else "";
     const src_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.actual.code_alignment) else "";
     // AstGen folds &name into a decl_ref located at the identifier.
     const ident = p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
@@ -69550,13 +69602,21 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     s.report(s.file, span, .{ .lowering = try scratch.print("expected type '{s}{s}', found '{s}{s}'", .{ dst_prefix, to, src_prefix, from }) });
     if (pointers != null and alignment_note == null) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
     try s.addNote(&s.diagnostic.?, s.file, span, note);
+    if (comparison.bad_param) |index| {
+        if (alignment_note != null or !comparison.result_ok or expected.convention != actual.convention or expected.varargs != actual.varargs or expected.generic() != actual.generic()) return;
+        const incoming = expected.params[index].ty.?.type_value;
+        const target = actual.params[index].ty.?.type_value;
+        if (incoming == .pointer and target == .pointer and incoming.pointer.size == .c and target.pointer.size == .many and !target.pointer.attrs.allow_zero) {
+            try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("'{s}' could have null values which are illegal in type '{s}'", .{ comparison.wanted.params[index].ty, comparison.actual.params[index].ty }));
+        }
+    }
 }
 
 fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *const FunctionType, i: Inst.Index) !*const Program.Argument.Callback {
     const actual = try s.functionType(.{ .returned = key });
     if (try expected.same(actual.*, s, i)) return key;
     return s.functionView(key, expected, actual, i) catch |err| {
-        if (err == error.TypeMismatch) try s.functionMismatch(i, expected, actual, null);
+        if (err == error.TypeMismatch) try s.functionMismatch(i, expected, actual, .bare);
         return err;
     };
 }

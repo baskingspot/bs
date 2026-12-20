@@ -476,6 +476,48 @@ test "C variadic floats promote before the call and narrow only on request" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "C variadic diagnostics distinguish the fixed pointer and unnamed arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "extern fn log(*const u8, ...) void;\nexport fn start() void { log(";
+    const suffix = "); }";
+    const literal = "integer and float literals passed to variadic function must be casted to a fixed-size number type";
+    const Case = struct { []const u8, []const u8, ?[]const u8 };
+    inline for ([_]Case{
+        .{ "\"abc\".*", "expected type '*const u8', found '[3:0]u8'", "parameter type declared here" },
+        .{ "&\"a\"[0], 3", literal, null },
+        .{ "&\"a\"[0], 1.5", literal, null },
+        .{ "&\"a\"[0], \"abc\".*", "arrays must be passed by reference to variadic function", null },
+        .{ "&\"a\"[0], @as(i24, 3)", "cannot pass 'i24' to variadic function", "only integers with 0 or power of two bits are extern compatible" },
+        .{ "&\"a\"[0], {}", "cannot pass 'void' to variadic function", "'void' is a zero bit type" },
+    }) |case| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply(prefix ++ case[0] ++ suffix));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[1], d.reason.lowering);
+        try testing.expectEqual(@as(usize, @intFromBool(case[2] != null)), d.notes.len);
+        if (case[2]) |note| try testing.expectEqualStrings(note, d.notes[0].message);
+    }
+    _ = try s.request("root.zig", null);
+    _ = try s.supply(prefix ++ "&\"a\"[0], @as(i32, 3), @as(f64, 1.5), \"abc\"" ++ suffix);
+}
+
+test "C variadic prototype parameters preserve C pointer nullability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const T = ?fn (u32, [*c]u8, ...) callconv(.c) void; extern fn f(u32, ";
+    const suffix = ", ...) void; export fn start() void { const x: T = f; _ = x; }";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "[*:0]u8" ++ suffix));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("parameter 1 '[*:0]u8' cannot cast into '[*c]u8'", d.notes[0].message);
+    try testing.expectEqualStrings("'[*c]u8' could have null values which are illegal in type '[*:0]u8'", d.notes[1].message);
+    _ = try s.request("root.zig", null);
+    _ = try s.supply(prefix ++ "[*c]u8" ++ suffix);
+}
+
 test "C variadic calls reject unsupported scalars and replay the fixed prefix" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
