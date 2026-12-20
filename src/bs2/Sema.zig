@@ -78618,9 +78618,13 @@ const CallArguments = struct {
                 if (arg.ty.?.hasBorrow(.record_address)) return .frame;
             }
             if (!arg.writable and !a.local.table and !a.local.writable_table and !a.local_scalar and
-                proof.required.isSet(source) and
-                arg.ty != null and arg.ty.?.hasBorrow(.context))
+                proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context))
             {
+                // A tuple snapshot copies the pointer, not the record's inline
+                // storage. Check the pointee and local handle together on replay.
+                if (arg.local) for (a.records.items) |r| {
+                    if (r.tuple_slot != null and r.local_address and r.ty != null and r.ty.?.hasInlineArray()) return .frame;
+                };
                 const handle = s.values.items[a.inputs[source]].kind;
                 if (handle != .alloc and handle != .parameter) continue;
                 // A spread tuple copies the handle but only loads its sibling

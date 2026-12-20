@@ -8065,6 +8065,45 @@ test "a computed tuple resolves a pointed-to record with an imported field" {
     try tests.checkFiles(&s, &files, "start", 47);
 }
 
+test "an expanded method borrows a copied handle and a tuple record pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn run(self: *Item, h: Handle, f: anytype, args: Args(@TypeOf(f))) void {
+        \\        apply(self, h, args[0]);
+        \\    }
+        \\};
+        \\const Output = struct { bytes: [2]u8 };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn callback(_: *Output) void {}
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var x = Item{ .n = 7 };
+        \\    var y = Item{ .n = 35 };
+        \\    var z = Output{ .bytes = .{ 1, 2 } };
+        \\    const h = Handle{ .ctx = &y };
+        \\    x.run(h, callback, .{&z});
+        \\    return z.bytes[1];
+        \\}
+        \\fn apply(x: *Item, h: Handle, z: *Output) void {
+        \\    const y: *Item = @ptrCast(@alignCast(h.ctx));
+    ;
+    const tail = "z.bytes[1] = x.n + y.n; }";
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    inline for (.{ "z", "h.ctx" }) |ptr| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(" ++ ptr ++ "); " ++ tail, "start"));
+        try tests.checkSource(&s, head ++ tail, "start", 42);
+    }
+}
+
 test "a computed tuple lends a handle and a pointer only while the callback consumes them" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
