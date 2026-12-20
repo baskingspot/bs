@@ -73854,7 +73854,7 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
-    fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion) enum { none, bytes, frame } {
+    fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion) enum { none, bytes, frame, records } {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
         if (proof.required.count() != 1) return .none;
@@ -73863,10 +73863,15 @@ const CallArguments = struct {
         if (a.lendsBytes(result)) return .frame;
         if (result != .plain_void and result != .error_void) return .none;
         // A copied handle can lend its local context to another handle.
-        // Check the whole frame, including calls and loop back edges.
+        // When records account for every local borrow, follow their storage
+        // across loop back edges without requiring unrelated locals to stay private.
         for (a.records.items) |arg| {
             const source = arg.value_slot orelse continue;
-            if (arg.local and !proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context)) return .frame;
+            if (arg.local and !proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context)) {
+                if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar or pending.instance.len != 0) return .frame;
+                for (a.records.items) |r| if (r.temporary_slot != null or (r.value_slot == null and r.address_slot == null)) return .frame;
+                return .records;
+            }
             // An expanded tuple pointer shares storage without taking a word.
             // Check it alongside the copied context, even for incoming handles.
             if (a.records.items.len == 1 and !arg.writable and a.local.data and
@@ -75518,15 +75523,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
         } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) loan: {
-            switch (frame.contextLoan(s, proof, pending)) {
+            const context = frame.contextLoan(s, proof, pending);
+            switch (context) {
                 .none => {},
                 .bytes => break :loan,
-                .frame => {
+                .frame, .records => {
                     // A local context may hold another local address until this
                     // frame returns. Recheck both stack and incoming addresses
                     // against the resolved calls, including on replay.
                     s.retention.lent_inputs = .full;
-                    if (s.retention.check_frame == null) s.retention.check_frame = check.?;
+                    if (context == .records) {
+                        for (frame.records.items) |r| {
+                            try s.lendStorage(.{ .storage = frame.inputs[r.value_slot orelse r.address_slot.?] });
+                        }
+                    } else if (s.retention.check_frame == null) s.retention.check_frame = check.?;
                     check = null;
                     break :guarded;
                 },

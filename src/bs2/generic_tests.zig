@@ -5499,6 +5499,34 @@ test "a fallible loop callback can consume a local handle alongside a borrowed h
     try tests.checkSource(&s, head ++ "}", "start", 42);
 }
 
+test "expanded handle loans ignore a separate temporary address but reject saving the context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct { n: u32 };
+        \\var saved: usize = 0;
+        \\var g = Item{ .n = 19 };
+        \\fn note(x: *Item) void { saved = @intFromPtr(x); }
+        \\inline fn send(h: Handle, other: Handle) void { add(h, other); }
+        \\export fn start() u32 {
+        \\    var y = Item{ .n = 7 };
+        \\    note(&y);
+        \\    saved = 0;
+        \\    var x = Item{ .n = 23 };
+        \\    @call(.auto, send, .{Handle{ .ctx = &x }, Handle{ .ctx = &g }});
+        \\    return x.n;
+        \\}
+        \\fn add(h: Handle, other: Handle) void {
+        \\    const x: *Item = @ptrCast(@alignCast(h.ctx));
+        \\    const y: *Item = @ptrCast(@alignCast(other.ctx));
+        \\    x.n += y.n;
+    ;
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(h.ctx); }", "start"));
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+}
+
 test "an immediate call lends a local handle only to a non-retaining callback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
