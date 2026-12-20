@@ -11814,7 +11814,8 @@ const LayoutQuery = struct {
         while (fields.next()) |field| {
             var factory_layout: ?Layout = null;
             const ty = if (field.type_body) |body| blk: {
-                if (body.len == 2 and (namespace.ownerIndex(&p.zir, body[0].toRef()) != null or isTupleDecl(p, body[0]) or p.tag(body[0]) == .error_union_type) and try p.result(body) == body[0].toRef()) break :blk body[0].toRef();
+                if (body.len == 2 and (namespace.ownerIndex(&p.zir, body[0].toRef()) != null or isTupleDecl(p, body[0])) and try p.result(body) == body[0].toRef()) break :blk body[0].toRef();
+                if (body.len >= 2 and p.tag(body[body.len - 2]) == .error_union_type) break :blk try union_decl.payloadType(&p.zir, owner, body);
                 if (body.len == 3 and p.tag(body[0]) == .block_inline) {
                     var buf: [Program.max_parameters]Program.generic.Callback.Parameter = undefined;
                     _ = try Program.generic.Callback.decode(p.zir, body, &buf) orelse return error.UnsupportedUnionType;
@@ -12740,6 +12741,13 @@ const LayoutQuery = struct {
             },
             .error_union_type => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                if (bin.lhs.toIndex()) |lhs| if (p.tag(lhs) == .field_ptr_load) {
+                    var reached: std.ArrayList(Files.Namespace) = .empty;
+                    const scope = if (q.scalar) |ctx| ctx.walk.container else null;
+                    const result = try PointerLayout.errorStorage(q.sema, q.file, scope, i, depth, &reached);
+                    try q.sema.visit(reached.items);
+                    return .{ .layout = result.storage.layout, .bits = null };
+                };
                 if (!try q.isErrorSet(bin.lhs) or try q.isErrorSet(bin.rhs)) return error.TypeMismatch;
                 const payload = if (bin.rhs == .noreturn_type)
                     Program.Payload.scalar(.never).layout()
@@ -23590,7 +23598,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
     for (0..64) |_| {
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
-            .int_type, .ptr_type, .array_type, .field_ptr_load => return ty,
+            .int_type, .ptr_type, .array_type, .field_ptr_load, .error_union_type => return ty,
             .reify_int => {
                 if (file != s.file) return error.UnsupportedUnionCapture;
                 const width = try Program.generic.castTarget(p.zir, p.storeOperands(i).rhs);
@@ -43494,6 +43502,22 @@ fn writeFrozenRecord(lane: []u8, frozen: *const Comptime.RecordOutput) !void {
 // literal strings can supply relocations without borrowing a stack slot.
 fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
     const elem = array.elem;
+    if (elem == .incomplete) {
+        // Factory slices carry only the declaration. Even a sentinel-free
+        // empty literal needs the local union's alignment for its address.
+        if (array.len() != 0 or array.sentinel != null) return error.UnsupportedSignature;
+        const alignment = for (s.locals.values()) |local| {
+            if (local == .union_type and local.union_type.identity() == elem.incomplete)
+                break (try s.unionStorage(local.union_type)).layout.alignment;
+        } else return error.UnsupportedSignature;
+        return .{ .sequence = .{
+            .elem = elem,
+            .array = true,
+            .alignment = .fromByteUnits(alignment),
+            .ptr = try s.stackSpace(.{ .size = 0, .alignment = alignment }),
+            .len = try s.coerce(.{ .literal = 0 }, usize_type),
+        } };
+    }
     if (elem == .record and elem.record.projected) {
         const r = elem.record;
         const p = &s.file.program;
@@ -83070,16 +83094,21 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             return arrayAddress(seq);
         }
 
-        if (value == .union_array and target.elem == .union_storage) {
+        if (value == .union_array) {
             const view = value.union_array;
             const slot = view.first;
-            const expected = target.elem.union_storage;
-            if (address == view.view or !std.meta.eql(slot.storage, expected.storage)) return error.TypeMismatch;
-            if (expected.ordinary_file) |file| {
-                if (!std.mem.eql(u8, file, slot.ty.file.path) or expected.inst != slot.ty.owner) return error.TypeMismatch;
+            if (address == view.view) return error.TypeMismatch;
+            if (target.elem == .union_storage) {
+                const expected = target.elem.union_storage;
+                if (!std.meta.eql(slot.storage, expected.storage)) return error.TypeMismatch;
+                if (expected.ordinary_file) |file| {
+                    if (!std.mem.eql(u8, file, slot.ty.file.path) or expected.inst != slot.ty.owner) return error.TypeMismatch;
+                } else {
+                    const tagged = expected.tagged orelse return error.TypeMismatch;
+                    if (!tagged.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
+                }
             } else {
-                const tagged = expected.tagged orelse return error.TypeMismatch;
-                if (!tagged.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
+                _ = try slot.argument(target.elem, target.passing.isWritableSequence(), target.alignment);
             }
             return .{ .sequence = .{ .ptr = slot.ptr, .len = view.len, .elem = target.elem, .alignment = slot.alignment, .array = false, .local_storage = true, .writer = if (slot.writable) arg else .none } };
         }
@@ -83844,7 +83873,7 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
         s.knownInt(.typed(usize_type, value.sequence.len)) == 0 and value.sequence.elem.same(elem))
     {
         // Linux checks the address even for a zero-byte write.
-        const boundary = alignmentBytes(elem, alignment);
+        const boundary = alignmentBytes(elem, if (elem == .incomplete and alignment == null) value.sequence.alignment else alignment);
         value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
         return .{
             .elem = elem,

@@ -91,7 +91,7 @@ pub const Declaration = struct {
         if (f.type_body == null and (d.tag == .ordinary or d.tag == .@"extern")) return error.UnsupportedUnionType;
         return .{
             .name = d.zir.nullTerminatedString(f.name),
-            .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .payload) else .void_type,
+            .payload = if (f.type_body) |body| try payloadType(d.zir, d.owner, body) else .void_type,
             .value = if (f.value_body) |body| try result(d.zir, d.owner, body, .value) else null,
             .align_body = f.align_body,
         };
@@ -124,6 +124,10 @@ pub fn readWithAlignment(zir: *const Zir, owner: Inst.Index) !Declaration {
     };
 }
 
+pub fn payloadType(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index) !Inst.Ref {
+    return result(zir, owner, body, .payload);
+}
+
 // Never skip a call, effect or branch to reach a simple result.
 fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime kind: enum { type, payload, value }) !Inst.Ref {
     const unsupported = if (kind == .value) error.UnsupportedUnionValue else error.UnsupportedUnionType;
@@ -140,7 +144,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type, .error_set_decl => if (kind == .value) return unsupported,
-        .vector_type, .optional_type => if (kind != .payload) return unsupported,
+        .vector_type, .optional_type, .error_union_type => if (kind != .payload) return unsupported,
         .decl_literal, .reify_int => if (kind != .payload) return unsupported,
         .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
         .block => {

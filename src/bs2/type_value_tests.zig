@@ -5261,6 +5261,42 @@ test "enum literal peer must initialize the selected union payload" {
     , "start"));
 }
 
+test "local tagged union layout includes error union payloads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Io = struct { pub const Cancelable = error{Canceled}; };
+        \\export fn start() u8 {
+        \\    const U = union(enum) { foo: bool, bar: Io.Cancelable!void, baz: error{Ignored}!u8 };
+        \\    const V = union(enum) { sleeper: Io.Cancelable!void };
+        \\    return @sizeOf([4]U) + @sizeOf(V) + @alignOf(U);
+        \\}
+    , "start", 28);
+}
+
+test "local tagged union argument reaches a nested factory field" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Queue(T: type) type { return struct { n: u8, pub const Item = T; }; }
+        \\fn Select(U: type) type {
+        \\    return struct {
+        \\        queue: Queue(U),
+        \\        pub fn init(buffer: []U) @This() {
+        \\            return .{ .queue = .{ .n = if (buffer.len == 0) 42 else 1 } };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { foo: bool, baz: error{Ignored}!u8 };
+        \\    var buffer: [4]U = undefined;
+        \\    const empty: Select(U) = .init(&.{});
+        \\    const full: Select(U) = .init(&buffer);
+        \\    return empty.queue.n - full.queue.n;
+        \\}
+    , "start", 41);
+}
+
 test "local tagged union switch selects the active scalar payload" {
     var session = Session.init(gpa);
     defer session.deinit();
