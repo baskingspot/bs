@@ -34469,7 +34469,7 @@ fn checkPointerReturnSpace(s: *Sema, decl: Files.Decl, proto: Ast.full.FnProto) 
     const span = p.tree.nodeToSpan(p.tree.nodeData(node).opt_node.unwrap() orelse return);
     const msg = try c.explain(s.evaluation.scratch, null) orelse return;
     s.report(decl.file, span, .{ .lowering = msg.text });
-    try s.addNote(&s.diagnostic.?, decl.file, span, msg.note);
+    if (msg.note) |note| try s.addNote(&s.diagnostic.?, decl.file, span, note);
     try s.addNote(&s.diagnostic.?, decl.file, p.tree.nodeToSpan(proto.ast.return_type.unwrap().?), "function return type declared here");
     return error.TypeMismatch;
 }
@@ -34510,6 +34510,11 @@ fn optionalCastFailure(s: *Sema, cast: Inst.As, opt: OptionalSingle) anyerror {
 
 fn conversionType(s: *Sema, elem: Program.Element, facts: pointer_type.Peers.Peer) !Conversion.Type {
     if (facts.kind == .array and facts.len == null) return error.UnsupportedSignature;
+    if (elem == .row) {
+        const row = elem.row;
+        const child = try s.conversionType(row.element(), .{ .kind = .array, .writable = false, .len = row.len(), .sentinel = row.sentinel });
+        return .{ .ptr = facts, .elem = try child.child(s.arena), .natural = elem.layout().alignment };
+    }
     if (elem == .address and !elem.address.optional and elem.address.child != null) {
         const inner = elem.address;
         const child = try s.conversionType(inner.pointee(), viewFacts(.{ .elem = inner.pointee(), .passing = inner.passing }, null));
@@ -34582,10 +34587,24 @@ fn sliceConversion(s: *Sema, site: Inst.Index, arg: Inst.Ref, dst: Program.Resul
 }
 
 fn viewFailure(s: *Sema, site: Inst.Index, arg: Inst.Ref, dst: Program.Result.Slice, len: ?u32, err: anyerror) anyerror {
-    if (err != error.TypeMismatch or s.diagnostic != null or s.failed_decl != null) return err;
+    if ((err != error.TypeMismatch and err != error.Uninitialized) or s.diagnostic != null or s.failed_decl != null) return err;
     const p = &s.file.program;
     const node = expression_site.instruction(p.zir, s.baseline, site.toRef()) orelse return err;
+    if (len) |n| try s.sliceLengthFailure(expression_site.Cast.operandNode(p.tree, node), arg, dst, n);
     return s.viewFailureAt(node, arg, dst, len, err);
+}
+
+// Length errors precede the element comparison and do not blame the parameter.
+fn sliceLengthFailure(s: *Sema, node: Ast.Node.Index, arg: Inst.Ref, dst: Program.Result.Slice, len: u32) !void {
+    const value = if (s.rejected != null and s.rejected.?.ref == arg) s.rejected.?.value else s.locals.get(s.recordSource(arg)) orelse return;
+    const to = s.conversionType(dst.elem, viewFacts(dst, len)) catch return;
+    if ((value == .undef and value.undef == .pointer and value.undef.pointer.size == .slice) or (value == .comptime_slice and value.comptime_slice.undefined_len))
+        return s.typeDiagnostic(node, "slice with undefined length cannot cast into array pointer type '{s}'", .{try to.name(s.arena)}, &.{"length of slice must be defined and match length of array type"});
+    if (value != .sequence or value.sequence.array or value.sequence.array_ptr) return;
+    const seq = value.sequence;
+    if (!try seq.knownExtent(s)) return s.typeDiagnostic(node, "coercion from slice to array pointer type '{s}' requires length to be known at compile-time", .{try to.name(s.arena)}, &.{});
+    const actual = s.knownInt(.typed(usize_type, seq.len)).?;
+    if (actual != len) return s.typeDiagnostic(node, "slice of length {d} cannot cast into array pointer type '{s}'", .{ actual, try to.name(s.arena) }, &.{"length of slice must match length of array type"});
 }
 
 fn viewFailureAt(s: *Sema, node: Ast.Node.Index, arg: Inst.Ref, dst: Program.Result.Slice, len: ?u32, err: anyerror) anyerror {
@@ -34618,14 +34637,16 @@ fn arrayInitFailure(s: *Sema, node: Ast.Node.Index, src: Program.Array, dst: Pro
             const err = s.pointerFailure(site, value, to, null, error.TypeMismatch);
             if (s.diagnostic != null or err != error.TypeMismatch) return err;
         }
-    } else if (src.elem == .scalar and src.elem.same(dst.elem)) {
-        const from = s.conversionType(src.elem, .{ .kind = .array, .writable = false, .len = @intCast(src.len()), .sentinel = src.sentinel }) catch return error.TypeMismatch;
-        var to = from;
-        to.ptr.sentinel = dst.sentinel;
-        const c: Conversion = .{ .from = from, .to = to };
-        if (try c.arrayMismatch(s.evaluation.scratch)) |msg| return s.typeDiagnostic(node, "{s}", .{msg.text}, &.{msg.note});
-    }
+    } else return s.arrayMismatch(node, .{ .elem = src.elem, .len = src.len(), .sentinel = src.sentinel }, .{ .elem = dst.elem, .len = dst.len(), .sentinel = dst.sentinel });
     return error.TypeMismatch;
+}
+
+fn arrayMismatch(s: *Sema, node: Ast.Node.Index, src: LayoutQuery.ArraySpec, dst: LayoutQuery.ArraySpec) anyerror {
+    const from = s.conversionType(src.elem, .{ .kind = .array, .writable = false, .len = std.math.cast(u32, src.len) orelse return error.TypeMismatch, .sentinel = src.sentinel }) catch return error.TypeMismatch;
+    const to = s.conversionType(dst.elem, .{ .kind = .array, .writable = false, .len = std.math.cast(u32, dst.len) orelse return error.TypeMismatch, .sentinel = dst.sentinel }) catch return error.TypeMismatch;
+    const c: Conversion = .{ .from = from, .to = to };
+    const msg = try c.arrayMismatch(s.evaluation.scratch) orelse return error.TypeMismatch;
+    return s.typeDiagnostic(node, "{s}", .{msg.text}, if (msg.note) |note| &.{note} else &.{});
 }
 
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
@@ -34636,6 +34657,9 @@ fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.T
         const host = try scratch.print("pointer host size '{d}' cannot cast into pointer host size '0'", .{range.host_size});
         const notes: []const []const u8 = if (range.offset == 0) &.{host} else &.{ host, try scratch.print("pointer bit offset '{d}' cannot cast into pointer bit offset '0'", .{range.offset}) };
         return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ try to.name(s.arena), try view.bitName(s) }, notes);
+    }
+    if (cast == null and to.ptr.kind == .slice and to.ptr.writable and (value == .tuple_storage or value == .tuple_ref)) {
+        return s.typeDiagnostic(expression_site.Cast.operandNode(s.file.program.tree, node), "cannot cast pointer to tuple to '{s}'", .{try to.name(s.arena)}, &.{"pointers to tuples can only coerce to constant pointers"});
     }
     if (value == .lane_ptr and to.ptr.kind == .c and cast == null) {
         const lane = value.lane_ptr;
@@ -34682,7 +34706,7 @@ fn explainPointer(s: *Sema, node: Ast.Node.Index, c: Conversion, cast: ?Conversi
         if (args == null or args.?.len != 1) return err;
         try s.addNote(&d, s.file, tree.nodeToSpan(args.?[0]), note);
     }
-    try s.addNote(&d, s.file, span, msg.note);
+    if (msg.note) |note| try s.addNote(&d, s.file, span, note);
     if (msg.hint) |hint| try s.addNote(&d, s.file, span, hint);
     if (cast == null) if (expression_site.returnType(tree.*, s.baseline, site)) |ty| {
         try s.addNote(&d, s.file, tree.nodeToSpan(ty), "function return type declared here");
@@ -35474,7 +35498,24 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             if (between_slices and s.values.items[n].kind == .constant and
                 s.values.items[n].kind.constant % scale.div != 0 and try s.staticAddress(view.ptr) == null)
                 count = try s.runtimeValue(n);
-            count = (try s.binary(.div_exact, usize_type, .typed(usize_type, count), .{ .literal = scale.div })).value.ref;
+            const quotient = s.binary(.div_exact, usize_type, .typed(usize_type, count), .{ .literal = scale.div }) catch |err| {
+                if (err != error.UnexpectedRemainder or s.diagnostic != null) return err;
+                const node = expression_site.instruction(s.file.program.zir, s.baseline, owner) orelse return err;
+                const scratch = s.evaluation.scratch;
+                const text = if (between_slices)
+                    try scratch.print("slice length '{d}' does not divide exactly into destination elements", .{s.knownInt(.typed(usize_type, n)) orelse return err})
+                else blk: {
+                    const facts: pointer_type.Peers.Peer = if (source == .sequence)
+                        .{ .kind = .array, .len = try source.sequence.fixedLen(s), .sentinel = source.sequence.exactSentinel(s), .writable = view.writable }
+                    else
+                        .{ .kind = .single, .writable = view.writable };
+                    const from = s.conversionType(view.elem, facts) catch return err;
+                    break :blk try scratch.print("type '{s}' does not divide exactly into destination elements", .{try from.child(scratch)});
+                };
+                s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = text });
+                return err;
+            };
+            count = quotient.value.ref;
         }
         if (scale.mul != 1) count = (try s.binary(.mul, usize_type, .typed(usize_type, count), .{ .literal = scale.mul })).value.ref;
         if (!mode.isSlice() and scale.div != 1) count = (try s.binary(.div, usize_type, .typed(usize_type, count), .{ .literal = scale.div })).value.ref;
@@ -37447,7 +37488,13 @@ fn typedAggregateAt(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.St
         const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, expression_site.Cast.operandNode(s.file.program.tree, site));
         return value;
     };
-    return s.typedAggregate(ty, rhs, stores);
+    return s.typedAggregate(ty, rhs, stores) catch |err| {
+        if (err != error.TypeMismatch or s.diagnostic != null) return err;
+        const seq = s.boundArray(rhs) orelse return err;
+        const q: LayoutQuery = .{ .sema = s, .file = s.file };
+        const dst = q.arraySpec(try s.file.program.typeOperand(ty)) catch return err;
+        return s.arrayMismatch(expression_site.Cast.operandNode(s.file.program.tree, site), .{ .elem = seq.elem, .len = try seq.fixedLen(s), .sentinel = seq.exactSentinel(s) }, dst);
+    };
 }
 
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
@@ -41083,6 +41130,19 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
         .passing = if (ty.slice.writable) .mutable_slice else .slice,
         .alignment = ty.slice.alignment,
     };
+    if (!ty.slice.optional) if (operand.toIndex()) |i| if (s.file.program.tag(i) == .array_init and !s.locals.contains(operand)) {
+        const to = try s.conversionType(slice.elem, viewFacts(slice, null));
+        const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const tree = &s.file.program.tree;
+        const first = tree.firstToken(node);
+        // Zig's init_elem location includes `.field =` and counts back
+        // from the literal's main token, not its first token.
+        const span = if (tree.isTokenPrecededByTags(first, &.{ .period, .identifier, .equal }))
+            tree.tokensToSpan(first - 3, tree.lastToken(node), tree.nodeMainToken(node) - 2)
+        else
+            tree.nodeToSpan(node);
+        return s.typeDiagnosticAt(s.file, span, "array literal requires address-of operator (&) to coerce to slice type '{s}'", .{try to.name(s.arena)}, &.{});
+    };
     var seq = if (ty.slice.optional)
         try s.optionalSliceValue(slice, operand, depth + 1)
     else
@@ -42453,7 +42513,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     continue;
                 };
                 if (try info.recordSlice(s, record)) |slice| {
-                    if (try s.storeSliceField(ptr, offset + field.offset, slice, init_field.operand, depth)) return error.UnsupportedBody;
+                    if (try s.storeSliceField(ptr, offset + field.offset, slice, init_field.operand, depth)) {
+                        if (slice.slice.elem != .row) return error.UnsupportedBody;
+                        borrows_local = true;
+                    }
                     continue;
                 }
                 if (info.tagged_union) |u| {
@@ -48741,13 +48804,19 @@ const PointerLayout = struct {
             return .{ .single = .{ .child = .{ .integer = child }, .passing = ptr.passing } };
         }
 
-        fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) !?Program.Record.FieldType {
+        fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) anyerror!?Program.Record.FieldType {
             if (f.value != .layout_only or f.underaligned) return null;
             const file = s.files.by_path.getIndex(record.file).?;
-            const zir = &s.files.by_path.values()[file].program.zir;
-            const view = try pointer.decode(zir, f.raw.ty) orelse return null;
+            const owner = s.files.by_path.values()[file];
+            const view = try pointer.decode(&owner.program.zir, f.raw.ty) orelse return null;
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
-            if (view.elem.toIndex() == null) return null;
+            const child = view.elem.toIndex() orelse return null;
+            if (owner.program.tag(child) == .array_type or owner.program.tag(child) == .array_type_sentinel) {
+                const query: LayoutQuery = .{ .sema = s, .file = owner };
+                const elem = try query.element(view.elem);
+                if (elem != .row) return null;
+                return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
+            }
             const ns: Files.Namespace = .init(file, record.inst, record.name);
             const elem = try namedElement(s, ns, view.elem, .slice) orelse return null;
             if (elem != .record and elem != .enumeration) return null;
@@ -74506,8 +74575,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             op.enum_type = named.enums[index];
             if (declared_inline and op.enum_type != null and sig.passing[index] == .value and span.len == 1) inline_tags.set(span.start);
             const table = (frame.lower(s, &sig, &op, span, depth, codes) catch |err| {
-                if (err != error.TypeMismatch or s.diagnostic != null or builtin_call or index < skip or op.value != null) return err;
+                if ((err != error.TypeMismatch and err != error.Uninitialized) or s.diagnostic != null or builtin_call or index < skip or op.value != null) return err;
                 const passing = sig.passing[index];
+                if (passing == .mutable_array or passing == .const_array) {
+                    const param = sig.parameter(index);
+                    try s.sliceLengthFailure(op.node(s), arg, param.sequenceType(), param.array_len);
+                }
+                if (err != error.TypeMismatch) return err;
                 const failure = if (passing.isSingle()) blk: {
                     const rejected = s.rejected orelse return err;
                     if (rejected.ref != arg) return err;

@@ -192,6 +192,31 @@ test "a single-element slice addresses the selected enum tuple field" {
     , "start", 42);
 }
 
+test "sequence conversion diagnostics distinguish arrays, tuple storage and unbounded pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a = [_]u8{1,2}; const b: [2]u16 = a; _ = b; return 0; }", "main"));
+    try testing.expect(s.diagnostic.?.reason == .lowering);
+    try testing.expectEqualStrings("expected type '[2]u16', found '[2]u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var pair = .{ 1, 2 }; _ = @as([]u16, &pair); return 0; }", "main"));
+    try testing.expectEqualStrings("cannot cast pointer to tuple to '[]u16'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const p: [*]const u8 = \"ab\"; _ = @as([]const u8, p); return 0; }", "main"));
+    try testing.expectEqualStrings("expected type '[]const u8', found '[*]const u8'", s.diagnostic.?.reason.lowering);
+}
+
+test "a slice field needs the address of its array of rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const S = struct { cells: []const [3]u16 };\nexport fn main() u8 {\n    const v = S{ .cells = ";
+    const suffix = "[_][3]u16{[_]u16{1,2,3}} }; _ = v; return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ suffix, "main"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("array literal requires address-of operator (&) to coerce to slice type '[]const [3]u16'", d.reason.lowering);
+    try testing.expectEqual(prefix.len + "[_][3".len, d.span.main);
+    try tests.checkSource(&s, prefix ++ "&" ++ suffix, "main", 42);
+}
+
 test "copying back an input slice cannot publish a sibling stack slice" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -7903,10 +7928,13 @@ test "known slice bounds survive array pointer arguments and returns" {
     ;
     try tests.checkSource(&s, prefix ++ "const xs: []const u8 = get(); return xs[0] + xs[1]; }", "main", 195);
     try tests.checkSource(&s, prefix ++ "const xs: [:0]const u8 = \"ab\"; return read(xs); }", "main", 195);
-    inline for (.{ "\"a\"", "\"abc\"" }) |literal| {
+    inline for (.{ "\"a\"", "\"abc\"" }, .{ "1", "3" }) |literal, len| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs: [:0]const u8 = " ++ literal ++ "; return read(xs); }", "main"));
+        try testing.expect(s.diagnostic.?.reason == .lowering);
+        try testing.expectEqualStrings("slice of length " ++ len ++ " cannot cast into array pointer type '*const [2]u8'", s.diagnostic.?.reason.lowering);
     }
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var a = [_]u8{ 1, 2 }; const xs: []u8 = &a; return read(xs); }", "main"));
+    try testing.expectEqualStrings("coercion from slice to array pointer type '*const [2]u8' requires length to be known at compile-time", s.diagnostic.?.reason.lowering);
 }
 
 test "array pointer assignment checks the slice sentinel separately from its length" {

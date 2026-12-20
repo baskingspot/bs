@@ -13709,6 +13709,7 @@ test "slice casts group bytes even when neither stride divides the other" {
     , "main", 23);
     const tail = " = pairs[0..2]; const out: [][3]u8 = @ptrCast(part); return out.len; }";
     try testing.expectError(error.UnexpectedRemainder, s.begin(head ++ "const part: *[2][2]u8" ++ tail, "main"));
+    try testing.expectEqualStrings("type '[2][2]u8' does not divide exactly into destination elements", s.diagnostic.?.reason.lowering);
     try tests.checkSource(&s, head ++ "const part: [][2]u8" ++ tail, "main", error.UnexpectedRemainder);
 }
 

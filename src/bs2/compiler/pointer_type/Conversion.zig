@@ -48,7 +48,7 @@ from: Type,
 to: Type,
 
 pub const Cast = struct { alignment: bool = false, constant: bool = false, volatile_: bool = false };
-pub const Issue = enum { alignment, constant, volatile_, zero, space, child, length, sentinel };
+pub const Issue = enum { alignment, constant, volatile_, zero, space, child, length, sentinel, unbounded };
 
 pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     const src = c.from.ptr;
@@ -81,12 +81,14 @@ pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     }
     if (dst.kind == .array and src.kind == .single and dst.len != 1) return .child;
     if (dst.sentinel != null and dst.sentinel != src.sentinel) return .sentinel;
-    return if (stronger and !empty) .alignment else null;
+    if (stronger and !empty) return .alignment;
+    if (dst.kind == .slice and src.kind != .slice and src.kind != .array) return .unbounded;
+    return null;
 }
 
 pub const Message = struct {
     text: []const u8,
-    note: []const u8,
+    note: ?[]const u8 = null,
     operand_note: ?[]const u8 = null,
     hint: ?[]const u8 = null,
 };
@@ -104,7 +106,7 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
         },
         .constant => .{ .text = "@ptrCast discards const qualifier", .note = "use @constCast to discard const qualifier" },
         .volatile_ => .{ .text = "@ptrCast discards volatile qualifier", .note = "use @volatileCast to discard volatile qualifier" },
-        .zero, .space, .child, .length, .sentinel => unreachable,
+        .zero, .space, .child, .length, .sentinel, .unbounded => unreachable,
     };
     const arrays = c.from.ptr.kind == .array and c.to.ptr.kind == .array;
     const decay = c.from.ptr.kind == .array and c.to.ptr.kind != .array and c.to.ptr.kind != .single;
@@ -120,8 +122,9 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
             .space => try arena.print("address space '{t}' cannot cast into address space '{t}'", .{ c.from.space, c.to.space }),
             .zero => try arena.print("'{s}' could have null values which are illegal in type '{s}'", .{ src, dst }),
             .alignment => try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ c.from.alignment(), c.to.alignment() }),
-            .child => try arena.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ if (decay) c.from.elem else try c.from.child(arena), try c.to.child(arena) }),
+            .child => try arena.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ if (decay) c.from.elem else try c.from.child(arena), if (c.from.ptr.kind == .slice) c.to.elem else try c.to.child(arena) }),
             .length => unreachable,
+            .unbounded => null,
             .sentinel => try c.sentinelNote(arena, "pointer"),
         },
         .hint = detail,
@@ -129,7 +132,9 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
 }
 
 pub fn arrayMismatch(c: Conversion, arena: Allocator) !?Message {
-    const detail = try c.arrayDetail(arena, c.issue(null) orelse return null) orelse return null;
+    const problem = c.issue(null) orelse return null;
+    const detail = try c.arrayDetail(arena, problem);
+    if (detail == null and problem != .child) return null;
     return .{
         .text = try arena.print("expected type '{s}', found '{s}'", .{ try c.to.child(arena), try c.from.child(arena) }),
         .note = detail,
@@ -177,6 +182,19 @@ test "implicit and explicit pointer conversions blame different qualifiers first
     try expect(Issue.zero, c.issue(null).?);
     c.from.ptr.allow_zero = false;
     try expect(null, c.issue(null));
+}
+
+test "only slices and pointers to arrays supply an implicit slice bound" {
+    const dst: Type = .{ .elem = "u16", .natural = 2, .ptr = .{ .kind = .slice, .writable = false } };
+    for (std.enums.values(@import("Peers.zig").Kind)) |kind| {
+        var c: Conversion = .{ .from = dst, .to = dst };
+        c.from.ptr.kind = kind;
+        if (kind == .array) c.from.ptr.len = 3;
+        const bounded = kind == .slice or kind == .array;
+        try std.testing.expectEqual(bounded, c.issue(null) == null);
+        c.to.ptr.writable = true;
+        try std.testing.expectEqual(Issue.constant, c.issue(null).?);
+    }
 }
 
 test "array conversions distinguish the stored endpoint from an empty view" {
