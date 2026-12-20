@@ -2543,6 +2543,17 @@ test "array initialization publishes one complete table and charges each back ed
     }
 }
 
+test "comptime calls narrow each actual return without relaxing runtime returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const narrow = "fn narrow(x: usize) u5 { var n: usize = 0; while (n < x) n += 1; return n; }";
+    const head = narrow ++ "const items = make: { var a: [2]u5 = undefined; for (&a, 0..) |*v, i| v.* = narrow(i + ";
+    const end = "); break :make a; }; export fn start() u8 { return items[1]; }";
+    try tests.checkSource(&s, head ++ "30" ++ end, "start", 31);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "31" ++ end, "start"));
+    try testing.expectError(error.NarrowingReturn, s.begin(narrow ++ "export fn start() u8 { return narrow(30); }", "start"));
+}
+
 test "factory array block resolves the captured integer width" {
     var s = Session.init(gpa);
     defer s.deinit();

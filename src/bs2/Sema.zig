@@ -30951,9 +30951,9 @@ fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror
     }
     if (ty == .boolean) return s.boolValue(ref, depth) catch |err| return s.scalarFailure(err, ty, ref);
     const operand = s.expression(ref, depth, ty.integer) catch |err| return s.scalarFailure(err, ty, ref);
-    // A constant initializer's loop counter is SSA while lowering. Check
-    // each actual value when the interpreter executes the conversion.
-    if (s.evaluation.depth != 0 and s.caller.decl.kind == .@"const" and s.in_loop) return s.intCast(operand, ty.integer, true);
+    // Loop counters and callee results can still be SSA during comptime
+    // lowering. Check each actual value when the interpreter runs the cast.
+    if (s.evaluation.depth != 0) return s.intCast(operand, ty.integer, true);
     return s.coerceInContext(operand, ty.integer, .{ .scalar = ref });
 }
 
