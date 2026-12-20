@@ -1444,9 +1444,10 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         .constant, .alloc, .data, .merge, .loop_param => {},
         .return_address => if (mode != .handle and mode != .context and mode != .receiver and purpose != .address_loan) return .empty,
         .poison => |p| {
-            if (mode != .handle and mode != .context and mode != .receiver and (expanded or mode != .address)) return .empty;
-            // Poison yields its destination, so charge it even for a write.
-            scan.use(p.dst);
+            if (mode != .handle and mode != .context and mode != .receiver and mode != .address) return .empty;
+            // Poison yields its destination. An expansion can defer a direct
+            // input to uses of that result, just as for a single offset.
+            if (!expanded or mode != .address or p.dst >= f.first) scan.use(p.dst);
             scan.use(p.bytes);
         },
         .atomic_load => if (mode != .context) return .empty,
@@ -1575,10 +1576,11 @@ const ExpandedScan = struct {
     values: []const ir.Value,
 
     fn use(s: *ExpandedScan, ref: ir.Ref) void {
-        // Only one offset from a caller address can be deferred to its use.
-        // A second offset charges the first before it loses its identity.
+        // Defer at most one operation on a caller address. A second
+        // operation charges the first before it loses its identity.
         const base = if (ref >= s.first and ref - s.first < s.values.len) blk: {
             const v = s.values[ref - s.first];
+            if (v.kind == .poison) break :blk v.kind.poison.dst;
             if (v.kind == .binary and v.kind.binary.op == .add) break :blk v.kind.binary.lhs;
             break :blk ref;
         } else ref;
@@ -1743,7 +1745,7 @@ test "a dispatch uses one handle for the table and context and the original rece
 }
 
 test "an expanded receiver and its hidden slot can be read but not forwarded" {
-    const values = [_]ir.Value{
+    var values = [_]ir.Value{
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
@@ -1760,6 +1762,11 @@ test "an expanded receiver and its hidden slot can be read but not forwarded" {
         body.result = alias;
         try testing.expect(!Receiver.reads(body, 2));
         body.result = 4;
+        values[3].kind = .{ .poison = .{ .dst = alias, .bytes = 2 } };
+        try testing.expect(!Receiver.reads(body, 2));
+        args[2] = 2;
+        try testing.expect(Receiver.reads(body, 2));
+        values[3].kind = .{ .load = .{ .ptr = 1, .offset = 0 } };
     }
 }
 

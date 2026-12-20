@@ -10927,6 +10927,34 @@ test "a writable local record beside a handle may receive a copy but not escape"
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded cleanup can copy a receiver's bytes but cannot publish its address" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct {
+        \\    bytes: [2]u8,
+        \\    inline fn finish(self: *Item, h: Handle) void {
+        \\        const saved: *usize = @ptrCast(@alignCast(h.ctx));
+        \\        saved.* =
+    ;
+    const tail =
+        \\;
+        \\        self.* = undefined;
+        \\    }
+        \\};
+        \\fn make() Item { return .{ .bytes = .{ 9, 42 } }; }
+        \\fn run(h: Handle) void {
+        \\    var item = make();
+        \\    item.finish(h);
+        \\}
+        \\fn invoke(p: *anyopaque) void { run(.{ .ctx = p }); }
+        \\export fn start() usize { var saved: usize = 0; invoke(&saved); return saved; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "self.bytes[1]" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "@intFromPtr(self)" ++ tail, "start"));
+}
+
 test "an expanded reader lends bytes to a copied dispatch receiver only until publication" {
     const head =
         \\const Ops = struct { read: *const fn (?*anyopaque, *const Name) Error!Result };

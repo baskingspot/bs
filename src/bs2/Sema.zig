@@ -63449,6 +63449,15 @@ const CallArguments = struct {
         if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return .none;
         if (!writer.owned or !writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
         const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
+        // If only the receiver's inline storage is local, copying bytes
+        // and clearing the receiver cannot lend its address to the handle.
+        if (has_receiver and index == 1 and slot == 1 and a.layout.count == 2 and !s.in_loop and
+            !writer.local and !handle.local and s.values.items[a.inputs[slot]].kind == .parameter)
+        {
+            var body = proof;
+            body.values = s.values.items;
+            if (call_borrow.Receiver.reads(body, a.inputs[slot])) return .bytes;
+        }
         if (s.values.items[ptr].kind != .alloc) return .none;
         // A byte-only helper can still update a descriptor in the local
         // writer. Check where its stores land when we own both contexts.
