@@ -6091,6 +6091,38 @@ test "only narrowing observes the imported inferred body across edits" {
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "narrowing checks transitive inferred exits with runtime parameters across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const sink = @import("sink.zig");
+        \\fn write(n: u8) !void {
+        \\    const count = switch (n) { 0 => return, else => n + 1 };
+        \\    try sink.put(count);
+        \\}
+        \\fn relay(n: u8) !void { return write(n); }
+        \\fn output(n: u8) error{Full}!void { try relay(n); }
+        \\export fn start() u8 {
+        \\    output(0) catch return 1;
+        \\    output(2) catch return 2;
+        \\    output(4) catch return 42;
+        \\    return 3;
+        \\}
+    ;
+    const good = "pub fn put(n: u8) error{Full}!void { if (n > 4) return error.Full; }";
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "sink.zig", .bytes = good } };
+    try tests.checkFiles(&s, &files, "start", 42);
+    // A declared error counts even when no invocation here can produce it.
+    files[1].bytes = "pub fn put(n: u8) error{Full,Closed}!void { if (n > 4) return error.Full; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = "pub fn put(n: u8) !void { if (n == 77) return error.Closed; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = "pub fn put(n: u8) anyerror!void { if (n > 4) return error.Full; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = good;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "narrowing cannot assume forwarded or imported errors are local literals" {
     var s = Session.init(gpa);
     defer s.deinit();

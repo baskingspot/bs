@@ -55354,8 +55354,15 @@ fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Nod
         if (binding.decl.instance.len != 0 or binding.decl.enclosing != null) return error.TypeMismatch;
         binding.dependency.inferred_source = binding.decl.source();
         break :blk set.missingInferred(&binding.decl.file.program, binding.decl.decl) catch |err| {
-            if (try s.inferredSetName(call) != null) return err;
-            return s.propagationMismatch(dest, call, node, null);
+            if (err != error.TypeMismatch) return err;
+            if (try s.inferredSetName(call) == null) return s.propagationMismatch(dest, call, node, null);
+            // The local proof cannot follow calls. Collect the frame's exits
+            // with runtime arguments, including errors forwarded by helpers.
+            const inferred = s.frameErrors(binding.decl, false) catch |failure| switch (failure) {
+                error.UnsupportedSignature, error.UnsupportedExpression => return error.TypeMismatch,
+                else => return failure,
+            };
+            break :blk set.missing(inferred);
         };
     };
     if (missing) |name| return s.propagationMismatch(dest, call, node, name);
