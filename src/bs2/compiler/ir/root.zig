@@ -854,7 +854,7 @@ pub const Value = struct {
         bit_count: BitCount,
         shift: struct { op: Shift, operand: Ref, count: Ref },
         /// Logical bits for padded unsigned arithmetic and signed quotients; zero uses storage width.
-        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0, pointer_check: enum { none, offset, distance, parent } = .none },
+        binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0, pointer_check: enum { none, offset, distance, parent } = .none, field_key: u8 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
         /// A multiword operation combines all lost bits in one word. Trap if any are set.

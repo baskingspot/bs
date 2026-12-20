@@ -67,17 +67,17 @@ test "float comparison returns a boolean but a cast can still carry borrowed bit
     }
 }
 
-test "only parent recovery requires room before a callback receiver" {
+test "only parent recovery requires a matching field and room before a callback receiver" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]u32{ 8, 16 }) |prefix| {
+    for ([_]u32{ 8, 16, 16, 16 }, [_]u8{ 0, 0, 1, 2 }) |prefix, field| {
         const values = [_]ir.Value{
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = prefix - 8, .value = 0 } } },
             .{ .width = .qword, .kind = .{ .constant = prefix } },
-            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3, .field_key = field } } },
             .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
             .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
             .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
@@ -88,11 +88,12 @@ test "only parent recovery requires room before a callback receiver" {
             const leaf = try analyze(a, &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .constant = 16 } },
-                .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_wrap, .lhs = 0, .rhs = 1, .pointer_check = if (parent) .parent else .none } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_wrap, .lhs = 0, .rhs = 1, .pointer_check = if (parent) .parent else .none, .field_key = if (parent) 1 else 0 } } },
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 8, .numeric_field = true } } },
             }, &.{}, 3);
             const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{1}}), .init(leaf, &.{}) });
-            try testing.expectEqual(parent and prefix < 16, summaries[0].closed());
+            try testing.expectEqual(parent and (prefix < 16 or field == 2), summaries[0].closed());
+            if (field != 0) continue;
             const forward = try analyze(a, &.{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },

@@ -25827,8 +25827,12 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     .slots = try s.vectorField(obj.record, member, field.lhs, i.toRef()),
                     .is_volatile = false,
                 } };
+                const before = s.values.items.len;
+                const ptr = try s.fieldPtr(obj.record.ptr, member.offset);
+                const projection = &s.values.items[ptr].kind;
+                if (ty.kind == .auto and ptr >= before and projection.* == .binary and projection.binary.op == .add) projection.binary.field_key = fieldKey(member.name);
                 return (FieldAddress{
-                    .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                    .ptr = ptr,
                     .elem = member.ty.addressElement() orelse return error.TypeMismatch,
                     .writable = obj.record.writable(field.lhs),
                     .local = obj.record.borrow == .none or obj.record.local_projection,
@@ -68104,7 +68108,10 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     };
     // Only an ill-defined layout requires a field of an actual parent.
     const kind = &s.values.items[address.ptr].kind;
-    if (elem == .record and elem.record.kind == .auto and address.ptr >= start and kind.* == .binary and kind.binary.op == .sub_wrap) kind.binary.pointer_check = .parent;
+    if (elem == .record and elem.record.kind == .auto and address.ptr >= start and kind.* == .binary and kind.binary.op == .sub_wrap) {
+        kind.binary.pointer_check = .parent;
+        kind.binary.field_key = fieldKey(name);
+    }
     // A forwarded field pointer says nothing about the lifetime of a
     // sibling table. Recovery permits reading it, not publishing it.
     if (elem == .record and elem.record.hasBorrow(.record_address)) {
@@ -78693,6 +78700,11 @@ fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref,
     if (member.ty == .record) return s.recordCopy(value.record);
     if (value == .sequence and value.sequence.array) return s.arrayCopy(value.sequence);
     return value;
+}
+
+// Only unequal keys rule out a parent. Collisions keep extra callbacks.
+fn fieldKey(name: []const u8) u8 {
+    return @truncate(std.hash.Wyhash.hash(0, name));
 }
 
 fn fieldPtr(s: *Sema, ptr: ir.Ref, offset: u32) !ir.Ref {
