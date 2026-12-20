@@ -9428,7 +9428,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
         };
-        if (context) |c| if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+        if (context) |c| if (c.factory.nominal == null) if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
             const arg = try c.factory.capture(p, slot);
             if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {
                 if (arg.type_arg.is(.void_type)) break :blk .{ .error_void = set };

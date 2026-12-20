@@ -125,6 +125,38 @@ test "factory options retain both words of a captured integer" {
     , "start", 10);
 }
 
+test "a computed factory result reflects the callback parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { result: T }; }
+        \\fn run(f: anytype) Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) { return .{ .result = f() }; }
+        \\fn answer() u8 { return 42; }
+        \\export fn start() u8 { return run(answer).result; }
+    , "start", 42);
+}
+
+test "a nested extern factory copy preserves a nominal tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+            \\const Value = @import("lib.zig").Cell;
+            \\const Inner = extern struct { state: Value(State), const State = enum(u32) { idle, busy = 42 }; };
+            \\const Outer = struct { inner: Inner };
+            \\fn wrap(arg: Inner) Outer { return .{ .inner = arg }; }
+            \\export fn start() u8 {
+            \\    const o = wrap(.{ .state = .init(.busy) });
+            \\    const bytes: [*]const u8 = @ptrCast(&o);
+            \\    return bytes[0];
+            \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+            \\pub fn Cell(comptime T: type) type { return extern struct { raw: T, pub fn init(x: T) @This() { return .{ .raw = x }; } }; }
+        },
+    }, "start", 42);
+}
+
 test "a nested parameter copy preserves defaulted factory fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

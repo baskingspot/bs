@@ -18667,6 +18667,7 @@ const NamedParams = struct {
         defer s.resumeOutput(&child);
         const start = child.values.items.len;
         for (instance, 0..) |arg, i| switch (arg) {
+            .function => |key| try child.locals.put(s.arena, call.params[i].toRef(), try child.callbackLocal(call.params[i], .{ .returned = key })),
             .type_arg => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .type_value = ty }),
             .record_type => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .record_type = ty }),
             .inline_enum => |e| try child.locals.put(s.arena, call.params[i].toRef(), .{ .enum_type = e }),
@@ -44834,9 +44835,13 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), u.storage.layout);
                 continue;
             };
-            // The default's specialization lives in scratch. Use its field types
-            // for this copy without retaining them in the enclosing signature.
-            const view = member.array_view orelse if (!member.underaligned) member.default_factory else null;
+            // A nominal extern wrapper hides the carrier's operations, but
+            // copying its storage does not need to interpret the tag.
+            if (member.factory) |child| if (!member.underaligned and child.kind == .@"extern" and child.factory.?.nominal != null) {
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), child.layout);
+                continue;
+            };
+            const view = member.array_view orelse if (!member.underaligned) member.default_factory orelse member.factory else null;
             field.ty = if (view) |child| .{ .record = child } else try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
         }
         if (field.ty == .array_storage or field.ty == .array or field.ty == .optional_records) {
