@@ -829,6 +829,29 @@ test "return switch initializes a record or forwards a bare error call" {
     , "run", 42);
 }
 
+test "a terminal tagged switch in an expanded helper propagates payload errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { number: []const u8, array_end, other: [3]u8 };
+        \\fn next(s: []const u8) !U { return .{ .number = s }; }
+        \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+        \\fn check(u: U) !void {
+        \\    try expect(u != .array_end);
+        \\    switch (u) {
+        \\        .number => |v| { try expect(v.len == 2); },
+        \\        else => {},
+        \\    }
+        \\}
+        \\fn run(s: anytype) !void { const a = try next(s); try check(a); }
+        \\fn attempt(s: []const u8) u8 {
+        \\    run(s) catch |err| return if (err == error.Bad) 41 else 0;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return attempt("ab") + attempt("x"); }
+    , "start", 42);
+}
+
 test "a terminal tagged switch breaks to its enclosing value arm or returns" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

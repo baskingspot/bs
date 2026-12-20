@@ -8727,7 +8727,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (loop.target == s.value_block and switch_cases.exitArm(p.zir, dispatch, loop.target) != null) .known_statement else .inline_loop
                         else
                             .loop_statement;
-                        if (try s.runtimeStatementSwitch(block, stmt, result, depth, mode)) return true;
+                        if (try s.runtimeStatementSwitch(block, stmt, result, depth, mode, null)) return true;
                         continue;
                     }
                     if (count == statements.len and s.deferred.items.len == 0 and index + 1 < body.len) {
@@ -8742,9 +8742,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                                 .dbg_stmt, .restore_err_ret_index_fn_entry, .restore_err_ret_index_unconditional => {},
                                 else => return unsupported,
                             };
-                            const key, const sw = try s.decodeSwitch(block, depth, if (success) .returns else .statement);
-                            try s.returnSwitch(block, key, sw, result, stmt, depth, ret, null);
-                            return true;
+                            const mode: switch_cases.Mode = if (success) .returns else .statement;
+                            if (try s.runtimeStatementSwitch(block, stmt, result, depth, mode, ret)) return true;
+                            continue;
                         }
                     }
                     const operand = try s.infer(p.zir.getSwitchBlock(block).main_operand, depth + 1, null);
@@ -56147,7 +56147,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     defer s.endSelection(inst, sel);
                     const target = try switch_cases.statement(sel.index, p.tree, node);
                     if (!try s.selectedStatements(inst, target, sel.body, result, 0)) continue;
-                } else if (!try s.runtimeStatementSwitch(inst, node, result, 0, .loop_statement)) continue;
+                } else if (!try s.runtimeStatementSwitch(inst, node, result, 0, .loop_statement, null)) continue;
                 closed = try s.closedRepeat(header);
                 break;
             },
@@ -56334,7 +56334,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         if (!try s.selectedStatements(guard, target, sel.body, result, 0)) continue;
                     } else {
                         if (p.tag(guard) == .switch_block_ref) return error.UnsupportedBody;
-                        if (!try s.runtimeStatementSwitch(guard, node, result, 0, .loop_statement)) continue;
+                        if (!try s.runtimeStatementSwitch(guard, node, result, 0, .loop_statement, null)) continue;
                     }
                     closed = try s.closedRepeat(header);
                     break;
@@ -58406,7 +58406,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
                 return s.selectedStatements(expr, node, sel.body, result, depth + 1);
             }
             const ty = result orelse return error.UnsupportedBody;
-            return s.runtimeStatementSwitch(expr, target, ty, depth + 1, if (s.loop_continue != null) .loop_statement else .returns);
+            return s.runtimeStatementSwitch(expr, target, ty, depth + 1, if (s.loop_continue != null) .loop_statement else .returns, null);
         }
         if (is_loop) {
             if (p.tag(expr) != .loop and p.tag(expr) != .block_inline) return error.UnsupportedBody;
@@ -81580,7 +81580,7 @@ fn switchPointee(s: *Sema, block: Inst.Index) !?UnionSlot {
     return slot;
 }
 
-fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode) !bool {
+fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result: Program.Result, depth: u32, mode: switch_cases.Mode, tail: ?Inst.Index) !bool {
     var temporary: ?Inst.Ref = null;
     defer if (temporary) |ref| assert(s.locals.swapRemove(ref));
     const key, const sw = if (try s.switchPointee(i)) |slot| try s.pointeeSwitch(i, depth, mode, slot) else blk: {
@@ -81607,6 +81607,12 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
         }
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
+    // Tagged fields join their live prongs above and reach the tail once.
+    // Scalar dispatch can instead close each prong against the return.
+    if (tail) |ret| {
+        try s.returnSwitch(i, key, sw, result, node, depth, ret, null);
+        return true;
+    }
     return s.statementSwitch(i, node, key, sw, result, depth) catch |err| {
         if (err == error.UnsupportedBody and s.diagnostic == null and s.knownInt(key) == null)
             try s.checkSwitchPeers(i, node, sw);
