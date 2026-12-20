@@ -8,6 +8,62 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested factory result keeps the captured enum pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Key = enum(u32) { first = 7, second = 42, _ };
+        \\const Other = enum(u32) { first = 7, second = 42, _ };
+        \\fn Table(comptime K: type, comptime P: type) type {
+        \\    return struct {
+        \\        const Entry = struct { key: *
+    ;
+    const body =
+        \\ };
+        \\        fn get(keys: []K) error{Empty}!Entry {
+        \\            if (keys.len == 0) return error.Empty;
+        \\            return .{ .key = &keys[0] };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var keys: [2]Key = undefined;
+        \\    keys[1] = .first;
+        \\    const entry = Table(Key,
+    ;
+    const tail =
+        \\).get(keys[1..]) catch return 1;
+        \\    if (entry.key.* != .first) return 2;
+        \\    entry.key.* = .second;
+        \\    return @backingInt(keys[1]);
+        \\}
+    ;
+    const valid = source ++ "P" ++ body ++ "Key" ++ tail;
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const P" ++ body ++ "Key" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "P" ++ body ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
+test "a generic layout query borrows the enum factory until expansion finishes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum(u8) { a = 17, b = 29 };
+        \\fn alignment(comptime T: type, n: u8) u8 { return @alignOf(T) + n; }
+        \\fn Table(comptime K: type) type {
+        \\    return struct {
+        \\        size: u32 = 0,
+        \\        const Self = @This();
+        \\        fn score(key: K) u8 { return alignment(Self, @backingInt(key)); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(Key).score(.b); }
+    , "start", 33);
+    // A queued alignment body would retain the caller's temporary Self factory.
+    for (s.committed.?.units.keys()) |key| try testing.expect(std.mem.find(u8, key, ":alignment") == null);
+}
+
 test "a factory method passes a sibling alias of an imported record as a type argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

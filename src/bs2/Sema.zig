@@ -7482,7 +7482,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
             .single => |one| Program.Result.Single.scalar(one.child, one.passing).typeValue(),
-            .tuple_enum_pointer => |ptr| .{ .tuple_pointer = ptr },
+            .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
                 .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, .slice, slice.alignment) }
             else
@@ -15166,7 +15166,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
-        .tuple_enum_pointer => unreachable,
+        .enum_pointer => return error.UnsupportedBody,
         .scalar => |ty| blk: {
             if (!field.fixed and initializer == .undef) break :blk .undefined_default;
             if (initializer.toIndex()) |i| eval: {
@@ -21571,7 +21571,7 @@ const NamedParams = struct {
             const ty: Program.Record.FieldType = if (item.ty == .tuple_record) .{
                 .record = try s.tupleFieldRecord(item.ty),
             } else if (item.ty == .tuple_pointer and try s.tuplePointerEnum(item.ty) != null) .{
-                .tuple_enum_pointer = item.ty.tuple_pointer,
+                .enum_pointer = item.ty.tuple_pointer,
             } else if (item.ty == .tuple_pointer) .{ .record_pointer = .{
                 .target = null,
                 .captured = try s.tupleFieldRecord(item.ty),
@@ -43134,10 +43134,15 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 }
 
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
-    if (ty == .single) {
+    if (ty == .single or ty == .enum_pointer) {
         if (operand == .undef) {
             try s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = .{ .integer = usize_type } });
             return false;
+        }
+        if (ty == .enum_pointer) {
+            const slot = try s.enumFieldAddress(ty.enum_pointer, operand, depth);
+            try s.storeAddress(ptr, offset, slot.ptr);
+            return slot.local_storage;
         }
         const value = try s.coerceSingle(operand, depth, .scalar(ty.single.child, ty.single.passing));
         if (value == .scalar_ptr) {
@@ -44181,7 +44186,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.descriptor.ptr } } });
                 borrows_local = borrows_local or value.descriptor.local_storage;
             },
-            .record_slice, .tuple_enum_pointer => return error.UnsupportedBody,
+            .record_slice => return error.UnsupportedBody,
             .sentinel_slice => {
                 const seq = if (optionalSentinelBytes(field.ty))
                     try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
@@ -44215,7 +44220,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     if (address.local) borrows_local = true;
                 }
             },
-            .record_pointer, .single, .optional_single => {
+            .record_pointer, .single, .enum_pointer, .optional_single => {
                 const local = s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth) catch |err| {
                     if (err == error.UnsupportedBody and field.ty == .record_pointer) try s.checkRecordAddress(record, field.ty.record_pointer, init_field);
                     return err;
@@ -55301,12 +55306,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (!slot.writable) return error.TypeMismatch;
         return s.storeExtended(slot.ptr, slot.ty, try s.infer(store.rhs, 0, null));
     }
-    if (s.pointerLocal(store.lhs)) |dest| if (dest == .enum_slot) {
-        const slot = dest.enum_slot;
-        if (!slot.writable) return error.TypeMismatch;
-        if (slot.ty.tag.bits() <= 64) return s.storeTag(slot.ptr, 0, slot.ty, store.rhs, 0);
-        return s.storeWideEnum(slot.ptr, slot.ty, store.rhs);
-    };
+    if (s.pointerLocal(store.lhs)) |dest| if (dest == .enum_slot) return dest.enum_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .indirect_vector_slot) {
         const slot = dest.indirect_vector_slot;
         const src = try s.indirectValue(.{ .vector = slot.ty }, try s.infer(store.rhs, 0, null));
@@ -55547,7 +55547,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (field.ty.tagged.has_slice and s.locals.get(field.base).? == .incomplete_pointer) s.retention.stores_descriptor = true;
             return;
         }
-        if ((field.ty == .record_pointer or field.ty == .single or field.ty == .optional_single) and store.rhs != .null_value) {
+        if ((field.ty == .record_pointer or field.ty == .single or field.ty == .enum_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
             const owner = field.record orelse return error.UnsupportedBody;
             const dest = s.locals.get(field.base) orelse return error.UnsupportedBody;
@@ -55863,6 +55863,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (proj.obj != .record) return error.UnsupportedBody;
         const record = proj.obj.record;
         const field = record.ty.fields[try record.ty.fieldIndex(proj.name)];
+        if (field.ty == .enum_pointer) {
+            const dest = try s.recordField(record, field, proj.base, base);
+            return dest.enum_slot.store(s, store.rhs);
+        }
         if (field.ty != .single or field.ty.single.child != .void_value) return error.UnsupportedBody;
         if (!field.ty.single.passing.writableSingle()) return error.TypeMismatch;
         // A void store evaluates its RHS without reading the pointer word,
@@ -70158,6 +70162,19 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     return if (kind == .constant) .{ .bits = kind.constant } else null;
 }
 
+fn enumFieldAddress(s: *Sema, ty: @FieldType(Program.Record.FieldType, "enum_pointer"), arg: Inst.Ref, depth: u32) !EnumSlot {
+    const e = (try s.tuplePointerEnum(.{ .tuple_pointer = ty })).?;
+    const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
+    _ = try obj.enumAddress(e, ty.mutable, .{
+        .elem = .{ .scalar = .{ .integer = try e.runtimeTag() } },
+        .passing = if (ty.mutable) .writable else .read_only,
+        .alignment = ty.alignment,
+        .array_len = 0,
+        .tagged_optional = false,
+    });
+    return obj.enum_slot;
+}
+
 fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
     const r = NominalType.fromTuple(s.files, ty).?;
     const p = &r.file.program;
@@ -71240,6 +71257,12 @@ const EnumSlot = struct {
 
     fn load(slot: EnumSlot, s: *Sema) !Local {
         return s.readTag(slot.ty, .{ .ptr = slot.ptr, .offset = 0, .numeric_field = slot.numeric_field });
+    }
+
+    fn store(slot: EnumSlot, s: *Sema, rhs: Inst.Ref) !void {
+        if (!slot.writable) return error.TypeMismatch;
+        if (slot.ty.tag.bits() <= 64) return s.storeTag(slot.ptr, 0, slot.ty, rhs, 0);
+        return s.storeWideEnum(slot.ptr, slot.ty, rhs);
     }
 };
 const CallResult = union(enum) {
@@ -73431,17 +73454,9 @@ const CallOperand = struct {
                         continue;
                     }
                     const ty = field.ty.tuple_pointer;
-                    if (member.ty == .tuple_enum_pointer) {
-                        const e = (try s.tuplePointerEnum(field.ty)).?;
-                        const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
-                        const ptr = try obj.enumAddress(e, ty.mutable, .{
-                            .elem = .{ .scalar = .{ .integer = try e.runtimeTag() } },
-                            .passing = if (ty.mutable) .writable else .read_only,
-                            .alignment = ty.alignment,
-                            .array_len = 0,
-                            .tagged_optional = false,
-                        });
-                        value.* = .typed(.{ .integer = usize_type }, ptr);
+                    if (member.ty == .enum_pointer) {
+                        const slot = try s.enumFieldAddress(ty, arg, depth);
+                        value.* = .typed(.{ .integer = usize_type }, slot.ptr);
                         continue;
                     }
                     const child = member.ty.record_pointer.captured.?;
@@ -77915,6 +77930,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             // The element's declaration index is valid only in this revision.
             if (instance[index] == .type_arg and instance[index].type_arg == .record_array) inline_only = true;
+            // A record passed as a type can still point into its caller's factory scope.
+            if (instance[index] == .record_type) {
+                var factory: ?*const Program.Factory = instance[index].record_type.record.factory;
+                while (factory) |f| : (factory = f.parent) inline_only = inline_only or borrowsScope(f);
+            }
             if (instance[index] == .factory_type or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
@@ -84697,7 +84717,13 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
-        .tuple_enum_pointer => error.UnsupportedExpression,
+        .enum_pointer => |ty| .{ .enum_slot = .{
+            .ty = (try s.tuplePointerEnum(.{ .tuple_pointer = ty })).?,
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
+            .writable = ty.mutable,
+            .alignment = ty.alignment,
+            .local_storage = record.borrows_local,
+        } },
         .type_fields => |a| blk: {
             const fields = a.fields.?;
             const values = try s.arena.alloc(Local, fields.len);
