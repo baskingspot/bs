@@ -33,6 +33,29 @@ test "nested entry in a fallible iterator" {
     , "start", 42);
 }
 
+test "chained optional navigation tests the final link" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { key: u8, next: ?*Node };
+        \\const List = struct { first: ?*Node };
+        \\fn endsHere(list: List) bool {
+        \\    return list.first.?.next.?.next == null;
+        \\}
+        \\export fn start() u8 {
+        \\    var tail = Node{ .key = 42, .next = null };
+        \\    var middle = Node{ .key = 23, .next = &tail };
+        \\    var head = Node{ .key = 7, .next = &middle };
+        \\    const list = List{ .first = &head };
+        \\    if (endsHere(list)) return 1;
+        \\    const key = list.first.?.next.?.next.?.key;
+        \\    middle.next = null;
+        \\    if (!endsHere(list)) return 2;
+        \\    return key;
+        \\}
+    , "start", 42);
+}
+
 test "a statement switch captures payloads from an optional union field" {
     var s = Session.init(gpa);
     defer s.deinit();

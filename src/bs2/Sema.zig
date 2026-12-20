@@ -34475,7 +34475,8 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             if (std.mem.eql(u8, name, "ptr") and s.undefinedSliceLength(field.lhs)) {
                 if (s.sliceField(base)) |addr| return try addr.load(s);
             }
-            const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
+            const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
+            const obj = try s.projectionBase(field.lhs, storage);
             if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .enum_type) return try s.enumField(inst, obj.enum_type, name);
             // AstGen addresses intermediate selectors. Keep the type's declaring
