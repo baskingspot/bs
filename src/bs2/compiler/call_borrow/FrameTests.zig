@@ -1361,6 +1361,44 @@ fn checkCopy(bytes: u32, field: u32, load: u32) !void {
     try testing.expectEqual(!escapes, actual[0].closed());
 }
 
+test "indexed snapshot copies retain the last pointer and exclude earlier fields" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = 171 * 8;
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = bytes, .alignment = 8 } } };
+    for ([_]u32{ 0, 24 }) |read| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            buffer,
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = 2, .src = 0, .bytes = bytes } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 1, .pointer_check = .offset } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 5, .rhs = 6 } } },
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = 7, .src = 4, .bytes = 8 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 7, .rhs = 6 } } },
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = 9, .src = 4, .bytes = 8 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 9, .rhs = 6 } } },
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = 11, .src = 4, .bytes = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 5, .offset = read } } },
+        }, &.{}, 13);
+        for ([_]ir.Ref{ 0, 1 }) |saved| {
+            const caller = try analyze(a, &.{
+                .{ .width = .qword, .kind = .{ .data = 0 } },
+                buffer,
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = bytes - 8, .value = saved } } },
+                .{ .width = .qword, .kind = .{ .constant = bytes - 8 } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            }, &.{ 1, 3 }, 4);
+            const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+            try testing.expect(actual[0].closed());
+            try testing.expectEqual(read == 0 or saved == 0, actual[1].closed());
+        }
+    }
+}
+
 test "a large copy keeps neighboring pointers separate" {
     try checkCopy(880, 0, 16);
     try checkCopy(880, 872, 872);

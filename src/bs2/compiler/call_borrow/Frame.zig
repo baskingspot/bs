@@ -926,13 +926,13 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
     var siblings: usize = 0;
     for (list.items) |*old| {
         if (old.block != .any and old.block != entry.block) continue;
-        const widen = offset == .any and old.block == .any and from.base < outside and
+        const widen = (offset == .any or offset.forwardOnly()) and old.block == offset and from.base < outside and
             (from.first == .direct) == (old.from.first == .direct) and from.via != .direct and old.from.via != .direct;
         if (!widen and (!old.from.via.covers(from.via) or !old.from.first.covers(from.first) or old.from.offset != from.offset)) continue;
         if (old.variant != variant or old.header != header or !old.from.sameSource(from)) continue;
-        // Every load sees a write at an unknown destination. Bound the
-        // resulting cross product as in insert, retaining four fields
-        // before reading any field at the same depth of the same input.
+        // Every load in this range sees the same set of possible writes.
+        // Keep the destination's lower bound while widening source fields
+        // at the same depth of the same input, as in insert.
         if (widen) {
             siblings += 1;
             if ((old.from.via != from.via or old.from.first != from.first) and siblings <= 4) continue;
