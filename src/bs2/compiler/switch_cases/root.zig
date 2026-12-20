@@ -484,7 +484,11 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
         }
     }
     const covered = exhaustive and seen.count() == seen.capacity();
-    if (covered != (block.else_case == null)) return error.UnsupportedExpression;
+    if (covered != (block.else_case == null)) {
+        if (!is_union) return error.UnsupportedExpression;
+        if (@TypeOf(labels) != @TypeOf(null)) try labels.invalidCoverage(seen, covered);
+        return if (covered) error.UnreachableElse else error.MissingSwitchCase;
+    }
     if (block.else_case) |other| {
         if (!is_union and selected == null and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
     }

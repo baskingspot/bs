@@ -728,10 +728,24 @@ const UnionType = struct {
         return ty.file.program.data(ty.owner).extended.opcode == .reify_union;
     }
 
-    fn note(ty: *const UnionType, s: *Sema, diagnostic: *Diagnostic) !void {
+    fn declarationSpan(ty: *const UnionType) Ast.Span {
         const p = &ty.file.program;
         const node = if (ty.reified()) ty.info().origin.reified.node else p.zir.getUnionDecl(ty.owner).src_node;
-        try s.addNote(diagnostic, ty.file, p.tree.nodeToSpan(node), "union declared here");
+        return p.tree.nodeToSpan(node);
+    }
+
+    fn note(ty: *const UnionType, s: *Sema, diagnostic: *Diagnostic) !void {
+        try s.addNote(diagnostic, ty.file, ty.declarationSpan(), "union declared here");
+    }
+
+    fn switchTag(ty: *const UnionType, s: *Sema, i: Inst.Index) !*const Enum {
+        if (ty.tag) |tag| return tag;
+        const p = &s.file.program;
+        const node = p.zir.getSwitchBlock(i).switch_src_node_offset.toAbsolute(s.baseline);
+        const sw = p.tree.fullSwitch(node) orelse return error.UnsupportedUnionTag;
+        try s.enumDiagnostic(sw.ast.condition, "switch on union with no attached enum", .{});
+        try s.addNote(&s.diagnostic.?, ty.file, ty.declarationSpan(), "consider 'union(enum)' here");
+        return error.TypeMismatch;
     }
 
     fn missing(ty: *const UnionType, s: *Sema, span: Ast.Span, name: []const u8) !void {
@@ -1191,6 +1205,13 @@ const KnownTag = struct {
         return tag.ty.fields.values()[tag.index];
     }
 };
+
+fn unionValueType(value: Local) ?*const UnionType {
+    return switch (value) {
+        inline .union_value, .union_slot => |v| v.ty,
+        else => null,
+    };
+}
 
 fn knownTag(value: Local) ?KnownTag {
     return switch (value) {
@@ -14900,7 +14921,7 @@ fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
                 try s.evaluation.log.record(s.evaluation.scratch, site, line.written());
                 return true;
             },
-            .offset_of, .bit_offset_of, .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+            .int_from_enum, .offset_of, .bit_offset_of, .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
             else => return false,
         };
         break :blk try s.infer(operand, 0, null);
@@ -14949,6 +14970,23 @@ fn discardCall(s: *Sema, inst: Inst.Index, site: ?Ast.Node.Index) !bool {
     return call == .terminated;
 }
 
+// An undefined union demands a layout, but has no active field to read.
+fn checkUndefinedUnion(s: *Sema, i: Inst.Index, ty: Inst.Ref) !void {
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    var shapes: LayoutQuery.Shapes = .empty;
+    const result = query.shape(ty, 0, &shapes);
+    if (query.uninhabitedType(ty, result)) |target| {
+        const p = &s.file.program;
+        const name = try query.layoutName(target);
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        try s.enumDiagnostic(node, "expected type '{s}', found '@TypeOf(undefined)'", .{name});
+        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), try s.evaluation.scratch.print("cannot coerce to uninstantiable type '{s}'", .{name}));
+        if (namespace.containerIndex(&p.zir, target)) |owner| try s.containerNote(s.file, owner);
+        return error.TypeMismatch;
+    }
+    _ = try result;
+}
+
 fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     const p = &s.file.program;
     const zir = &p.zir;
@@ -14956,8 +14994,8 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     if (ref.toIndex()) |i| if (p.tag(i) == .decl_val and s.caller.enclosing == null and s.file == s.caller.file) {
         if (p.decls.get(try p.declName(ref))) |decl| try s.checkConstantPlacement(s.file, decl);
     };
-    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr_named) {
-        const field = try s.file.program.namedField(i);
+    if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_named) {
+        const field = try p.namedField(i);
         if (try s.localAt(field.object, 0)) |value| if (s.nominalIdentity(value)) |ty| {
             if (ty.pointer_mutable == null) return s.demandMember(ty, try s.stringArgument(field.name.toRef(), 0));
         };
@@ -15025,20 +15063,11 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.operand == .undef) {
             const ty = try p.typeOperand(cast.dest_type);
-            // A discarded undefined union demands its layout, not a value
-            // with an active field.
             const owner = if (ty.toIndex()) |idx| switch (p.tag(idx)) {
                 .decl_val => try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty),
                 else => namespace.ownerIndex(zir, ty),
             } else null;
-            if (owner) |inst| if (p.data(inst).extended.opcode == .union_decl) {
-                const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                var shapes: LayoutQuery.Shapes = .empty;
-                const result = query.shape(ty, 0, &shapes);
-                if (query.uninhabitedType(ty, result) != null) return error.TypeMismatch;
-                _ = try result;
-                return;
-            };
+            if (owner) |inst| if (p.data(inst).extended.opcode == .union_decl) return s.checkUndefinedUnion(i, ty);
             if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and s.caller.decl.kind == .@"comptime") {
                 if (s.caller.context(s.symbols)) |c| {
                     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
@@ -21347,11 +21376,7 @@ fn unionPayloadDiagnostic(s: *Sema, u: *const UnionType, site: Ast.Node.Index, s
     const p = &u.file.program;
     const node = p.zir.getUnionDecl(u.owner).src_node;
     const name = try s.containerName(u.file, u.owner);
-    const tag = u.tag.?;
-    const tag_name = if (tag.key.file == u.file and tag.key.index == u.owner)
-        try arena.print("@typeInfo({s}).@\"union\".tag_type.?", .{name})
-    else
-        try s.switchEnumName(tag);
+    const tag_name = try s.switchEnumName(u.tag.?);
     if (selected == null) try s.enumDiagnostic(site, "runtime coercion from enum '{s}' to union '{s}' which has non-void fields", .{ tag_name, name });
     var buf: [2]Ast.Node.Index = undefined;
     var index: usize = 0;
@@ -22420,15 +22445,47 @@ fn checkBackingContainer(s: *Sema, site: Ast.Node.Index, file: *const Files.File
     return error.TypeMismatch;
 }
 
+fn tagOperand(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    const p = &s.file.program;
+    const data = p.data(i).un_node;
+    if (data.operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+        if (cast.operand == .undef) if (try s.localUnion(cast.dest_type)) |ty| {
+            try s.checkUndefinedUnion(idx, try p.typeOperand(cast.dest_type));
+            if (ty.tag == null) return s.untaggedBuiltin(i, ty);
+        };
+    };
+    const value = try s.infer(data.operand, depth + 1, null);
+    if (value == .tagged_field) return s.fieldDiscriminant(value);
+    if (unionValueType(value)) |ty| {
+        if (ty.tag == null) return s.untaggedBuiltin(i, ty);
+        if (p.tag(i) != .tag_name or knownTag(value) == null) return s.enumValue(i, ty.tag.?, value);
+    }
+    return value;
+}
+
+fn untaggedBuiltin(s: *Sema, i: Inst.Index, ty: *const UnionType) !Local {
+    const p = &s.file.program;
+    if (ty.reified()) return error.UnsupportedUnionTag;
+    if (p.tag(i) == .backing_int) {
+        try s.checkBackingContainer(s.builtinArg(p.data(i).un_node.src_node, 0), ty.file, ty.owner, false);
+        return error.UnsupportedUnionTag;
+    }
+    const node = p.data(i).un_node.src_node.toAbsolute(s.baseline);
+    const name = try s.containerName(ty.file, ty.owner);
+    if (p.tag(i) == .tag_name) {
+        try s.enumDiagnostic(node, "union '{s}' is untagged", .{name});
+    } else {
+        const arg = s.builtinArg(p.data(i).un_node.src_node, 0);
+        try s.enumDiagnostic(arg, "untagged union '{s}' cannot be converted to integer", .{name});
+    }
+    try ty.note(s, &s.diagnostic.?);
+    return error.TypeMismatch;
+}
+
 fn backingInt(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
-    var value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
-    if (p.tag(i) == .backing_int and value == .tagged_field) value = try s.fieldDiscriminant(value);
-    if (p.tag(i) == .backing_int and (value == .union_value or value == .union_slot)) {
-        const ty = if (value == .union_slot) value.union_slot.ty else value.union_value.ty;
-        if (ty.tag == null and !ty.reified()) try s.checkBackingContainer(s.builtinArg(p.data(i).un_node.src_node, 0), ty.file, ty.owner, false);
-        value = try s.enumValue(i, ty.tag orelse return error.UnsupportedUnionTag, value);
-    }
+    const value = try s.tagOperand(i, depth);
     if (value == .enum_value) return .{ .integer = .typed(value.enum_value.ty.tag, value.enum_value.ref) };
     if (value == .wide_enum) return .{ .wide = value.wide_enum.bits };
     if (value == .indexed_enum) {
@@ -28256,18 +28313,16 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
 }
 
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
-    const data = s.file.program.data(i).un_node;
-    var value = s.infer(data.operand, depth + 1, null) catch |err| {
+    const value = s.tagOperand(i, depth) catch |err| {
         if (err != error.Uninitialized or s.failed_expr != null or s.diagnostic != null) return err;
         const tree = &s.file.program.tree;
+        const data = s.file.program.data(i).un_node;
         const operand = unaryOperand(tree, data.src_node.toAbsolute(s.baseline)) orelse return err;
         return s.undefinedUse(s.file, tree.nodeToSpan(operand));
     };
-    if (value == .tagged_field) value = try s.fieldDiscriminant(value);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
     if (value == .type_info) return s.inlineString(.{ .literal = @tagName(try typeId(value.type_info.*)) });
     if (knownTag(value)) |tag| return s.inlineString(.{ .literal = tag.ty.fields.keys()[tag.index] });
-    if (value == .union_slot) value = try s.enumValue(i, value.union_slot.ty.tag orelse return error.TypeMismatch, value);
     const ty = enumOfValue(value) orelse return error.TypeMismatch;
     const fields = ty.fields;
     const tag = ty.tag;
@@ -58154,11 +58209,18 @@ const TaggedLabels = struct {
     owner: Inst.Index,
     ty: *const Program.Record.Tagged,
 
-    pub fn fieldIndex(labels: TaggedLabels, ref: Inst.Ref) !usize {
+    fn tags(labels: TaggedLabels) !SwitchLabels {
         const s = labels.sema;
         const ty = try s.namedUnion(s.files.by_path.get(labels.ty.file).?, labels.ty.inst);
-        const tags: SwitchLabels = .{ .sema = s, .owner = labels.owner, .ty = .{ .enumeration = ty.tag orelse return error.UnsupportedUnionTag } };
-        return tags.fieldIndex(ref);
+        return .{ .sema = s, .owner = labels.owner, .ty = .{ .enumeration = try ty.switchTag(s, labels.owner) }, .union_subject = true };
+    }
+
+    pub fn fieldIndex(labels: TaggedLabels, ref: Inst.Ref) !usize {
+        return (try labels.tags()).fieldIndex(ref);
+    }
+
+    pub fn invalidCoverage(labels: TaggedLabels, seen: *const std.bit_set.Dynamic, covered: bool) !void {
+        return (try labels.tags()).invalidCoverage(seen, covered);
     }
 };
 
@@ -60232,6 +60294,16 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const value = if (left == .enum_literal) right else left;
             const other = if (left == .enum_literal) left else right;
             if (other != .enum_literal) return error.TypeMismatch;
+            if (unionValueType(value)) |u| if (u.tag == null) {
+                const p = &s.file.program;
+                const node = p.data(cmp).pl_node.src_node.toAbsolute(s.baseline);
+                const lhs, const rhs = p.tree.nodeData(node).node_and_node;
+                const site = if (left == .enum_literal) rhs else lhs;
+                try s.enumDiagnostic(site, "comparison of union and enum literal is only valid for tagged union types", .{});
+                const name = try s.containerName(u.file, u.owner);
+                try s.addNote(&s.diagnostic.?, u.file, u.declarationSpan(), try s.evaluation.scratch.print("union '{s}' is not a tagged union", .{name}));
+                return error.TypeMismatch;
+            };
             if (value == .union_slot and knownTag(value) == null) {
                 const ty = value.union_slot.ty.tag orelse return error.TypeMismatch;
                 const a = try s.enumValue(cmp, ty, value);
@@ -78556,10 +78628,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             const labels: TaggedLabels = .{ .sema = s, .owner = i, .ty = local.tagged_field.ty };
             break :blk .{ p, &variants, index, try switch_cases.selectUnion(s.arena, p.zir, block, &variants, index, labels) };
         } else blk: {
-            const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
-            if (ty.tag == null) return error.UnsupportedUnionTag;
+            const ty = unionValueType(local).?;
+            _ = try ty.switchTag(s, i);
             const tag = knownTag(local) orelse return null;
-            const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty } };
+            const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty }, .union_subject = true };
             const arm = switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) catch |err| {
                 // Use the tag's ordinary label diagnostics on a failed selection.
                 if (err == error.UnsupportedExpression and !switch_cases.hasCapture(block)) _ = try decodeLabels(labels, 0, .known_statement);
@@ -78843,21 +78915,23 @@ const SwitchLabels = struct {
     sema: *Sema,
     ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
+    // Unnamed enum values cannot designate a union field.
+    union_subject: bool = false,
 
     pub fn count(labels: SwitchLabels) ?usize {
         return switch (labels.ty) {
-            .enumeration => |e| if (e.nonexhaustive) null else e.fields.count(),
+            .enumeration => if (labels.closedTags()) |values| values.len else null,
             .errors => |set| set.count(),
         };
     }
 
     pub fn openTags(labels: SwitchLabels) ?[]const Literal {
-        if (labels.ty != .enumeration or !labels.ty.enumeration.nonexhaustive) return null;
+        if (labels.ty != .enumeration or labels.union_subject or !labels.ty.enumeration.nonexhaustive) return null;
         return labels.ty.enumeration.fields.values();
     }
 
     pub fn closedTags(labels: SwitchLabels) ?[]const Literal {
-        if (labels.ty != .enumeration or labels.ty.enumeration.nonexhaustive) return null;
+        if (labels.ty != .enumeration or labels.openTags() != null) return null;
         return labels.ty.enumeration.fields.values();
     }
 
@@ -78917,6 +78991,14 @@ const SwitchLabels = struct {
         return std.mem.findScalar(Literal, labels.ty.enumeration.fields.values(), try labels.enumTag(ref)) orelse error.InvalidEnumTag;
     }
 
+    pub fn invalidCoverage(labels: SwitchLabels, seen: *const std.bit_set.Dynamic, covered: bool) !void {
+        const s = labels.sema;
+        const node = s.file.program.zir.getSwitchBlock(labels.owner).switch_src_node_offset.toAbsolute(s.baseline);
+        if (covered) return s.unreachableElse(node, false);
+        try s.enumDiagnostic(node, "switch must handle all possibilities", .{});
+        try missingSwitchLabels(labels, node, .empty, seen);
+    }
+
     pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {
         const s = labels.sema;
         if (labels.ty == .errors) {
@@ -78946,18 +79028,26 @@ fn switchNote(s: *Sema, file: *const Files.File, node: Ast.Node.Index, message: 
 
 fn switchEnumNode(ty: *const Enum) ?Ast.Node.Index {
     const p = &ty.key.file.program;
-    if (p.tag(ty.key.index) != .extended or p.data(ty.key.index).extended.opcode != .enum_decl) return null;
-    return p.zir.getEnumDecl(ty.key.index).src_node;
-}
-
-fn switchEnumName(s: *Sema, ty: *const Enum) ![]const u8 {
-    return s.containerName(ty.key.file, ty.key.index) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => ty.name orelse "(anonymous)",
+    if (p.tag(ty.key.index) != .extended) return null;
+    return switch (p.data(ty.key.index).extended.opcode) {
+        .union_decl => p.zir.getUnionDecl(ty.key.index).src_node,
+        .enum_decl => p.zir.getEnumDecl(ty.key.index).src_node,
+        else => null,
     };
 }
 
-fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: switch_cases.Coverage) !void {
+fn switchEnumName(s: *Sema, ty: *const Enum) ![]const u8 {
+    const name = s.containerName(ty.key.file, ty.key.index) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => ty.name orelse "(anonymous)",
+    };
+    const p = &ty.key.file.program;
+    if (p.tag(ty.key.index) == .extended and p.data(ty.key.index).extended.opcode == .union_decl)
+        return s.evaluation.scratch.print("@typeInfo({s}).@\"union\".tag_type.?", .{name});
+    return name;
+}
+
+fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: switch_cases.Coverage, fields: ?*const std.bit_set.Dynamic) !void {
     const s = labels.sema;
     const alloc = s.evaluation.scratch;
     var notes: std.ArrayList(Diagnostic.Note) = .empty;
@@ -78979,7 +79069,8 @@ fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: swi
                 if (tree.fullContainerField(member) == null) continue;
                 if (index == ty.fields.count()) break;
                 defer index += 1;
-                if (coverage.contains(ty.fields.values()[index])) continue;
+                const covered = if (fields) |seen| seen.isSet(index) else coverage.contains(ty.fields.values()[index]);
+                if (covered) continue;
                 const name = ty.fields.keys()[index];
                 try notes.append(alloc, s.switchNote(file, member, try alloc.print("unhandled enumeration value: '{s}'", .{name})));
             }
@@ -79061,7 +79152,7 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
             error.MissingSwitchCase => {
                 if (!@TypeOf(labels).named and labels.ty == null and !labels.boolean) try s.switchTarget(i, .comptime_int, "comptime_int");
                 try s.enumDiagnostic(node, "switch must handle all possibilities", .{});
-                if (@TypeOf(labels).named) try missingSwitchLabels(labels, node, coverage);
+                if (@TypeOf(labels).named) try missingSwitchLabels(labels, node, coverage, null);
             },
             error.UnreachableElse => try s.unreachableElse(node, p.zir.getSwitchBlock(i).has_under),
             else => {},
@@ -79150,9 +79241,7 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
 
 // Without a payload capture only the discriminant needs a load.
 fn pointeeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, slot: UnionSlot) !struct { Operand, switch_cases.Switch } {
-    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
-    const value = try s.enumValue(i, tag, .{ .union_slot = slot });
-    const key, const sw = try s.typedSwitch(i, depth, mode, value);
+    const key, const sw = try s.typedSwitch(i, depth, mode, .{ .union_slot = slot });
     if (sw.capture != null) return error.UnsupportedUnionType;
     return .{ key, sw };
 }
@@ -79177,7 +79266,7 @@ fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode
     const source = s.switchSource(i);
     const local = s.locals.get(source) orelse return error.UnsupportedExpression;
     if (local != .union_slot or local.union_slot.ptr != slot.ptr or block.has_continue) return error.UnsupportedExpression;
-    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const tag = try slot.ty.switchTag(s, i);
     const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag } };
     const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
     const ranges = try s.arena.alloc(switch_cases.Range, arms.len);
@@ -79213,7 +79302,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
     const operand = if (input == .union_slot) blk: {
         const block = s.file.program.zir.getSwitchBlock(i);
         if (switch_cases.hasCapture(block)) return s.unionCaptureSwitch(i, depth, input.union_slot, mode);
-        const tag = input.union_slot.ty.tag orelse return error.UnsupportedUnionTag;
+        const tag = try input.union_slot.ty.switchTag(s, i);
         break :blk try s.enumValue(i, tag, input);
     } else input;
     if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
@@ -79258,7 +79347,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
     const sw = if (operand == .enum_value) blk: {
         const e = operand.enum_value.ty;
-        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i };
+        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i, .union_subject = input == .union_slot };
         break :blk try decodeLabels(labels, depth, arm_mode);
     } else try decodeLabels(ScalarLabels{
         .sema = s,
@@ -79387,7 +79476,7 @@ fn unionStatement(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, depth: u32)
 }
 
 fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionSlot, depth: u32) !bool {
-    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const tag = try slot.ty.switchTag(s, block);
     const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
@@ -80816,7 +80905,7 @@ const UnionExpression = struct {
 fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct { Operand, switch_cases.Switch, UnionExpression } {
     const zir = s.file.program.zir;
     const block = zir.getSwitchBlock(owner);
-    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const tag = try slot.ty.switchTag(s, owner);
     const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
     const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
     for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;

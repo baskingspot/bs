@@ -133,6 +133,58 @@ test "backing conversions leave undefined packed storage writable" {
     , "start", 45);
 }
 
+test "union tag operations reject safety tags on either side of a comparison and in builtins" {
+    const head = "const U = union { a: u8, b: u16 };\nexport fn run() void {\n    const x = U{ .b = 4 };\n    _ = ";
+    const comparison = "error: comparison of union and enum literal is only valid for tagged union types\nroot.zig:1:11: note: union 'root.U' is not a tagged union\n";
+    try expectUnionDiagnostic(head ++ "x == .b; }", "root.zig:4:9: " ++ comparison);
+    try expectUnionDiagnostic(head ++ ".a != x; }", "root.zig:4:15: " ++ comparison);
+    try expectUnionDiagnostic(head ++ "@tagName(x); }", "root.zig:4:9: error: union 'root.U' is untagged\n" ++ union_note);
+    try expectUnionDiagnostic(head ++ "@intFromEnum(x); }", "root.zig:4:22: error: untagged union 'root.U' cannot be converted to integer\n" ++ union_note);
+    try expectUnionDiagnostic("const U = union { a: void };\ncomptime { @intFromEnum(@as(U, undefined)); }", "root.zig:2:25: error: untagged union 'root.U' cannot be converted to integer\n" ++ union_note);
+}
+
+test "union tag checks distinguish a missing tag from an impossible value" {
+    try expectUnionDiagnostic("const U = union { a: u8, b: u16 };\nexport fn run() void {\n    const x = U{ .b = 4 };\n    switch (x) { .a => {}, else => {} }\n}", "root.zig:4:13: error: switch on union with no attached enum\nroot.zig:1:11: note: consider 'union(enum)' here\n");
+    try expectUnionDiagnostic("const U = union(enum) {};\nexport fn run() void {\n    _ = @as(U, undefined);\n}", "root.zig:3:16: error: expected type 'root.U', found '@TypeOf(undefined)'\nroot.zig:3:16: note: cannot coerce to uninstantiable type 'root.U'\n" ++ union_note);
+}
+
+test "union tag coverage excludes unnamed values without closing the enum" {
+    const head =
+        \\const E = enum(u8) { a = 3, b = 17, _ };
+        \\const U = union(E) { a: u8, b: u8 };
+        \\
+    ;
+    try expectUnionDiagnostic(
+        \\const E = enum(u8) { a, b, _ };
+        \\const U = union(E) { a: u8, b: u8 };
+        \\fn get() U { return undefined; }
+        \\export fn run() void {
+        \\    const x = get();
+        \\    switch (x) { .a => {} }
+        \\}
+    , "root.zig:6:5: error: switch must handle all possibilities\nroot.zig:1:25: note: unhandled enumeration value: 'b'\nroot.zig:1:11: note: enum 'root.E' declared here\n");
+    try expectUnionDiagnostic(head ++
+        \\export fn run() void {
+        \\    var x = U{ .b = 4 };
+        \\    _ = &x;
+        \\    switch (x) { .a => {}, .b => {}, else => {} }
+        \\}
+    , "root.zig:6:43: error: unreachable else prong; all cases already handled\n");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\export fn run() u8 {
+        \\    var x = U{ .b = 11 };
+        \\    _ = &x;
+        \\    const n: u8 = switch (x) { .a => 1, .b => 5 };
+        \\    const e: E = x;
+        \\    const m: u8 = switch (e) { .a => 2, .b => 7, _ => 9 };
+        \\    if (x != .b) return 0;
+        \\    return n + m + @intFromEnum(x);
+        \\}
+    , "run", 29);
+}
+
 test "enum-to-union coercion checks only the selected field for a known sparse tag" {
     try expectUnionDiagnostic(
         \\const Tag = enum(u8) { idle = 9, count = 3, flag = 7 };
@@ -6959,7 +7011,9 @@ test "local tagged unions check payload bounds and inactive labels" {
     const head = "export fn start() i32 { const X = union(enum) { a, b: i32 }; const x = X{ .b = ";
     const tail = " }; return switch (x) { .b => |b| b, ";
     try testing.expectError(error.OutOfRange, session.compile(head ++ "2147483648" ++ tail ++ ".a => 0 }; }", "start"));
-    inline for (.{ "", ".other => 0", ".b => 0, .a => 1", ".a => 0, else => 1" }) |labels| {
+    try testing.expectError(error.MissingSwitchCase, session.compile(head ++ "42" ++ tail ++ " }; }", "start"));
+    try testing.expectError(error.UnreachableElse, session.compile(head ++ "42" ++ tail ++ ".a => 0, else => 1 }; }", "start"));
+    inline for (.{ ".other => 0", ".b => 0, .a => 1" }) |labels| {
         try testing.expectError(error.UnsupportedExpression, session.compile(head ++ "42" ++ tail ++ labels ++ " }; }", "start"));
     }
 }
