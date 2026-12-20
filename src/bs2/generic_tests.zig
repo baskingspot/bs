@@ -8,6 +8,71 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory callback prototype captures a local record beside a named result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Order = enum { lt, gt };
+        \\fn Pair(comptime T: type, comptime compare: fn (T, T) Order) type {
+        \\    return struct {
+        \\        pub fn before(a: T, b: T) bool { return compare(a, b) == .lt; }
+        \\    };
+        \\}
+        \\export fn probe() u8 {
+        \\    const Item = struct { size: u32 };
+        \\    const P = Pair(Item, struct {
+        \\        fn order(a: Item, b: Item) Order { return if (a.size < b.size) .lt else .gt; }
+        \\    }.order);
+        \\    return @intFromBool(P.before(.{ .size = 3 }, .{ .size = 9 }));
+        \\}
+    , "probe", 1);
+}
+
+test "factory member type call receives its captured record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Meta = struct {
+        \\    fn Tag(comptime T: type) type {
+        \\        return @Enum(u8, .exhaustive, @typeInfo(T).@"struct".field_names, &.{3, 7});
+        \\    }
+        \\    fn Values(comptime T: type) type {
+        \\        const names = @typeInfo(T).@"struct".field_names;
+        \\        return @Struct(.auto, null, names, &@splat(u8), &@splat(.{}));
+        \\    }
+        \\};
+        \\fn Flags(comptime Fields: type) type {
+        \\    return struct {
+        \\        pub const Field = Meta.Tag(Fields);
+        \\        pub const count = @typeInfo(Fields).@"struct".field_names.len;
+        \\        const Active = Meta.Values(Fields);
+        \\        pub fn read(v: Active) u8 { return v.b; }
+        \\    };
+        \\}
+        \\export fn probe() u8 {
+        \\    const F = Flags(struct { a: u32, b: bool });
+        \\    return @backingInt(F.Field.b) + @as(u8, @intCast(F.count)) + F.read(.{ .a = 5, .b = 22 });
+        \\}
+    , "probe", 31);
+}
+
+test "reflected slice child keeps the local record layout in an array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn empty(items: anytype) usize {
+        \\    const T = @typeInfo(@TypeOf(items)).pointer.child;
+        \\    const p: *[0]T = @ptrFromInt(16);
+        \\    return @intFromPtr(p) + @sizeOf(T);
+        \\}
+        \\export fn probe() u8 {
+        \\    const Item = struct { a: u32, b: u8 };
+        \\    const items: []const Item = &.{};
+        \\    return @intCast(empty(items));
+        \\}
+    , "probe", 24);
+}
+
 test "anytype sees the selected nested switch arm's integer type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

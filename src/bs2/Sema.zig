@@ -4528,13 +4528,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             }
             if (enclosing.factory) |f| if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
                 return .{ .record_type = .{ .record = record, .symbol = enclosing.prefix } };
-            if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
-                if ((try p.result(decl.value_body.?)).toIndex()) |root| if (p.tag(root) == .call or p.tag(root) == .field_call) {
-                    try p.checkDecl(decl);
-                    _ = try p.scalarBody(decl.value_body.?);
-                    if (try s.scopedTypeCall(s.file, parent.*, decl, root, 0)) |ty| return ty;
-                };
-            }
+            if (try s.memberTypeCall(s.file, parent.*, decl)) |ty| return ty;
             const saved = s.caller.enclosing;
             defer s.caller.enclosing = saved;
             s.caller.enclosing = parent.*;
@@ -6399,6 +6393,17 @@ fn localTypeCall(s: *Sema, ordinal: usize, decl: Program.Decl, idx: Inst.Index, 
 
 fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, idx: Inst.Index, depth: u32) !?Local {
     return s.initializerTypeCall(.{ .file = owner, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, idx, depth);
+}
+
+fn memberTypeCall(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl) !?Local {
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const p = &file.program;
+    const body = decl.value_body orelse return null;
+    const root = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(root) != .call and p.tag(root) != .field_call) return null;
+    try p.checkDecl(decl);
+    _ = try p.scalarBody(body);
+    return s.scopedTypeCall(file, scope, decl, root, 0);
 }
 
 fn fileTypeCall(s: *Sema, root: Files.Decl, call: Inst.Index) !?Local {
@@ -11679,6 +11684,7 @@ const LayoutQuery = struct {
                 if (namespace.structIndex(&p.zir, ref) != null or names.isThis(&p.zir, ref)) return q.sema.recordElement(ref);
             }
             const local = if (q.scalar == null and q.file == q.sema.file) q.sema.locals.getPtr(ref) else null;
+            if (local) |binding| if (recordIdentity(binding.*)) |record| return .{ .record = record };
             if (local) |binding| if (binding.* == .union_type) return q.sema.unionSliceElement(binding.union_type);
             if (local) |binding| if (binding.* == .enum_type) {
                 _ = try binding.enum_type.runtimeTag();
@@ -14598,9 +14604,9 @@ fn checkErrorBitwise(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void
     return error.TypeMismatch;
 }
 
-fn enumFieldCountOperand(p: *const Program, i: Inst.Index) ?Inst.Ref {
+fn fieldCountOperand(p: *const Program, i: Inst.Index, comptime kind: []const u8) ?Inst.Ref {
     var ref = i.toRef();
-    inline for (.{ "len", "field_names", "enum" }, 0..) |name, n| {
+    inline for (.{ "len", "field_names", kind }, 0..) |name, n| {
         const step = ref.toIndex() orelse return null;
         if (p.tag(step) != (if (n == 0) Inst.Tag.field_ptr_load else Inst.Tag.field_ptr)) return null;
         const field = p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data;
@@ -14617,8 +14623,17 @@ fn enumFieldCountOperand(p: *const Program, i: Inst.Index) ?Inst.Ref {
 fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32) !?ScalarValue {
     const outer = walk.factory(file) orelse return null;
     const p = &file.program;
+    if (fieldCountOperand(p, i, "struct")) |operand| {
+        const slot = Program.generic.captureSlot(p.zir, operand.toIndex() orelse return error.TypeMismatch) orelse return null;
+        const count = switch (try outer.capture(p, slot)) {
+            .inline_struct => |fields| fields.len(),
+            .record_type => |ty| ty.record.fields.len,
+            else => return error.TypeMismatch,
+        };
+        return .{ .integer = .{ .number = count, .ty = usize_type } };
+    }
     const tag_type = Program.generic.typeInfoMember(p.zir, i, "enum", "tag_type");
-    if (tag_type orelse enumFieldCountOperand(p, i)) |operand| {
+    if (tag_type orelse fieldCountOperand(p, i, "enum")) |operand| {
         const slot = Program.generic.captureSlot(p.zir, operand.toIndex() orelse return error.TypeMismatch) orelse return null;
         const ty = blk: {
             if (file == s.file) if (s.caller.enclosing) |scope| {
@@ -21602,6 +21617,13 @@ pub const NamedParams = struct {
         if (ref.toIndex()) |i| if (try s.backingQuery(params.file, i)) |int| return .{ .integer = int };
         if (params.enclosing) |scope| if (ref.toIndex()) |i| {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
+                if (!f.selected) if (try f.signatureMember(p, ref)) |member| {
+                    if (try s.memberTypeCall(params.file, scope, p.zir.getDeclaration(member))) |ty| {
+                        if (recordIdentity(ty)) |record| return .{ .record = record };
+                        if (ty == .enum_type) return .{ .enum_type = ty.enum_type };
+                        if (ty == .type_value) return .{ .integer = ty.type_value.wordPair() orelse try ty.type_value.integer() };
+                    }
+                };
                 if (try params.memberSignatureType(f, ref, .parameter)) |ty| return .{ .integer = ty.wordPair() orelse try ty.integer() };
                 if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
                 if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
@@ -88807,6 +88829,9 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try s.bindLocal(ref);
     // Reflection needs the source schema, not a constructible runtime record.
     if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+        if (namespace.structIndex(&p.zir, try s.localTypeOperand(ref))) |owner| {
+            return .{ .struct_type = .{ .declared = .{ .file = s.file, .inst = owner } } };
+        }
         if (s.caller.enclosing) |scope| if (scope.factory) |factory| {
             if (factory.owner == scope.owner and factory.nominal == null and scope.factory_parent == null) {
                 const arg = try factory.capture(p, slot);
@@ -90266,6 +90291,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         if (file != s.file) return error.UnsupportedSignature;
                         return s.tupleDecl(r.inst, 0);
                     }
+                    if (ptr.size == .slice and r.layout != null and namespace.structIndex(&file.program.zir, r.inst.toRef()) != null and !isPacked(&file.program, r.inst.toRef())) {
+                        if (try file.program.recordType(r.inst)) |record| return .{ .struct_type = .{ .record = .{ .file = file, .ty = record } } };
+                    }
                     return .{ .nominal_type = .{ .file = file, .index = r.inst, .reflected_layout = r.layout, .factory = r.factory } };
                 }
                 return .{ .type_value = ptr.child };
@@ -90435,6 +90463,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         };
         if (try s.memberType(owner, scope, index)) |ty| return ty;
         if (try s.capturedMember(i, scope, decl)) |value| return value;
+        if (try s.memberTypeCall(file, scope, decl)) |ty| return ty;
         var walk: ScalarWalk = .specialization(file, f);
         const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = f.owner }, &walk, 0);
         try s.visit(walk.reached.items);
