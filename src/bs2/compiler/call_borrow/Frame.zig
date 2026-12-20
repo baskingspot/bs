@@ -851,12 +851,12 @@ const Scan = struct {
     }
 
     inline fn effectSlot(s: *Scan, e: Effect) *u16 {
-        // Two writes of the same value into distinct fields must not
-        // turn into a write to every field of the caller's record.
-        // Use the high bits of both products: field offsets are often aligned.
+        // Keep distinct destination fields and first loads separate. Reading
+        // the same offset through two pointers doesn't read a third pointer.
+        // Use the high bits of the products: field offsets are often aligned.
         const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.destinationPath());
         const src = e.from.base ^ @backingInt(e.from.via);
-        const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77;
+        const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77 +% @backingInt(e.from.first) *% 0xc2b2ae3d;
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
@@ -865,7 +865,7 @@ const Scan = struct {
                 old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
                 (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
-                (old.from.first == .direct) == (e.from.first == .direct) and
+                old.from.first == e.from.first and
                 std.meta.eql(old.requires, e.requires)) break;
         }
         return &s.effect_slots[i];
@@ -943,7 +943,6 @@ const Scan = struct {
                 s.changed = true;
             }
             s.widenOffset(&old.to.first, to.first);
-            s.widenOffset(&old.from.first, from.first);
             s.widenOffset(&old.to.offset, to.offset);
             s.widenOffset(&old.from.offset, from.offset);
             return;

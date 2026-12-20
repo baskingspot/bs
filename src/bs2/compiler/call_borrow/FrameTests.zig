@@ -82,6 +82,39 @@ test "a copied argument closes a publication only for the field with static stor
     }
 }
 
+test "two indirect reads do not publish a third field's context" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Only the middle field points to a wrapper containing a stack address.
+    const root = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 8, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 16, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{4}, 8);
+    for ([_]u32{ 16, 8 }) |offset| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = offset } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 5, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 6 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 8);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(root, &.{&.{0}}) });
+        try testing.expectEqual(offset == 16, actual[1].closed());
+    }
+}
+
 test "copying input bytes and saving the input address have different loan effects" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
