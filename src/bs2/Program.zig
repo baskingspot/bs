@@ -11255,6 +11255,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
                 break :blk .{ .error_record = .{ .payload = record, .errors = set } };
             const arg = try c.factory.capture(p, slot);
+            if (try Factory.resultRecord(arg, resolver)) |record|
+                break :blk .{ .error_record = .{ .payload = record, .errors = set } };
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
                 break :blk .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
             if (arg == .type_arg and (arg.type_arg == .ref or arg.type_arg == .small)) {

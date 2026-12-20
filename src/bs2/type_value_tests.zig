@@ -11,6 +11,25 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory error union carries a record from another specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime U: type) type { return struct { value: U }; }
+        \\const Item = Row(u8);
+        \\fn Page(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn fill(v: u8) !T {
+        \\            if (v == 0) return error.Empty;
+        \\            return .{ .value = v };
+        \\        }
+        \\    };
+        \\}
+        \\const A = Page(Item);
+        \\export fn start() u8 { const a = A.fill(7) catch return 1; return a.value; }
+    , "start", 7);
+}
+
 test "factory error union returns an array sized by a sibling constant" {
     var s = Session.init(gpa);
     defer s.deinit();
