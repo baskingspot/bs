@@ -13920,6 +13920,51 @@ test "composed casts scale returned slices and preserve their storage and bounds
     , "main"));
 }
 
+test "pointer conversions require an address and an explicit slice projection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { const p: [*]const bool = ";
+    const tail = "; return @intFromBool(p[0]); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "false" ++ tail, "start"));
+    try testing.expectEqualStrings("expected type '[*]const bool', found 'bool'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "&[_]bool{true}" ++ tail, "start", 1);
+
+    const bytes = "export fn start() u8 { const xs: []const u8 = &.{1,42}; const p: [*]const u8 = @alignCast(";
+    const read = "); return p[1]; }";
+    try testing.expectError(error.TypeMismatch, s.begin(bytes ++ "xs" ++ read, "start"));
+    try testing.expectEqualStrings("cannot implicitly convert slice to many pointer", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("use 'ptr' field to convert slice to many pointer", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, bytes ++ "xs.ptr" ++ read, "start", 42);
+}
+
+test "pointer conversions from opaque storage cannot infer a slice length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Handle = opaque {}; export fn read(p: *Handle) void { _ = @as(";
+    const tail = "u8, @ptrCast(p)); }";
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(head ++ "[]" ++ tail));
+    try testing.expectEqualStrings("cannot infer length of slice of 'u8' from pointer to opaque type 'tmp.Handle' with unknown size", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("opaque declared here", s.diagnostic.?.notes[0].message);
+    _ = try s.request("tmp.zig", null);
+    try testing.expectEqual(null, try s.supply(head ++ "[*]" ++ tail));
+}
+
+test "pointer conversions at comptime distinguish rows from comptime-only values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Triple = [3]u8; const Pair = [2]u8; comptime { const xs: []const Triple = &.{.{1,2,3}";
+    const tail = "}; const ys: []const Pair = @ptrCast(xs); if (ys.len != 3) @compileError(\"length\"); }";
+    const entry = "export fn start() u8 { return 42; }";
+    try testing.expectError(error.UnexpectedRemainder, s.begin(head ++ tail ++ entry, "start"));
+    try testing.expectEqualStrings("slice length '1' does not divide exactly into destination elements", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ ",.{4,5,6}" ++ tail ++ entry, "start", 42);
+    const numbers = "comptime { const xs: []const comptime_int = &.{0,42}; const ys: []const ";
+    try testing.expectError(error.TypeMismatch, s.begin(numbers ++ "type = @ptrCast(xs); _ = ys; }" ++ entry, "start"));
+    try testing.expectEqualStrings("cannot infer length of comptime-only '[]const type' from incompatible '[]const comptime_int'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, numbers ++ "comptime_int = @ptrCast(xs); if (ys[1] != 42) @compileError(\"value\"); }" ++ entry, "start", 42);
+}
+
 test "slice casts group bytes even when neither stride divides the other" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

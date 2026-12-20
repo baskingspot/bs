@@ -10872,6 +10872,11 @@ const LayoutQuery = struct {
                             break :blk .{ .enumeration = e };
                         };
                         const ty = try q.resolveType(ref, 0);
+                        if (ty == .array) {
+                            const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel };
+                            try row.validate();
+                            break :blk .{ .row = row };
+                        }
                         break :blk .{ .scalar = try ty.scalar() };
                     },
                     else => return err,
@@ -27948,6 +27953,18 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (PointerCast.read(p, cast.operand)) |ptr| {
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
+                if (source == .comptime_array and source.comptime_array.slice and source.comptime_array.slots == .numbers) {
+                    const dest = try pointer.decode(&p.zir, ptr.dest) orelse return error.UnsupportedExpression;
+                    if (dest.passing != .slice) return error.UnsupportedExpression;
+                    const child = try types.resolveType(dest.elem, depth);
+                    var view = source.comptime_array;
+                    if (child.is(.comptime_int_type)) {
+                        view.writable = false;
+                        return .{ .comptime_array = view };
+                    }
+                    const node = expression_site.instruction(p.zir, s.baseline, ref) orelse return error.TypeMismatch;
+                    return s.typeDiagnostic(node, "cannot infer length of comptime-only '[]const {s}' from incompatible '[]{s}comptime_int'", .{ try s.typeSpelling(child), if (view.writable) "" else "const " }, &.{});
+                }
                 if (source == .qualified_address) {
                     const dest = try s.reflectionBinding(ptr.dest);
                     const payload = try s.infoPayload(dest);
@@ -27985,6 +28002,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (try ptr.recordToManyPointer(s, source)) |value| return value;
                 if (source == .incomplete_pointer) {
+                    if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
+                        if (ty.passing.isSlice() or (ty.passing.isMany() and ty.elem == .u8_type))
+                            return s.pointerCast(ref, .{ .elem = try types.element(ty.elem), .passing = ty.passing }, source, ptr.flags);
+                    }
                     if (try types.singlePointer(ptr.dest, depth)) |one| if (source.incomplete_pointer.base == null) {
                         if (one.child.toIndex() == null or p.tag(one.child.toIndex().?) == .array_type)
                             return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
@@ -28447,6 +28468,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     .signature = sig,
                     .ptr = try s.callbackArgument(cast.operand, sig, depth),
                 } };
+                if (ty.passing == .slice and ty.elem == .comptime_int_type and s.evaluation.depth != 0) {
+                    const initializer = cast.operand.toIndex() orelse return error.TypeMismatch;
+                    const operands = try aggregate.referenceOperands(&p.zir, initializer) orelse return InlineArray.borrow(s, cast.operand, depth, false, null);
+                    const values = try s.arena.alloc(Number, operands.len);
+                    for (operands, values) |operand, *value| value.* = try s.comptimeInteger(try s.infer(operand, depth + 1, null));
+                    return .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slice = true, .writable = false, .slots = .{ .numbers = values } } };
+                }
                 if ((ty.passing == .many or ty.passing == .slice) and ty.elem == .type_type) {
                     if (ty.passing == .slice and s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
                     return s.typeView(cast.operand, ty.passing, depth + 1);
@@ -35520,6 +35548,12 @@ fn viewFailureAt(s: *Sema, node: Ast.Node.Index, arg: Inst.Ref, dst: Program.Res
     if (s.diagnostic != null or (err != error.TypeMismatch and err != error.Uninitialized and err != error.ArrayLengthMismatch)) return err;
     const p = &s.file.program;
     const to = s.conversionType(dst.elem, viewFacts(dst, len)) catch return err;
+    if (arg == .bool_true or arg == .bool_false)
+        return s.typeDiagnostic(node, "expected type '{s}', found 'bool'", .{try to.name(s.arena)}, &.{});
+    if (to.ptr.kind == .many and PointerCast.alignOperand(p, arg) != null) {
+        if (s.rejected) |v| if (v.ref == arg and v.value == .sequence)
+            return s.typeDiagnostic(node, "cannot implicitly convert {s} to many pointer", .{if (v.value.sequence.array_ptr) "single pointer" else "slice"}, &.{"use 'ptr' field to convert slice to many pointer"});
+    }
     if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int and dst.passing.isSlice()) {
         const op = expression_site.instruction(p.zir, s.baseline, arg) orelse return err;
         return s.typeDiagnostic(op, "integer cannot be converted to slice type '{s}'", .{try to.name(s.arena)}, &.{"slice length cannot be inferred from address"});
@@ -35559,6 +35593,8 @@ fn arrayMismatch(s: *Sema, node: Ast.Node.Index, src: LayoutQuery.ArraySpec, dst
 }
 
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
+    if (cast == null and value == .boolean)
+        return s.typeDiagnostic(node, "expected type '{s}', found 'bool'", .{try to.name(s.arena)}, &.{});
     if (value == .packed_ptr and cast == null and to.ptr.kind == .single) {
         const view = value.packed_ptr.view();
         const range = view.bitRange(s) orelse return err;
@@ -36334,6 +36370,16 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             };
         },
         .incomplete_pointer => |v| blk: {
+            if (mode.isSlice() and !v.optional) {
+                const node = expression_site.instruction(s.file.program.zir, s.baseline, owner) orelse return error.TypeMismatch;
+                const ns = if (v.identity) |id| s.incomplete_types.get(id) orelse return error.TypeMismatch else null;
+                const file = if (ns) |n| s.files.by_path.values()[n.file] else s.file;
+                if (ns) |n| if (file.program.data(n.container).extended.opcode != .opaque_decl) return error.TypeMismatch;
+                const name = if (ns) |n| try s.containerName(file, n.container) else "anyopaque";
+                const failure = s.typeDiagnostic(node, "cannot infer length of slice of '{s}' from pointer to opaque type '{s}' with unknown size", .{ try s.elementSpelling(elem), name }, &.{});
+                if (ns) |n| if (s.diagnostic != null) try s.containerNote(file, n.container);
+                return failure;
+            }
             // A many-item byte pointer needs neither a source length nor a
             // complete pointee layout. A slice would need both.
             if (!mode.isMany() or !elem.same(.byte) or mode.terminated() or v.optional or v.base != null) return error.TypeMismatch;
@@ -36424,7 +36470,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             // A fixed-length subslice still has a runtime address. An invalid
             // size traps only when the cast runs, unlike a pointer to [N]T.
             if (between_slices and s.values.items[n].kind == .constant and
-                s.values.items[n].kind.constant % scale.div != 0 and try s.staticAddress(view.ptr) == null)
+                s.values.items[n].kind.constant % scale.div != 0 and !try source.sequence.knownExtent(s))
                 count = try s.runtimeValue(n);
             const quotient = s.binary(.div_exact, usize_type, .typed(usize_type, count), .{ .literal = scale.div }) catch |err| {
                 if (err != error.UnexpectedRemainder or s.diagnostic != null) return err;
