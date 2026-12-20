@@ -1434,6 +1434,10 @@ const TupleStorage = struct {
         const offset = t.offsets[index];
         if (borrowsLocal(value)) try markBorrow(s, &t.local_slices[index]);
         const scalar, const ref = switch (value) {
+            .union_slot => |slot| {
+                if (slot.borrows_local) return error.UnsupportedBody;
+                return s.copyToFreshArray(try s.fieldPtr(t.ptr, offset), slot.ptr, slot.storage.layout.size);
+            },
             .record => |r| if (t.fields[index].ty == .tuple_pointer) .{ Program.Scalar{ .integer = usize_type }, r.ptr } else return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), r),
             .sequence => |seq| if (seq.array_ptr) .{ Program.Scalar{ .integer = usize_type }, seq.ptr } else return s.storePair(t.ptr, offset, seq.ptr, seq.len),
             .slice_ptr => |many| .{ Program.Scalar{ .integer = usize_type }, many.ptr },
@@ -1454,6 +1458,7 @@ const TupleStorage = struct {
             return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
         }
         if (field.ty == .tuple_record and field.fixed == null) {
+            if (try s.tupleUnion(field.ty)) |u| return s.unionCopy(try s.unionSlot(u, try s.fieldPtr(t.ptr, t.offsets[index])));
             const ty = if (t.parameter) |r| r.fields[index].ty.record else try s.tupleFieldRecord(field.ty);
             if (ty.layout.size == 0) return if (t.initial.len != 0) t.initial[index] else .{ .record = .{ .ty = ty, .ptr = t.ptr } };
             return s.recordCopy(.{
@@ -7644,6 +7649,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .tag => .{ .tuple_enum = try s.fieldEnum(record, member.ty) },
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
+            .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout } },
             .single => |one| Program.Result.Single.scalar(one.child, one.passing).typeValue(),
             .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
@@ -22246,7 +22252,12 @@ pub const NamedParams = struct {
         const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
         for (fields, schema, 0..) |*field, item, index| {
             if (item.fixed != null) return error.UnsupportedSignature;
-            const ty: Program.Record.FieldType = if (item.ty == .tuple_record) .{
+            const ty: Program.Record.FieldType = if (try s.tupleUnion(item.ty)) |u| blk: {
+                const tagged = (try s.unionSliceElement(u)).union_storage.tagged orelse return error.UnsupportedSignature;
+                // The erased tuple carries no per-variant borrow information.
+                if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedSignature;
+                break :blk .{ .tagged = tagged };
+            } else if (item.ty == .tuple_record) .{
                 .record = try s.tupleFieldRecord(item.ty),
             } else if (item.ty == .tuple_pointer and try s.tuplePointerEnum(item.ty) != null) .{
                 .enum_pointer = item.ty.tuple_pointer,
@@ -58512,6 +58523,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .optional_record_type => |r| .{ .optional_record = r },
                         .nominal_type => |ty| .{ .value = try ty.tupleField() },
+                        .union_type => |u| blk: {
+                            if (u.kind != .tagged or u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+                            break :blk .{ .value = .{ .tuple_record = .{ .file = u.file.path, .inst = u.owner, .layout = (try s.unionStorage(u)).layout } } };
+                        },
                         .struct_type => |ty| blk: {
                             if (ty != .declared) return error.UnsupportedSignature;
                             const file = s.files.by_path.getIndex(ty.declared.file.path).?;
@@ -72424,6 +72439,14 @@ fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
     return enumeration;
 }
 
+fn tupleUnion(s: *Sema, ty: Program.TypeValue) !?*const UnionType {
+    if (ty != .tuple_record) return null;
+    const r = NominalType.fromTuple(s.files, ty).?;
+    if (r.file.program.tag(r.index) != .extended or r.file.program.data(r.index).extended.opcode != .union_decl) return null;
+    const union_type = try s.namedUnion(r.file, r.index);
+    return union_type;
+}
+
 fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
     if (ty == .tuple_pointer) if (ty.tuple_pointer.specialization) |r| return r.record;
     const r = NominalType.fromTuple(s.files, ty).?;
@@ -72445,6 +72468,7 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
     }
     if (ty == .tuple_enum) return .{ .enum_value = .{ .ty = ty.tuple_enum, .ref = try s.enumFieldValue(ty.tuple_enum, ref, depth) } };
     if (ty == .tuple_record) {
+        if (try s.tupleUnion(ty)) |u| return .{ .union_slot = try s.unionInputValue(try s.infer(ref, depth + 1, null), u) };
         const record = try s.tupleFieldRecord(ty);
         const p = &s.file.program;
         if (ref.toIndex()) |i| switch (p.tag(i)) {
@@ -77186,9 +77210,13 @@ fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.U
         if (operand.optional_union_slot.ty != u.fields) return error.TypeMismatch;
         return operand.optional_union_slot;
     }
-    const value = try s.unionArgumentValue(operand, u.fields, false);
+    return s.unionInputValue(operand, u.fields);
+}
+
+fn unionInputValue(s: *Sema, operand: Local, fields: *const UnionType) !UnionSlot {
+    const value = try s.unionArgumentValue(operand, fields, false);
     if (value == .union_slot) return value.union_slot;
-    var slot = try s.unionSlot(u.fields, null);
+    var slot = try s.unionSlot(fields, null);
     if (value == .tagged_field) {
         const src = value.tagged_field;
         try slot.checkSource(src);
@@ -80824,10 +80852,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!sig.void_params.isSet(index)) return error.TypeMismatch;
             } else if (!std.meta.eql(try ty.scalar(), try sig.callbackScalarParameter(index))) return error.TypeMismatch;
         };
-        if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
+        if (op.value != null and (named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
+            const saved = if (op.value) |value| blk: {
+                if (sig.passing[index] != .value or u.optional or value.* != .union_slot) return error.UnsupportedSignature;
+                break :blk try s.unionInputValue(value.*, u.fields);
+            } else null;
             if (union_frame) {
-                const slot = try s.unionInput(i, arg, u, depth + 1);
+                const slot = saved orelse try s.unionInput(i, arg, u, depth + 1);
                 if (slot.borrows_local) {
                     if (s.query_depth != 0 or sig.c_abi or sig.variadic) return error.UnsupportedBody;
                     frame.local.data = true;
@@ -80836,7 +80868,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 frame.inputs[span.start] = slot.ptr;
                 continue;
             }
-            u.value = if (sig.passing[index] == .slice)
+            u.value = if (saved) |slot|
+                .{ .union_slot = slot }
+            else if (sig.passing[index] == .slice)
                 try s.unionSlice(u.fields, arg, null, depth + 1)
             else if (sig.passing[index] == .read_only or sig.passing[index] == .writable)
                 try s.unionPointerArgument(arg, u.fields, sig.alignments[index], sig.passing[index] == .writable, depth + 1)
@@ -81979,7 +82013,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
                     .tuple_record => blk: {
                         if (param) |r| {
                             const member = r.fields[index].ty;
-                            if (member != .record) break :typed_tuple;
+                            if (member != .record and member != .tagged) break :typed_tuple;
                             break :blk member;
                         }
                         if (arg != .tuple or arg.tuple.values[index] != .record) break :typed_tuple;

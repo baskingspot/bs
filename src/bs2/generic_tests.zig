@@ -4937,6 +4937,26 @@ test "reflected argument tuples preserve integer and local record pointers throu
     ;
     try tests.checkSource(&s, mixed ++ "Input" ++ invoke, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(mixed ++ "Other" ++ invoke, "start"));
+    const tagged = head ++ erased ++
+        \\const Input = union(enum) { n: usize, bias: u8 };
+        \\const Other = union(enum) { n: usize, bias: u8 };
+        \\fn apply(x: Input, dest: *usize) void {
+        \\    dest.* += switch (x) { .n => |n| n, .bias => |b| 2 * b };
+        \\}
+    ++ start ++
+        \\    var out: usize = 3;
+        \\    const x:
+    ;
+    const send =
+        \\ = .{ .n = 25 };
+        \\    const y: Input = .{ .bias = 7 };
+        \\    run(apply, .{ x, &out });
+        \\    run(apply, .{ y, &out });
+        \\    return out;
+        \\}
+    ;
+    try tests.checkSource(&s, tagged ++ "Input" ++ send, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(tagged ++ "Other" ++ send, "start"));
     try tests.checkSource(&s, head ++ erased ++ start ++
         \\    const Context = struct {
         \\        value: usize,
