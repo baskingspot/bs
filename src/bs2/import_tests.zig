@@ -9,6 +9,37 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "foreign nested pointer fields follow their declaring record across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Cpu = struct {
+        \\    pub const Model = struct { n: u8 };
+        \\    pub const Other = struct { n: u8 };
+        \\    model: *const
+    ;
+    const valid = api ++ " Model, };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Cpu = @import("api.zig").Cpu;
+        \\fn read(cpu: *const Cpu, model: *const Cpu.Model) u8 {
+        \\    return if (cpu.model == model) cpu.model.n else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const m = Cpu.Model{ .n = 42 };
+        \\    const cpu = Cpu{ .model = &m };
+        \\    return read(&cpu, &m);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = valid },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ " Other, };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = valid;
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
 test "file field switch binds a constant union payload for the array length and default" {
     var s = Session.init(gpa);
     defer s.deinit();

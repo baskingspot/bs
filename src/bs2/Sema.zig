@@ -34717,15 +34717,23 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
         return params.incompleteType(.init(s.files.by_path.getIndex(u.file.path).?, u.inst, try fileContainerName(u.file, u.inst)));
     }
     if (field.local_child) |child| {
-        if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
-        if (s.file.program.data(child).extended.opcode == .opaque_decl) return .{ .incomplete = &s.file.program.zir.instructions.items(.data)[@backingInt(child)] };
-        if (try s.bodyRecord(child)) |ty| return .{ .record = ty };
+        const file = s.files.by_path.get(record.file).?;
+        const zir = &file.program.zir;
+        if (file == s.file) {
+            if (file.program.data(child).extended.opcode == .opaque_decl) return .{ .incomplete = &zir.instructions.items(.data)[@backingInt(child)] };
+            if (try s.bodyRecord(child)) |ty| return .{ .record = ty };
+        } else {
+            if (field.is_volatile or file.program.data(child).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+            if (try file.program.recordType(child)) |ty| {
+                _ = try s.observeRecord(ty);
+                return .{ .record = ty };
+            }
+        }
         // A nested pointee may have fields that are only addressable. Keep
         // its declaring namespace without requiring a by-value representation.
         if (use == .value) return error.UnsupportedSignature;
-        const zir = &s.file.program.zir;
         const name = namespace.declaringName(zir, zir.typeDecls(record.inst), child) orelse return error.UnsupportedSignature;
-        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
         return params.incompleteType(.{ .file = s.files.by_path.getIndex(record.file).?, .container = child, .parent = record.inst, .name = zir.nullTerminatedString(name) });
     }
     const path = field.target orelse return .{ .record = record };
@@ -39913,8 +39921,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         if (sibling_address or field.captured != null or field.captured_union != null or (!field.optional and record.factory != null and field.target != null)) {
             const elem: Program.Element = child_type: {
                 if (field.local_child) |child| {
-                    if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
-                    if (s.file.program.data(child).extended.opcode == .union_decl)
+                    if (std.mem.eql(u8, record.file, s.file.program.file_path) and p.data(child).extended.opcode == .union_decl)
                         break :child_type .{ .incomplete = (try s.localUnionDecl(child)).identity() };
                 }
                 break :child_type try s.pointee(record, field, .pointer);
@@ -77709,10 +77716,9 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                         return slot.parent(s);
                     }
                 }
-                if (file != s.file) return error.UnsupportedSignature;
                 // RecordValue cannot represent volatile memory. Keep the qualifiers
                 // until projection produces a scalar pointer for loadPointer.
-                if (field.is_volatile or s.file.program.data(child).extended.opcode == .union_decl) return .{ .container_pointer = .{
+                if (file == s.file and (field.is_volatile or file.program.data(child).extended.opcode == .union_decl)) return .{ .container_pointer = .{
                     .child = child,
                     .ptr = ptr,
                     .writable = field.writable,
