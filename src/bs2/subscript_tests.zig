@@ -90,6 +90,63 @@ test "factory slice parameters preserve the error set and record payload" {
     }
 }
 
+test "a mutable slice of a captured tagged union retains its byte extent and identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = union(enum) { a: u32, b: u8 };
+        \\const Other = union(enum) { a: u32, b: u8 };
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        bytes: []u8,
+        \\        pub fn init(buf: []Elem) @This() { return .{ .bytes = @ptrCast(buf) }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [3]
+    ;
+    const tail =
+        \\ = undefined;
+        \\    const q: Queue(Item) = .init(&buf);
+        \\    q.bytes[23] = 18;
+        \\    const view: Queue(Item) = .init(&buf);
+        \\    return q.bytes.len + view.bytes[23];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Item" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
+test "a factory returns a captured tagged union through an error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { a: u32, b: u8 };
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        mode: u8,
+        \\        fn fill(q: *@This(), items: []Elem) void {
+        \\            const bytes: []u8 = @ptrCast(items);
+        \\            @memset(bytes, 0);
+        \\            bytes[0] = q.mode;
+        \\        }
+        \\        fn get(q: *@This()) error{Closed}!Elem {
+        \\            if (q.mode == 0) return error.Closed;
+        \\            var buf: [1]Elem = undefined;
+        \\            q.fill(&buf);
+        \\            return buf[0];
+        \\        }
+        \\    };
+        \\}
+        \\fn read(mode: u8) u8 {
+        \\    var q = Queue(Item){ .mode = mode };
+        \\    const result = q.get() catch return 7;
+        \\    return @intCast(result.a);
+        \\}
+        \\export fn start() u8 { return read(0) + read(35); }
+    , "start", 42);
+}
+
 test "factory pointer parameters distinguish error union payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

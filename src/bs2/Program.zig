@@ -11405,7 +11405,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 } else if (passing.terminated()) nested = try p.optionalElement(ref);
             }
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) if (generic.captureSlot(p.zir, param_body[0])) |slot| {
-                if (@TypeOf(resolver) != @TypeOf(null) and passing == .slice) {
+                if (@TypeOf(resolver) != @TypeOf(null) and (passing == .slice or passing == .mutable_slice)) {
                     const arg = try c.factory.capture(p, slot);
                     if (arg == .inline_union) nested = try resolver.unionElementType(arg.inline_union.file, arg.inline_union.index);
                 }
