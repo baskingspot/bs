@@ -20313,7 +20313,11 @@ const NamedParams = struct {
                     return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = scope.owner.toRef() }, &walk) };
                 }
                 if (p.data(scope.owner).extended.opcode != .union_decl) return error.UnsupportedSignature;
-                if (params.call == null or params.file != s.file) return error.UnsupportedSignature;
+                if (params.call == null) return error.UnsupportedSignature;
+                if (params.file != s.file) {
+                    if (scope.source != null or scope.factory != null) return error.UnsupportedSignature;
+                    return .{ .union_type = try s.namedUnion(params.file, scope.owner) };
+                }
                 if (name) |n| _ = try s.rootContainer(n);
                 const ty = try s.findLocal(scope.owner.toRef()) orelse blk: {
                     const local = try s.unionType(params.file, scope.owner);

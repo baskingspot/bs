@@ -4949,7 +4949,7 @@ test "a union value resolves its method in the declaring file" {
         .{ .path = "mode.zig", .bytes =
         \\pub const Mode = union(enum) {
         \\    off, on: u8,
-        \\    pub fn score(m: Mode, n: u8) u8 {
+        \\    pub fn score(m: @This(), n: u8) u8 {
         \\        return switch (m) { .off => n, .on => |x| x + n };
         \\    }
         \\};
