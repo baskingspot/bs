@@ -64416,6 +64416,15 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
     return .{ .record = record, .symbol = symbol };
 }
 
+fn selectedMemberPath(s: *Sema, field: Inst.Field, fields: *[names.max_fields][]const u8, depth: u32) !?names.Path {
+    const p = &s.file.program;
+    const lhs = field.lhs.toIndex() orelse return null;
+    if (p.tag(lhs) != .field_ptr_named) return null;
+    const select = p.zir.extraData(Inst.FieldNamed, p.data(lhs).pl_node.payload_index).data;
+    const tag = try s.stringArgument(select.field_name, depth + 1);
+    return names.selectedMember(&p.zir, select.lhs, tag, p.zir.nullTerminatedString(field.field_name_start), fields) catch null;
+}
+
 fn inlineDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     switch (s.file.program.tag(ref.toIndex() orelse return null)) {
         .extended, .decl_val, .field_ptr_load => {},
@@ -64484,6 +64493,17 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
                 if (cast.dest_type == call.toRef()) return s.typeArgument(call, cast.operand, returns_names, saved, depth + 1);
             };
             return s.typeArgument(call, result, returns_names, saved, depth + 1);
+        }
+    };
+    if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        var fields: [names.max_fields][]const u8 = undefined;
+        if (try s.selectedMemberPath(field, &fields, depth)) |path| {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const def = try s.typeDefinition(s.file, path, &reached);
+            const owner = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.UnsupportedSignature;
+            try s.visit(reached.items);
+            return .{ .inline_struct = .{ .declared = .{ .file = def.file, .inst = owner } } };
         }
     };
     if (try s.inlineDeclaration(ref)) |fields| return .{ .inline_struct = fields };
@@ -75176,11 +75196,10 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         const lhs = field.lhs.toIndex() orelse break :member;
         const name = p.zir.nullTerminatedString(field.field_name_start);
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = if (p.tag(lhs) == .field_ptr_named) blk: {
-            const select = p.zir.extraData(Inst.FieldNamed, p.data(lhs).pl_node.payload_index).data;
-            const tag = try s.stringArgument(select.field_name, depth + 1);
-            break :blk names.selectedMember(&p.zir, select.lhs, tag, name, &fields) catch break :member;
-        } else names.read(&p.zir, field.lhs, name, &fields) catch break :member;
+        const path = if (p.tag(lhs) == .field_ptr_named)
+            try s.selectedMemberPath(field, &fields, depth) orelse break :member
+        else
+            names.read(&p.zir, field.lhs, name, &fields) catch break :member;
         const binding = try s.bindData(path, s.next_order) orelse break :member;
         if (binding.dependency.kind != .data or binding.dependency.sequence_form != .array) return error.TypeMismatch;
         return arrayAddress((try s.dataLocal(binding)).sequence);

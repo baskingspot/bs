@@ -173,6 +173,31 @@ test "inline switch returns the selected namespace's array with its own element 
     try testing.expectError(error.ComptimeError, s.begin(good ++ "comptime { @compileError(\"invalid table\"); } };", "start"));
 }
 
+test "inline switch passes a selected imported namespace as a type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Root = @This();
+        \\const left = @import("left.zig");
+        \\const right = @import("right.zig");
+        \\const Kind = enum { left, right };
+        \\fn count(comptime T: type) usize { return @typeInfo(T).@"struct".decl_names.len; }
+        \\fn selected(k: Kind) usize {
+        \\    return switch (k) { inline else => |tag| comptime count(@field(Root, @tagName(tag)).items) };
+        \\}
+        \\export fn start() usize { return 10 * selected(.left) + selected(.right); }
+    ;
+    const one = "pub const items = struct { pub const a = 1; };";
+    const two = "pub const items = struct { pub const a = 1; const hidden = 2; pub const b = 3; };";
+    inline for (.{ one, two }, .{ 21, 22 }) |right, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "left.zig", .bytes = two },
+            .{ .path = "right.zig", .bytes = right },
+        }, "start", expected);
+    }
+}
+
 test "switch joins record pointers without copying or dropping const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
