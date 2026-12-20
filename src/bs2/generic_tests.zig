@@ -125,6 +125,23 @@ test "local record in comptime tuple pairs" {
     , "start"));
 }
 
+test "computed result types use comptime integers in helper arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Word(comptime base: comptime_int, comptime extra: comptime_int) type {
+        \\    return @Int(.unsigned, base + extra);
+        \\}
+        \\fn narrow(x: anytype, comptime n: comptime_int) Word(2, n - 1) {
+        \\    return @truncate(x);
+        \\}
+        \\export fn start() u8 {
+        \\    const x: u16 = 253;
+        \\    return if (narrow(x, 2) == 5 and narrow(x, 6) == 125) 7 else 0;
+        \\}
+    , "start", 7);
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -22470,6 +22470,7 @@ pub const NamedParams = struct {
                     try child.locals.put(s.arena, call.params[i].toRef(), value);
             },
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
+            .literal => |n| try child.locals.put(s.arena, call.params[i].toRef(), .{ .integer = .{ .literal = n } }),
             .many_payload => |ptr| try child.locals.put(s.arena, call.params[i].toRef(), try child.manyPayload(call.params[i], ptr)),
             .singleton => |kind| try child.locals.put(s.arena, call.params[i].toRef(), singletonValue(kind)),
             .optional_bytes => |bytes| try child.locals.put(s.arena, call.params[i].toRef(), .{ .optional_bytes = bytes }),
