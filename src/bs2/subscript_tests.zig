@@ -4256,6 +4256,29 @@ test "nested slice coercion cannot grant writes to either level" {
     try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0][0] = 1; }" ++ main, "main"));
 }
 
+test "a temporary slice table can lend its children but not its own address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Box = struct { saved: []const []const u8 };
+        \\fn maybe(path: []const u8) ?[]const u8 { return path; }
+        \\fn search(box: *Box, x: []const u8) ?[]const u8 {
+        \\    const full = pick(box, &.{"prefix", x});
+        \\    if (maybe(full)) |found| return found;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var box = Box{ .saved = &.{} };
+        \\    return search(&box, "*").?[0];
+        \\}
+        \\fn pick(box: *Box, parts: []const []const u8) []const u8 {
+    ;
+    const valid = head ++ "_ = box; return parts[1]; }";
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "box.saved = parts; return parts[1]; }", "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
 test "nested calls cannot return or publish a stack borrow" {
     var s = Session.init(gpa);
     defer s.deinit();

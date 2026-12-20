@@ -68833,13 +68833,22 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         destinations = .empty;
     }
     const can_check_reads = !sig.variadic and !sig.c_abi and s.query_depth == 0 and s.evaluation.depth == 0;
+    // Only the descriptor array is local. Before letting a child escape,
+    // prove that no callee returns or publishes the table address itself.
+    const table_slot: ?u8 = blk: {
+        if (!can_check_reads or spec != null or !result_borrow.local or sig.result != .slice or !sig.result.slice.elem.same(.byte)) break :blk null;
+        if (frame.local_scalar or output.temporary_addresses.count() != 0 or slice_sources != null) break :blk null;
+        const tables = frame.tableReads(s, output.result_ptr) orelse break :blk null;
+        if (tables.count() != 1) break :blk null;
+        break :blk @intCast(tables.findFirstSet().?);
+    };
     const copy_reads = if (can_check_reads and result_borrow.local and sig.result == .error_slice and
         output.result_ptr != null and output.result_ptr == s.return_ptr)
         frame.byteCopyReads(s)
     else
         null;
     const writer_handle = if (direct and !s.in_loop and destinations.count() != 0 and sig.result == .error_void) frame.writerHandle() else null;
-    const reads = if (writer_handle != null)
+    const reads = if (writer_handle != null or table_slot != null)
         call_borrow.Inputs.empty
     else if (direct and destinations.count() != 0 and sig.result == .error_scalar)
         if (s.in_loop) frame.inlineArrayReads(s) else frame.tableReads(s, output.result_ptr)
@@ -68895,7 +68904,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         sig.instance = try Program.Argument.forCall(s.symbols, instance);
         decl.instance = sig.instance;
     }
-    const prove_reads = copy_reads != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
+    const prove_reads = copy_reads != null or table_slot != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
     try s.bindings.append(s.arena, .{
         .comptime_site = if (s.evaluation.depth != 0) .{ .file = s.file, .node = p.data(i).pl_node.src_node.toAbsolute(s.baseline) } else null,
         .dependency = .{
@@ -68929,7 +68938,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .site = .{ .line = s.debugLine().?, .column = s.location.column },
                 .slots = if (slice_sources) |proof| proof.addresses else reads orelse output.temporary_addresses,
                 .handles = if (slice_sources) |proof| proof.handles else if (writer_handle) |proof| proof.handles else .empty,
-                .writer = if (writer_handle) |proof| proof.writer else null,
+                .writer = if (writer_handle) |proof| proof.writer else table_slot,
                 .factory = null,
             } else null,
             .sources = sources,
