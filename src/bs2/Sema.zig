@@ -10160,6 +10160,11 @@ const LayoutQuery = struct {
             if (p.tag(i) == .decl_val and q.scalar == null and q.file == q.sema.file)
                 return q.sema.recordElement(ref) catch |err| switch (err) {
                     error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
+                        const name = try p.declName(ref);
+                        if (try q.sema.caller.lookup(name) == .file) if (try q.sema.rootEnum(name)) |e| {
+                            _ = try e.runtimeTag();
+                            break :blk .{ .enumeration = e };
+                        };
                         const ty = try q.resolveType(ref, 0);
                         break :blk .{ .scalar = try ty.scalar() };
                     },
@@ -14466,13 +14471,14 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             .source = null,
             .prefix = try s.symbols.print("{s}:{s}", .{ bound.file.path, ns.name.? }),
             .owner = container,
+            .parent = if (ns.container == container and ns.parent != .main_struct_inst) ns.parent else null,
             .factory = null,
         } else s.caller.enclosing.?;
         if (scope.factory != null) return null;
         break :blk Files.Decl{ .file = bound.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
     };
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
-    const record = try params.fileRecord(ty.toRef(), .value) orelse {
+    const record = try params.nestedRecord(type_ref) orelse try params.fileRecord(type_ref, .value) orelse {
         if (bound.field != null or symbol != null) return null;
         const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
         if (p.tag(i) != .bitcast and p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty_result and p.tag(i) != .struct_init_empty) return null;
@@ -14704,6 +14710,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     }
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
+    if (s.caller.enclosing) |e| if (e.factory_parent) |parent| {
+        if (parent.source == null and parent.factory == null and !target.explicit_container and target.start == .decl and target.fields.len != 0 and
+            try s.caller.lookup(target.start.decl) == .missing) walk.container = parent.container();
+    };
     const bound = try s.bindConstant(s.file, target, &walk, expr);
     if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) try comptime_reference.check(s, bound.file, bound.decl);
     if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
@@ -18583,7 +18593,7 @@ const NamedParams = struct {
                 // The caller needs the extent even for an error-only result.
                 // copyRecordFields checks the element before copying live storage.
                 .array_storage => {},
-                .array => |a| if (a.elem != .record) return err,
+                .array => |a| if (a.elem != .record and (a.elem != .scalar or a.elem.scalar != .integer)) return err,
                 .optional, .tag, .optional_tag => {},
                 // A copied result outlives its slot. Layout alone cannot rule
                 // out a borrow in an opaque variant or error payload.

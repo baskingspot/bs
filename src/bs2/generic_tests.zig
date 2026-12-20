@@ -15005,13 +15005,19 @@ test "generic method alias checks the namespace and retains its enclosing result
     const head =
         \\const Cpu = struct {
         \\    const Feature = struct {
-        \\        const Set = struct { n: u8 };
+        \\        const Set = struct {
+        \\            n: [len]u8,
+        \\            const len = @divCeil(needed, 8);
+        \\            const needed = 15;
+        \\            const empty: Set = .{ .n = @splat(17) };
+        \\        };
         \\        pub fn Methods(comptime F: type) type {
         \\            return struct {
     ;
     const body =
         \\                pub fn build(features: []const F) Set {
-        \\                    return .{ .n = @backingInt(features[0]) };
+        \\                    if (features.len == 0) return Set.empty;
+        \\                    return .{ .n = .{ 0, @backingInt(features[0]) } };
         \\                }
         \\            };
         \\        }
@@ -15021,11 +15027,13 @@ test "generic method alias checks the namespace and retains its enclosing result
         \\const Flag = enum(u8) { fast = 42 };
         \\const Wrong = enum(u8) { fast = 42 };
         \\const make = Owner.Methods(Flag).build;
-        \\export fn start() u8 { return make(&.{
+        \\export fn start() u8 { return make(&
     ;
-    const valid = body ++ ".fast}).n; }";
+    const valid = body ++ ".{.fast}).n[1]; }";
     try tests.checkSource(&s, head ++ valid, "start", 42);
-    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ "Wrong.fast}).n; }", "start"));
+    try tests.checkSource(&s, head ++ body ++ "[_]Flag{}).n[1]; }", "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ "[_]Wrong{}).n[1]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ ".{Wrong.fast}).n[1]; }", "start"));
     try testing.expectError(error.ComptimeError, s.begin(head ++ "comptime { @compileError(\"invalid specialization\"); }" ++ valid, "start"));
 }
 
