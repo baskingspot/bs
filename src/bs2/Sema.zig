@@ -8501,7 +8501,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             arg.value_parameter = true;
             break :blk u.local(arg);
         } else if (named.records[index]) |ty_info|
-            ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing.isSingle()) .qword else Program.storageWidth(ty_info.carrier())))
+            ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing.isSingle()) .qword else Program.storageWidth(ty_info.carrier())), true)
         else if (ty.passing.isSingle() or ty.passing.isMany() or ty.passing == .many_string)
             .borrowedParameter(ty, param, try s.parameter(slot, .qword), &info.signature, index)
         else if (ty.passing.isSlice() or ty.passing.isArray())
@@ -20976,6 +20976,7 @@ pub const NamedParams = struct {
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     records: [Program.max_parameters]?*const PackedParam = @splat(null),
+    borrowed_packed: std.bit_set.Static(Program.max_parameters) = .empty,
     unions: [Program.max_parameters]?*UnionArg = @splat(null),
     record_slices: [Program.max_parameters]?*const Program.Result.Slice = @splat(null),
     inline_locals: [Program.max_parameters]*const Local = undefined,
@@ -24767,9 +24768,9 @@ const PackedParam = union(enum) {
         return if (ty.intType().bits() > 64) usize_type else ty.record.carrier;
     }
 
-    fn parameter(ty: PackedParam, passing: pointer.Passing, ref: ir.Ref) Local {
+    fn parameter(ty: PackedParam, passing: pointer.Passing, ref: ir.Ref, borrowed: bool) Local {
         if (!passing.isSingle()) return ty.local(ref);
-        return .{ .packed_ptr = .{ .ptr = ref, .writable = passing == .writable, .carrier = ty.record.carrier, .slot = .{ .ty = .{ .record = ty.record }, .offset = 0 } } };
+        return .{ .packed_ptr = .{ .ptr = ref, .borrowed = borrowed, .writable = passing == .writable, .carrier = ty.record.carrier, .slot = .{ .ty = .{ .record = ty.record }, .offset = 0 } } };
     }
 
     fn local(ty: PackedParam, ref: ir.Ref) Local {
@@ -86553,7 +86554,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const expected = named.records[0] orelse return error.TypeMismatch;
             const span = try sig.place(&frame.layout, 0);
             frame.inputs[span.start] = try obj.packed_ptr.argument(s, expected.*, sig.passing[0]);
-            if (!obj.packed_ptr.borrowed) frame.local.data = true;
+            if (obj.packed_ptr.borrowed) named.borrowed_packed.set(0) else frame.local.data = true;
         } else if (obj == .incomplete_pointer and scope == .factory and spec != null) {
             receiver = try s.factoryBorrow(obj.incomplete_pointer, scope.factory);
             receiver_writable = obj.incomplete_pointer.writable;
@@ -87263,7 +87264,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     break :blk PackedPointer{ .ptr = addr, .carrier = ty.carrier, .slot = .{ .ty = .{ .record = ty }, .offset = 0 }, .writable = false };
                 };
                 frame.inputs[span.start] = try ptr.argument(s, record.*, sig.passing[index]);
-                if (!ptr.borrowed) frame.local.data = true;
+                if (ptr.borrowed) named.borrowed_packed.set(index) else frame.local.data = true;
                 continue;
             }
             if (sig.passing[index] != .value) return error.UnsupportedSignature;
@@ -88877,7 +88878,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
         else if (named.enums[index]) |e|
             .enumParameter(e, ty, inputs[slot])
         else if (named.records[index]) |record|
-            record.parameter(ty.passing, inputs[slot])
+            record.parameter(ty.passing, inputs[slot], named.borrowed_packed.isSet(index))
         else if (ty.passing == .value) .typed(ty.elem.scalar, inputs[slot]) else .borrowedParameter(ty, param, inputs[slot], sig, index);
         try child.locals.put(child.arena, param.toRef(), local);
     }

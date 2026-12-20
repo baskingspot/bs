@@ -38,18 +38,24 @@ test "inline for captures qualified packed array constants" {
     , "start"));
 }
 
-test "a packed receiver forwards an incoming field address" {
+test "a packed receiver forwards an incoming field address through generic calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Handle = struct { context: ?*anyopaque, table: *const Table };
         \\const Table = struct { visit: *const fn (?*anyopaque, *u32) void };
         \\fn advance(_: ?*anyopaque, ptr: *u32) void { ptr.* += 1; }
+        \\fn forward(h: Handle, comptime T: type, p: *T) error{Empty}!void {
+        \\    return visit(h, T, p);
+        \\}
+        \\fn visit(h: Handle, comptime T: type, p: *T) error{Empty}!void {
+        \\    h.table.visit(h.context, @ptrCast(p));
+        \\}
         \\const Bits = packed struct(u32) {
         \\    count: u32,
         \\    fn update(p: *Bits, h: Handle) error{Empty}!void {
         \\        if (p.count == 0) return error.Empty;
-        \\        h.table.visit(h.context, @ptrCast(p));
+        \\        return forward(h, Bits, p);
         \\    }
         \\};
         \\const State = struct { marker: u32, bits: Bits };
@@ -58,11 +64,26 @@ test "a packed receiver forwards an incoming field address" {
         \\}
         \\var state: State = .{ .marker = 7, .bits = .{ .count = 41 } };
         \\const table: Table = .{ .visit = advance };
+    ;
+    try tests.checkSource(&s, head ++
         \\export fn start() u32 {
         \\    run(&state, .{ .context = null, .table = &table }) catch return 1;
         \\    return state.bits.count;
         \\}
     , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\var saved: *u32 = undefined;
+        \\fn save(_: ?*anyopaque, ptr: *u32) void { saved = ptr; }
+        \\const retaining: Table = .{ .visit = save };
+        \\inline fn relay(p: *Bits) error{Empty}!void {
+        \\    return visit(.{ .context = null, .table = &retaining }, Bits, p);
+        \\}
+        \\export fn start() u32 {
+        \\    var local = Bits{ .count = 41 };
+        \\    relay(&local) catch return 1;
+        \\    return local.count;
+        \\}
+    , "start"));
 }
 
 test "generic aligned pointer to a packed record field" {
