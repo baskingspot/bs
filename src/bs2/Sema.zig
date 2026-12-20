@@ -73701,16 +73701,34 @@ const CallArguments = struct {
 
     // A by-value snapshot can contain both local bytes and a writable context.
     // Keep the result's local borrow and check every direct call on replay.
-    fn lendsSnapshot(a: *const CallArguments, proof: call_borrow.Expansion, result: Program.Result) bool {
+    fn lendsSnapshot(a: *const CallArguments, proof: call_borrow.Expansion, sig: *const Program.Signature) bool {
+        const result = sig.result;
+        if (a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (a.records.items.len != 1 or !proof.required.isSet(0)) return false;
+        const arg = a.records.items[0];
+        if (!arg.local or arg.writable or arg.value_slot != 0 or arg.ty == null) return false;
+        // A pointer slice lends both its slots and their pointees. Only
+        // scalar arguments may accompany it. Keep the result local and
+        // check the resolved frame, including indirect calls, on replay.
+        if (a.local.data) {
+            if (sig.count < 2 or !sig.address_params.isSet(1) or !sig.passing[1].isSlice()) return false;
+            for (2..sig.count) |i| {
+                if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.named_params.isSet(i) or
+                    sig.passing[i] != .value or sig.parameter(i).elem != .scalar) return false;
+            }
+            return switch (result) {
+                .plain_void => true,
+                .scalar => |ty| ty == .boolean,
+                .error_slice => |ty| ty.payload.passing.isSlice() and ty.payload.elem.same(sig.parameter(1).elem),
+                else => false,
+            };
+        }
+        if (a.layout.count != 2) return false;
         if (result.recordPayload()) |record| {
             if (record.publishesBorrow()) return false;
         } else if (result.slicePayload()) |slice| {
             if (slice.elem != .scalar or !slice.passing.isSlice()) return false;
         } else return false;
-        if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
-        if (a.records.items.len != 1 or a.layout.count != 2 or !proof.required.isSet(0)) return false;
-        const arg = a.records.items[0];
-        if (!arg.local or arg.writable or arg.value_slot != 0 or arg.ty == null) return false;
         for (proof.values) |v| if (v.kind == .call and v.kind.call.target != null) return false;
         return true;
     }
@@ -75256,7 +75274,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null))
             {
                 checked_storage = true;
-            } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig.result)) {
+            } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig)) {
                 s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
                 // Keep the full resolved-frame check. For the additional

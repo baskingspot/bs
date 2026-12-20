@@ -14034,6 +14034,49 @@ test "tuple slices count both words and preserve caller borrows through forwardi
     }
 }
 
+test "expanded pointer slice loans recheck publication through a copied context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Handle = struct {
+        \\    ctx: *anyopaque,
+        \\    get: *const fn (*anyopaque) u8,
+        \\    inline fn select(h: Handle, items: anytype, n: usize) error{Bad}!@TypeOf(items) {
+        \\        if (h.get(h.ctx) != n) return error.Bad;
+    ;
+    const body =
+        \\        return items[0..n];
+        \\    }
+        \\    inline fn fits(h: Handle, items: anytype) bool {
+        \\        return items.len == h.get(h.ctx);
+        \\    }
+        \\    inline fn add(h: Handle, items: anytype) void {
+        \\        items[0].* += h.get(h.ctx);
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var count: u8 = 1;
+        \\    const h = Handle{ .ctx = &count, .get = read };
+        \\    var value: u8 = 41;
+        \\    var slots = [_]*u8{ &value, &count };
+        \\    const items: []*u8 = &slots;
+        \\    const out = h.select(items, 1) catch return 0;
+        \\    if (!h.fits(out)) return 0;
+        \\    h.add(out);
+        \\    return value;
+        \\}
+        \\fn read(ctx: *anyopaque) u8 {
+        \\    const n: *u8 = @ptrCast(ctx);
+    ;
+    const tail = "return n.*; }";
+    try tests.checkSource(&s, head ++ body ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ body ++ "saved = @intFromPtr(n);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(items.ptr);" ++ body ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(items[0]);" ++ body ++ tail, "start"));
+    try tests.checkSource(&s, head ++ body ++ tail, "start", 42);
+}
+
 test "expanded slice result with a copied handle and local tuple checks publication on edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
