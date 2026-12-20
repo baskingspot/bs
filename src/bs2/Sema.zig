@@ -64246,13 +64246,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else {
             // An explicit &record need not be first. Match the actual ABI
             // word, since generic arguments can occupy zero or many slots.
+            var local_snapshot = false;
             owner = for (frame.records.items) |arg| {
+                if (arg.local and arg.value_slot != null and arg.address_slot == null) local_snapshot = true;
                 if (!arg.local_address or !arg.owned) continue;
                 const slot = arg.address_slot orelse continue;
                 const ptr = s.locals.get(arg.base orelse continue).?.record.ptr;
                 if (frame.inputs[slot] == ptr) break slot;
             } else {
-                if (!frame.local.table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
+                if (!local_snapshot and !frame.local.table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
                 // Without a private receiver, check the whole loop, including
                 // aliases carried from an earlier iteration.
                 if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;

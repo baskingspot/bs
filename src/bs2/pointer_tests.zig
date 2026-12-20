@@ -10845,6 +10845,37 @@ test "a nested snapshot can publish a definitely replaced slice in a loop" {
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "a loop lends record snapshots until a generic callee saves one through the other" {
+    const head =
+        \\const Sink = struct { saved: []const u8 };
+        \\const View = struct { ctx: *anyopaque, bytes: []const u8 };
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .saved = "z" };
+        \\    return run(&sink);
+        \\}
+        \\fn run(ctx: *anyopaque) u8 {
+        \\    var buf = [_]u8{ 7, 11 };
+        \\    const x = View{ .ctx = ctx, .bytes = &buf };
+        \\    const y = View{ .ctx = ctx, .bytes = "\x0d\x0b" };
+        \\    var n: u8 = 0;
+        \\    for (0..2) |i| n += sum(x, y, i);
+        \\    return n;
+        \\}
+        \\fn sum(a: anytype, b: anytype, i: usize) u8 {
+    ;
+    const read = "return a.bytes[i] + b.bytes[i]; }";
+    const save = head ++ "const sink: *Sink = @ptrCast(@alignCast(b.ctx)); sink.saved = a.bytes;" ++ read;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(save, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(save, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ read, "start", 42);
+}
+
 test "a loop lends an immutable record snapshot and a scalar option to an opaque destination" {
     const caller =
         \\const Options = struct { index: usize };
