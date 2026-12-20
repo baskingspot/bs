@@ -5665,6 +5665,26 @@ test "reified labels release temporary graphs but share branch charges" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "conditional integer updates spend only the call and loop branch quota" {
+    const head =
+        \\fn sum() u32 {
+        \\    var total: u32 = 0;
+        \\    for (0..10003) |day| {
+        \\        if (day & 1 != 0) total +%= 3;
+        \\        if (day & 2 == 0) total +%= 7;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u32 {
+        \\    @setEvalBranchQuota(
+    ;
+    const tail = "); return comptime sum(); }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "10004" ++ tail, "start", 5001 * 3 + 5002 * 7);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "10003" ++ tail, "start"));
+}
+
 test "integer helpers share lowering without sharing values or branch charges" {
     const head =
         \\fn mix(x: u32, comptime n: u5) u32 { return (x << n) | (x >> (32 - @as(u32, n))); }

@@ -63405,7 +63405,8 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         else
             current.ref orelse current.skippedValue(s, cond.split) orelse return error.UnsupportedBody;
         const no = try s.endArm(other);
-        current.ref = try s.merge(cond.split, yes, no, current.ty.storage());
+        const selected = if (s.evaluation.depth != 0 and current.plainInteger()) try s.selectAssignment(cond.split, yes, no) else null;
+        current.ref = selected orelse try s.merge(cond.split, yes, no, current.ty.storage());
     } else current.ref = updated;
     if (current.loop_scratch) |slot| try s.writeScratch(slot, current.ty, current.ref);
     try current.syncReturnStorage(s);
@@ -63417,6 +63418,39 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         if (current.uninitialized_slot != null and s.runtime_depth != 0) return;
         _ = s.variables.orderedRemove(lhs);
     }
+}
+
+// Keep small integer choices in the current comptime block instead of
+// dispatching an arm and a join on every iteration. Only speculate pure,
+// non-trapping operations: calls, checks and quota charges stay conditional.
+fn selectAssignment(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref) !?ir.Ref {
+    if (yes != split + 1 or no != yes + 1) return null;
+    const block = s.blocks.items[split];
+    const b = block.exit.branch;
+    if (b.op != .eq and b.op != .neq) return null;
+    const arms = s.values.items[block.end..];
+    if (arms.len > 4) return null;
+    for (arms) |value| switch (value.kind) {
+        .constant => {},
+        .binary => |op| switch (op.op) {
+            .bit_and, .bit_or, .xor, .add_wrap, .sub_wrap => if (op.pointer_check != .none) return null,
+            else => return null,
+        },
+        else => return null,
+    };
+    const taken = s.blocks.items[yes].exit.jump.value;
+    const other = s.blocks.items[no].exit.jump.value;
+    s.blocks.shrinkRetainingCapacity(split);
+    const cond = s.values.items[b.lhs].width.integer();
+    const lhs = try s.coerce(.typed(cond, b.lhs), usize_type);
+    const rhs = try s.coerce(.typed(cond, b.rhs), usize_type);
+    const mask = try s.nonzeroMask(try s.wordOp(.xor, lhs, rhs));
+    const ty = s.values.items[taken].width.integer();
+    const on_true = try s.coerce(.typed(ty, taken), usize_type);
+    const on_false = try s.coerce(.typed(ty, other), usize_type);
+    const result = if (b.op == .neq) try s.selectWord(mask, on_true, on_false) else try s.selectWord(mask, on_false, on_true);
+    const narrowed = try s.intCast(.typed(usize_type, result), ty, false);
+    return narrowed;
 }
 
 fn startScratch(s: *Sema, v: *Variable) !void {
