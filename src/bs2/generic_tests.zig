@@ -57,6 +57,43 @@ test "anonymous argument keeps enum literal and named enum distinct" {
     , "start", 74);
 }
 
+test "generic operands cast a volatile byte array to a scalar pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn View(comptime B: type) type {
+        \\    var attrs = @typeInfo(B).pointer.attrs;
+    ;
+    const suffix =
+        \\    return @Pointer(.one, attrs, u32, null);
+        \\}
+        \\fn view(bytes: anytype) View(@TypeOf(bytes)) { return @ptrCast(bytes); }
+        \\export fn start() u8 {
+        \\    const data align(16) = [4]u8{ 42, 1, 2, 3 };
+        \\    const bytes = @as(*align(16) const volatile [4]u8, @ptrCast(&data))[0..];
+        \\    return @truncate(view(bytes).*);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "attrs.@\"align\" = 8;" ++ suffix, "start", 42);
+    inline for (.{ "attrs.@\"volatile\" = false;", "attrs.@\"const\" = false;", "attrs.@\"align\" = 32;" }) |change| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ change ++ suffix, "start"));
+    }
+}
+
+test "generic operands concatenate named type arrays for inline iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a = [_]type{ u2, i3 };
+        \\    const b = [_]type{ u4 };
+        \\    var n: u8 = 0;
+        \\    inline for (a ++ b) |T| n = n * 4 + @bitSizeOf(T);
+        \\    return n;
+        \\}
+    , "start", 48);
+}
+
 test "dependent slice output through a generic pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

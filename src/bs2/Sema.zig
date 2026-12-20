@@ -37955,6 +37955,17 @@ const PointerCast = struct {
         }
         if (child != .integer) return error.TypeMismatch;
         const is_volatile = target == .single_pointer and target.single_pointer.is_volatile;
+        if (target == .single_pointer and source == .qualified_address) {
+            const addr = source.qualified_address;
+            const facts = addr.peer.facts;
+            if (facts.kind != .array or !addr.peer.elem.same(.byte) or facts.optional) return error.UnsupportedExpression;
+            if (facts.is_volatile and !is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
+            if (!facts.writable and writable and !cast.flags.const_cast) return error.TypeMismatch;
+            if (child.integer.bits() != child.layout().size * 8 or child.layout().size > try Program.Array.storageCount(facts.len.?, facts.sentinel)) return error.TypeMismatch;
+            try s.checkParentAlignment(addr.ptr, alignmentBytes(.byte, facts.alignment), alignmentBytes(.{ .scalar = child }, alignment), cast.flags.align_cast);
+            if (facts.allow_zero and !allow_zero) try s.rejectAddress(.eq, addr.ptr);
+            return .{ .pointer = .{ .ptr = addr.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = facts.local_storage, .is_volatile = is_volatile, .allow_zero = allow_zero } };
+        }
         if (source == .function_pointer and target == .single_pointer and child.integer == byte) {
             if (writable and !cast.flags.const_cast) return error.TypeMismatch;
             const fp = source.function_pointer;
@@ -52418,6 +52429,12 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         return arrayAddress(.{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .array = true });
     }
     const right = try s.concatOperand(bin.rhs, depth);
+    if (left == .type_list and right == .type_list and right.type_list.kind == .array) {
+        const a = left.type_list.values;
+        const b = right.type_list.values;
+        if (a.len + b.len > Comptime.max_values) return error.NoSpaceLeft;
+        return .{ .type_list = .{ .values = try std.mem.concat(s.arena, Local, &.{ a, b }), .kind = .array } };
+    }
     const tree = s.file.program.tree;
     const node = s.file.program.data(inst).pl_node.src_node.toAbsolute(s.baseline);
     const sites: [2]Ast.Node.Index = tree.nodeData(node).node_and_node;
@@ -57448,16 +57465,18 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         if (s.locals.get(field.lhs)) |local| if (local == .pointer_attrs) {
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (std.mem.eql(u8, name, "allowzero")) {
-                const edge = try s.branch(store.rhs, 0);
-                if (edge != .known) return error.UnsupportedSignature;
-                s.locals.getPtr(field.lhs).?.pointer_attrs.allow_zero = edge.known;
+            if (std.mem.eql(u8, name, "align")) {
+                const alignment = try s.pointerAlignment(store.rhs);
+                s.locals.getPtr(field.lhs).?.pointer_attrs.alignment = try alignment.get();
                 return;
             }
-            if (!std.mem.eql(u8, name, "align")) return error.UnsupportedBody;
-            const alignment = try s.pointerAlignment(store.rhs);
-            s.locals.getPtr(field.lhs).?.pointer_attrs.alignment = try alignment.get();
-            return;
+            inline for (.{ "allowzero", "const", "volatile" }, .{ "allow_zero", "is_const", "is_volatile" }) |attr, member| if (std.mem.eql(u8, name, attr)) {
+                const edge = try s.branch(store.rhs, 0);
+                if (edge != .known) return error.UnsupportedSignature;
+                @field(s.locals.getPtr(field.lhs).?.pointer_attrs, member) = edge.known;
+                return;
+            };
+            return error.UnsupportedBody;
         };
     };
     if (s.cursorAt(store.lhs)) |cursor| {
