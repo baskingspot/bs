@@ -5053,6 +5053,27 @@ test "generic results retain the nominal record and follow its layout edits" {
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "a generic byte view borrows the enum parameter's tag storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { x = 0x12342a56, _ };
+        \\fn Bytes(comptime P: type) type {
+        \\    const p = @typeInfo(P).pointer;
+        \\    var attrs = p.attrs;
+        \\    attrs.@"align" = @alignOf(p.child);
+        \\    return @Pointer(.one, attrs, [@sizeOf(p.child)]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(@alignCast(p)); }
+        \\fn read(key: E) u8 {
+        \\    const data = bytes(&key);
+        \\    if (data.len != 4 or data[3] != 0x12) return 1;
+        \\    return data[1];
+        \\}
+        \\export fn start() u8 { return read(.x); }
+    , "start", 42);
+}
+
 test "a bound record local uses its specialization's storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1411,7 +1411,7 @@ const Local = union(enum) {
     enum_value: EnumValue,
     wide_enum: struct { ty: *const Enum, bits: Wide },
     indexed_enum: EnumValue,
-    enum_slot: struct { ty: *const Enum, ptr: ir.Ref, alignment: ?std.mem.Alignment = null, writable: bool = true },
+    enum_slot: struct { ty: *const Enum, ptr: ir.Ref, alignment: ?std.mem.Alignment = null, writable: bool = true, local_storage: bool = true },
     optional_enum: EnumValue,
     indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
     info_type,
@@ -2305,7 +2305,7 @@ checking_defaults: std.ArrayList(*const Program.Record),
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
 // A binding owns its slot even if another binding shares its SSA value.
-const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, pointer_slot: ir.Ref }),
+const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
@@ -15142,6 +15142,14 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
         local.* = .{ .undef_integer = .{ .ty = ty, .address = ptr } };
         return;
     }
+    if (local.* == .enum_value and use != .implicit) {
+        const e = local.enum_value;
+        if (s.values.items[e.ref].kind == .constant) return;
+        const ty: Program.Scalar = .{ .integer = try e.ty.runtimeTag() };
+        const ptr = try s.stackScalar(ty, e.ref, ty.layout().alignment);
+        try s.const_addresses.put(s.arena, ref, .{ .enumeration = .{ .ty = e.ty, .ptr = ptr, .writable = false } });
+        return;
+    }
     if (local.* == .float or local.* == .boolean) {
         const ty: Program.Scalar = if (local.* == .float) .{ .float = s.values.items[local.float].width } else .boolean;
         const ptr = try s.stackScalar(ty, if (local.* == .float) local.float else local.boolean, ty.layout().alignment);
@@ -18644,6 +18652,12 @@ const NamedParams = struct {
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
                 if (value == .sequence) return (try PointerPeer.from(params.sema, value)).typeValue();
+                if (value == .enum_slot) {
+                    const slot = value.enum_slot;
+                    const key = slot.ty.key;
+                    if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+                    break :blk .{ .nominal_type = .{ .file = key.file, .index = key.index, .pointer_mutable = slot.writable, .alignment = slot.alignment } };
+                }
                 if (value == .wide_constant_ptr) break :blk .{ .reflected_pointer = .{ .child = value.wide_constant_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
                 if (value == .scalar_ptr) {
                     const addr = value.scalar_ptr;
@@ -24245,6 +24259,18 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             }
             if (p.tag(i) == .ref) {
                 const operand = p.data(i).un_tok.operand;
+                // Method lookup also takes a ref, but still needs the enum value.
+                if (s.const_addresses.get(operand)) |addr| if (addr == .enumeration) return .{ .enum_slot = addr.enumeration };
+                if (s.locals.get(operand)) |local| if (local == .enum_value) {
+                    const e = local.enum_value;
+                    const kind = s.values.items[e.ref].kind;
+                    if (kind == .constant) return .{ .enum_slot = .{
+                        .ty = e.ty,
+                        .ptr = try s.integerLiteralAddress(try e.ty.runtimeTag(), kind.constant),
+                        .writable = false,
+                        .local_storage = false,
+                    } };
+                };
                 if (pointerInitializer(p, operand) == .void_value) return .{ .field_address = .{
                     .elem = .{ .scalar = .void_value },
                     .ptr = try s.stackScalar(.void_value, null, 1),
@@ -32208,7 +32234,7 @@ const PointerCast = struct {
 
     fn singleView(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .enum_slot or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
@@ -32221,6 +32247,12 @@ const PointerCast = struct {
                 const layout = Program.Record.wide_layout;
                 if (dst.alignment) |a| if (a.toByteUnits() > layout.alignment) return error.TypeMismatch;
                 break :blk .{ source.wide_constant_ptr.ptr, layout.size, false, false };
+            } else if (source == .enum_slot) blk: {
+                const slot = source.enum_slot;
+                const elem: Program.Element = .{ .enumeration = slot.ty };
+                if (slot.ty.tag.bits() != elem.layout().size * 8) return error.UnsupportedExpression;
+                try checkAlignment(elem, slot.alignment, dst.alignment);
+                break :blk .{ slot.ptr, elem.layout().size, slot.writable, slot.local_storage };
             } else if (source == .scalar_ptr) blk: {
                 const addr = try FieldAddress.fromLocal(source);
                 try checkAlignment(addr.elem, addr.alignment, dst.alignment);
@@ -67470,6 +67502,11 @@ const ArgumentBinding = struct {
             if (value.lane_ptr.slot.local_storage) frame.local.data = true;
             return named.inlineLocal(index, value);
         }
+        if (value == .enum_slot) {
+            if (value.enum_slot.local_storage) frame.local.data = true;
+            value.enum_slot.local_storage = false;
+            return named.inlineLocal(index, value);
+        }
         if (value == .scalar_ptr or value == .wide_constant_ptr) {
             var borrowed = value;
             if (value == .scalar_ptr and value.scalar_ptr.local_storage) {
@@ -72089,7 +72126,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
             return .{ .enum_type = try s.fileEnum(ty.file, ty.index, null) };
         if (ty.structDeclaration()) |d| return .{ .struct_type = .{ .declared = d } };
         if (ty.file != s.file) return binding;
-        if (ty.pointer_mutable != null and (isPacked(p, ty.index.toRef()) or p.data(ty.index).extended.opcode == .union_decl)) return binding;
+        if (ty.pointer_mutable != null and (isPacked(p, ty.index.toRef()) or p.data(ty.index).extended.opcode == .union_decl or p.data(ty.index).extended.opcode == .enum_decl)) return binding;
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
             .child = .{ .ref = ty.index.toRef() },
             .size = .one,
