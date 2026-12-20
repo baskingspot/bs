@@ -128,6 +128,35 @@ test "conditional fixed array return selects a local or a call" {
     , "start", 0);
 }
 
+test "loop transfers skip mutable destinations of a labeled switch destructure" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    var total: u32 = 0;
+        \\    var i: u32 = 0;
+        \\    outer: while (true) {
+        \\        i += 1;
+    ;
+    const tail =
+        \\, const delta = pick: switch (i) {
+        \\            1 => .{ i, @as(u32, 3) },
+        \\            2 => continue :outer,
+        \\            4 => break :outer,
+        \\            else => break :pick .{ total, i },
+        \\        };
+        \\        value += delta;
+        \\        total += value;
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    inline for (.{ "var value", "var value: u32" }) |binding| {
+        const image = try s.compile(head ++ "\n" ++ binding ++ tail, "start");
+        defer testing.allocator.free(image);
+    }
+}
+
 test "loop transfer skips labeled switch destructure and its tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

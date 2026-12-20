@@ -51909,7 +51909,7 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
         const alloc = field.lhs.toIndex() orelse return error.UnsupportedBody;
         const operand: Inst.Ref = switch (p.tag(alloc)) {
             .alloc, .alloc_mut => p.data(alloc).un_node.operand,
-            .alloc_inferred => .none,
+            .alloc_inferred, .alloc_inferred_mut => .none,
             else => return error.UnsupportedBody,
         };
         if (p.tag(alloc) == .alloc) if ((try p.typeOperand(operand)).toIndex()) |i| {
@@ -52012,6 +52012,14 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
 fn publishDestructure(s: *Sema, fields: []const Destructure.FieldStore) !void {
     for (fields) |field| {
         if (field.binding == .none or field.binding == field.lhs) continue;
+        // The arms store through the allocation, but subsequent mutations
+        // name the resolved pointer. Keep the joined variable writable.
+        if (s.file.program.tag(field.lhs.toIndex().?) == .alloc_inferred_mut) {
+            const variable = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
+            _ = s.variables.orderedRemove(field.lhs);
+            try s.variables.put(s.arena, field.binding, variable);
+            continue;
+        }
         if (s.cursorAt(field.lhs)) |cursor| {
             _ = s.locals.swapRemove(field.lhs);
             try s.bindConst(field.binding, .{ .cursor = cursor });

@@ -674,11 +674,17 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                     if (ds.comptime_token != null) return error.UnsupportedBody;
                     for (ds.ast.variables) |variable| {
                         const decl = tree.fullVarDecl(variable) orelse return error.UnsupportedBody;
-                        if (decl.comptime_token != null or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
-                        if (tag == .block and decl.ast.type_node == .none) return error.UnsupportedBody;
-                        const resolve: Inst.Tag = if (decl.ast.type_node == .none) .resolve_inferred_alloc else .make_ptr_const;
-                        if (body.len - pos <= 2 or z.tag(body[pos + 1]) != resolve or z.tag(body[pos + 2]) != .dbg_var_ptr) return error.UnsupportedBody;
-                        pos += 2;
+                        if (decl.comptime_token != null) return error.UnsupportedBody;
+                        const inferred = decl.ast.type_node == .none;
+                        const constant = tree.tokenTag(decl.ast.mut_token) == .keyword_const;
+                        if (tag == .block and (inferred or !constant)) return error.UnsupportedBody;
+                        if (inferred or constant) {
+                            const resolve: Inst.Tag = if (inferred) .resolve_inferred_alloc else .make_ptr_const;
+                            pos += 1;
+                            if (pos >= body.len or z.tag(body[pos]) != resolve) return error.UnsupportedBody;
+                        }
+                        pos += 1;
+                        if (pos >= body.len or z.tag(body[pos]) != .dbg_var_ptr) return error.UnsupportedBody;
                     }
                     n += 1;
                 } else if (tag == .block) {
