@@ -55,6 +55,25 @@ test "enum switch returns null, empty and nonempty string literals as optional s
     , "start", '>');
 }
 
+test "a statement switch follows the selected constant union across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const hint: union(enum) { limited: u8, unlimited } = .{ .limited = 37 };
+        \\const mode: @TypeOf(hint) = if (enabled) hint else .unlimited;
+        \\fn read(n: u8) u8 {
+        \\    switch (mode) {
+        \\        .limited => |limit| return limit + n,
+        \\        .unlimited => return n,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(5); }
+        \\const enabled =
+    ;
+    try tests.checkSource(&s, prefix ++ " true;", "start", 42);
+    try tests.checkSource(&s, prefix ++ " false;", "start", 5);
+}
+
 test "a terminal conditional fallback joins only the live switch arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

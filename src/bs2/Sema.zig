@@ -14173,6 +14173,14 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         const payload = try s.staticOptionalReceiver(target, bound, walk, 0) orelse return .null_value;
         return s.presentValue(payload);
     }
+    if (bound.field == null and bound.receiver == null and bound.file == s.file) {
+        if (try PointerLayout.constantUnion(s, bound, &walk, 0)) |value| {
+            try s.visit(walk.reached.items);
+            const payload = try s.arena.create(Local);
+            payload.* = try s.scalarLocal(value.payload);
+            return .{ .union_value = .{ .ty = value.ty, .active = value.active, .payload = payload } };
+        }
+    }
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
         if (err == error.UnsupportedExpression and s.diagnostic == null) try s.checkErrorBitwise(bound, &walk);
         if (s.reason == null) s.reason = switch (err) {
@@ -46885,38 +46893,36 @@ const PointerLayout = struct {
         return .{ .ref = ref };
     }
 
-    // A switch prong's payload is represented by the switch instruction itself.
-    // Keep it on this field's scalar walk until the selected dimension is read.
-    fn unionArm(q: LayoutQuery, root: Inst.Index, depth: u32) !?[]const Inst.Index {
-        const p = &q.file.program;
-        const block = p.zir.getSwitchBlock(root);
-        const subject = block.main_operand.toIndex() orelse return null;
-        if (p.tag(subject) != .decl_val) return null;
-        const s = q.sema;
-        const walk = q.scalar.?.walk;
+    const ConstantUnion = struct { ty: *const UnionType, active: usize, payload: ScalarValue };
+
+    fn constantUnion(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32) !?ConstantUnion {
+        const p = &bound.file.program;
         const scope = walk.container;
         defer walk.container = scope;
-        const bound = try s.bindConstant(q.file, .decl(try p.declName(block.main_operand)), walk, null);
         var level = depth;
-        if (bound.file != q.file or bound.decl.kind != .@"const") return null;
+        if (bound.decl.kind != .@"const") return null;
         var annotation = bound.decl.type_body orelse return null;
         if (annotation.len != 2) return null;
         var source = bound;
-        var value = try s.selectedInitializer(bound, walk, &level);
+        var alias: ?Files.ScalarDecl = null;
         if (p.tag(annotation[0]) == .typeof_builtin) {
-            const arg = try p.scalarBody(p.blockBody(annotation[0]));
-            const hint = try s.bindConstant(q.file, .decl(try p.declName(arg)), walk, null);
-            if (hint.file != q.file or hint.decl.kind != .@"const") return error.UnsupportedExpression;
-            annotation = hint.decl.type_body orelse return error.UnsupportedExpression;
-            if (value.toIndex()) |i| if (p.tag(i) == .decl_val) {
-                if (!std.mem.eql(u8, try p.declName(value), try p.declName(arg))) return error.TypeMismatch;
-                source = hint;
-                value = try s.selectedInitializer(hint, walk, &level);
-            };
+            const arg = p.scalarBody(p.blockBody(annotation[0])) catch return null;
+            const name = p.declName(arg) catch return null;
+            walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+            const hint = try s.bindConstant(bound.file, .decl(name), walk, null);
+            if (hint.file != bound.file or hint.decl.kind != .@"const") return null;
+            annotation = hint.decl.type_body orelse return null;
+            alias = hint;
         }
         if (annotation.len != 2 or p.tag(annotation[0]) != .extended or p.data(annotation[0]).extended.opcode != .union_decl) return null;
-        const ty = try s.namedUnion(q.file, annotation[0]);
-        if (ty.kind != .tagged or block.has_continue) return error.UnsupportedExpression;
+        const ty = try s.namedUnion(bound.file, annotation[0]);
+        if (ty.kind != .tagged) return null;
+        var value = try s.selectedInitializer(bound, walk, &level);
+        if (alias) |hint| if (value.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+            if (!std.mem.eql(u8, try p.declName(value), p.zir.nullTerminatedString(hint.decl.name))) return error.TypeMismatch;
+            source = hint;
+            value = try s.selectedInitializer(hint, walk, &level);
+        };
         const i = value.toIndex() orelse return error.TypeMismatch;
         const active, const payload = if (p.tag(i) == .decl_literal) blk: {
             const index = ty.fields.getIndex(try literalName(p, value)) orelse return error.MissingMember;
@@ -46929,13 +46935,29 @@ const PointerLayout = struct {
             const field = literal.fields[0];
             const index = ty.fields.getIndex(field.name) orelse return error.MissingMember;
             const scalar = try Program.Scalar.fromRef(ty.fields.values()[index]);
-            break :blk .{ index, try s.scalarInitializer(q.file, field.operand, scalar, walk, level + 1, source.decl.src_node) };
+            break :blk .{ index, try s.scalarInitializer(bound.file, field.operand, scalar, walk, level + 1, source.decl.src_node) };
         };
-        const sel = try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, active, null);
+        return .{ .ty = ty, .active = active, .payload = payload };
+    }
+
+    // A switch prong's payload is represented by the switch instruction itself.
+    // Keep it on this field's scalar walk until the selected dimension is read.
+    fn unionArm(q: LayoutQuery, root: Inst.Index, depth: u32) !?[]const Inst.Index {
+        const p = &q.file.program;
+        const block = p.zir.getSwitchBlock(root);
+        const subject = block.main_operand.toIndex() orelse return null;
+        if (p.tag(subject) != .decl_val) return null;
+        const s = q.sema;
+        const walk = q.scalar.?.walk;
+        const bound = try s.bindConstant(q.file, .decl(try p.declName(block.main_operand)), walk, null);
+        if (bound.file != q.file) return null;
+        const value = try constantUnion(s, bound, walk, depth) orelse return null;
+        if (block.has_continue) return error.UnsupportedExpression;
+        const sel = try switch_cases.selectUnion(s.arena, p.zir, block, &value.ty.fields, value.active, null);
         if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
         if (sel.capture == .by_val) {
             if (sel.whole_union or sel.capture_items.len > 1) return error.UnsupportedExpression;
-            walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = payload };
+            walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = value.payload };
         }
         if (try p.breakTarget(sel.body[sel.body.len - 1]) != root) return error.UnsupportedExpression;
         return sel.body;
