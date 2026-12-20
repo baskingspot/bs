@@ -49088,7 +49088,22 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
-        if (field.ty == .layout_only) {
+        // Resolve a selected declaration literal like a direct one. Other
+        // conditional defaults still need the declaring file's frozen image.
+        var selected_literal: ?Inst.Index = null;
+        const freeze = blk: {
+            if (field.ty != .record) break :blk field.ty == .layout_only;
+            const body = field.default_body orelse break :blk false;
+            const file = s.files.by_path.get(record.file).?;
+            if (body.len != 2 or file.program.tag(body[0]) != .block) break :blk false;
+            if (field.ty.record.factory != null) break :blk true;
+            const selected = try s.globalDefaultOperand(file, record, try file.program.result(body));
+            const i = selected.toIndex() orelse break :blk true;
+            if (file.program.tag(i) != .decl_literal) break :blk true;
+            selected_literal = i;
+            break :blk false;
+        };
+        if (freeze) {
             const info = try PointerLayout.recordMember(s, record, index);
             if (overridden and info.value == .slice) continue;
             const owner = &s.files.by_path.get(record.file).?.program;
@@ -49423,7 +49438,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 initialized += 1;
                 continue;
             }
-            const initializer = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
+            const initializer = selected_literal orelse (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (p.tag(initializer) == .field_ptr_load or (record.factory != null and p.tag(initializer) == .decl_val)) {
                 var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
                     .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
@@ -56504,7 +56519,8 @@ const PointerLayout = struct {
                             ty = .layout_only;
                         } else switch (p.tag(body[body.len - 2])) {
                             .field_ptr_load => {},
-                            .struct_init_empty_result, .decl_literal => if (body.len != 2) {
+                            // A conditional default must not hide the child's borrows.
+                            .block, .struct_init_empty_result, .decl_literal => if (body.len != 2) {
                                 ty = .layout_only;
                             },
                             .struct_init => for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {

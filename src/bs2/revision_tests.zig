@@ -207,6 +207,30 @@ test "copying a conditional field skips void and preserves the selected nested r
     try tests.checkSource(&s, "const disabled = false;" ++ body, "start", 42);
 }
 
+test "conditional record copies can read a local borrow but cannot publish it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "[]u8", "&.{}", "[_]u8{26}", "[0]" },
+        .{ "*u8", "undefined", "@as(u8, 26)", ".*" },
+    }) |case| {
+        const head = "const Child = struct { bytes: " ++ case[0] ++ ", pub const init: Child = .{ .bytes = " ++ case[1] ++ " }; };\n" ++
+            \\const disabled = false;
+            \\const Parent = struct {
+            \\    child: if (disabled) void else Child = if (disabled) {} else .init,
+            \\    x: u8,
+            \\};
+        ;
+        const local = "var bytes = " ++ case[2] ++ "; var p: Parent = .{ .child = .{ .bytes = &bytes }, .x = 16 };";
+        try tests.checkSource(&s, head ++ "export fn start() u8 {" ++ local ++ "return snapshot(&p); }" ++
+            "fn snapshot(p: anytype) u8 { return consume(p.*); }" ++
+            "fn consume(copy: anytype) u8 { return copy.x + copy.child.bytes" ++ case[3] ++ "; }", "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.compile(head ++
+            "export fn start() u8 { var out: Parent = undefined; publish(&out); return out.x; }" ++
+            "fn publish(out: *Parent) void {" ++ local ++ "out.* = (&p).*; }", "start"));
+    }
+}
+
 test "frame proof distinguishes a fallible pointer result from its stack argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
