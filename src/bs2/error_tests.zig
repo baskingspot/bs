@@ -4218,6 +4218,32 @@ test "local methods return optional captured error sets" {
     , "start", 42);
 }
 
+test "optional error set peers with void in a generic argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Z, A };
+        \\fn score(result: anytype) u8 {
+        \\    if (@TypeOf(result) != E!void) return 0;
+        \\    result catch |err| return if (err == error.Z) 10 else 30;
+        \\    return 2;
+        \\}
+        \\fn read(err: ?E) u8 { return score(err orelse {}); }
+        \\export fn start() u8 {
+        \\    if (read(null) != 2) return 1;
+        \\    if (read(error.Z) != 10) return 2;
+        \\    if (read(error.A) != 30) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
+}
+
 test "optional errors preserve null and names across private calls" {
     var s = Session.init(gpa);
     defer s.deinit();

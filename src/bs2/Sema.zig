@@ -90436,7 +90436,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
                     break :blk try s.valueBlock(block, stmts, s.body_result orelse return error.UnsupportedBody, depth) orelse return error.UnsupportedBody;
                 }
             };
-            break :blk try s.infer(else_ref, depth + 1, null);
+            break :blk try s.conditionalOperand(else_ref, depth + 1, null, null);
         };
         if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         const right = s.variables;
@@ -90459,7 +90459,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         // Error codes are local to their source set. Preserve the first
         // arm's numbering without extending the field's own error set.
         var codes = left.names;
-        const code = if (other == .null_value) try s.coerce(.{ .literal = 0 }, byte) else blk: {
+        const code = if (other == .null_value or other == .void_value) try s.coerce(.{ .literal = 0 }, byte) else blk: {
             const joined = try s.arena.create(ErrorNames);
             joined.* = .{ .open = left.names.open, .names = try left.names.names.clone(s.arena) };
             codes = joined;
@@ -90469,6 +90469,11 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         var plan = try assignment_join.plan(incoming, incoming, right);
         try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left.ref, code }});
         const merged: CapturedError = .{ .names = codes, .ref = try s.merge(split, yes, no, .byte) };
+        if (other == .void_value) {
+            if (codes.open) return error.UnsupportedExpression;
+            const dest: Program.ErrorSet = .{ .members = codes.names.keys(), .owners = &.{} };
+            return .{ .fallible = .{ .ty = .{ .error_void = dest }, .value = try s.convertCodes(merged, null, dest, null, .implicit) } };
+        }
         return if (other == .null_value) .{ .optional_error = merged } else .{ .captured_error = merged };
     }
     if (optionalVector(arm_value) != null) {
