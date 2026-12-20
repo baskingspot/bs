@@ -26815,6 +26815,20 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         return .{ .literal_view = .{ .values = view.values, .dims = dims, .pointer = true } };
                     }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
+                    if (source == .enum_slot and one.child.toIndex() != null) {
+                        const target = try s.typeBinding(one.child);
+                        if (target == .enum_type) {
+                            var slot = source.enum_slot;
+                            if (one.is_volatile or one.allow_zero) return error.UnsupportedSignature;
+                            if (one.writable and !slot.writable and !ptr.flags.const_cast) return error.TypeMismatch;
+                            if ((try slot.ty.runtimeTag()).bits() != (try target.enum_type.runtimeTag()).bits()) return error.TypeMismatch;
+                            try s.checkParentAlignment(slot.ptr, alignmentBytes(.{ .enumeration = slot.ty }, slot.alignment), alignmentBytes(.{ .enumeration = target.enum_type }, one.alignment), ptr.flags.align_cast);
+                            slot.ty = target.enum_type;
+                            slot.alignment = one.alignment;
+                            slot.writable = one.writable;
+                            return .{ .enum_slot = slot };
+                        }
+                    }
                     if (source == .sequence and source.sequence.elem == .record) if (one.child.toIndex()) |idx| if (p.tag(idx) == .array_type) {
                         if (one.is_volatile or one.allow_zero) return error.UnsupportedSignature;
                         const array = try p.arrayType(one.child);

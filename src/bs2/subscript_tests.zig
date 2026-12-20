@@ -40,6 +40,28 @@ test "a borrowed union tuple field supplies a singleton enum slice" {
     , "start"));
 }
 
+test "a cast enum tuple address keeps the original slice backing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { a = 12, b = 30 };
+        \\const Maybe = enum(u32) { none = 0, present = 12, _ };
+        \\const Data = union { pair: struct { Maybe, Index }, n: u32 };
+        \\const Parts = struct { values: []const Index, next: Index };
+        \\fn read(nodes: []Data, i: usize) Parts {
+        \\    const first, const next = nodes[i].pair;
+        \\    return .{ .values = if (first == .none) &.{} else (@as(*const Index, @ptrCast(&nodes[i].pair[0])))[0..1], .next = next };
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Data{ Data{ .pair = .{ .none, .b } }, Data{ .pair = .{ .present, .b } } };
+        \\    if (read(&nodes, 0).values.len != 0) return 1;
+        \\    const parts = read(&nodes, 1);
+        \\    if (@intFromPtr(parts.values.ptr) != @intFromPtr(&nodes[1].pair[0])) return 2;
+        \\    return @backingInt(parts.values[0]) + @backingInt(parts.next);
+        \\}
+    , "start", 42);
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();
