@@ -5500,7 +5500,7 @@ pub const Argument = union(enum) {
     inferred_single: struct { ty: Result.Single, external: bool = false },
     inferred_packed_pointer: PackedPointer,
 
-    pub const TuplePointer = struct { offset: u32, record: *const Record, writable: bool };
+    pub const TuplePointer = struct { offset: u32, record: *const Record, writable: bool, symbol: ?[]const u8 };
     // Only expanded calls need the wide payload. Keep it out of the
     // instance array retained for every specialized runtime function.
     pub const InlineOptional = struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } };

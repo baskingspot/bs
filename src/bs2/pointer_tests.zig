@@ -15393,6 +15393,65 @@ test "entry methods reload captured tuple pointers and keep the selected callbac
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body ++ "Other" ++ tail, "start"));
 }
 
+test "direct tuple arguments borrow inferred mutable records without escaping" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\inline fn update(args: anytype) void {
+        \\    const ptr = args[0];
+        \\    ptr.n += 5;
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    const State = struct { n: u8 };
+        \\    var t = State{ .n = 37 };
+        \\    update(.{&t});
+        \\    return t.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(ptr);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
+test "entry methods reload captured tuple pointers to local records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\inline fn consume(comptime f: anytype, args: anytype) u8 { return f(args[0]); }
+        \\inline fn put(comptime f: anytype, args: anytype, bytes: []u8) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct {
+        \\        args: Args,
+        \\        fn entry(raw: usize) callconv(.c) u8 {
+        \\            const self = @as(*@This(), @ptrFromInt(raw));
+        \\            return consume(f, self.args);
+        \\        }
+        \\    };
+        \\    const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\    p.* = .{ .args = args };
+        \\    return Instance.entry(@intFromPtr(p));
+        \\}
+        \\export fn start() u8 {
+        \\    const State = struct {
+        \\        n: u8,
+        \\        fn read(t: *@This()) u8 { return t.n; }
+        \\        fn leak(t: *@This()) u8 { saved = @intFromPtr(t); return t.n; }
+        \\        fn run(t: *@This(), bytes: []u8) u8 { return put(read, .{t}, bytes); }
+        \\    };
+        \\    var t = State{ .n = 42 };
+        \\    var bytes: [8]u8 align(8) = undefined;
+    ;
+    const direct = head ++ "return put(State.read, .{&t}, &bytes); }";
+    try tests.checkSource(&s, head ++ "return t.run(&bytes); }", "start", 42);
+    try tests.checkSource(&s, direct, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return put(State.leak, .{&t}, &bytes); }", "start"));
+    try tests.checkSource(&s, direct, "start", 42);
+}
+
 test "returned projections keep their nested type, offset and lifetime" {
     const head =
         \\const box = @import("box.zig");

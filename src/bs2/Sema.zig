@@ -57350,7 +57350,15 @@ const CapturedRecord = struct {
                 },
                 .enum_slot => |addr| .{ Program.Scalar{ .integer = usize_type }, addr.ptr },
                 .record => |r| blk: {
-                    if (r.local_projection or r.borrows_local or r.writer != null or r.context_owner != null) return error.UnsupportedBody;
+                    if (r.borrows_local or r.writer != null or r.context_owner != null) return error.UnsupportedBody;
+                    if (r.local_projection) {
+                        // Only a direct argument loan lets the frame proof follow
+                        // this address through the packet and reject publication.
+                        if (r.borrow == .none or s.values.items[r.ptr].kind != .alloc) return error.UnsupportedBody;
+                        for (s.retention.loan_roots.items) |root| {
+                            if (root == .storage and root.storage == r.ptr) break;
+                        } else return error.UnsupportedBody;
+                    }
                     if (r.borrow == .none) {
                         try s.copyRecordFields(try s.fieldPtr(ptr, offset), r);
                         continue;
@@ -73750,6 +73758,12 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
         };
         element.* = try s.inferArgument(null, operand, depth + 1);
+        // An inferred mutable binding is its own address. A load of the
+        // binding is a separate operand and must stay a by-value field.
+        if (element.* == .record and element.record.borrow == .none and element.record.writer == operand) {
+            element.record.resolveAddress(operand);
+            element.record.writer = null;
+        }
         if (element.hasLanes() or element.* == .empty_vector or element.* == .indirect_vector) continue;
         if (element.* == .sequence) {
             const seq = element.sequence;
@@ -83103,11 +83117,29 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return result;
         for (arg.tuple.values) |v| {
-            if (v != .record or v.record.borrow == .none or !v.record.ty.fileOwned() or v.record.field_alignment != null) return result;
+            if (v != .record or v.record.borrow == .none or v.record.field_alignment != null) return result;
         }
         const pointers = try s.symbols.alloc(Program.Argument.TuplePointer, shape.offsets.len);
         for (pointers, shape.offsets, arg.tuple.values) |*ptr, offset, v| {
-            ptr.* = .{ .offset = offset, .record = v.record.ty, .writable = v.record.borrow == .writable };
+            const record = v.record.ty;
+            // Local records can share a file, name and layout across instantiations.
+            const symbol = if (record.fileOwned()) null else identity: {
+                if (s.forwardedRecord(.{ .record = record })) |ty| break :identity ty.symbol;
+                if (record.factory != null or record.reified != null) return result;
+                var frame: ?*const Sema = s;
+                while (frame) |current| : (frame = current.inline_parent) {
+                    // A body-resolved layout lives in the declaring frame's
+                    // reads rather than the file's local record table.
+                    if ((current.file.program.local_records.types.get(record.inst) orelse null) != record and
+                        current.observedRecord(record.inst) != record) continue;
+                    if (current.caller.enclosing) |scope| if (scope.owner == record.inst) break :identity scope.prefix;
+                    for (current.namespaces.items, 0..) |ns, ordinal| {
+                        if (ns.owner == record.inst) break :identity try current.localPrefix(ordinal);
+                    }
+                }
+                return result;
+            };
+            ptr.* = .{ .offset = offset, .record = record, .writable = v.record.borrow == .writable, .symbol = symbol };
         }
         result.tuple_layout.pointers = pointers;
         return result;
