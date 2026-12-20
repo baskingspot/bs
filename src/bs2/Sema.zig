@@ -46596,9 +46596,13 @@ const PointerLayout = struct {
             const argument = call.argument(p.zir, pos);
             const ref = try Program.generic.operand(p.zir, call.inst, argument[argument.len - 1]);
             if (!param.isTypeArgument()) {
-                if (param.ty != .ref or param.ty.ref != .bool_type or argument.len != 1) return error.UnsupportedSignature;
-                if (ref != .bool_true and ref != .bool_false) return error.TypeMismatch;
-                arg.* = .{ .value_arg = .{ .ty = .boolean, .value = .{ .bits = @intFromBool(ref == .bool_true) } } };
+                if (param.ty != .ref) return error.UnsupportedSignature;
+                const ty = try callee.typeValue(param.ty.ref).scalar();
+                if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
+                var walk: ScalarWalk = .{ .container = scope };
+                const value = try s.scalarExpr(file, try p.scalarResult(argument, ref), &walk, 0, .root);
+                try reached.appendSlice(s.arena, walk.reached.items);
+                arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = try s.scalarBits(value, ty) } } };
                 continue;
             }
             if (forwarded_type) |binding| if (argument.len == 1 and ref == binding.param) {
@@ -46620,6 +46624,8 @@ const PointerLayout = struct {
                 arg.* = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             } else if (ty.ref.toIndex() == null) {
                 arg.* = .{ .type_arg = ty.file.program.typeValue(ty.ref) };
+            } else if (ty.file.program.data(ty.ref.toIndex().?).extended.opcode == .enum_decl) {
+                arg.* = .{ .inline_enum = try s.fileEnum(ty.file, ty.ref.toIndex().?, null) };
             } else return error.UnsupportedSignature;
         }
         return args;
@@ -46653,7 +46659,7 @@ const PointerLayout = struct {
         }, reached);
         var factory = try target.file.program.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
         const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
-        if (arg == .inline_enum) return scratchLayout(s, ns, &factory, reached);
+        if (borrowsEnum(args)) return scratchLayout(s, ns, &factory, reached);
         try checkFactory(&target.file.program.zir, factory.owner);
         if (arg == .type_arg and arg.type_arg == .single_pointer) {
             const ptr = arg.type_arg.single_pointer;
@@ -46668,7 +46674,7 @@ const PointerLayout = struct {
     // Only the dimensions escape this query.
     fn scratchLayout(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const zir = &s.files.by_path.values()[ns.file].program.zir;
-        try checkFactory(zir, factory.owner);
+        if (factory.scope != .checked) try checkFactory(zir, factory.owner);
         if (s.files.is_test) for (zir.typeDecls(factory.owner)) |member| switch (zir.getDeclaration(member).kind) {
             .@"test", .decltest, .unnamed_test => return error.UnsupportedSignature,
             else => {},
@@ -46737,8 +46743,12 @@ const PointerLayout = struct {
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
                 break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, reached);
             };
-            var factory = try callee.returnedStruct(target.index, instance) orelse {
-                if (element == null or destination == null) return null;
+            var factory = if (element == null) blk: {
+                const mark = s.values.items.len;
+                defer s.values.shrinkRetainingCapacity(mark);
+                break :blk try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance);
+            } else try callee.returnedStruct(target.index, instance) orelse {
+                if (destination == null) return null;
                 const info = try typeFactoryInfo(s, callee, target.index);
                 const inner = try tailCall(callee, info);
                 if (inner.count == 2) return null;
@@ -46748,8 +46758,8 @@ const PointerLayout = struct {
             // Direct scalar factories use factoryRecord's capture-aware layout.
             if (element != null and element.? != .inline_struct) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
-            for (instance) |arg| if (arg == .type_arg and arg.type_arg == .single_pointer) {
-                if (output != .direct) return error.UnsupportedSignature;
+            for (instance) |arg| if (arg == .inline_enum or (arg == .type_arg and arg.type_arg == .single_pointer)) {
+                if (output != .direct and output != .sibling) return error.UnsupportedSignature;
                 const scratch = try scratchLayout(s, ns, &factory, reached);
                 return scratch;
             };

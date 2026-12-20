@@ -1529,6 +1529,58 @@ test "forwarded factory fields bind the caller's recursive pointer and the wrapp
     try tests.checkFiles(&s, &files, "start", 3);
 }
 
+test "mixed factory fields check imported scalar arguments before computing layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Key = enum(u32) { a, b };
+        \\const Node = struct {
+        \\    const Index = lib.Table(Key, void, struct {}, lib.limit);
+        \\    table: Index, marker: u8,
+        \\};
+        \\fn put(memory: []u8) void {
+        \\    const p: *Node = @ptrCast(@alignCast(memory.ptr));
+        \\    p.marker = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [32]u8 align(8) = @splat(3);
+        \\    put(&bytes);
+        \\    return bytes[16];
+        \\}
+    ;
+    const lib =
+        \\pub fn Table(comptime K: type, comptime V: type, comptime C: type, comptime n: u8) type {
+        \\    if (n <= 0 or n >= 100) @compileError("invalid limit");
+        \\    return struct {
+        \\        const Key = K;
+        \\        const Value = V;
+        \\        const Context = C;
+        \\        items: []u8,
+        \\        comptime { if (n == 10) @compileError("reserved limit"); }
+        \\    };
+        \\}
+        \\pub const limit =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " 80;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ " true;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = lib ++ " 256;";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[1].bytes = lib ++ " 100;";
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("invalid limit", s.diagnostic.?.reason.lowering);
+    files[1].bytes = lib ++ " 10;";
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("reserved limit", s.diagnostic.?.reason.lowering);
+    files[1].bytes = lib ++ " 1;";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a field factory checks its returned namespace again after an imported edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
