@@ -89576,7 +89576,13 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             try arm.bind(s);
             return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
         }
-        const return_guard = p.tree.nodeTag(effect) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(effect).ast.then_expr) == .@"return";
+        const return_guard = guard: {
+            if (p.tree.nodeTag(effect) != .if_simple) break :guard false;
+            const then = p.tree.ifSimple(effect).ast.then_expr;
+            var arm_buf: [2]Ast.Node.Index = undefined;
+            const arm = p.tree.blockStatements(&arm_buf, then) orelse &.{then};
+            break :guard arm.len != 0 and p.tree.nodeTag(arm[arm.len - 1]) == .@"return";
+        };
         const binding = arg_type == null and (p.tree.fullVarDecl(effect) != null or p.tree.nodeTag(effect) == .assign_destructure);
         // A deferred action runs after the break operand. Lower the whole
         // scope, keeping arm-local definitions off the other edge.

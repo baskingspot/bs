@@ -741,6 +741,30 @@ test "optional sentinel slice fields distinguish the null default from an empty 
     , "start", 42);
 }
 
+test "a return guard in a labeled optional arm runs its statements only on the returning edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(x: ?u8, mark: *u8) u8 {
+        \\    const y: u8 = if (x) |n| blk: {
+        \\        if (n >= 5) {
+        \\            mark.* += 1;
+        \\            return n;
+        \\        }
+        \\        break :blk n + 2;
+        \\    } else 20;
+        \\    return y + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var mark: u8 = 0;
+        \\    const a = choose(5, &mark);
+        \\    const b = choose(4, &mark);
+        \\    const c = choose(null, &mark);
+        \\    return a + b + c + 9 * mark;
+        \\}
+    , "start", 42);
+}
+
 test "optional enum fields preserve full-width tags across orelse and error capture" {
     var s = Session.init(gpa);
     defer s.deinit();
