@@ -12204,6 +12204,17 @@ test "expanded stderr loan ends on every success path with the same receiver" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
+    const expanded =
+        \\const Io = @import("std").Io;
+        \\export fn start() u8 { return run(Io.instance) catch 1; }
+        \\inline fn run(io: Io) !u8 {
+        \\    var buf = [_]u8{7, 42};
+        \\    const lock = try io.lockStderr(&buf, null);
+    ;
+    files[0].bytes = expanded ++ "defer io.unlockStderr(); return lock.file_writer.buffer[1]; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = expanded ++ "return lock.file_writer.buffer[1]; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     inline for (.{
         "_ = other;",
         "defer other.unlockStderr();",

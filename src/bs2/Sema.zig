@@ -57633,8 +57633,10 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         }
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
-        if (s.inline_depth == 0 and s.query_depth == 0 and s.evaluation.depth == 0) {
-            if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
+        if (s.query_depth == 0 and s.evaluation.depth == 0) {
+            if (s.inline_depth == 0) {
+                if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
+            }
             if (call.stderr_lock) |lock| s.bindings.items[lock.clear].stderr_loan = .{
                 .receiver = lock.receiver,
                 .success = s.blocks.items[edge.runtime].exit.branch.no,
@@ -76384,15 +76386,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // clear installs the buffer, and only a successful lock lends it.
         if (call_context.propagate and !s.in_loop and s.retention.check_frame != null and pending.has_receiver and frame.local_bytes.isSet(1) and
             std.mem.eql(u8, pending.decl.symbol, import_path.std_prefix ++ "Io.zig:lockStderr") and
-            s.values.items[frame.inputs[0]].kind == .parameter and s.values.items[frame.inputs[1]].kind == .alloc)
+            s.values.items[frame.inputs[1]].kind == .alloc)
         {
-            for (s.bindings.items[binding_start..], binding_start..) |*b, index| {
+            // An inlined by-value parameter can live in a stack copy of a
+            // tuple field. A mutable local could change before the unlock.
+            const by_value = for (s.locals.values()) |*local| {
+                if (local.* == .record and local.record.whole_parameter and local.record.ptr == frame.inputs[0]) break true;
+            } else false;
+            if (by_value) for (s.bindings.items[binding_start..], binding_start..) |*b, index| {
                 const ref = b.call_ref orelse continue;
                 if (b.dependency.expanded_borrow == null or !std.mem.eql(u8, b.decl.symbol, import_path.std_prefix ++ "Io.zig:LockedStderr:clear")) continue;
                 const c = s.values.items[ref].kind.call;
                 if (c.len != 3 or s.arguments.items[c.start + 1] != frame.inputs[1]) continue;
                 expanded.emitted.stderr_lock = .{ .receiver = frame.inputs[0], .clear = index };
-            }
+            };
         }
     } else if (expanded == .packed_value) {
         if (pending.runtime_call) expanded.packed_value.ref = try s.runtimeValue(expanded.packed_value.ref);
