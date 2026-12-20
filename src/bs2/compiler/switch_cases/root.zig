@@ -1388,7 +1388,6 @@ const Reader = struct {
         if (value == .void_value and r.mode == .return_expression and body.len >= 2 and
             r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .validate_ptr_struct_init)
             return .init(body, value, index);
-        if (value == .void_value) return error.UnsupportedExpression;
         // An array reference can supply the result through a slice and a
         // destination coercion. Neither may hide an unrelated initializer.
         var source = value;
@@ -1404,19 +1403,22 @@ const Reader = struct {
                 };
             }
         }
-        // AstGen appends a coerced void break even when every branch of a
-        // final if or switch returns or continues. Sema proves no fallthrough.
-        if ((r.mode == .catch_return or r.mode == .catch_loop) and source == .void_value and body.len >= 4) {
-            const check = body[body.len - 4];
+        // AstGen appends a void break even when every branch exits. Only
+        // a typed result adds a coercion. Sema proves no fallthrough.
+        const suffix: usize = if (value == .void_value) 2 else 3;
+        if ((r.mode == .catch_return or r.mode == .catch_loop) and source == .void_value and body.len > suffix) {
+            const check = body[body.len - suffix - 1];
             const restore = r.zir.instructions.get(@backingInt(body[body.len - 2]));
             if (r.zir.instructions.items(.tag)[@backingInt(check)] == .ensure_result_used and
-                body[body.len - 3].toRef() == value and restore.tag == .extended and restore.data.extended.opcode == .restore_err_ret_index)
+                (value == .void_value or body[body.len - 3].toRef() == value) and
+                restore.tag == .extended and restore.data.extended.opcode == .restore_err_ret_index)
             {
-                var terminal: Arm = .init(body[0 .. body.len - 3], check.toRef(), index);
+                var terminal: Arm = .init(body[0 .. body.len - suffix], check.toRef(), index);
                 terminal.terminal_statements = true;
                 return terminal;
             }
         }
+        if (value == .void_value) return error.UnsupportedExpression;
         var array = source;
         var array_type: Inst.Ref = .none;
         const union_init = if (source.toIndex()) |i| blk: {

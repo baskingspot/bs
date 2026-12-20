@@ -9,6 +9,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred catch switch binds a slice only when the final if does not run" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Empty, Failed};
+        \\fn get(n: u8, bytes: []u8) E![]u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    if (n == 1) return error.Failed;
+        \\    return bytes[1..];
+        \\}
+        \\fn select(n: u8, bytes: []u8, allow: bool) E!usize {
+        \\    const item = get(n, bytes) catch |err| switch (err) {
+        \\        error.Empty => {
+        \\            if (allow) {
+        \\                bytes[0] = 9;
+        \\                return error.Empty;
+        \\            } else {
+        \\                return error.Failed;
+        \\            }
+        \\        },
+        \\        error.Failed => |e| return e,
+        \\    };
+        \\    return item[0] + item.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 0, 40, 3 };
+        \\    if ((select(2, &buf, true) catch return 1) != 42) return 2;
+        \\    if (select(1, &buf, true)) |_| return 3 else |e| if (e != error.Failed) return 4;
+        \\    if (select(0, &buf, false)) |_| return 5 else |e| if (e != error.Failed) return 6;
+        \\    if (buf[0] != 0) return 7;
+        \\    if (select(0, &buf, true)) |_| return 8 else |e| if (e != error.Empty) return 9;
+        \\    if (buf[0] != 9) return 10;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "fallible methods resolve file error aliases and sibling payload aliases independently" {
     var s = Session.init(gpa);
     defer s.deinit();
