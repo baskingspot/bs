@@ -6,6 +6,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+const compile_log = @import("compile_log");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Node = @import("frontend").Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
@@ -80,7 +81,7 @@ pub const Vector = union(enum) {
 pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool };
 
 snapshots: std.ArrayList(Snapshot),
-log: @import("compile_log").Unit = .{},
+log: compile_log.Unit = .{},
 gpa: Allocator,
 spares: []std.heap.ArenaAllocator,
 scratch: Allocator,

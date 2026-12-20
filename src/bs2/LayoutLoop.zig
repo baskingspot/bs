@@ -1,16 +1,20 @@
 //! Recover a witness only after a layout consumer failed. Reading field ZIR
 //! must not resolve another declaration, request an import or compute a layout.
+
 const std = @import("std");
+
+const Diagnostic = @import("diagnostic").Diagnostic;
+const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
-const Diagnostic = @import("diagnostic").Diagnostic;
-const expression_site = @import("expression_site");
 const namespace = @import("local_namespace");
+
+const File = @import("Files.zig").File;
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
-const File = @import("Files.zig").File;
-const Walk = @This();
+
+const LayoutLoop = @This();
 
 path: [64]Edge = undefined,
 remaining: usize = 1024,
@@ -56,7 +60,7 @@ pub fn root(p: *const Program, node: Ast.Node.Index) ?[]const u8 {
     return null;
 }
 
-fn visit(w: *Walk, p: *const Program, name: []const u8, depth: usize) ?[]const Edge {
+fn visit(w: *LayoutLoop, p: *const Program, name: []const u8, depth: usize) ?[]const Edge {
     const decl = p.decls.get(name) orelse return null;
     const owner = namespace.container(&p.zir, decl) orelse return null;
     for (w.path[0..depth], 0..) |edge, i| {
@@ -70,7 +74,7 @@ fn visit(w: *Walk, p: *const Program, name: []const u8, depth: usize) ?[]const E
     };
 }
 
-fn fields(w: *Walk, p: *const Program, name: []const u8, owner: Inst.Index, depth: usize, decl: anytype) ?[]const Edge {
+fn fields(w: *LayoutLoop, p: *const Program, name: []const u8, owner: Inst.Index, depth: usize, decl: anytype) ?[]const Edge {
     var buf: [2]Ast.Node.Index = undefined;
     const container = p.tree.fullContainerDecl(&buf, decl.src_node) orelse return null;
     var it = decl.iterateFields();
@@ -119,7 +123,7 @@ fn fields(w: *Walk, p: *const Program, name: []const u8, owner: Inst.Index, dept
 }
 
 pub fn diagnose(arena: std.mem.Allocator, file: *const File, name: []const u8) !?Diagnostic {
-    var walk: Walk = .{};
+    var walk: LayoutLoop = .{};
     const loop = walk.visit(&file.program, name, 0) orelse return null;
     const prefix = try file.typePrefix(arena);
     const tree = file.program.tree;
@@ -152,7 +156,7 @@ test "layout loop trims the incoming path and stops at pointers and the work bou
         \\const B = union { previous: A };
     , &failure);
     defer p.deinit();
-    var walk: Walk = .{};
+    var walk: LayoutLoop = .{};
     try testing.expect(walk.visit(&p, "Leaf", 0) == null);
     const loop = walk.visit(&p, "Head", 0).?;
     try testing.expectEqual(2, loop.len);

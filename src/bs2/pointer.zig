@@ -7,6 +7,7 @@ const Zir = @import("frontend").Zir;
 const Inst = Zir.Inst;
 const packed_value = @import("packed_value");
 const metadata = @import("pointer_type");
+const declaredAlignment = @import("types").declaredAlignment;
 const Int = @import("types").Int;
 
 const Program = @import("Program.zig");
@@ -80,7 +81,7 @@ pub const Reflection = struct {
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
-    return @import("types").declaredAlignment(n) catch error.OutOfRange;
+    return declaredAlignment(n) catch error.OutOfRange;
 }
 
 pub const Aligned = struct {

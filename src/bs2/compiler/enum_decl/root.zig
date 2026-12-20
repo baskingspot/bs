@@ -5,9 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 
 const frontend = @import("frontend");
+const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
-const Ast = frontend.Ast;
 
 pub const Backing = enum { integer, noreturn_type, other };
 pub const Problem = enum { expected_integer, empty, nonempty };
@@ -44,7 +44,7 @@ pub fn fieldSpan(tree: *const Ast, node: Ast.Node.Index, index: usize, part: enu
 }
 
 pub const Declaration = struct {
-    node: frontend.Ast.Node.Index,
+    node: Ast.Node.Index,
     nonexhaustive: bool,
     has_checks: bool,
     tag_body: ?[]const Inst.Index,
@@ -85,7 +85,7 @@ pub fn result(zir: *const Zir, body: []const Inst.Index) !Inst.Ref {
 
 test "explicit and implicit fields stay in source order" {
     const gpa = testing.allocator;
-    var tree = try frontend.Ast.parse(gpa, "const E = enum(i8) { a = -1, b, c = 1 };", .{ .language = .zig_0_17 });
+    var tree = try Ast.parse(gpa, "const E = enum(i8) { a = -1, b, c = 1 };", .{ .language = .zig_0_17 });
     defer tree.deinit(gpa);
     var zir = try frontend.AstGen.generate(gpa, tree);
     defer zir.deinit(gpa);

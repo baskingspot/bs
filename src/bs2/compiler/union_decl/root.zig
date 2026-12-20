@@ -16,8 +16,8 @@ pub const Mismatch = union(enum) {
     order: struct { field: usize, tag: usize },
 };
 
-const Fields = std.array_hash_map.String(Inst.Ref);
-const Tags = std.array_hash_map.String(i130);
+pub const Fields = std.array_hash_map.String(Inst.Ref);
+pub const Tags = std.array_hash_map.String(i130);
 
 pub fn checkTag(fields: *const Fields, tags: *const Tags) ?Mismatch {
     if (fields.count() == tags.count()) {

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const aggregate = @import("aggregate");
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
 const error_flow = @import("error_flow");
 const error_sets = @import("error_sets");
@@ -28,6 +29,7 @@ const LineIndex = @import("source").LineIndex;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
 const sysv = @import("sysv_amd64");
+const declaredAlignment = @import("types").declaredAlignment;
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 const union_decl = @import("union_decl");
@@ -6341,10 +6343,10 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
 
 pub const Alignment = union(enum) {
     valid: std.mem.Alignment,
-    invalid: @import("diagnostic").Reason,
+    invalid: Reason,
 
     pub fn resolve(n: Int.Literal) Alignment {
-        const a = @import("types").declaredAlignment(n) catch |err| return .{ .invalid = switch (err) {
+        const a = declaredAlignment(n) catch |err| return .{ .invalid = switch (err) {
             error.ZeroAlignment => .{ .lowering = "alignment must be >= 1" },
             error.NonPowerOfTwo => .{ .non_power_alignment = @intCast(n) },
             error.OutOfRange => .{ .out_of_range = .{ .value = n, .bits = 29 } },
@@ -6368,7 +6370,7 @@ pub fn closedAlignment(p: *const Program, body: []const Inst.Index) !?Alignment 
     return a;
 }
 
-pub const AlignmentIssue = struct { node: Ast.Node.Index, reason: @import("diagnostic").Reason };
+pub const AlignmentIssue = struct { node: Ast.Node.Index, reason: Reason };
 
 pub fn alignmentIssue(p: *const Program, decl: Decl) !?AlignmentIssue {
     const body = decl.align_body orelse return null;
@@ -6385,7 +6387,8 @@ pub fn alignmentIssue(p: *const Program, decl: Decl) !?AlignmentIssue {
 pub fn declAlignment(p: *const Program, decl: Decl) !?std.mem.Alignment {
     const body = decl.align_body orelse return null;
     const a = try p.closedAlignment(body) orelse return error.UnsupportedAlignment;
-    return try a.get();
+    const alignment = try a.get();
+    return alignment;
 }
 
 fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Alignment {

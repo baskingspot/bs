@@ -1,7 +1,9 @@
 //! One unit per analysis, including all iterations of an inline loop. The
 //! session already schedules each distinct generic instantiation once.
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const Diagnostic = @import("diagnostic").Diagnostic;
 
 pub const Unit = struct {

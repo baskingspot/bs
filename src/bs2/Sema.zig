@@ -60,6 +60,7 @@ const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
+const LayoutLoop = @import("LayoutLoop.zig");
 const linux_calls = @import("linux_calls.zig");
 const LoopWrites = @import("LoopWrites.zig");
 const pointer = @import("pointer.zig");
@@ -2294,8 +2295,6 @@ fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
     const lhs = tag == .load and iteration.assignment(tree, node) and tree.nodeTag(node) != .assign;
     s.failed_expr = .{ .file = file, .node = if (lhs) tree.nodeData(node).node_and_node[0] else node };
 }
-
-const LayoutLoop = @import("LayoutLoop.zig");
 
 pub fn failureDiagnostic(s: *const Sema, err: anyerror) !?Diagnostic {
     if (s.diagnostic) |d| return d;
@@ -38891,9 +38890,14 @@ const SentinelAccess = struct {
     }
 
     pub fn failedLoad(a: SentinelAccess, s: *Sema, slots: []const u64, err: anyerror) !?Diagnostic {
-        if (err == error.Uninitialized) return try a.report(s, null);
+        if (err == error.Uninitialized) {
+            const d = try a.report(s, null);
+            return d;
+        }
         if (err == error.OutOfBounds) for (a.arrays) |array| {
-            if (slots[array.ptr] == slots[a.ptr]) return try bounds(a.file, a.node, s, a.ty, slots[a.end], array.extent, null);
+            if (slots[array.ptr] != slots[a.ptr]) continue;
+            const d = try bounds(a.file, a.node, s, a.ty, slots[a.end], array.extent, null);
+            return d;
         };
         return null;
     }
