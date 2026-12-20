@@ -4748,8 +4748,23 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
         break :blk rec;
     };
     // RecordOutput freezes an opaque context only at an exact global base.
-    // Copying a borrowed slice would silently change its address.
-    if (!initializer.local and record.ty.hasBorrow(.slice)) return error.UnsupportedSignature;
+    // Copying a borrowed slice would silently change its address. A named
+    // literal can own its string bytes in the same immutable allocation.
+    if (!initializer.local and record.ty.hasBorrow(.slice)) {
+        if (!initializer.named_storage or p.tag(value) != .struct_init) return error.UnsupportedSignature;
+        const literal = try s.readStruct(p, value);
+        for (record.ty.fields) |*field| {
+            var view = record.ty.*;
+            view.fields = field[0..1];
+            if (!view.hasBorrow(.slice)) continue;
+            if (field.ty != .slice and field.ty != .sentinel_slice) return error.UnsupportedSignature;
+            for (literal.fields) |item| {
+                if (!std.mem.eql(u8, item.name, field.name)) continue;
+                if (p.tag(item.operand.toIndex() orelse return error.UnsupportedSignature) != .str) return error.UnsupportedSignature;
+                break;
+            } else return error.UnsupportedSignature;
+        }
+    }
     outputs.result = .{ .record = expected orelse record.ty };
     try s.endReturn(record.ptr);
     return s.finish(.qword);
@@ -14213,6 +14228,10 @@ fn returnsMethodCall(p: *const Program, body: []const Inst.Index) bool {
 }
 
 fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?Local {
+    return s.readRecordConstant(initial, original, null);
+}
+
+fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk, symbol: ?[]const u8) !?Local {
     // An untyped alias gets its layout and initializer from the defining
     // declaration. Leave the original path intact for scalar replay.
     var aliases: ScalarWalk = .{};
@@ -14354,7 +14373,7 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
     };
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
     const record = try params.fileRecord(ty.toRef(), .value) orelse {
-        if (bound.field != null) return null;
+        if (bound.field != null or symbol != null) return null;
         const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
         if (p.tag(i) != .bitcast and p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty_result and p.tag(i) != .struct_init_empty) return null;
         const def = try s.packedDefinition(bound.file, ty.toRef(), walk);
@@ -14380,6 +14399,23 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
     }
     try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
+    if (symbol) |key| {
+        const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
+        const frozen = result.result.record;
+        var tree: LiteralTree = .{};
+        _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
+        for (frozen.words.items) |word| {
+            if (word.global != null or word.interior != null) return error.UnsupportedSignature;
+            if (word.bytes) |bytes| {
+                try tree.stringDescriptor(s.arena, word.offset, bytes);
+                continue;
+            }
+            const dest = tree.bytes.items[word.offset..][0 .. @backingInt(word.width) / 8];
+            if (word.poison) @memset(dest, 0xaa) else constant_data.writeBits(dest, word.bits);
+        }
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = tree.bytes.items, .alignment = tree.alignment, .slots = tree.slots.items, .symbol = key } }));
+        return .{ .record = .{ .ptr = ptr, .ty = record, .borrow = .immutable_data } };
+    }
     const frozen = try s.frozenReceiver(owner, value, record);
     var obj: RecordValue = .{ .ptr = try s.materializeRecord(frozen), .ty = record };
     // Frozen field lookup requires one initialized word per field.
@@ -25170,8 +25206,15 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                             return .{ .record = .global(binding.dependency.kind.global, try s.dataAddress(binding)) };
                         return .{ .pointer = try s.globalPointer(binding) };
                     }
-                    const key = try s.tryFunctionArgument(ref) orelse return error.UnsupportedExpression;
-                    return .{ .function_pointer = try s.runtimeCallback(.{ .returned = key }) };
+                    if (try s.tryFunctionArgument(ref)) |key| return .{ .function_pointer = try s.runtimeCallback(.{ .returned = key }) };
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = names.readLexical(&p.zir, ref, null, &fields) catch return error.UnsupportedExpression;
+                    var walk: ScalarWalk = .lexical(s);
+                    const bound = try s.bindConstant(s.file, path, &walk, null);
+                    if (bound.field != null or bound.receiver != null or bound.decl.type_body == null or bound.decl.kind != .@"const") return error.UnsupportedExpression;
+                    try bound.file.program.checkDecl(bound.decl);
+                    const decl = try s.dataDecl(bound);
+                    return try s.readRecordConstant(bound, &walk, decl.symbol) orelse error.UnsupportedExpression;
                 };
                 const obj: Local = if (base == .incomplete_pointer and base.incomplete_pointer.identity != null) blk: {
                     const factory = s.factory_pointers.get(base.incomplete_pointer.identity.?) orelse break :blk base;
@@ -60659,6 +60702,12 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
             else => return error.TypeMismatch,
         }
         return .{ .scalar = try s.compare(op, record.ptr, opt.ptr, usize_type) };
+    }
+    if ((op == .eq or op == .neq) and ((left == .record and right == .incomplete_pointer) or (right == .record and left == .incomplete_pointer))) {
+        const record, const ref, const ptr = if (left == .record) .{ left.record, bin.lhs, right.incomplete_pointer } else .{ right.record, bin.rhs, left.incomplete_pointer };
+        if (record.borrow == .none and !isAddress(p, ref.toIndex().?)) return error.TypeMismatch;
+        if (!s.identifiesRecord(ptr.identity orelse return error.TypeMismatch, record.ty)) return error.TypeMismatch;
+        return .{ .scalar = try s.compare(op, record.ptr, ptr.ptr, usize_type) };
     }
     if ((op == .eq or op == .neq) and left == .record and right == .record) {
         if (!left.record.ty.sameType(right.record.ty)) return error.TypeMismatch;

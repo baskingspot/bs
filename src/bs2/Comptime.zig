@@ -393,6 +393,13 @@ pub const RecordOutput = struct {
                 if (present == 0 or size == 0) continue;
                 ty = .{ .scalar = payload };
             }
+            if (ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte) {
+                if (ty.sentinel_slice.optional and try mem.load(address + base, 8) == 0) {
+                    try out.words.append(arena, .scalar(base, .qword, 0));
+                    continue;
+                }
+                ty = .{ .slice = .{ .elem = .byte, .writable = false } };
+            }
             if (ty == .slice) {
                 if (ty.slice.writable or ty.slice.optional or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 const len = try mem.load(address + base + 8, 8);
@@ -459,7 +466,7 @@ pub const Outputs = struct {
     }
 };
 
-pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
+pub const Initializer = struct { ty: ?*const Program.Record, local: bool, named_storage: bool = false };
 pub const Request = union(enum) { expression: Node, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 

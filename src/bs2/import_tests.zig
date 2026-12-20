@@ -9,6 +9,30 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "named record addresses share storage across callers and follow initializer edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Cpu = struct { pub const Model = struct { n: u8, name: []const u8, llvm: ?[:0]const u8 }; };
+        \\const Model = Cpu.Model;
+        \\pub const cpu = struct { pub const generic: Model = .{ .name = "arm", .llvm = "llvm", .n =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(model: *const api.Cpu.Model) u8 {
+        \\    const str = model.llvm;
+        \\    return if (model == &api.cpu.generic and str.?[2] == 'v' and model.name[1] == 'r') model.n else 0;
+        \\}
+        \\export fn start() u8 { const ptr = &api.cpu.generic; return read(ptr); }
+        },
+        .{ .path = "api.zig", .bytes = api ++ " 42 }; };" },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ " 17 }; };";
+    try helpers.checkFiles(&s, &files, "start", 17);
+}
+
 test "foreign nested pointer fields follow their declaring record across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
