@@ -79352,6 +79352,19 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     scope = .records;
                     break :loan;
                 }
+                // Keep the full resolved-frame check for a fresh record.
+                // An unrelated erased callback elsewhere in the caller need
+                // only be checked against the inputs, slot and expansion.
+                if (checked_storage and !frame.local.data and sig.result == .error_record and expanded == .emitted) {
+                    if (expanded.emitted.result_ptr) |slot| if (s.values.items[slot].kind == .alloc) {
+                        try frame.lendRecordStorage(s);
+                        try s.lendStorage(.{ .storage = slot });
+                        for (s.values.items[body_start..], body_start..) |value, ref| {
+                            if (value.kind == .alloc) try s.lendStorage(.{ .storage = @intCast(ref) });
+                        }
+                        scope = .records;
+                    };
+                }
             } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig)) {
                 s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
@@ -83266,11 +83279,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         decl.instance = sig.instance;
     }
     const prove_reads = copy_reads != null or table_slot != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
-    // A local argument need not supply the pointer in a forwarded record.
+    // A local argument need not supply the pointer in a forwarded aggregate.
     // Check stores to the caller's result slot against the resolved bodies.
     if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
         result_borrow.recovered_inputs.count() == 0 and output.result_ptr != null and output.result_ptr == s.return_ptr and
         ((sig.result == .error_record and sig.result.error_record.payload.hasBorrow(.record_address)) or
+            (sig.result == .error_tagged and sig.result.error_tagged.payload.has_slice) or
             (sig.result == .optional_record and sig.result.optional_record.hasBorrow(.record_address)) or
             (sig.result == .record and frame.recordSnapshots(s) == .values)))
     {

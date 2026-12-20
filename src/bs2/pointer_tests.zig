@@ -157,6 +157,36 @@ test "a scalar payload address writes through the enclosing tagged field" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
 }
 
+test "forwarding a fallible tagged union checks the slice source after a helper edit" {
+    const head =
+        \\const Result = union(enum) { empty, bytes: []const u8 };
+        \\const State = struct { input: []const u8, scratch: [2]u8 };
+        \\fn read(s: *State) error{Empty}!Result {
+        \\    if (s.input.len == 0) return error.Empty;
+    ;
+    const tail =
+        \\}
+        \\fn forward(input: []const u8) error{Empty}!Result {
+        \\    var state = State{ .input = input, .scratch = .{ 9, 7 } };
+        \\    return read(&state);
+        \\}
+        \\export fn start() u8 {
+        \\    const result = forward("ab") catch return 0;
+        \\    return result.bytes[1];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return .{ .bytes = s.input };" ++ tail, "start", 'b');
+    const escape = head ++ "return .{ .bytes = &s.scratch };" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try testing.expectEqual(7, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "nested methods bind enclosing vector aliases by address and by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -13206,12 +13236,14 @@ test "a record constructor reads one snapshot and returns another across callee 
 }
 
 test "an expanded loan rechecks a typed reader callback on replay" {
-    const head =
+    const entry =
         \\const Handle = struct { ptr: ?*anyopaque };
         \\const Reader = struct { ops: *const Ops, bytes: [2]u8 };
         \\const Result = struct { n: u8 };
         \\var saved: usize = 0;
         \\export fn start() u8 {
+    ;
+    const body =
         \\    var reader = Reader{ .ops = &.{ .read = read }, .bytes = .{ 7, 42 } };
         \\    const result = parse(.{ .ptr = null }, &reader) catch return 1;
         \\    return result.n;
@@ -13222,11 +13254,12 @@ test "an expanded loan rechecks a typed reader callback on replay" {
         \\}
         \\fn relay(r: *Reader) u8 { return r.ops.read(r); }
     ;
-    const source = head ++
+    const typed =
         \\const Ops = struct { read: *const fn (*Reader) u8 };
         \\fn read(r: *Reader) u8 { return leaf(r); }
         \\fn leaf(r: *Reader) u8 {
     ;
+    const source = entry ++ body ++ typed;
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s, source ++ "return r.bytes[1]; }", "start", 42);
@@ -13239,7 +13272,16 @@ test "an expanded loan rechecks a typed reader callback on replay" {
     try tests.checkSource(&s, source ++ "return r.bytes[0]; }", "start", 7);
     // The expansion reads a body. Only relay and read can be reused.
     try testing.expectEqual(2, s.committed.?.reused);
-    const erased = head ++
+    // An erased callback on a separate local does not receive the reader.
+    const separate = entry ++ "var other: u8 = 0; send(.{ .write = ignore }, &other);" ++ body ++ typed ++
+        \\    return r.bytes[1];
+        \\}
+        \\const Sink = struct { write: *const fn (*anyopaque) void };
+        \\fn ignore(p: *anyopaque) void { _ = p; }
+        \\fn send(sink: Sink, p: *anyopaque) void { sink.write(p); }
+    ;
+    try tests.checkSource(&s, separate, "start", 42);
+    const erased = entry ++ body ++
         \\const Ops = struct { read: *const fn (*anyopaque) u8 };
         \\fn read(ptr: *anyopaque) u8 { _ = ptr; return 7; }
     ;
