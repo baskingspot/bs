@@ -3856,6 +3856,30 @@ test "a returned block joins loop breaks but not a direct return" {
     , "start", 9);
 }
 
+test "terminal break supplies a labeled block value after a loop retry" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(n: u8) u8 {
+        \\    const x = found: {
+        \\        var i = n;
+        \\        while (true) {
+        \\            if (i > 4) {
+        \\                i -= 1;
+        \\                continue;
+        \\            }
+        \\            break :found i + 7;
+        \\        }
+        \\    };
+        \\    return x + 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (scan(6) != 13) return 1;
+        \\    return scan(2);
+        \\}
+    , "start", 11);
+}
+
 test "either arm can break to the loop's value label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

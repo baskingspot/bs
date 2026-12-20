@@ -59372,7 +59372,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
     var ends_return = false;
-    const transfer = updates.outer_target;
+    const exits_value_block = outer_block != null and updates.outer_target == outer_block;
+    const transfer = if (exits_value_block) null else updates.outer_target;
     if (transfer) |target| {
         const parent = s.loop_continue orelse return error.UnsupportedBody;
         if (field != null or s.folded_return != null or (target != parent.targets.step and (target != parent.targets.exit or parent.value != null or parent.field != null))) return error.UnsupportedBody;
@@ -59673,7 +59674,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var count: usize = 0;
     var cleanup: []const Inst.Index = &.{};
     var terminal: ?Inst.Index = null;
-    var tail = flow.edge(if (updates.ends_break) .@"break" else .fallthrough);
+    var tail = flow.edge(if (updates.ends_break or exits_value_block) .@"break" else .fallthrough);
     var components: aggregate.Stores = .empty;
     const enclosing = s.loop_continue;
     defer s.loop_continue = enclosing;

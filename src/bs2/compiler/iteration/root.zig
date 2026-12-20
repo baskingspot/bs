@@ -257,8 +257,7 @@ pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const
         return .{ .statements = prefix, .ends_break = local == loop, .outer_target = null };
     }
     if (z.tag(loop) == .block_inline or tree.nodeData(last).opt_token_and_opt_node[0] == .none or z.tag(action) != .@"break") return error.UnsupportedBody;
-    const br = z.data(action).@"break";
-    if (br.operand != .void_value and z.tag(z.breakTarget(action)) != .loop) return error.UnsupportedBody;
+    // Sema resolves the destination, including a block receiving the loop's value.
     return .{ .statements = prefix, .ends_break = false, .outer_target = z.breakTarget(action) };
 }
 
