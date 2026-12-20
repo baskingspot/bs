@@ -742,6 +742,28 @@ test "field coercion preserves the constness of a record address" {
     try tests.checkSource(&s, head ++ "const " ++ tail, "start", 42);
 }
 
+test "imported record array pointer uses the declaring field scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    return api.read(.{ .label = .none, .bytes = "ab*" });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const View = struct {
+        \\    const size = 3;
+        \\    label: union(enum) { none, pair: struct { x: u32, y: u32 } },
+        \\    bytes: *const [size]u8,
+        \\};
+        \\pub fn read(v: View) u8 { return v.bytes[2]; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "record with a sibling length constant bounds an array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

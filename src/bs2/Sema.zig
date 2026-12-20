@@ -48930,7 +48930,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (record.factory != null or record.reified != null) return error.UnsupportedBody;
                 const member_index = try record.fieldIndex(field.name);
                 const info = try PointerLayout.recordMember(s, record, member_index);
-                if (init_field.operand != .undef) if (try s.constArrayField(s.files.by_path.get(record.file).?, info.raw.ty)) |array| {
+                if (init_field.operand != .undef) if (try s.constArrayField(s.files.by_path.get(record.file).?, record.inst, info.raw.ty)) |array| {
                     const value = try s.arrayPointerValue(init_field.operand, .{ .elem = .{ .scalar = array.elem }, .passing = .const_array }, array.len, depth + 1);
                     if (value.sequence.local_storage) return error.UnsupportedBody;
                     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.sequence.ptr } } });
@@ -57218,16 +57218,20 @@ const PointerLayout = struct {
         return word;
     }
 
-    fn fieldDimension(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, depth: u32, reached: *std.ArrayList(Files.Namespace)) !u64 {
+    fn fieldQuery(s: *Sema, file: *const Files.File, walk: *ScalarWalk) !LayoutQuery {
         const p = &file.program;
-        const owner = if (scope) |ns| ns.owner else Inst.Index.main_struct_inst;
+        const owner = if (walk.container) |ns| ns.owner else Inst.Index.main_struct_inst;
         const baseline = switch (p.data(owner).extended.opcode) {
             .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
             .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
             else => return error.UnsupportedSignature,
         };
+        return .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
+    }
+
+    fn fieldDimension(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, depth: u32, reached: *std.ArrayList(Files.Namespace)) !u64 {
         var walk: ScalarWalk = .{ .container = scope };
-        const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
+        const q = try fieldQuery(s, file, &walk);
         const value = try q.length(ref, depth + 1);
         try reached.appendSlice(s.arena, walk.reached.items);
         return value;
@@ -59656,14 +59660,16 @@ fn loadSingleRecord(s: *Sema, file: *const Files.File, ptr: pointer.Type, base: 
     return recordBorrow(elem, addr, ptr.passing == .writable, local);
 }
 
-fn constArrayField(s: *Sema, file: *const Files.File, ty: Inst.Ref) !?Program.FixedArray {
+fn constArrayField(s: *Sema, file: *const Files.File, owner: Inst.Index, ty: Inst.Ref) !?Program.FixedArray {
     const p = &file.program;
     const ptr = (pointer.decode(&p.zir, ty) catch return null) orelse return null;
     if (ptr.passing != .read_only) return null;
     const i = ptr.elem.toIndex() orelse return null;
     if (p.tag(i) != .array_type) return null;
-    const q: LayoutQuery = .{ .sema = s, .file = file };
+    var walk: ScalarWalk = .{ .container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file } };
+    const q = try PointerLayout.fieldQuery(s, file, &walk);
     const child = try q.sequenceType(i, 0);
+    try s.visit(walk.reached.items);
     if (child != .array or child.array.ty.elem != .integer) return null;
     return child.array.ty;
 }
@@ -59691,7 +59697,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         break :blk .{ .elem = a.child, .passing = a.passing() };
     } else try pointer.decode(&p.zir, ty) orelse return null;
     if (ptr.passing == .writable or ptr.passing == .read_only) {
-        if (try s.constArrayField(file, ty)) |array| {
+        if (try s.constArrayField(file, ns.container, ty)) |array| {
             const value = try s.loadArrayField(array, base, offset, local);
             return value;
         }
@@ -78281,7 +78287,7 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
             if (direct) if (try pointer.decode(&file.program.zir, member.raw.ty)) |ptr| {
                 if (ptr.passing.isMany()) continue;
             };
-            if (try s.constArrayField(file, member.raw.ty) == null) return false;
+            if (try s.constArrayField(file, ty.inst, member.raw.ty) == null) return false;
         },
         else => return false,
     };
@@ -94661,7 +94667,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 f.ty = .{ .record = child };
                 return s.recordCopy((try s.recordField(record, f, base, owner)).record);
             };
-            if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
+            if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, record.ty.inst, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
             if (member.array_view) |view| {
                 f.ty = .{ .record = view };
                 return s.recordField(record, f, base, owner);
