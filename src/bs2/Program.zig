@@ -9172,8 +9172,14 @@ pub const Signature = struct {
             if (arg != .fixed) return error.UnsupportedSignature;
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
         }
-        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
+        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) {
+            if (param.optional) {
+                const record = try computedRecord(decl, param.ty.type_call, sig.instance[0..index], resolver);
+                sig.optional_records.set(index);
+                return sig.setElement(index, .{ .record = record });
+            }
             return resolver.computedParameter(sig, index, decl, param);
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .tag_member)
             return resolver.tagMemberParameter(sig, index, param.ty.tag_member);
         sig.scalars[index] = if (param.is_comptime) blk: {
@@ -10588,6 +10594,11 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
     }
     if (@TypeOf(resolver) == @TypeOf(null) or (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load and p.tag(i) != .block)) return null;
     return resolver.taggedResult(ref);
+}
+
+fn computedRecord(decl: Decl, call: generic.Call, instance: []const Argument, resolver: anytype) !*const Record {
+    const payload = try resolver.computedResult(decl, call, instance);
+    return if (payload == .record) payload.record else error.UnsupportedSignature;
 }
 
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
@@ -12184,7 +12195,13 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 _ = try sig.place(&layout, index);
                 continue;
             };
-            if (try p.resultRecord(child, resolver, context)) |record| {
+            const payload = if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and param_body.len >= 3 and
+                (p.tag(param_body[param_body.len - 3]) == .call or p.tag(param_body[param_body.len - 3]) == .field_call))
+            blk: {
+                const call = try generic.factoryCall(p.zir, param_body[0 .. param_body.len - 2], child);
+                break :blk try computedRecord(decl, call, &.{}, resolver);
+            } else try p.resultRecord(child, resolver, context);
+            if (payload) |record| {
                 // The argument check rejects a frame-local borrow. A null or
                 // externally backed payload needs only the usual address slot.
                 sig.optional_records.set(index);

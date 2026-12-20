@@ -44,6 +44,22 @@ test "orelse return initializes sentinel and qualified many pointer fields" {
     , "start"));
 }
 
+test "optional factory parameter carries null and array payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime n: usize) type { return struct { data: [n]u8 }; }
+        \\fn read(row: ?Row(3)) u8 {
+        \\    if (row) |r| return r.data[2];
+        \\    return 5;
+        \\}
+        \\fn forward(comptime n: usize, row: ?Row(n)) u8 { return read(row); }
+        \\export fn start() u8 {
+        \\    return forward(3, null) + forward(3, .{ .data = .{ 1, 2, 37 } });
+        \\}
+    , "start", 42);
+}
+
 test "a reflected pointer field keeps its anonymous child and writable slot" {
     var s = Session.init(gpa);
     defer s.deinit();

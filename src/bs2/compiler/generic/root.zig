@@ -287,13 +287,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                         break :blk .{ .ref = body[1].toRef() };
                 }
                 const array_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .array_type;
-                if ((inst.tag == .param_comptime or array_payload) and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
+                const call_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .call;
+                if ((inst.tag == .param_comptime or array_payload or call_payload) and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
                     if (inst.tag == .param) {
-                        if (ty != .array or ty.array.mode != .value) return error.UnsupportedSignature;
+                        if (ty != .type_call and (ty != .array or ty.array.mode != .value)) return error.UnsupportedSignature;
                     } else if (ty != .prototype and ty != .callback and ty != .parameter and !(ty == .slice and ty.slice.isString())) {
                         if (ty != .ref) return error.UnsupportedSignature;
                         const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
