@@ -29568,7 +29568,15 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     };
                 }
                 const arm = try sel.expression(p.zir, i);
-                if (expected == null) if (try s.selectedImport(arm)) |value| return value;
+                if (expected == null) {
+                    if (try s.selectedImport(arm)) |value| return value;
+                    // AstGen reserves the enclosing call before its arguments.
+                    // A call computing an explicit @as type is inside the arm.
+                    if (breakCast(p, arm)) |cast| if (cast.dest_type.toIndex()) |dest| {
+                        if (@backingInt(dest) < @backingInt(i) and (p.tag(dest) == .call or p.tag(dest) == .field_call))
+                            return s.infer(cast.operand, depth + 1, null);
+                    };
+                }
                 return s.infer(if (s.folded_return != null) returnOperand(p, arm) else arm, depth + 1, expected);
             }
             if (p.tag(i) == .switch_block_ref) {

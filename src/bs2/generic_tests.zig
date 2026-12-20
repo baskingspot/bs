@@ -8,6 +8,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype sees the selected nested switch arm's integer type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(x: anytype) u8 { return @as(u8, @intCast(x)) + @bitSizeOf(@TypeOf(x)); }
+        \\fn forward(x: anytype) u8 {
+        \\    return score(switch (@typeInfo(@TypeOf(x))) {
+        \\        .int => |info| switch (info.signedness) {
+        \\            .unsigned => x,
+        \\            .signed => @as(u8, @intCast(x)),
+        \\        },
+        \\        else => @compileError("not an integer"),
+        \\    });
+        \\}
+        \\export fn start() u8 { return forward(@as(u16, 11)) + forward(@as(i16, 7)); }
+    , "start", 42);
+}
+
 test "factory captures a wide integer of a dependent type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
