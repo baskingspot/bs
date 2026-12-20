@@ -1813,6 +1813,32 @@ test "inline tuple array initializers match the element type structurally" {
     , "probe", 4);
 }
 
+test "inline for reads a slice and a nested imported record from each tuple array element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("item.zig");
+        \\export fn start() u32 {
+        \\    const cases: [2]struct { []const u8, lib.Item } = .{
+        \\        .{ "ab", .{ .major = 1, .minor = 2, .patch = 3 } },
+        \\        .{ "xyzw", .{ .major = 5, .minor = 7, .patch = 9 } },
+        \\    };
+        \\    var sum: u32 = 0;
+        \\    inline for (cases) |case| { sum = sum * 10 + case[1].minor + case[0][0]; }
+        \\    return sum;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "item.zig", .bytes = "pub const Item = struct { major: u32, minor: u32, patch: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 1117);
+    const bad = try std.mem.replaceOwned(u8, gpa, root ++ "\x00", ", .{ .major = 5, .minor = 7, .patch = 9 }", "");
+    defer gpa.free(bad);
+    files[0].bytes = bad[0 .. bad.len - 1 :0];
+    try testing.expectError(error.ArrayLengthMismatch, s.beginFiles(&files, "start"));
+}
+
 test "tuple array elements retain slice lengths and enum tags" {
     var s = Session.init(gpa);
     defer s.deinit();

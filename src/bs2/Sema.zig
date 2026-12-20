@@ -11672,7 +11672,15 @@ const LayoutQuery = struct {
                     else => return err,
                 };
         }
-        return p.element(ref);
+        // A tuple containing a named record needs the same namespace and
+        // dependency resolution as a tuple returned by a function.
+        return p.element(ref) catch |err| {
+            if (err != error.ExpectedName and err != error.UnsupportedSignature) return err;
+            const i = ref.toIndex() orelse return err;
+            if (q.scalar != null or q.file != q.sema.file or !isTupleDecl(p, i)) return err;
+            var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
+            return .{ .record = try params.tupleResult(i, &.{}, &.{}) };
+        };
     }
 
     fn terminated(q: LayoutQuery, ty: pointer.Terminated, depth: u32) !Program.Result.Slice {
@@ -22225,7 +22233,7 @@ pub const NamedParams = struct {
         return if (builder.open) null else try builder.finish(params.sema.symbols);
     }
 
-    pub fn tupleResult(params: *NamedParams, i: Inst.Index, formals: []const Program.generic.Parameter, args: []const Program.Argument) !*const Program.Record {
+    pub fn tupleResult(params: *NamedParams, i: Inst.Index, formals: []const Program.generic.Parameter, args: []const Program.Argument) anyerror!*const Program.Record {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const scope = if (params.enclosing) |e| e.container() else null;
         const tuple = try PointerLayout.resultTuple(params.sema, params.file, scope, i, .{ .resolver = params, .formals = formals, .args = args }, params.call orelse &reached);
@@ -44613,7 +44621,9 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return .{ .local = value.borrows_local, .literal = null };
     }
-    const initial = if (p.tag(i) == .validate_ptr_struct_init)
+    const initial = if (record.kind == .tuple and p.tag(i) == .validate_ptr_array_init)
+        try s.tupleFields(p, record, i, stores)
+    else if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
     else
         p.recordFields(.{ .record = record }, operand, fields, null) catch |err| blk: {
@@ -44722,7 +44732,8 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     const storage = try array.layout();
     const ptr = try s.stackSpace(storage);
     const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
-    var nonlocal_children = elem == .slice or elem == .optional_address or elem == .optional_record_address or elem == .union_storage;
+    var nonlocal_children = elem == .slice or elem == .optional_address or elem == .optional_record_address or elem == .union_storage or
+        (elem == .record and elem.record.kind == .tuple and elem.record.hasBorrow(.any));
     const operands = array.storage.operands;
     for (operands, 0..) |operand, index| {
         const offset: u32 = @intCast(layout.size * index);
@@ -44766,7 +44777,10 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 const value = if (elem == .callback) try s.callbackArgument(operand, elem.callback, depth) else try s.typeIdentity(try s.infer(operand, depth + 1, null));
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
             },
-            .record => |r| _ = try s.initRecordElement(ptr, offset, r, operand, fields, stores, depth),
+            .record => |r| {
+                const row = try s.initRecordElement(ptr, offset, r, operand, fields, stores, depth);
+                if (row.local) nonlocal_children = false;
+            },
             .extended => |ty| try s.storeExtended(try s.fieldPtr(ptr, offset), ty, try s.infer(operand, depth + 1, null)),
             .wide_integer => |int| try s.storeIntegerSlot(.{ .ptr = try s.fieldPtr(ptr, offset), .ty = int.ty }, try s.infer(operand, depth + 1, null)),
             .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
@@ -53497,7 +53511,9 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
         .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .named_address => |ptr| if (ptr.writable or !seq.local_storage) return error.UnsupportedBody,
-        .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
+        // Only an immutable array still has the descriptors checked at initialization.
+        .record => |record| if (record.hasBorrow(.any) and
+            (record.kind != .tuple or seq.writer != .none or !seq.nonlocal_children)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }
     const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
@@ -54537,7 +54553,7 @@ const PointerLayout = struct {
                         break :blk Program.ErrorSet.layout;
                     };
                 };
-                break :blk try storage(s, file, scope, item.ty, &field, 0, reached);
+                break :blk try storage(s, file, scope, try p.typeOperand(item.ty), &field, 0, reached);
             };
             if (params != null) if (field.nested) |ns| {
                 if (try valueRecord(s, ns, reached)) |record| field.value = .{ .record = record };
