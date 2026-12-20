@@ -4108,6 +4108,34 @@ test "comptime calls narrow each actual return without relaxing runtime returns"
     try testing.expectError(error.NarrowingReturn, s.begin(narrow ++ "export fn start() u8 { return narrow(30); }", "start"));
 }
 
+test "factory methods read the length and elements of a sibling array block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Table(comptime n: usize) type {
+        \\    const Item = @Int(.unsigned, 8);
+        \\    return struct {
+        \\        const size = n + 1;
+        \\        const items = make: {
+        \\            const values = [_]u16{ 11, 22, 33,
+    ;
+    const body =
+        \\            };
+        \\            var a: [size]Item = undefined;
+        \\            for (&a, values[0..size]) |*x, v| x.* = @truncate(v);
+        \\            break :make a;
+        \\        };
+        \\        fn get() usize { return items.len + items[items.len - 1]; }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(
+    ;
+    const tail = ").get(); }";
+    try tests.checkSource(&s, head ++ "38" ++ body ++ "3" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "44" ++ body ++ "3" ++ tail, "start", 48);
+    try tests.checkSource(&s, head ++ "44" ++ body ++ "2" ++ tail, "start", 36);
+}
+
 test "factory array block resolves the captured integer width" {
     var s = Session.init(gpa);
     defer s.deinit();

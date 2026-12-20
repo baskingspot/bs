@@ -16395,8 +16395,11 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
     const found = p.lexicalBinding(e.container(), path) catch |err| {
         if (err != error.ExpectedNamespace or path.start != .decl or path.fields.len != 1) return err;
         const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(e.owner), path.start.decl) orelse return err;
-        // Let fieldLocal project the list value rather than a namespace.
-        if (std.mem.eql(u8, path.fields[0], "len") and fieldListInitializer(p, p.zir.getDeclaration(member)) != null) return null;
+        // Let fieldLocal project the value rather than a namespace.
+        if (std.mem.eql(u8, path.fields[0], "len")) {
+            const sibling = p.zir.getDeclaration(member);
+            if (fieldListInitializer(p, sibling) != null or p.arrayBlock(sibling) != null) return null;
+        }
         if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| literal: {
             const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(child), path.fields[0]) orelse break :literal;
             const decl = p.zir.getDeclaration(index);
