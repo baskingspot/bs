@@ -1487,21 +1487,13 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const direct_auto = container.layout == .auto and
             (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));
         const padded = if (direct_auto) p.countType(f.ty) else null;
-        // A captured !void only needs a status slot. Inferred sets lack
-        // field operations until the function body supplies the names.
+        // Layout needs only a status word. Resolve the captured error set
+        // on use, so taking @sizeOf never analyzes the callback body.
         if (context != null and direct_auto and f.type_body.len == 2 and f.default_body == null) {
             if (generic.captureSlot(p.zir, f.type_body[0])) |slot| status: {
                 const arg = context.?.capture(p, slot) catch break :status;
-                const status_ty: Record.FieldType = switch (arg) {
-                    .inferred_error_void => .error_void_storage,
-                    .explicit_error_void => |set| .{ .error_union = .{
-                        .codes = try set.fieldCodes(arena),
-                        .layout = ErrorSet.layout,
-                        .error_offset = 0,
-                    } },
-                    else => break :status,
-                };
-                field.* = .{ .name = f.name, .ty = status_ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+                if (arg != .inferred_error_void and arg != .explicit_error_void) break :status;
+                field.* = .{ .name = f.name, .ty = .{ .error_void_storage = slot }, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
                 layout.* = ErrorSet.layout;
                 continue;
             }
@@ -1977,6 +1969,7 @@ pub const Record = struct {
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
         const natural = switch (field.ty) {
             .array => |a| a.elem.layout().alignment,
+            .error_void_storage => ErrorSet.layout.alignment,
             .optional_record => |r_child| r_child.layout.alignment,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout().alignment,
             else => field.ty.addressElement().?.layout().alignment,
@@ -2168,7 +2161,7 @@ pub const Record = struct {
         optional_records: struct { layout: Layout, payload: *const Record, wrapped: bool = false },
         // A copy layout without the factory captures needed for a typed projection.
         record_storage: *const Record,
-        error_void_storage,
+        error_void_storage: u16,
         void_value,
         layout_only,
 
@@ -5333,7 +5326,7 @@ pub const Argument = union(enum) {
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
     factory_type: *const Enclosing,
-    inferred_error_void: struct { file: *const Files.File, func: Inst.Index },
+    inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
@@ -5469,6 +5462,7 @@ pub const Argument = union(enum) {
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
+            .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),

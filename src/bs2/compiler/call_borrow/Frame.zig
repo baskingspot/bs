@@ -692,7 +692,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     return true;
 }
 
-pub const Loan = union(enum) { descriptor: Ref, storage: Ref };
+pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: Ref };
 
 pub const Node = struct {
     body: ?*const Frame,
@@ -1391,6 +1391,18 @@ const Scan = struct {
                 }
             }
             if (!s.progress) {
+                // A non-inline expansion ends before its caller does. A stack
+                // address in its result escapes even if the caller discards it.
+                for (node.loan_roots) |root| if (root == .expanded_result) {
+                    const slot = root.expanded_result;
+                    if (slot >= s.memory.len) return error.TooComplex;
+                    for (s.memory[slot].items) |entry| if (entry.from.base >= local) {
+                        const allocation = entry.from.allocation();
+                        s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
+                        s.summary.escapes = true;
+                        s.allocations[allocation].reach = .escaped;
+                    };
+                };
                 if (node.loan_roots.len != 0 and s.summary.escapes and try s.loanEscapes(node.loan_roots)) s.summary.loan_escapes = true;
                 return;
             }

@@ -10164,6 +10164,37 @@ test "a nested callback preserves both the error status and the opaque result ad
         try testing.expectError(error.TypeMismatch, s.begin(source ++ " " ++ bad ++ " };", "run"));
 }
 
+test "expanded fallible handle checks the callback result against local storage" {
+    const source =
+        \\const Handle = opaque {};
+        \\const E = error{Busy, Broken};
+        \\const Box = struct { handle: ?*Handle };
+        \\const Table = struct { open: *const fn ([]const u8) E!*Handle };
+        \\fn Id(comptime T: type) type { return T; }
+        \\fn create(t: Table, comptime T: type, n: Id(T)) E!Box {
+        \\    var data = [_]u8{n};
+        \\    _ = &data;
+        \\    var box: Box = undefined;
+        \\    box.handle = try t.open(&data);
+        \\    return box;
+        \\}
+        \\export fn run() u8 {
+        \\    const t = Table{ .open = open };
+        \\    const a = create(t, u8, 1) catch return 2;
+        \\    if (@intFromPtr(a.handle.?) != 4096) return 3;
+        \\    _ = create(t, u8, 0) catch |e| return if (e == error.Busy) 42 else 4;
+        \\    return 5;
+        \\}
+        \\fn open(data: []const u8) E!*Handle {
+        \\    if (data[0] == 0) return error.Busy;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ " return @ptrFromInt(4096); }", "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " return @ptrCast(@constCast(&data[0])); }", "run"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ " return error.Other; }", "run"));
+}
+
 test "projected table entries resolve imported value and error types only on use" {
     const table =
         \\const File = @import("file.zig");

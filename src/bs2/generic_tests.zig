@@ -2044,6 +2044,109 @@ test "a factory lays out a reflected inferred error union beside an optional opa
     , "start", 20);
 }
 
+test "a factory method returns the captured callback error set" {
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn wait(b: *@This()) T { if (b.n == 0) return error.Busy; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = @typeInfo(@TypeOf(work)).@"fn".return_type.?;
+        \\    var b = Box(T){ .n = 1 };
+        \\    b.wait() catch return 2;
+        \\    b.n = 0;
+        \\    b.wait() catch |e| return if (e == error.Busy) 42 else 3;
+        \\    return 4;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "fn work() !void { return error.Busy; }", "start", 42);
+    try tests.checkSource(&s, source ++ "fn work() error{Z,Busy}!void {}", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn work() error{Z}!void {}", "start"));
+}
+
+test "a captured void error field returns success and the stored error name" {
+    const source =
+        \\inline fn alignment(comptime T: type) usize { return @alignOf(T); }
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        result: T,
+        \\        fn wait(b: *@This()) T {
+        \\            if (alignment(T) != 2) unreachable;
+        \\            return b.result;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const T = @typeInfo(@TypeOf(work)).@"fn".return_type.?;
+        \\    var ok = Box(T){ .result = {} };
+        \\    ok.wait() catch return 2;
+        \\    var bad = Box(T){ .result = error.Z };
+        \\    bad.wait() catch |e| return if (e == error.Z) 42 else 3;
+        \\    return 4;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "fn work() error{Z,A}!void {}", "start", 42);
+    try tests.checkSource(&s, source ++ "fn work() !void { return error.Z; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn work() !void { return error.A; }", "start"));
+}
+
+test "a captured error field lends exactly its own bytes to a writer" {
+    const source =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pad: usize,
+        \\        result: T,
+        \\        fn wait(b: *@This()) T { return b.result; }
+        \\    };
+        \\}
+        \\fn work() !void { return error.Z; }
+        \\fn clear(bytes: []u8) void { if (bytes.len == 2) @memset(bytes, 0); }
+        \\export fn start() u8 {
+        \\    const T = @typeInfo(@TypeOf(work)).@"fn".return_type.?;
+    ;
+    const tail =
+        \\ b = Box(T){ .pad = 42, .result = error.Z };
+        \\    clear(@ptrCast(&b.result));
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "var" ++ tail ++ " b.wait() catch return 2; return @intCast(b.pad); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const" ++ tail ++ " return 0; }", "start"));
+}
+
+test "an erased writer stores the reflected void error result" {
+    const source =
+        \\fn run(f: anytype) u16 {
+        \\    const Result = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\    const C = struct {
+        \\        fn invoke(out: *anyopaque) void {
+        \\            const ptr: *Result = @ptrCast(@alignCast(out));
+        \\            ptr.* = f();
+        \\        }
+        \\    };
+        \\    var word: u16 = 65535;
+        \\    C.invoke(&word);
+        \\    return word;
+        \\}
+        \\fn ok() !void {}
+        \\fn fail() !void { return error.Busy; }
+        \\export fn start() u8 {
+        \\    if (run(ok) != 0) return 1;
+        \\    const code = run(fail);
+        \\    return if (code != 0 and code != 65535) 42 else 2;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "a computed factory result reflects the callback parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

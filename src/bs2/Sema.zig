@@ -1770,6 +1770,7 @@ const Local = union(enum) {
     cast_record: CastRecord,
     // A cast across an auto layout can name a field, but cannot read it.
     symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
+    error_void_address: struct { ptr: ir.Ref, writable: bool, local: bool, alignment: ?std.mem.Alignment, set: Program.ErrorSet },
     packed_value: struct { ty: PackedType, ref: ir.Ref, address: ?ir.Ref = null },
     optional_packed: struct { ty: PackedType, ref: ir.Ref, status: ?ir.Ref = null },
     packed_ptr: PackedPointer,
@@ -2384,6 +2385,7 @@ const Observation = struct { read: ScalarRead, reached: Target };
 const ErrorUnionType = struct {
     const Inferred = struct {
         origin: SetOrigin,
+        decl: Files.Decl,
         func: Inst.Index,
         prototype: *const FunctionType,
         node: Ast.Node.Index,
@@ -4324,6 +4326,16 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             return .{ .enum_type = try s.fileEnum(file, n.inst, null) };
         }
         return switch (binding.arg) {
+            .inferred_error_void => |u| blk: {
+                const decl = u.decl orelse return error.UnsupportedCapture;
+                const proto = try s.declaredPrototype(decl.*, .{ .func = u.func, .outer = &.{} }, &.{});
+                break :blk proto.result.?.*;
+            },
+            .explicit_error_void => |set| blk: {
+                const payload = try s.arena.create(Local);
+                payload.* = .{ .type_value = .{ .ref = .void_type } };
+                break :blk .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = payload } };
+            },
             .source_location => |loc| .{ .source_location = loc },
             .vector_arg => |v| .{ .vector_arg = v },
             .partial_vector => |v| .{ .partial_vector = v },
@@ -21458,6 +21470,14 @@ const NamedParams = struct {
         }
         if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets)
             return .{ .bare_error = try params.mergedSet(ref) };
+        if (wrapper == .plain) if (params.enclosing) |scope| if (scope.factory) |factory| {
+            const p = &params.file.program;
+            if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| captured: {
+                const arg = factory.capture(p, slot) catch break :captured;
+                if (arg == .explicit_error_void or arg == .inferred_error_void)
+                    return .{ .error_void = try params.sema.capturedVoidErrors(arg) };
+            }
+        };
         if (try params.capturedOptionalPointer(ref.toIndex().?)) |ptr| {
             var result = ptr;
             result.nested = optional;
@@ -37594,6 +37614,17 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
         if (!allowed and !column) return error.TypeMismatch;
     }
     var view: Many = switch (source) {
+        .error_void_address => |addr| blk: {
+            if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.TypeMismatch;
+            break :blk .{
+                .ptr = addr.ptr,
+                .elem = .byte,
+                .extent = try s.coerce(.{ .literal = Program.ErrorSet.layout.size }, usize_type),
+                .alignment = addr.alignment orelse .of(u16),
+                .writable = addr.writable,
+                .local_storage = addr.local,
+            };
+        },
         .tuple_storage => |slots| blk: {
             if (mode != .slice or !elem.same(.byte) or s.evaluation.depth != 0) return error.TypeMismatch;
             break :blk .{
@@ -43325,6 +43356,26 @@ fn loadAnyerror(s: *Sema, ptr: ir.Ref, offset: u32, optional: bool) !Local {
     return .{ .optional_identity = try s.wordOp(.bit_and, address, try s.nonzeroMask(code)) };
 }
 
+fn capturedVoidErrors(s: *Sema, arg: Program.Argument) !Program.ErrorSet {
+    if (arg == .explicit_error_void) return arg.explicit_error_void;
+    if (arg != .inferred_error_void) return error.UnsupportedSignature;
+    const decl = arg.inferred_error_void.decl orelse return error.UnsupportedSignature;
+    return s.frameErrors(decl.*, true);
+}
+
+fn voidFieldErrors(s: *Sema, record: *const Program.Record, slot: u16) !Program.ErrorSet {
+    const factory = record.factory orelse return error.UnsupportedSignature;
+    const p = &s.files.by_path.get(record.file).?.program;
+    return s.capturedVoidErrors(try factory.capture(p, slot));
+}
+
+fn storeVoidResult(s: *Sema, ptr: ir.Ref, offset: u32, set: Program.ErrorSet, operand: Inst.Ref, depth: u32) !void {
+    const value = try s.convertUnion(.{ .ty = .{ .error_void = set } }, operand, depth, null);
+    const status = try s.translateErrors(value.fallible.ty, value.fallible.value, .byte, .{ .names = try set.fieldCodes(s.arena) });
+    const bits = try s.coerce(.typed(byte, status), ir.Width.word.integer());
+    _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
+}
+
 fn loadFieldError(s: *Sema, ptr: ir.Ref, offset: u32, codes: *ErrorNames) !CapturedError {
     const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
     return .{ .names = codes, .ref = try s.intCast(.typed(ir.Width.word.integer(), bits), byte, false) };
@@ -45078,7 +45129,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset + member.offset), value);
                 }
             },
-            .error_void_storage => return error.UnsupportedBody,
+            .error_void_storage => |slot| try s.storeVoidResult(ptr, offset + field.offset, try s.voidFieldErrors(record, slot), init_field.operand, depth),
             .layout_only => {
                 if (record.factory != null or record.reified != null) return error.UnsupportedBody;
                 const member_index = try record.fieldIndex(field.name);
@@ -46652,6 +46703,13 @@ fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, ba
             } };
         }
     }
+    if (member.ty == .error_void_storage) return .{ .error_void_address = .{
+        .set = try s.voidFieldErrors(record.ty, member.ty.error_void_storage),
+        .ptr = ptr,
+        .writable = record.writable(base),
+        .local = record.borrow == .none or record.local_projection or record.borrows_local,
+        .alignment = record.ty.fieldPointer(record.field_alignment, member),
+    } };
     return (FieldAddress{
         .ptr = ptr,
         .elem = member.ty.addressElement() orelse return error.TypeMismatch,
@@ -56199,6 +56257,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (s.sliceDestination(store.lhs)) |addr| return addr.store(s, store.rhs);
     if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
+    if (s.pointerLocal(store.lhs)) |dest| if (dest == .error_void_address) {
+        const addr = dest.error_void_address;
+        if (!addr.writable or s.file.program.tag(store.lhs.toIndex().?) != .ref_deref) return error.TypeMismatch;
+        return s.storeVoidResult(addr.ptr, 0, addr.set, store.rhs, 0);
+    };
     if (s.pointerLocal(store.lhs)) |dest| if (dest == .incomplete_pointer) if (try s.capturedUnionElement(dest.incomplete_pointer.identity)) |elem| {
         const ptr = dest.incomplete_pointer;
         if (!ptr.writable or ptr.optional or ptr.alignment != null) return error.TypeMismatch;
@@ -64686,7 +64749,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     // A field may supply either the whole error union or a plain success
     // record. Keep the projection so the success path doesn't read it twice.
     if (!s.locals.contains(ref) and (tag == .optional_payload_unsafe or tag == .optional_payload_safe or
-        (tag == .extended and p.data(i).extended.opcode == .error_cast) or (tag == .field_ptr_load and result == .error_record)))
+        (tag == .extended and p.data(i).extended.opcode == .error_cast) or (tag == .field_ptr_load and (result == .error_record or result == .error_void))))
     {
         const value = try s.infer(ref, depth + 1, null);
         try s.locals.put(s.arena, ref, value);
@@ -73134,12 +73197,23 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     }
     // A read-only slot can hold a writable pointer. Erasure loses the
     // pointee's lifetime, so the loaded address must not escape this call.
-    if (ptr.passing == .read_only and ctx.identity == null and ctx.base == null) captured: {
+    if (ctx.identity == null and ctx.base == null) captured: {
         const scope = s.caller.enclosing orelse break :captured;
         const factory = scope.factory orelse break :captured;
         const child = (try p.typeOperand(ptr.elem)).toIndex() orelse break :captured;
         const slot = Program.generic.captureSlot(p.zir, child) orelse break :captured;
         const arg = try factory.capture(p, slot);
+        if (arg == .inferred_error_void or arg == .explicit_error_void) {
+            try s.requireAlignment(ctx.ptr, Program.ErrorSet.layout.alignment);
+            return .{ .error_void_address = .{
+                .set = try s.capturedVoidErrors(arg),
+                .ptr = ctx.ptr,
+                .local = ctx.local,
+                .writable = ptr.passing == .writable,
+                .alignment = null,
+            } };
+        }
+        if (ptr.passing != .read_only) break :captured;
         if (arg == .tuple_layout) {
             const record = arg.tuple_layout.record orelse return error.UnsupportedCapture;
             try s.requireAlignment(ctx.ptr, record.layout.alignment);
@@ -76738,7 +76812,19 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         // Only a declared inline function shares its caller's frame. A
         // forwarded result slot can outlive that frame, unlike a fresh one.
-        if (expanded.emitted.borrows_local and (!pending.declared_inline or call_context.payload != null or s.in_loop)) return error.UnsupportedBody;
+        if (expanded.emitted.borrows_local) {
+            if (call_context.payload != null or s.in_loop) return error.UnsupportedBody;
+            if (!pending.declared_inline) {
+                // A callback given scratch bytes may return an unrelated handle.
+                // Check the fresh slot against every resolved target on replay.
+                if (sig.result != .error_record or s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
+                const slot = expanded.emitted.result_ptr orelse return error.UnsupportedBody;
+                if (s.values.items[slot].kind != .alloc) return error.UnsupportedBody;
+                if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+                try s.retention.loan_roots.append(s.symbols, .{ .expanded_result = slot });
+                expanded.emitted.borrows_local = false;
+            }
+        }
         expanded.emitted.borrows_local = expanded.emitted.borrows_local or (result_borrow.local and !checked_storage);
         if (result_borrow.check != null and pending.has_receiver and sig.result == .optional_single and
             sig.result.optional_single.nested and frame.returnsExternalOld(s.values.items, body_start, expanded.emitted.value))
@@ -80616,6 +80702,10 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
     }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .error_union_type) return s.factoryUnionArg(value) catch |err| switch (err) {
+        error.UnsupportedSignature => .fixed,
+        else => return err,
+    };
     if (value == .frozen_enums) {
         const a = value.frozen_enums;
         for (factory.args, 0..) |arg, param| if (arg == .inline_enum and arg.inline_enum == a.ty)
@@ -80801,7 +80891,12 @@ fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
             return .{ .explicit_error_void = .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} } };
         }
         const source = eu.set.inferred;
-        return .{ .inferred_error_void = .{ .file = source.origin.file, .func = source.func } };
+        const decl = if (source.prototype.generic() or source.decl.instance.len != 0) null else blk: {
+            const d = try s.symbols.create(Files.Decl);
+            d.* = source.decl;
+            break :blk d;
+        };
+        return .{ .inferred_error_void = .{ .file = source.origin.file, .func = source.func, .decl = decl } };
     }
     if (local != .union_type) return error.UnsupportedSignature;
     const u = local.union_type;
@@ -83862,7 +83957,7 @@ fn prototypeSlots(s: *Sema, func: Inst.Index, cc: FunctionType.Convention, varar
         if (info.inferred_error_set) {
             const wrapped = try s.arena.create(Local);
             const source = try s.arena.create(ErrorUnionType.Inferred);
-            source.* = .{ .origin = .init(s.caller), .func = func, .prototype = f, .node = s.baseline };
+            source.* = .{ .origin = .init(s.caller), .decl = s.caller, .func = func, .prototype = f, .node = s.baseline };
             wrapped.* = .{ .error_union_type = .{ .payload = result, .set = .{ .inferred = source } } };
             f.result = wrapped;
         } else f.result = result;
@@ -86210,7 +86305,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             } };
             break :blk .{ .constant_pointer = value };
         },
-        .record_storage, .error_void_storage => return error.UnsupportedBody,
+        .record_storage => return error.UnsupportedBody,
+        .error_void_storage => |slot| blk: {
+            const set = try s.voidFieldErrors(record.ty, slot);
+            const status = try s.loadFieldError(record.ptr, f.offset, try set.fieldCodes(s.arena));
+            break :blk .{ .fallible = .{ .ty = .{ .error_void = set }, .value = try s.convertCodes(status, status.ref, set, null, .implicit) } };
+        },
         .layout_only => blk: {
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);
