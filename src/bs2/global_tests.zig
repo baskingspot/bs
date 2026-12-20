@@ -3713,7 +3713,7 @@ test "memset resolves a record literal in the slice element's file" {
     try tests.checkFiles(&s, &files, "start", 28);
 }
 
-test "a forwarded slice uses its record stride for captures and indexed addresses" {
+test "a forwarded slice uses its element stride for captures and indexed addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const api =
@@ -3722,6 +3722,8 @@ test "a forwarded slice uses its record stride for captures and indexed addresse
         \\fn Make(comptime T: type, comptime mode: ?Mode) type {
         \\    return struct {
         \\        items: Slice,
+        \\        const Self = @This();
+        \\        pub const empty: Self = .{ .items = &.{} };
         \\        const Slice = if (mode) |_| []const T else
     ;
     const mutable = api ++ " []T; }; }";
@@ -3755,6 +3757,31 @@ test "a forwarded slice uses its record stride for captures and indexed addresse
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = mutable;
     try tests.checkFiles(&s, &files, "start", 42);
+
+    const head =
+        \\const api = @import("api.zig");
+        \\const Node = struct { pub const Index = enum(
+    ;
+    const tail =
+        \\) { first = 5, last = 42, _ }; };
+        \\const State = struct { ids: api.List(Node.Index) };
+        \\const Raw = struct { items: []u32 };
+        \\fn read(s: *State) usize { return inspect(s.ids.items); }
+        \\fn inspect(ids: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(ids)).pointer;
+        \\    return @alignOf(info.child) + @backingInt(ids[1]);
+        \\}
+        \\export fn start() usize {
+        \\    const state: State = .{ .ids = .empty };
+        \\    var ids = [_]u32{ 0x05050505, 42 };
+        \\    var raw: Raw = .{ .items = &ids };
+        \\    return state.ids.items.len + read(@ptrCast(&raw));
+        \\}
+    ;
+    files[0].bytes = head ++ "u32" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 46);
+    files[0].bytes = head ++ "u8" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 6);
 }
 
 test "forwarded factory methods take a captured record by value and return its address" {

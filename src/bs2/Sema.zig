@@ -4537,7 +4537,7 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
 
 fn constantMethodScope(s: *Sema, ty: *const Program.Record) !CallScope {
     const factory = ty.factory orelse return s.recordMethodScope(ty);
-    if (borrowsScope(factory)) return s.borrowedMethod(s.files.by_path.get(ty.file).?, factory, ty.inst);
+    if (factory.origin == .file and borrowsScope(factory)) return s.borrowedMethod(s.files.by_path.get(ty.file).?, factory, ty.inst);
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = try s.factoryScope(s.files.by_path.get(ty.file).?, factory.*);
     return .{ .factory = scope };
@@ -30887,6 +30887,13 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
 }
 
 fn aggregateChild(elem: Program.Element) !Program.TypeValue {
+    if (elem == .enumeration) {
+        const e = elem.enumeration;
+        if (e.key.capture != null or e.key.file.program.tag(e.key.index) != .extended or
+            e.key.file.program.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+        _ = try e.runtimeTag();
+        return .{ .tuple_record = .{ .file = e.key.file.path, .inst = e.key.index, .layout = elem.layout() } };
+    }
     if (elem == .union_storage) {
         const tagged = elem.union_storage.tagged orelse return error.UnsupportedSignature;
         return .{ .tuple_record = .{ .file = tagged.file, .inst = tagged.inst, .layout = tagged.layout } };
@@ -45306,6 +45313,7 @@ const PointerLayout = struct {
             const arg: Program.Argument = if (ty.ref.toIndex() == null) .{ .type_arg = .{ .ref = ty.ref } } else blk: {
                 const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
                 const kind = ty.file.program.data(inst).extended.opcode;
+                if (kind == .enum_decl) break :blk .{ .inline_enum = try s.fileEnum(ty.file, inst, null) };
                 if (kind != .struct_decl and kind != .union_decl) return error.UnsupportedSignature;
                 if (kind == .union_decl) try checkFactory(&ty.file.program.zir, inst);
                 // A slice descriptor needs only the identity. Resolve its stride
@@ -45315,7 +45323,7 @@ const PointerLayout = struct {
                 if (kind == .union_decl) break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
                 break :blk .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             };
-            return .init(.{ .file = target.index }, target.owner, target.params, try s.evaluation.symbols.dupe(Program.Argument, &.{ arg, .null_enum }));
+            return .init(.{ .file = target.index }, target.owner, target.params, try Program.Argument.forCall(s.evaluation.symbols, &.{ arg, .null_enum }));
         }
 
         fn sliceArgument(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Program.Argument {
@@ -58631,7 +58639,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 }
                 return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.facts.size(), attrs, peer.facts.sentinel));
             }
-            if ((peer.elem == .record or peer.elem == .union_storage) and !peer.facts.optional and peer.facts.sentinel == null) {
+            if ((peer.elem == .record or peer.elem == .union_storage or peer.elem == .enumeration) and !peer.facts.optional and peer.facts.sentinel == null) {
                 return aggregatePointerType(peer.elem, peer.facts.size(), peer.facts.len, .{
                     .is_const = !peer.facts.writable,
                     .is_volatile = false,
@@ -59743,9 +59751,10 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
     if (p.tag(inst) == .make_ptr_const or p.tag(inst) == .alloc_mut) return error.TypeMismatch;
     var obj = try s.findLocal(s.recordSource(arg)) orelse switch (p.tag(inst)) {
         .decl_literal => blk: {
-            const factory = ty.factory orelse break :blk try s.recordLiteral(p, ty, try literalName(p, arg));
-            const e = try s.factoryScope(s.files.by_path.get(ty.file).?, factory.*);
-            break :blk try s.factoryLiteral(p, e, try literalName(p, arg), depth + 1);
+            const name = try literalName(p, arg);
+            if (ty.factory == null) break :blk try s.recordLiteral(p, ty, name);
+            const scope = try s.constantMethodScope(ty);
+            break :blk try s.factoryLiteral(p, scope.factory.*, name, depth + 1);
         },
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.rootLocal(inst),
@@ -66218,7 +66227,7 @@ const ArgumentBinding = struct {
                 try s.includeSequence(frame, arg, seq);
                 return named.inlineLocal(index, value);
             }
-            if ((seq.elem == .record or seq.elem == .union_storage) and !seq.array_ptr and !seq.array) {
+            if ((seq.elem == .record or seq.elem == .union_storage or seq.elem == .enumeration) and !seq.array_ptr and !seq.array) {
                 // Expansion borrows the typed slice. It does not
                 // reconstruct elements from untyped storage.
                 if (seq.elem == .record and seq.elem.record.hasBorrow(.any) and seq.local_storage) return error.UnsupportedBody;

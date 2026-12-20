@@ -5663,6 +5663,7 @@ pub const Factory = struct {
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
             if (arg == .record_type) return .{ .slice = .{ .elem = .{ .record = arg.record_type.record }, .passing = ptr.passing } };
+            if (arg == .inline_enum) return .{ .slice = .{ .elem = .{ .enumeration = arg.inline_enum }, .passing = ptr.passing } };
             if (arg == .inline_union or (arg == .inline_struct and arg.inline_struct == .declared)) {
                 // Only the slice descriptor has storage here. Keep its nominal
                 // element identity without demanding the payload's layout.
