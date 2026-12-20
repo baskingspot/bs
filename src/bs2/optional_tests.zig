@@ -81,6 +81,46 @@ test "a generic update initializes and then borrows an optional record field" {
     , "start", 42);
 }
 
+test "a generic update of an optional local preserves earlier snapshots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: u32, y: u32 };
+        \\fn update(out: anytype, n: u32) void {
+        \\    if (@TypeOf(out.*) != ?Item) unreachable;
+        \\    if (out.* != null) {
+        \\        out.*.?.y = n;
+        \\    } else {
+        \\        out.* = .{ .x = 30, .y = n };
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var item: ?Item = null;
+        \\    update(&item, 5);
+        \\    const before = item;
+        \\    update(&item, 7);
+        \\    return before.?.y + item.?.x + item.?.y;
+        \\}
+    , "start", 42);
+}
+
+test "pointers to distinct null optional locals retain their identity in fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Item = struct { x: u32 };
+        \\        const Box = struct { ptr: *?Item };
+        \\    };
+        \\    var a: ?S.Item = null;
+        \\    var b: ?S.Item = null;
+        \\    const box: S.Box = .{ .ptr = &a };
+        \\    return @intFromBool(box.ptr == &a and box.ptr != &b);
+        \\}
+    , "start", 1);
+}
+
 test "intCast takes the payload type of an optional variable" {
     var s = Session.init(gpa);
     defer s.deinit();

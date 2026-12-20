@@ -2087,6 +2087,13 @@ const Local = union(enum) {
         return local == .pointer or local == .enum_slot or local.sequencePeer();
     }
 
+    fn optionalRecordAddress(local: Local) ?@FieldType(Local, "optional_record_address") {
+        return switch (local) {
+            inline .optional_record_slot, .optional_record_storage => |v| .{ .ptr = v.ptr, .ty = v.ty },
+            else => null,
+        };
+    }
+
     fn addressBits(local: Local) ir.Ref {
         return switch (local) {
             .address_slot => |slot| slot.cursor.slot,
@@ -41003,9 +41010,11 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             const tag = try s.stackInteger(.{ .ty = byte, .ref = a.present }, true);
             value = .{ .optional_array_slot = .{ .ty = a.ty, .payload = (try s.arrayCopy(a.payload)).sequence, .tag = tag.ptr } };
         },
-        .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice)) {
-            // Own the payload: a loop can reuse the initializer's stack slot.
-            // Even the first read may observe a local borrow on a back edge.
+        .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice) or
+            (s.file.program.addresses.get(ref) == .whole and r.ty.scalarFields()))
+        {
+            // A borrowed *?T needs stable storage for both payload and presence.
+            // A loop can also reuse the initializer's stack slot on a back edge.
             for (r.ty.fields) |field| switch (field.ty) {
                 .scalar => {},
                 .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedBody,
@@ -47203,9 +47212,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         }
         if (field.optional_child) |child| {
             const obj = s.locals.get(operand) orelse return error.TypeMismatch;
-            if (obj != .optional_record_slot or !obj.optional_record_slot.ty.sameType(try s.bodyRecord(child) orelse return error.UnsupportedSignature)) return error.TypeMismatch;
+            const address = obj.optionalRecordAddress() orelse return error.TypeMismatch;
+            if (obj == .optional_record_storage and field.writable and obj.optional_record_storage.borrow != .writable) return error.TypeMismatch;
+            if (!address.ty.sameType(try s.bodyRecord(child) orelse return error.UnsupportedSignature)) return error.TypeMismatch;
             local = true;
-            break :blk obj.optional_record_slot.ptr;
+            break :blk address.ptr;
         }
         if (s.folded_return != null and s.outer != null and s.evaluation.depth != 0 and !field.writable and !field.optional and field.target != null) {
             if (literalAddressIndex(&s.file.program, operand)) |i| {
@@ -60713,6 +60724,8 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
             if (p.tag(source) != .call and p.tag(source) != .field_call and p.tag(source) != .optional_payload_unsafe) break :blk null;
             break :blk try s.infer(operand, 0, null);
         };
+        if (obj != null and obj.? == .optional_record_storage)
+            return s.assignOptionalLocal(obj.?.optional_record_storage, inst.toRef(), components);
         if (obj != null and obj.? == .incomplete_pointer) {
             const dest = obj.?.incomplete_pointer;
             if (!dest.writable or dest.optional) return error.TypeMismatch;
@@ -72201,7 +72214,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };
-    if (s.locals.get(ref)) |obj| if (obj == .optional_record_slot) return .{ .optional_record_address = .{ .ptr = obj.optional_record_slot.ptr, .ty = obj.optional_record_slot.ty } };
+    if (s.locals.get(ref)) |obj| if (obj.optionalRecordAddress()) |address| return .{ .optional_record_address = address };
     // Open error unions have no fixed status codes. Capture the names at
     // the call, in operand order, without evaluating the peer first.
     if (ref.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i))) {
