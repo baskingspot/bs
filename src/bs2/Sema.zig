@@ -21607,6 +21607,15 @@ const UnaryType = union(enum) {
     }
 };
 
+fn scalarOperandName(s: *Sema, ty: UnaryType) ![]const u8 {
+    return switch (ty) {
+        .integer => |int| if (int) |t| try s.typeSpelling(try scalarTypeValue(.{ .integer = t })) else "comptime_int",
+        .boolean => "bool",
+        .float, .other => |ref| try s.typeSpelling(.{ .ref = ref }),
+        .fallible => |eu| try s.arena.print("{s}!{s}", .{ if (eu.errors) |set| try s.errorSetName(.{ .members = set.members }) else "anyerror", try s.typeSpelling(try scalarTypeValue(eu.payload)) }),
+    };
+}
+
 fn checkUnary(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, op: Unary, known: ?UnaryType, len: ?u32) !void {
     const ty = known orelse return;
     const lane: Unary.Lane = switch (ty) {
@@ -21623,12 +21632,7 @@ fn checkUnary(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: In
         s.report(file, span, .untyped_bit_not);
         return error.UntypedBitNot;
     }
-    const name = switch (ty) {
-        .integer => |int| if (int) |t| try s.typeSpelling(try scalarTypeValue(.{ .integer = t })) else "comptime_int",
-        .boolean => "bool",
-        .float, .other => |ref| try s.typeSpelling(.{ .ref = ref }),
-        .fallible => |eu| try s.arena.print("{s}!{s}", .{ if (eu.errors) |set| try s.errorSetName(.{ .members = set.members }) else "anyerror", try s.typeSpelling(try scalarTypeValue(eu.payload)) }),
-    };
+    const name = try s.scalarOperandName(ty);
     const found = if (len) |n| try s.arena.print("@Vector({d}, {s})", .{ n, name }) else name;
     const prefix: []const u8 = switch (issue) {
         .negation => "negation of type",
@@ -22562,11 +22566,17 @@ fn floatPeerFailure(s: *Sema, i: Inst.Index, lhs: Local, err: anyerror) anyerror
     const int = try scratch.print("{f}", .{mismatch.from});
     const float = try scratch.print("f{d}", .{mismatch.to});
     const peers: [2][]const u8 = if (s.runtimeInteger(lhs) != null) .{ int, float } else .{ float, int };
+    try s.incompatiblePeers(node, operands, peers);
+    return err;
+}
+
+fn incompatiblePeers(s: *Sema, node: Ast.Node.Index, operands: [2]Ast.Node.Index, peers: [2][]const u8) !void {
+    const scratch = s.evaluation.scratch;
+    const p = &s.file.program;
     const message = try scratch.print("incompatible types: '{s}' and '{s}'", .{ peers[0], peers[1] });
     var d = sourceDiagnostic(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
     for (peers, operands) |name, operand| try s.addNote(&d, s.file, p.tree.nodeToSpan(operand), try scratch.print("type '{s}' here", .{name}));
     s.diagnostic = d;
-    return err;
 }
 
 fn undefinedArithmetic(s: *Sema, i: Inst.Index, bin: Inst.Bin, depth: u32) anyerror!Local {
@@ -22848,6 +22858,22 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         },
         .array_type, .array_type_sentinel => {
             const ty = try p.arrayType(ref);
+            const child = try p.typeOperand(ty.elem_type);
+            if (child == .anyopaque_type or child == .noreturn_type) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                const array = p.tree.fullArrayType(node) orelse return error.TypeMismatch;
+                if (child == .anyopaque_type) return s.typeDiagnostic(array.ast.elem_type, "array of opaque type 'anyopaque' not allowed", .{}, &.{});
+                return s.typeDiagnostic(array.ast.elem_type, "array of 'noreturn' not allowed", .{}, &.{});
+            }
+            if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val and !s.locals.contains(child)) {
+                const found = try s.caller.lookup(try p.declName(child));
+                if (found == .file and p.isFunctionDecl(p.decls.values()[found.file])) {
+                    const proto = try s.sourcePrototype(s.file.declaration(found.file));
+                    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                    const array = p.tree.fullArrayType(node) orelse return error.TypeMismatch;
+                    return s.typeDiagnostic(array.ast.elem_type, "expected type 'type', found '{s}'", .{try s.functionName(proto)}, &.{});
+                }
+            };
             if (try s.enumTarget(ty.elem_type)) |elem| return .{ .enum_array_type = .{
                 .elem = elem,
                 .len = std.math.cast(u32, try types.length(ty.len, depth + 1)) orelse return error.Overflow,
@@ -23813,7 +23839,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .tag_name, .type_name, .error_name => return s.nameView(i, depth),
         .str, .embed_file => return s.stringLocal(i),
         .import => return s.rootLocal(i),
-        .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
+        .array_cat => return s.arrayCat(i, depth + 1),
         .decl_val => {
             const name = try p.declName(ref);
             const found = try s.caller.lookup(name);
@@ -26150,10 +26176,21 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         break :blk ptr.passing;
     } else null;
     if (!slice and dest == null) switch (p.tag(root)) {
-        .tag_name, .error_name, .type_name => {},
+        .tag_name, .error_name, .type_name, .array_cat => {},
         else => return null,
     };
-    if (!slice) for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+    const concat = p.tag(root) == .array_cat and dest == null;
+    if (concat) {
+        // Replay only pure operands. A load or call needs comptime evaluation.
+        for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+            .decl_val => {
+                const source = p.decls.get(try p.declName(part.toRef())) orelse return null;
+                if (source.kind != .@"const" or source.linkage != .normal) return null;
+            },
+            .str, .int, .negate, .array_type, .array_init_elem_type, .validate_array_init_ty, .array_init, .array_init_anon, .array_cat => {},
+            else => return null,
+        };
+    } else if (!slice) for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
         .import, .field_ptr, .ref => if (p.tag(root) != .type_name) return null,
         .extended => if (p.tag(root) != .type_name or !names.isThis(&p.zir, part.toRef())) return null,
         .decl_ref, .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name, .type_name => {},
@@ -26172,6 +26209,7 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         try s.reads.append(s.arena, .declSource(p, found.file));
         s.caller.enclosing = null;
     } else try s.visit(&.{});
+    if (concat) return try s.arrayCat(root, depth + 1);
     if (slice) {
         const result = try s.infer(ref, depth + 1, null);
         if (result == .qualified_address and result.qualified_address.peer.facts.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
@@ -38520,9 +38558,16 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (field.ty == .array or field.ty == .void_value) {
             const body = field.default_body.?;
             if (field.ty == .array and field.ty.array.sentinel == null and body.len > 1) {
-                const p = &s.files.by_path.get(record.file).?.program;
+                const file = s.files.by_path.get(record.file).?;
+                const p = &file.program;
                 const a = field.ty.array;
                 const rhs = body[body.len - 2];
+                if (try aggregate.typedInitializer(&p.zir, rhs)) |literal| {
+                    const baseline = p.zir.getStructDecl(record.inst).fields_baseline_src_node;
+                    const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;
+                    const q: LayoutQuery = .{ .sema = s, .file = file };
+                    try q.checkInit(offset_node.toAbsolute(baseline), .{ .array = a.len }, literal.operands.len);
+                }
                 if (p.tag(rhs) == .splat and a.elem == .scalar and a.elem.scalar == .integer) {
                     const operand = p.splatOperand(p.storeOperands(rhs).rhs);
                     const value = try s.constant(try p.integer(operand), a.elem.scalar.integer);
@@ -43089,15 +43134,84 @@ fn initArrayScalar(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, val
 }
 
 fn concatOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .load and !s.locals.contains(ref)) {
+        if (s.locals.get(p.data(i).un_node.operand)) |v| if (v == .literal_view) return v.literal_view.load();
+    };
     // Concatenation only reads its operands. Keep literal arrays in static
     // storage when possible, without turning the array value into a pointer.
-    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .array_init and !s.locals.contains(ref))
+    if (ref.toIndex()) |i| if (p.tag(i) == .array_init and !s.locals.contains(ref)) {
+        const literal = try p.arrayInit(i);
+        if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
+            const array = try p.arrayType(literal.ty);
+            if (try s.enumTarget(array.elem_type) != null) return s.arrayLiteral(i, depth, null, false);
+        };
         return s.arrayLiteral(i, depth, null, true);
+    };
     const value = try s.infer(ref, depth, null);
     return if (value == .tuple_storage) value.tuple_storage.snapshot(s) else value;
 }
 
-fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
+fn concatShape(s: *Sema, value: Local, site: Ast.Node.Index) !aggregate.Concat {
+    const ty: UnaryType = switch (value) {
+        .tuple => return .tuple,
+        .sequence => return .sequence,
+        .enum_array => return .enumeration,
+        .literal_view => |v| return if (v.dims.len == 1 and !v.pointer) .literal_ints else error.UnsupportedExpression,
+        .integer => |n| .{ .integer = if (n == .value) n.value.ty else null },
+        .boolean => .boolean,
+        .void_value => .{ .other = .void_type },
+        .type_value => .{ .other = .type_type },
+        .float_literal => .{ .float = .comptime_float_type },
+        .float => |r| .{ .float = floatRef(s.values.items[r].width) },
+        else => return error.UnsupportedExpression,
+    };
+    return s.typeDiagnostic(site, "expected indexable; found '{s}'", .{try s.scalarOperandName(ty)}, &.{});
+}
+
+fn concatMismatch(s: *Sema, node: Ast.Node.Index, parts: [2]Local) anyerror {
+    var peers: [2][]const u8 = undefined;
+    for (parts, &peers) |part, *name| name.* = switch (part) {
+        .enum_array => |a| try s.containerName(a.ty.key.file, a.ty.key.index),
+        .literal_view => "comptime_int",
+        .sequence => |seq| if (seq.elem == .scalar) try s.typeSpelling(try scalarTypeValue(seq.elem.scalar)) else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    try s.incompatiblePeers(node, s.file.program.tree.nodeData(node).node_and_node, peers);
+    return error.TypeMismatch;
+}
+
+fn concatInts(s: *Sema, parts: [2]Local) !Local {
+    var values: std.ArrayList(Number) = .empty;
+    for (parts) |part| {
+        const n = if (part == .tuple) part.tuple.values.len else part.literal_view.values.len;
+        if (n > Comptime.max_values - values.items.len) return error.NoSpaceLeft;
+        if (part == .tuple) {
+            for (part.tuple.values) |v| try values.append(s.arena, try s.comptimeInteger(v));
+        } else try values.appendSlice(s.arena, part.literal_view.values);
+    }
+    const dims = try s.arena.alloc(LiteralView.Dim, 1);
+    dims[0] = .{ .len = values.items.len, .stride = 1 };
+    return .{ .literal_view = .{ .values = values.items, .dims = dims, .pointer = false } };
+}
+
+fn concatEnumValue(s: *Sema, ty: *const Enum, operand: Ast.Node.Index, index: usize, value: Local) !ir.Ref {
+    // A stored tuple has no field expressions at the use site.
+    var buf: [2]Ast.Node.Index = undefined;
+    const tree = s.file.program.tree;
+    const site = if (tree.fullArrayInit(&buf, operand)) |literal| literal.ast.elements[index] else operand;
+    if (value != .enum_literal) return (try s.enumValue(site, ty, value)).enum_value.ref;
+    const name = value.enum_literal;
+    const n = try s.tagMember(s.file, ty, name) orelse {
+        try s.enumDiagnostic(site, "no field named '{s}' in enum '{s}'", .{ name, try s.containerName(ty.key.file, ty.key.index) });
+        try s.enumDeclarationNote(ty, "enum declared here");
+        return error.MissingMember;
+    };
+    return s.add(try s.constant(n, ty.tag));
+}
+
+fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
+    const bin = s.file.program.storeOperands(inst);
     const left = try s.concatOperand(bin.lhs, depth);
     // Freeze calls straight into the new slice. Materializing their results
     // as stack slots would leave runtime writes in a comptime expression.
@@ -43126,7 +43240,13 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
         return arrayAddress(.{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .array = true });
     }
     const right = try s.concatOperand(bin.rhs, depth);
-    if (left == .tuple and right == .tuple) {
+    const tree = s.file.program.tree;
+    const node = s.file.program.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+    const sites: [2]Ast.Node.Index = tree.nodeData(node).node_and_node;
+    const shape = (try s.concatShape(left, sites[0])).peer(try s.concatShape(right, sites[1]));
+    if (shape == .incompatible) return s.concatMismatch(node, .{ left, right });
+    if (shape == .literal_ints) return s.concatInts(.{ left, right });
+    if (shape == .tuple) {
         const a = left.tuple;
         const b = right.tuple;
         if (a.values.len + b.values.len > Comptime.max_values) return error.NoSpaceLeft;
@@ -43135,9 +43255,16 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
             .fields = if (a.fields != null and b.fields != null) try std.mem.concat(s.evaluation.scratch, TupleField, &.{ a.fields.?, b.fields.? }) else null,
         } };
     }
+    var parts = [_]Local{ left, right };
     const peer = if (left == .tuple) right else left;
-    if (peer != .sequence) return error.UnsupportedExpression;
-    var elem = peer.sequence.elem;
+    const enumeration = if (shape == .enumeration) peer.enum_array.ty else null;
+    if (enumeration) |ty| for (&parts) |*part| {
+        if (part.* == .tuple) continue;
+        if (part.enum_array.ty != ty) return s.concatMismatch(node, .{ left, right });
+        const storage = part.enum_array.storage;
+        part.* = .{ .sequence = storage };
+    };
+    var elem = if (enumeration != null) peer.enum_array.storage.elem else peer.sequence.elem;
     if (elem != .scalar and (elem != .record or elem.record.hasBorrow(.any))) return error.UnsupportedExpression;
     if (elem == .record) {
         if (right == .sequence and (right.sequence.elem != .record or !elem.record.sameType(right.sequence.elem.record))) return error.TypeMismatch;
@@ -43149,12 +43276,13 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
         } else {
             const plain = if (elem.scalar == .optional) other.scalar else elem.scalar;
             if (other.scalar == .optional) elem = other;
+            if (elem.scalar != .optional and (plain == .void_value or plain == .boolean or other.scalar == .void_value or other.scalar == .boolean))
+                return s.concatMismatch(node, parts);
             if (elem.scalar != .optional or elem.scalar.wideOptional()) return error.UnsupportedExpression;
             const child = elem.scalar.optional.scalar();
             if (!std.meta.eql(child, plain) and !(child == .integer and plain == .integer and plain.integer.canCoerceTo(child.integer))) return error.TypeMismatch;
         }
     }
-    const parts = [_]Local{ left, right };
     var len: u32 = 0;
     var by_ptr = false;
     var sentinel: ?u64 = null;
@@ -43192,7 +43320,7 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     }
     const result = try s.arrayStorage(elem, len, sentinel);
     var offset: u32 = 0;
-    for (parts) |part| {
+    for (parts, sites) |part, operand| {
         const count = if (part == .sequence) try part.sequence.fixedLen(s) else part.tuple.values.len;
         // Lossless integer coercions within a storage width preserve the bytes.
         if (part == .sequence and (elem == .record or part.sequence.elem.same(elem) or (elem.scalar == .integer and part.sequence.elem.layout().size == elem.layout().size))) {
@@ -43208,7 +43336,12 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
                 const ptr = try s.fieldPtr(src.ptr, @intCast(index * src.elem.layout().size));
                 break :blk try s.loadScalar(ptr, src.elem.scalar);
             };
-            if (elem == .record) {
+            if (enumeration) |ty| {
+                if (value != .undefined_value) {
+                    const tag = try s.concatEnumValue(ty, operand, index, value);
+                    if (ty.tag.bits() != 0) _ = try s.add(.{ .width = Program.storageWidth(ty.tag), .kind = .{ .store = .{ .ptr = result.ptr, .offset = offset, .value = tag } } });
+                }
+            } else if (elem == .record) {
                 if (value != .record or !elem.record.sameType(value.record.ty)) return error.TypeMismatch;
                 try s.copyToFreshArray(try s.fieldPtr(result.ptr, offset), value.record.ptr, elem.layout().size);
             } else {
@@ -43218,6 +43351,7 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
         }
     }
     if (sentinel) |bits| try s.storeSentinel(result.ptr, elem, len, bits);
+    if (enumeration) |ty| return .{ .enum_array = .{ .ty = ty, .storage = result } };
     return if (by_ptr) arrayAddress(result) else .{ .sequence = result };
 }
 

@@ -170,6 +170,32 @@ pub fn structIssue(arena: Allocator, zir: *const Zir, owner: Inst.Index, items: 
     return if (missing.items.len == 0) null else .{ .missing = missing.items };
 }
 
+/// Tuples supply values to coerce, arrays supply element types. In particular
+/// a comptime_int array has no single value to test for a lossless coercion.
+pub const Concat = enum {
+    tuple,
+    sequence,
+    literal_ints,
+    enumeration,
+    incompatible,
+
+    pub fn peer(a: Concat, b: Concat) Concat {
+        if (a == .tuple) return b;
+        if (b == .tuple or a == b) return a;
+        return .incompatible;
+    }
+};
+
+test "concatenation takes the array peer on either side of a tuple" {
+    const shapes = [_]Concat{ .sequence, .literal_ints, .enumeration };
+    try testing.expectEqual(Concat.tuple, Concat.peer(.tuple, .tuple));
+    for (shapes) |a| {
+        try testing.expectEqual(a, Concat.peer(.tuple, a));
+        try testing.expectEqual(a, a.peer(.tuple));
+        for (shapes) |b| try testing.expectEqual(if (a == b) a else Concat.incompatible, a.peer(b));
+    }
+}
+
 /// Only the resolved shape matters. Never inspect or evaluate the elements.
 pub const ArrayTarget = union(enum) {
     array: u64,

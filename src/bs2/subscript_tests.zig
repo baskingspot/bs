@@ -5004,6 +5004,58 @@ test "mixed concatenation snapshots both sides before repeating the row" {
     try run(&s, source, .{ .exited = 3184 % 256 });
 }
 
+test "enum concatenation coerces tuple fields at their use and preserves sparse tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const E = enum(u8) { a=5, b=37 };\nexport fn start() u8 { const a = [_]E{.a}; ";
+    const tail = "; return @backingInt(c[0]) + @backingInt(c[1]); }";
+    try tests.checkSource(&s, head ++ "const b = .{.b}; const c = a ++ b" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "const c = .{.b} ++ a" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "const c = a ++ [_]E{.b}" ++ tail, "start", 42);
+    inline for (.{
+        .{ "_ = a ++ .{.a,.bad};", 16 },
+        .{ "_ = .{.bad} ++ a;", 8 },
+        .{ "const b = .{.bad};\n_ = a ++ b;", 10 },
+    }) |case| {
+        try testing.expectError(error.MissingMember, s.begin(head ++ "\n" ++ case[0] ++ " return 0; }", "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("no field named 'bad' in enum 'root.E'", d.reason.lowering);
+        try testing.expectEqual(case[1], d.location.column);
+        try testing.expectEqualStrings("enum declared here", d.notes[0].message);
+        try testing.expectEqual(1, d.notes[0].location.line);
+    }
+}
+
+test "concatenation resolves array peers by type even when every value fits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const a = [_]comptime_int{2}; ";
+    try tests.checkSource(&s, head ++ "const c = a ++ [_]comptime_int{40}; return c[0] + c[1]; }", "start", 42);
+    try tests.checkSource(&s, head ++ "const c = .{@as(u8,42)} ++ a; return c[0]; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const b = [_]u8{40};\n_ = a ++ b; return 0; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("incompatible types: 'comptime_int' and 'u8'", d.reason.lowering);
+    try testing.expectEqual(7, d.location.column);
+    try testing.expectEqual(5, d.notes[0].location.column);
+    try testing.expectEqual(10, d.notes[1].location.column);
+    try tests.checkSource(&s, "const a = [_]u8{1} ++ [_]u8{2}; export fn start() usize { return @sizeOf(@TypeOf(a)); }", "start", 2);
+    try testing.expectError(error.TypeMismatch, s.begin("const n:u16 = 1; const a = \"x\" ++ n; export fn start() usize { return @sizeOf(@TypeOf(a)); }", "start"));
+    try testing.expectEqualStrings("expected indexable; found 'u16'", s.diagnostic.?.reason.lowering);
+}
+
+test "array defaults check the field shape and array children require types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const T = struct {\ndata:[2]u8 = .{";
+    const tail = "} }; export fn start() u8 { _ = T{}; return 42; }";
+    try tests.checkSource(&s, head ++ "1,2" ++ tail, "start", 42);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ "1,2,3" ++ tail, "start"));
+    try testing.expectEqualStrings("expected 2 array elements; found 3", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectError(error.TypeMismatch, s.begin("fn make(_:u8) u32 { return 42; } export fn start() u8 { _ = [3]make; return 0; }", "start"));
+    try testing.expectEqualStrings("expected type 'type', found 'fn (u8) u32'", s.diagnostic.?.reason.lowering);
+}
+
 test "integer concatenation widens each side and owns the converted sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();
