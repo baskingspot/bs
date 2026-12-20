@@ -21191,7 +21191,7 @@ pub const NamedParams = struct {
         builder.visit(p, p.zir.getDeclaration(member), container.owner, &walk) catch |err| {
             // Parameter classification also probes aliases like Order.Item,
             // where Order is another specialization, not a file namespace.
-            if (scope.factory != null and err == error.UnknownNamespace) return error.UnsupportedSignature;
+            if (scope.factory != null and (err == error.UnknownNamespace or err == error.ExpectedNamespace)) return error.UnsupportedSignature;
             return err;
         };
         if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
