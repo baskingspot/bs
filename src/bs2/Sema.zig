@@ -96794,7 +96794,11 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
             .enum_literal, .int, .int_big, .float, .float128 => true,
             else => false,
         } else false);
-    if (first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
+    // A fallback call can itself return an optional. Let its result drive
+    // peer coercion without moving the call off the null edge.
+    const fallback_call = first_arm.ref.toIndex() != null and p.tag(first_arm.ref.toIndex().?) == .optional_payload_unsafe and
+        second.ref.toIndex() != null and error_flow.isCall(p.tag(second.ref.toIndex().?));
+    if (fallback_call or first_arm.ref == .undef or first_arm.ref == .null_value or (literal and second.ref.toIndex() != null) or
         (s.optionalPeer(second.ref) and !s.optionalPeer(first_arm.ref)) or (s.bareErrorPeer(second.ref) and !s.bareErrorPeer(first_arm.ref)))
     {
         s.invertBranch(split);

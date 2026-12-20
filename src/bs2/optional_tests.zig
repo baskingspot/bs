@@ -56,6 +56,41 @@ test "chained optional navigation tests the final link" {
     , "start", 42);
 }
 
+test "chained orelse on methods skips later calls and preserves enum identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = enum {
+        \\    empty, first, second, forbidden,
+        \\    fn get(self: Item) ?Item {
+        \\        if (self == .forbidden) unreachable;
+        \\        return if (self == .empty) null else self;
+        \\    }
+        \\    fn fallback(a: Item, b: Item) Item {
+        \\        if (a != .empty or b != .empty) unreachable;
+        \\        return .empty;
+        \\    }
+        \\};
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn choose(a: Item, b: Item) Item {
+        \\    return a.get() orelse b.get() orelse .fallback(a, b);
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(.first, .forbidden) != .first) return 1;
+        \\    if (choose(.empty, .second) != .second) return 2;
+        \\    if (choose(.empty, .empty) != .empty) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        \\const Other = enum { empty, first, second, forbidden };
+        \\fn other() ?Other { return .second; }
+        \\fn choose(a: Item) Item { return a.get() orelse other() orelse Item.empty; }
+        \\export fn start() u8 { return @backingInt(choose(.empty)); }
+    , "start"));
+}
+
 test "a statement switch captures payloads from an optional union field" {
     var s = Session.init(gpa);
     defer s.deinit();
