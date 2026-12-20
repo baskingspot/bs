@@ -8111,6 +8111,10 @@ fn branchHint(s: *Sema, payload: u32, entry: ?Ast.Node.Index) !void {
 fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    var record_exit = if (s.catch_label) |scope| blk: {
+        if (scope.record_exit == null or body.len == 0 or (p.voidTarget(body[body.len - 1]) catch null) != scope.target) break :blk null;
+        break :blk scope.record_exit;
+    } else null;
     const unsupported = if (result == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
     var discarded: usize = 0;
@@ -8382,7 +8386,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
                 {
                     if (discarded != 0 or store != null) return unsupported;
-                    if (try s.labeledStatement(inst, nested, result, depth)) return true;
+                    if (try s.labeledStatement(inst, nested, result, depth, null)) return true;
                     count += 1;
                     continue;
                 }
@@ -8490,6 +8494,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         null;
                     if (operand == node) {
                         if (store != null) return unsupported;
+                        // A typed local can supply the result pointer to every
+                        // break. Its debug binding consumes the initialized slot.
+                        if (p.tree.nodeTag(stmt) == .simple_var_decl and index > 0 and p.tag(body[index - 1]) == .alloc) {
+                            const inner = p.blockBody(inst);
+                            if (inner.len != 0 and (p.voidTarget(inner[inner.len - 1]) catch null) == inst) continue;
+                        }
                         // Leave simple joins to the consumer. A statementful
                         // operand binds its result without consuming the switch.
                         if ((nested.len == 1 and p.tree.fullSwitch(nested[0]) != null) or breakGuards(p.tree, nested) != null or breakPair(p.tree, nested)) continue;
@@ -8583,6 +8593,22 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (!try components.collect(s.arena, &p.zir, inst)) store = p.storeOperands(inst);
                     continue;
                 }
+                if (count == statements.len and store == null) if (record_exit) |dest| {
+                    if (p.tag(inst) == .store_node) {
+                        const operands = p.storeOperands(inst);
+                        if (operands.lhs != dest.ref) {
+                            if (!try components.collect(s.arena, &p.zir, inst)) return unsupported;
+                            continue;
+                        }
+                        const src = try s.recordOperand(operands.rhs, dest.value.ty, depth);
+                        if (src.borrows_local) return unsupported;
+                        try s.copyRecordFields(dest.value.ptr, src);
+                    } else if (p.tag(inst) == .validate_ptr_struct_init and aggregate.Stores.destination(&p.zir, inst) == dest.ref) {
+                        try s.initRecordAt(dest.value, inst, &components);
+                    } else return unsupported;
+                    record_exit = null;
+                    continue;
+                };
                 if (store != null or count >= statements.len) return unsupported;
                 const stmt = statements[count];
                 if (p.tree.nodeTag(stmt) == .assign and (p.tag(inst) == .validate_ptr_array_init or p.tag(inst) == .validate_ptr_struct_init)) {
@@ -8761,7 +8787,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             var nested_buf: [2]Ast.Node.Index = undefined;
             if (p.tree.blockStatements(&nested_buf, stmt)) |nested| {
                 if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
-                if (try s.labeledStatement(block, nested, result, depth)) return true;
+                if (try s.labeledStatement(block, nested, result, depth, null)) return true;
                 if (s.catch_label) |parent| try parent.forwardSlice(s);
                 continue;
             }
@@ -8777,7 +8803,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const guard = if (wrapped) |action| try p.comptimeBreak(block, action, s.baseline) else try p.ifStatement(inst);
                     const target = try p.exitTarget(guard.action, if (unroll) .break_inline else .@"break");
                     const advances = if (s.loop_continue) |loop| target == loop.targets.step else false;
-                    if (!unroll and (target == s.value_block or advances)) {
+                    if (!unroll and (target == s.value_block or advances or record_exit != null)) {
                         if (try s.statementIf(block, stmt, result, depth)) return true;
                         continue;
                     }
@@ -9570,7 +9596,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             return err;
         };
     }
-    if (count != statements.len or store != null or components.values.count() != 0) return unsupported;
+    if (count != statements.len or store != null or record_exit != null or components.values.count() != 0) return unsupported;
     return false;
 }
 
@@ -46924,7 +46950,16 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
             var buf: [2]Ast.Node.Index = undefined;
             if (p.tree.blockStatements(&buf, node)) |stmts| {
                 const ty = (try p.typeOperand(runtime_type orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
-                if (p.tag(ty) != .optional_type or p.tag(dest.toIndex().?) != .alloc) return error.UnsupportedExpression;
+                if (p.tag(dest.toIndex().?) != .alloc) return error.UnsupportedExpression;
+                if (p.tag(ty) != .optional_type) {
+                    const inner = p.blockBody(i);
+                    if (inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != i) return error.UnsupportedExpression;
+                    const elem = try s.recordElement(runtime_type.?);
+                    if (elem != .record) return error.UnsupportedExpression;
+                    const slot: RecordValue = .{ .ty = elem.record, .ptr = try s.stackSpace(elem.record.layout) };
+                    if (try s.labeledStatement(i, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .ref = dest, .value = slot })) return error.UnsupportedBody;
+                    return .{ .local = .{ .record = slot } };
+                }
                 const binding = try s.optionalAggregateType(try p.typeOperand(p.data(ty).un_node.operand)) orelse return error.UnsupportedExpression;
                 if (binding != .optional_record_type) return error.UnsupportedExpression;
                 return .{ .local = .{ .optional_record = try s.optionalBlock(i, stmts, p.blockBody(i), dest, binding.optional_record_type, depth) } };
@@ -56895,7 +56930,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const node = ungroup(p.tree, statements[count - 1]);
                 var nested_buf: [2]Ast.Node.Index = undefined;
                 if (p.tree.blockStatements(&nested_buf, node)) |nested| {
-                    if (!try s.labeledStatement(guard, nested, result, 0)) continue;
+                    if (!try s.labeledStatement(guard, nested, result, 0, null)) continue;
                     closed = try s.closedRepeat(header);
                     break;
                 }
@@ -56919,7 +56954,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     closed = try s.closedRepeat(header);
                     break;
                 }
-                if (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)) {
+                if ((branch_label != null and branch_label.?.record_exit != null and iteration.guardedExit(p.tree, node)) or
+                    (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)))
+                {
                     // An initializer's selected arm also lacks dbg_var_*
                     // bindings. Match its locals at stores, as at the top level.
                     const arm_result = if (p.arrayBlock(s.caller.decl) != null) null else result;
@@ -58798,7 +58835,9 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
         if (label) |l| {
             const end = taken[taken.len - 1];
             const sibling = other[other.len - 1];
-            if (p.tag(end) == .@"break" and try p.breakTarget(end) == l.target and p.tag(sibling) == .@"break" and try p.breakTarget(sibling) == block) {
+            // A loop carrying the label's exit must stop before the label joins.
+            const loop_exit = s.loop_continue != null and s.loop_continue.?.targets.exit == l.target;
+            if (!loop_exit and p.tag(end) == .@"break" and try p.breakTarget(end) == l.target and p.tag(sibling) == .@"break" and try p.breakTarget(sibling) == block) {
                 try l.breakArm(s, edge.runtime, first, taken, ty, depth);
                 const live = second orelse return false;
                 if (live == branch_ast.ast.then_expr) try split.bindSuccess(s);
@@ -59071,7 +59110,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (try p.breakTarget(last) != block) return error.UnsupportedBody;
         const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(expr) != .block or p.data(expr).pl_node.src_node.toAbsolute(s.baseline) != target) return error.UnsupportedBody;
-        return s.labeledStatement(expr, statements.?, result orelse return error.UnsupportedBody, depth);
+        return s.labeledStatement(expr, statements.?, result orelse return error.UnsupportedBody, depth, null);
     }
     const inner = statements orelse &.{target};
     const target_label = if (s.inline_loop != null and s.inline_loop.?.tuple != null) s.inline_loop.?.target else s.value_block;
@@ -59164,6 +59203,8 @@ const SliceExit = struct {
 // A caught failure runs its cleanups once. Carry the decision through
 // enclosing conditionals and reopen the exit to bypass each outer tail.
 const CatchLabel = struct {
+    const RecordExit = struct { ref: Inst.Ref, value: RecordValue };
+    record_exit: ?RecordExit = null,
     target: Inst.Index,
     base: usize,
     depth: u32,
@@ -59256,7 +59297,7 @@ fn loopValueExit(s: *const Sema) ?Inst.Index {
     return if (loop.value != null) loop.targets.exit else null;
 }
 
-fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
+fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, record_exit: ?CatchLabel.RecordExit) !bool {
     const p = &s.file.program;
     const body = p.blockBody(block);
     if (body.len == 0) return error.UnsupportedBody;
@@ -59270,7 +59311,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
         if (p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
         const explicit = statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
         const previous = s.catch_label;
-        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth };
+        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth, .record_exit = record_exit };
         if (previous) |parent| label.slice_exit = parent.slice_exit;
         s.catch_label = &label;
         defer {

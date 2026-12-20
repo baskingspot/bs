@@ -8,6 +8,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop switch breaks initialize a labeled record and skip its tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32, bytes: []const u8 };
+        \\fn pick(input: []const u8, hits: *u32) u32 {
+        \\    var i = input.len;
+        \\    const result: R = out: {
+        \\        var last: R = .{ .n = 3, .bytes = "abc" };
+        \\        while (i > 0) {
+        \\            i -= 1;
+        \\            const item: R = .{ .n = input[i], .bytes = input[i..] };
+        \\            switch (input[i]) {
+        \\                0 => continue,
+        \\                1 => break :out item,
+        \\                2 => if (i != 0) { break :out .{ .n = 9, .bytes = item.bytes }; },
+        \\                else => last = item,
+        \\            }
+        \\        }
+        \\        hits.* += 1;
+        \\        break :out last;
+        \\    };
+        \\    return result.n * 10 + @as(u32, @intCast(result.bytes.len));
+        \\}
+        \\export fn start() u32 {
+        \\    var hits: u32 = 0;
+        \\    const a = pick("", &hits);
+        \\    const b = pick(&.{ 2, 1, 0 }, &hits);
+        \\    const c = pick(&.{ 1, 2 }, &hits);
+        \\    const d = pick(&.{ 4, 0 }, &hits);
+        \\    return hits * 1000 + a + b + c + d;
+        \\}
+    , "start", 2178);
+}
+
 test "returned switch prongs keep deferred actions local to their label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
