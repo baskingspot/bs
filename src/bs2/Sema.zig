@@ -59070,6 +59070,8 @@ fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: E
         if (call.recordValue().borrows_local) return error.UnsupportedBody;
     } else if (result == .error_vector) {
         if (result.error_vector.optional != call.ty.error_vector.optional or !std.meta.eql(result.error_vector.payload, call.ty.error_vector.payload)) return error.TypeMismatch;
+    } else if (result == .error_wide) {
+        if (!std.meta.eql(call.ty.error_wide.payload, result.error_wide.payload)) return error.TypeMismatch;
     } else if (result == .error_scalar) {
         if (!result.error_scalar.samePayload(call.ty.error_scalar)) return error.TypeMismatch;
         if (call.result_ptr != null and result.indirectLayout() == null) return error.UnsupportedExpression;
@@ -59689,7 +59691,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 if (call.ty == .bare_status or call.ty == .bare_error) return s.returnBareCall(call, result, node);
                 if (call.ty.fallible()) {
                     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
-                    if (result == .error_record or result == .error_vector or result == .error_scalar) {
+                    if (result == .error_record or result == .error_vector or result == .error_scalar or result == .error_wide) {
                         try checkStoredPayload(result, s.return_enum, call);
                     } else if (result == .error_array) {
                         if (result.error_array.wrapper != call.ty.error_array.wrapper or !result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
@@ -59719,8 +59721,6 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
                         if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
                         if (call.borrows_local) return error.UnsupportedBody;
-                    } else if (result == .error_wide) {
-                        if (!std.meta.eql(call.ty.error_wide.payload, result.error_wide.payload)) return error.TypeMismatch;
                     } else return error.TypeMismatch;
                     try s.checkPropagation(result, call, node);
                     return s.returnFallibleCall(call, result);
@@ -62481,6 +62481,10 @@ const ErrorPeers = struct {
         switch (ty) {
             .error_void => ep.has_void = true,
             .error_scalar => |v| if (v.packed_decl == null) try peers.add(v.payload.peer(), known) else return error.UnsupportedSignature,
+            .error_wide => |v| switch (v.payload) {
+                .integer => |int| try peers.add(.{ .integer = int }, known),
+                .extended => return error.UnsupportedSignature,
+            },
             else => return error.UnsupportedSignature,
         }
         try ep.sets.append(arena, if (ty.errors()) |set| set.explicit() else .all);

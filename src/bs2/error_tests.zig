@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "stored wide error unions forward both words and remap failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(fail: bool) error{Bad}!u128 {
+        \\    if (fail) return error.Bad;
+        \\    return 0x123456789abcdef0_0123456789abcdef;
+        \\}
+        \\fn relay(fail: bool) error{Other, Bad}!u128 {
+        \\    const stored = read(fail);
+        \\    return stored;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@TypeOf(123, read(false)) != error{Bad}!u128) return 5;
+        \\    if (@TypeOf(read(true), error.Other) != error{Other, Bad}!u128) return 6;
+        \\    const x = relay(false) catch return 1;
+        \\    if (x != 0x123456789abcdef0_0123456789abcdef) return 2;
+        \\    if (relay(true)) |_| return 3 else |err| if (err != error.Bad) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible extended float returns preserve both words and status" {
     var s = Session.init(gpa);
     defer s.deinit();
