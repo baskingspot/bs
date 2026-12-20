@@ -150,6 +150,49 @@ test "a factory method assigns an optional link to its own record type" {
     , "start", 42);
 }
 
+test "a factory method borrows an optional pointer array slot or a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Tree(comptime Key: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Node = struct { key: Key, links: [2]?*Node };
+        \\        root: ?*Node,
+        \\        fn put(self: *Self, parent: ?*Node, node: *Node) void {
+        \\            const link = if (parent) |p| &p.links[@intFromBool(node.key > p.key)] else &self.root;
+        \\            if (link.* != null) return;
+        \\            link.* = node;
+        \\        }
+        \\    };
+        \\}
+        \\const T = Tree(u8);
+        \\const Item = T.Node;
+        \\export fn start() u8 {
+        \\    var tree: T = .{ .root = null };
+        \\    var items: [2]Item = undefined;
+        \\    items[0].key = 10;
+        \\    items[0].links[0] = null;
+        \\    items[0].links[1] = null;
+        \\    items[1].key = 42;
+        \\    tree.put(null, &items[0]);
+        \\    if (tree.root == null) return 2;
+        \\    tree.put(&items[0], &items[1]);
+        \\    if (items[0].links[0] != null) return 1;
+        \\    return items[0].links[1].?.key;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    for ([_][2][]const u8{ .{ "self: *Self", "self: *const Self" }, .{ "parent: ?*Node", "parent: ?*const Node" } }) |edit| {
+        const readonly = try std.mem.replaceOwned(u8, gpa, source ++ "\x00", edit[0], edit[1]);
+        defer gpa.free(readonly);
+        try testing.expectError(error.TypeMismatch, s.begin(readonly[0 .. readonly.len - 1 :0], "start"));
+    }
+}
+
 test "factory method writes an optional record pointer through a reference" {
     var s = Session.init(gpa);
     defer s.deinit();

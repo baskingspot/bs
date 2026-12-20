@@ -27735,7 +27735,8 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 .union_slot => |slot| slot.parent(s),
                 .type_id => |ptr| .{ .type_slot = ptr },
                 .address => |slot| .{ .address_slot = slot },
-                .record, .incomplete_store, .tuple_slice, .tuple_field, .vector, .optional_record_pointer => error.TypeMismatch,
+                .optional_record_pointer => |slot| .{ .borrowed_single_slot = slot },
+                .record, .incomplete_store, .tuple_slice, .tuple_field, .vector => error.TypeMismatch,
             };
         },
         .deref => blk: {
@@ -35494,7 +35495,7 @@ const ElementAddress = union(enum) {
     tuple_slice: struct { storage: TupleStorage, index: usize },
     tuple_field: struct { ptr: ir.Ref, field: *const Program.Record.Field },
     type_id: ir.Ref,
-    optional_record_pointer: OptionalSingle,
+    optional_record_pointer: @FieldType(Local, "borrowed_single_slot"),
     incomplete_store: struct { ptr: ir.Ref, size: u32, tagged: ?*const Program.Record.Tagged },
     record: RecordValue,
 };
@@ -35737,11 +35738,17 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         return .{ .address = try s.addressElement(seq, target.lhs, index) };
     }
     if (seq.elem == .optional_record_address) {
-        if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
+        const writable = writableElement(seq, target.lhs);
+        if (use == .borrow) {
+            if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+        } else if (use != .store or !writable) return error.TypeMismatch;
         return .{ .optional_record_pointer = .{
-            .ty = .recordPointer(seq.elem.optional_record_address, true),
-            .ptr = try s.elementPtr(seq, index),
-            .local_storage = seq.local_storage,
+            .writable = writable,
+            .slot = .{
+                .ty = .recordPointer(seq.elem.optional_record_address, true),
+                .ptr = try s.elementPtr(seq, index),
+                .local_storage = seq.local_storage,
+            },
         } };
     }
     if (seq.elem == .record) {
@@ -46113,6 +46120,18 @@ fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, name: []const u8, auto: bool)
 
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
     const ptr = try s.memberPtr(record.ptr, member.offset, member.name, record.ty.kind == .auto);
+    if (member.ty == .record_pointer and member.ty.record_pointer.optional) {
+        const link = member.ty.record_pointer;
+        if (link.is_volatile or link.array_len != null or link.alignment != null) return error.TypeMismatch;
+        if (try s.factoryRecordLink(record.ty, link)) |ty| {
+            const alignment = record.ty.layout.fieldPointer(record.ty.kind, record.field_alignment, member.offset, 8, member.alignment);
+            try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, alignment, null);
+            return .{ .borrowed_single_slot = .{
+                .writable = record.writable(base),
+                .slot = .{ .ty = ty, .ptr = ptr, .local_storage = record.borrow == .none or record.local_projection or record.borrows_local },
+            } };
+        }
+    }
     return (FieldAddress{
         .ptr = ptr,
         .elem = member.ty.addressElement() orelse return error.TypeMismatch,
@@ -54217,7 +54236,13 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
 // Resolve it on access, so recursive pointers don't demand the pointee layout.
 fn factoryRecordLink(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer")) !?Program.Result.OptionalSingle {
     const factory = record.factory orelse return null;
-    if (field.target != null) return null;
+    if (field.target) |target| {
+        if (target.start != .decl or target.fields.len != 0 or target.explicit_container) return null;
+        const file = s.files.by_path.get(record.file).?;
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        const child = try factory.memberRecord(s.symbols, &file.program, target.start.decl, &params) orelse return null;
+        return .recordPointer(child, field.writable);
+    }
     const inst = field.local_child orelse return .recordPointer(record, field.writable);
     const parent = factory.parent orelse return null;
     const file = s.files.by_path.get(record.file).?;
@@ -56158,7 +56183,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (addr == .field) return addr.field.storeVoid(s, store.rhs);
         if (addr == .optional_record_pointer) {
-            const slot = addr.optional_record_pointer;
+            const slot = addr.optional_record_pointer.slot;
             const value = try s.optionalSingleValue(slot.ty, store.rhs, 0);
             if (value.local_storage and !slot.local_storage) return error.UnsupportedBody;
             if (!slot.local_storage and store.rhs != .null_value) s.retention.stores_descriptor = true;
@@ -91906,6 +91931,21 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             .nested = false,
         }, arm_value, false);
         arm_value = .{ .optional_single = address };
+    }
+    if (arm_value == .borrowed_single_slot) {
+        const left = &arm_value.borrowed_single_slot;
+        const yes = try s.endArm(left.slot.ptr);
+        try second.beginElse(s, split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, arg_type, null);
+        if (other != .borrowed_single_slot) return error.TypeMismatch;
+        const right = other.borrowed_single_slot;
+        const a = left.slot.ty;
+        const b = right.slot.ty;
+        if (a.passing != b.passing or a.alignment != b.alignment or a.nested != b.nested or !a.child.same(b.child)) return error.TypeMismatch;
+        left.slot.ptr = try s.merge(split, yes, try s.endArm(right.slot.ptr), .qword);
+        left.slot.local_storage = left.slot.local_storage or right.slot.local_storage;
+        left.writable = left.writable and right.writable;
+        return arm_value;
     }
     if (arm_value == .optional_single and !arm_value.optional_single.ty.tagged()) {
         const left = arm_value.optional_single;
