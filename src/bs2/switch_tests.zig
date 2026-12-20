@@ -3195,6 +3195,26 @@ test "signed switch arms cast to a captured type before reinterpreting bits" {
     , "start", 42);
 }
 
+test "wide switch items preserve untyped comptime integers in captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime x: comptime_int) comptime_int {
+        \\    return switch (x) {
+        \\        0 => 1,
+        \\        0x1_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000 => 7,
+        \\        else => |n| n >> 175,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(1 << 176) != 7) return 1;
+        \\    if (pick(3 << 175) != 3) return 2;
+        \\    if (pick(-(1 << 176)) != -2) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "wide switch items call integer limit functions with the generic type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

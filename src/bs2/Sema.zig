@@ -87211,6 +87211,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
         break :blk try s.enumValue(i, tag, input);
     } else input;
     if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
+    if (operand == .spill and operand.spill.ty == null) return WideDispatch.decode(s, i, depth, mode, operand, null);
     if (operand == .packed_words and operand.packed_words.ty == .record)
         return WideDispatch.decode(s, i, depth, mode, operand, operand.packed_words.ty.record.carrier);
     if (operand == .captured_error or operand == .error_literal or operand == .error_identity) {
@@ -87595,7 +87596,7 @@ const WideDispatch = struct {
         return Number.fromBytes(s.arena, bytes);
     }
 
-    fn resolve(d: *WideDispatch, s: *Sema, owner: Inst.Index, ty: Int, bounds: []const switch_cases.WideCase.Bounds, depth: u32) ![]const Range {
+    fn resolve(d: *WideDispatch, s: *Sema, owner: Inst.Index, ty: ?Int, bounds: []const switch_cases.WideCase.Bounds, depth: u32) ![]const Range {
         const start = d.used;
         for (bounds) |pair| {
             const first = if (d.record) |record| try packedLabel(s, owner, record, pair.first, depth) else try s.switchNumber(owner, ty, pair.first, depth + 1);
@@ -87623,7 +87624,7 @@ const WideDispatch = struct {
     // Disjoint prongs give a byte-sized ordinal (at most 63 items, zero
     // for else). Only this ordinal enters scalar control flow; captures
     // always refer to the original operand.
-    fn decode(s: *Sema, owner: Inst.Index, depth: u32, mode: switch_cases.Mode, key: Local, ty: Int) !struct { Operand, switch_cases.Switch } {
+    fn decode(s: *Sema, owner: Inst.Index, depth: u32, mode: switch_cases.Mode, key: Local, ty: ?Int) !struct { Operand, switch_cases.Switch } {
         const zir = s.file.program.zir;
         const block = zir.getSwitchBlock(owner);
         const known: ?Number = if (key == .packed_words) null else s.comptimeInteger(key) catch null;
@@ -87632,7 +87633,7 @@ const WideDispatch = struct {
         const raw = try switch_cases.wideDispatch(s.arena, zir, owner, 63 - depth, arm_mode, record != null);
         var d: WideDispatch = .{ .seen = try s.arena.alloc(Range, block.totalItemsLen()), .record = record };
         // Compare the unsigned bit image. Captures still see the nominal key.
-        const bits: Local = if (record != null) .{ .packed_words = .{ .ty = .{ .integer = ty }, .ptr = key.packed_words.ptr } } else key;
+        const bits: Local = if (record) |r| .{ .packed_words = .{ .ty = .{ .integer = r.carrier }, .ptr = key.packed_words.ptr } } else key;
         const cases = try s.arena.alloc(switch_cases.Case, raw.len - 1);
         const labels = try s.arena.alloc(switch_cases.Range, cases.len);
         var ordinal: Operand = .{ .literal = 0 };

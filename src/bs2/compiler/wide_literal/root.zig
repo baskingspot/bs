@@ -334,8 +334,8 @@ pub const SwitchRange = struct {
     first: Number,
     last: Number,
 
-    pub fn init(ty: Int, first: Number, last: Number, previous: []const SwitchRange) !SwitchRange {
-        if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
+    pub fn init(ty: ?Int, first: Number, last: Number, previous: []const SwitchRange) !SwitchRange {
+        if (ty) |fixed| if (!first.fits(fixed) or !last.fits(fixed)) return error.OutOfRange;
         if (first.order(last) == .gt) return error.UnsupportedExpression;
         for (previous) |prev| {
             if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
