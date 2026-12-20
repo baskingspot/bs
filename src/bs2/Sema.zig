@@ -73342,6 +73342,7 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
         .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .struct_init_field_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
         .elem_type, .typeof, .extended => {
             const ty = try s.resultLocationType(dest, if (arg_type) |int| .{ .integer = int } else null);
+            if (ty == .optional and ty.optional == .integer and ty.optional.integer == arg_type) return ty.optional.integer;
             return if (ty == .integer) ty.integer else error.TypeMismatch;
         },
         else => return error.UnsupportedExpression,

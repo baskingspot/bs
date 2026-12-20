@@ -9,6 +9,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "truncate takes the payload type of an optional field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Context = struct { address: ?usize = null, low: ?u8 = null };
+        \\export fn start() u8 {
+        \\    var ctx = Context{};
+        \\    ctx.address = @truncate(0xccddccdd_ccddcc2a);
+        \\    if (ctx.address.? != 0xccddccdd_ccddcc2a) return 1;
+        \\    ctx.low = @truncate(ctx.address.?);
+        \\    return ctx.low.?;
+        \\}
+    , "start", 42);
+}
+
 test "nested entry in a fallible iterator" {
     var s = Session.init(gpa);
     defer s.deinit();
