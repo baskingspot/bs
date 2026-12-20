@@ -21468,6 +21468,15 @@ const NamedParams = struct {
         return params.runtimeResult(try params.computedType(decl, call, instance));
     }
 
+    pub fn boundPayload(params: *NamedParams, slot: usize, arg: Program.Argument) !?Program.Result {
+        if (arg == .inline_struct) return try params.runtimeResult(.{ .struct_type = arg.inline_struct });
+        if (arg == .type_arg and arg.type_arg == .single_pointer)
+            return try params.runtimeResult(.{ .type_value = arg.type_arg });
+        if (arg == .inline_local and params.inline_locals[slot].* == .optional_pointer_type)
+            return try params.runtimeResult(.{ .optional_pointer_type = params.inline_locals[slot].optional_pointer_type });
+        return null;
+    }
+
     pub fn computedElement(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, call: Program.generic.Call) !Program.Element {
         const ty = try params.computedType(decl, call, &.{});
         if (ty == .enum_type) return params.enumElement(index, ty.enum_type);
@@ -21497,15 +21506,14 @@ const NamedParams = struct {
         return .{ .elem = elem, .passing = .forSlice(!slice.writable, false) };
     }
 
+    fn runtimeStruct(params: *NamedParams, fields: Program.StructFields) !*const Program.Record {
+        if (fields == .declared) return (try params.capturedStruct(fields.declared.file, fields.declared.inst)).record;
+        return recordIdentity(.{ .struct_type = fields }) orelse error.UnsupportedSignature;
+    }
+
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
-        if (result == .struct_type and result.struct_type == .reified and result.struct_type.reified.storage == .record)
-            return .{ .record = result.struct_type.reified.storage.record };
-        if (result == .struct_type and result.struct_type == .declared) {
-            const decl = result.struct_type.declared;
-            const elem = try params.capturedStruct(decl.file, decl.inst);
-            return .{ .record = elem.record };
-        }
+        if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
         if (result == .optional_pointer_type) {
             const ptr = result.optional_pointer_type.runtimeType() orelse return error.UnsupportedSignature;
             if (ptr != .pointer or ptr.pointer.size != .slice) return error.UnsupportedSignature;
@@ -34103,8 +34111,9 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
         const local = try s.typeBinding(target);
-        if (local == .factory and store.rhs == .undef) {
-            const record = try s.factoryLayout(local.factory);
+        if ((local == .factory or local == .struct_type) and store.rhs == .undef) {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            const record = if (local == .factory) try s.factoryLayout(local.factory) else try params.runtimeStruct(local.struct_type);
             try s.bindMutableAggregate(store.lhs, .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
             return null;
         }
@@ -34158,8 +34167,14 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             }
             return null;
         }
-        if (local != .type_value) return error.TypeMismatch;
-        const bound = local.type_value;
+        const bound = switch (local) {
+            .type_value => |ty| ty,
+            .optional_pointer_type => |ptr| optional: {
+                if (ptr.size != .slice or ptr.attrs.allow_zero) return error.UnsupportedSignature;
+                break :optional ptr.runtimeType() orelse return error.UnsupportedSignature;
+            },
+            else => return error.TypeMismatch,
+        };
         if (store.rhs != .undef and operand.toIndex() != null) if (try s.localPackedType(operand)) |record| {
             try s.bindPacked(store.lhs, record, try s.packedRecordOperand(record, store.rhs));
             return null;
@@ -34199,7 +34214,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         if (bound != .pointer) return bound;
         const info = bound.pointer;
-        const slot = try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), false);
+        const slot = try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), local == .optional_pointer_type);
         slot.field_alignment = info.attrs.alignment;
         slot.sentinel_bits = info.sentinel;
         break :blk slot;

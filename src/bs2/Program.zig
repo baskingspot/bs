@@ -8547,8 +8547,12 @@ pub const Signature = struct {
             return;
         }
         const result_ptr = sig.boundPointer(spec.result);
-        if (spec.result == .type_call or result_ptr != null) {
-            const payload: Result = if (spec.result == .type_call) blk: {
+        const bound_payload = if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and spec.result == .parameter)
+            try resolver.boundPayload(spec.result.parameter, sig.instance[spec.result.parameter])
+        else
+            null;
+        if (spec.result == .type_call or result_ptr != null or bound_payload != null) {
+            const payload: Result = bound_payload orelse if (spec.result == .type_call) blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.computedResult(decl, spec.result.type_call, sig.instance);
             } else blk: {
@@ -8566,6 +8570,8 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => payload,
                 .fallible => switch (payload) {
+                    .single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_single = .{ .payload = ptr, .errors = set } },
+                    .optional_slice => |slice| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
                     .slice => .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } },
                     .record => .{ .error_record = .{ .payload = payload.record, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },
                     else => return error.UnsupportedSignature,

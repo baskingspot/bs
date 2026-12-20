@@ -3975,6 +3975,52 @@ test "a generic error payload preserves null, present and error states" {
     , "start", 42);
 }
 
+test "generic fallible results preserve inline record fields and pointer borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    var out: T = undefined;
+        \\    out.x = 17;
+        \\    return out;
+        \\}
+        \\fn get(T: type, x: *u32) error{Bad}!T { return x; }
+        \\export fn start() u32 {
+        \\    const Pair = struct { x: u32, comptime y: u32 = 25 };
+        \\    const v = make(Pair, false) catch return 1;
+        \\    var x: u32 = v.x;
+        \\    const ptr = get(*u32, &x) catch return 2;
+        \\    ptr.* += v.y;
+        \\    _ = make(Pair, true) catch return x;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "generic fallible results distinguish optional slice storage from failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(T: type, xs: []u8, mode: u8) error{Bad}!T {
+        \\    if (mode == 0) return error.Bad;
+        \\    if (mode == 1) return null;
+        \\    var out: T = undefined;
+        \\    out = xs[1..];
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]u8{9, 17};
+        \\    const opt = get(?[]u8, &xs, 2) catch return 1;
+        \\    opt.?[0] += 25;
+        \\    const none = get(?[]u8, &xs, 1) catch return 2;
+        \\    if (none != null) return 3;
+        \\    _ = get(?[]u8, &xs, 0) catch return xs[1];
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results use the specialized slice, array and vector layouts" {
     var s = Session.init(gpa);
     defer s.deinit();
