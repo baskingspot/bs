@@ -54,11 +54,14 @@ test "a named tag covers the union in declaration order" {
     defer fields.deinit(gpa);
     var tags: Tags = .empty;
     defer tags.deinit(gpa);
+    try testing.expectEqual(null, checkTag(&fields, &tags));
     try fields.put(gpa, "b", .void_type);
+    try testing.expectEqual(0, checkTag(&fields, &tags).?.extra);
     try tags.put(gpa, "b", -7);
     try testing.expectEqual(null, checkTag(&fields, &tags));
     try tags.put(gpa, "a", 9);
     fields.clearRetainingCapacity();
+    try testing.expectEqual(0, checkTag(&fields, &tags).?.missing);
     try fields.put(gpa, "a", .u8_type);
     try fields.put(gpa, "b", .void_type);
     try testing.expectEqualDeep(Mismatch{ .order = .{ .field = 1, .tag = 0 } }, checkTag(&fields, &tags).?);

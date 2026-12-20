@@ -534,6 +534,35 @@ pub fn validateUnionAttributes(zir: *const Zir, attrs: []const Inst.Ref) !void {
     }
 }
 
+/// A file initializer already runs at comptime. Its list operands precede
+/// the constructor in the same body, not in separate comptime blocks.
+pub fn reifiedDeclaration(zir: *const Zir, body: []const Inst.Index) bool {
+    if (body.len < 2) return false;
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    const owner = body[body.len - 2];
+    if (last.tag != .break_inline or last.data.@"break".operand != owner.toRef()) return false;
+    const result = zir.instructions.get(@backingInt(owner));
+    if (result.tag != .extended) return false;
+    return switch (result.data.extended.opcode) {
+        .reify_enum, .reify_union => true,
+        else => false,
+    };
+}
+
+test "only a returned enum or union constructor defines the reified declaration" {
+    var zir = try lower(
+        \\const E = @Enum(u8, .exhaustive, &.{"x"}, &.{4});
+        \\const U = @Union(.auto, E, &.{"x"}, &.{u8}, &@splat(.{}));
+        \\const T = enum { x };
+        \\const A = U;
+        \\const N = @sizeOf(@Union(.auto, null, &.{"x"}, &.{u8}, &@splat(.{})));
+    );
+    defer zir.deinit(testing.allocator);
+    for (zir.typeDecls(.main_struct_inst), [_]bool{ true, true, false, false, false }) |decl, expected| {
+        try testing.expectEqual(expected, reifiedDeclaration(&zir, zir.getDeclaration(decl).value_body.?));
+    }
+}
+
 /// AstGen elides the wrapper in an already comptime scope. Otherwise
 /// unwrap the list only when doing so cannot discard a statement.
 pub fn reifyOperand(zir: *const Zir, ref: Inst.Ref) !Inst.Index {

@@ -2971,6 +2971,36 @@ test "union tag diagnostics distinguish the field name from its explicit value" 
     try testing.expectEqualStrings("enum tag value '128' too large for type 'c_char'", d.reason.lowering);
 }
 
+test "reified union checks the tag declaration before using a payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tag = "const E = @Enum(u8, .exhaustive, &.{\"a\"}, &.{7});\n";
+    const use = "export fn start() u8 { return @intFromBool(@sizeOf(U) != 0); }";
+    const extra = tag ++ "const U = @Union(.auto, E, &.{\"b\"}, &.{u8}, &@splat(.{}));" ++ use;
+    try testing.expectError(error.TypeMismatch, s.begin(extra, "start"));
+    try testing.expectEqualStrings("no field named 'b' in enum 'root.E'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[0].message);
+    const missing = tag ++ "const U = @Union(.auto, E, &.{}, &.{}, &.{});" ++ use;
+    try testing.expectError(error.TypeMismatch, s.begin(missing, "start"));
+    const note = s.diagnostic.?.notes[0];
+    try testing.expectEqualStrings("&.{\"a\"}", missing[note.span.start..note.span.end]);
+    const external = tag ++ "const U = @Union(.@\"extern\", E, &.{\"a\"}, &.{u8}, &@splat(.{}));" ++ use;
+    try testing.expectError(error.UnsupportedUnionTag, s.begin(external, "start"));
+    try testing.expectEqualStrings("E", external[s.diagnostic.?.span.start..s.diagnostic.?.span.end]);
+    try tests.checkSource(&s, tag ++ "const U = @Union(.auto, E, &.{\"a\"}, &.{u8}, &@splat(.{}));" ++ use, "start", 1);
+}
+
+test "reified union needs the size of an opaque payload but not its pointee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const O = opaque {}; const U = @Union(.auto, null, &.{\"x\"}, &.{";
+    const suffix = "O}, &@splat(.{})); export fn start() usize { return @sizeOf(U); }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ suffix, "start"));
+    try testing.expectEqualStrings("opaque types have unknown size", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("opaque declared here", s.diagnostic.?.notes[1].message);
+    try tests.checkSource(&s, prefix ++ "*" ++ suffix, "start", 8);
+}
+
 test "enum backing types distinguish empty exhaustive and open enums" {
     var s = Session.init(gpa);
     defer s.deinit();

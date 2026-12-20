@@ -31,6 +31,8 @@ test "only empty exhaustive enums can use noreturn" {
 /// Generated union tags share the container syntax of standalone enums.
 pub fn fieldSpan(tree: *const Ast, node: Ast.Node.Index, index: usize, part: enum { name, value }) Ast.Span {
     var buf: [2]Ast.Node.Index = undefined;
+    // @Enum and @Union take whole lists, possibly computed elsewhere.
+    if (tree.builtinCallParams(&buf, node)) |args| return tree.nodeToSpan(args[if (part == .name) 2 else 3]);
     var n: usize = 0;
     for (tree.fullContainerDecl(&buf, node).?.ast.members) |member| {
         const field = tree.fullContainerField(member) orelse continue;
