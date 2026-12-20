@@ -2961,7 +2961,21 @@ test "reflected argument tuples preserve integer pointers and their mutability" 
         \\    return @Tuple(&fields);
         \\}
         \\fn add(n: usize, dest: *usize) void { dest.* += n; }
-        \\fn run(f: anytype, args: Args(@TypeOf(f))) void { f(args[0], args[1]); }
+    ;
+    const direct = "fn run(f: anytype, args: Args(@TypeOf(f))) void { f(args[0], args[1]); }";
+    const erased =
+        \\fn run(f: anytype, args: Args(@TypeOf(f))) void {
+        \\    const A = @TypeOf(args);
+        \\    const C = struct {
+        \\        fn invoke(ctx: *const anyopaque) void {
+        \\            const a: *const A = @ptrCast(@alignCast(ctx));
+        \\            @call(.auto, f, a.*);
+        \\        }
+        \\    };
+        \\    C.invoke(@ptrCast(&args));
+        \\}
+    ;
+    const start =
         \\export fn start() usize {
     ;
     const tail =
@@ -2970,8 +2984,10 @@ test "reflected argument tuples preserve integer pointers and their mutability" 
         \\    return 2 * a[0] + a[1];
         \\}
     ;
-    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 49);
-    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const" ++ tail, "start"));
+    inline for (.{ direct, erased }) |run| {
+        try tests.checkSource(&s, head ++ run ++ start ++ "var" ++ tail, "start", 49);
+        try testing.expectError(error.TypeMismatch, s.compile(head ++ run ++ start ++ "const" ++ tail, "start"));
+    }
 }
 
 test "a factory freezes tuples built from function parameters across edits" {

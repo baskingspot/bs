@@ -1692,6 +1692,7 @@ const Local = union(enum) {
     array_snapshot: struct { cell: *ComptimeArray, slice: bool = false },
     extern_snapshot: *ComptimeArray,
     empty_tuple_ptr: ir.Ref,
+    captured_tuple_ptr: TupleStorage,
     tuple_storage: TupleStorage,
 
     // A full-width payload occupies the entire return register. The callee
@@ -19840,6 +19841,11 @@ const NamedParams = struct {
         else if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
     }
 
+    fn tupleSingle(ptr: @FieldType(Program.TypeValue, "single_pointer")) !Program.Record.FieldType {
+        if (ptr.optional or ptr.allow_zero or ptr.alignment != null or ptr.child != .scalar or ptr.child.scalar != .integer) return error.UnsupportedSignature;
+        return .{ .single = .{ .child = ptr.child.scalar, .passing = .forSingle(ptr.writable, ptr.is_volatile) } };
+    }
+
     fn parameterTuple(params: *NamedParams, site: Inst.Index, baseline: Ast.Node.Index, schema: []const TupleField) !*const Program.Record {
         const s = params.sema;
         const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
@@ -19854,11 +19860,7 @@ const NamedParams = struct {
                 .captured = try s.tupleFieldRecord(item.ty),
                 .writable = item.ty.tuple_pointer.mutable,
                 .alignment = item.ty.tuple_pointer.alignment,
-            } } else if (item.ty == .single_pointer and !item.ty.single_pointer.optional) blk: {
-                const ptr = item.ty.single_pointer;
-                if (ptr.allow_zero or ptr.alignment != null or ptr.child != .scalar or ptr.child.scalar != .integer) return error.UnsupportedSignature;
-                break :blk .{ .single = .{ .child = ptr.child.scalar, .passing = .forSingle(ptr.writable, ptr.is_volatile) } };
-            } else if (item.ty == .pointer) blk: {
+            } } else if (item.ty == .single_pointer) try tupleSingle(item.ty.single_pointer) else if (item.ty == .pointer) blk: {
                 const ptr = item.ty.pointer;
                 if (ptr.size != .slice or !ptr.attrs.is_const or ptr.attrs.allow_zero) return error.UnsupportedSignature;
                 if (ptr.sentinel == null) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .writable = false, .alignment = ptr.attrs.alignment } };
@@ -25683,6 +25685,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
+            if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
             if (base == .enum_slot) return s.loadTag(base.enum_slot.ptr, 0, base.enum_slot.ty);
             if (base == .pointer) return s.loadPointer(base.pointer);
             if (base == .optional_slot) return s.loadOptional(base.optional_slot.ptr, 0, base.optional_slot.ty);
@@ -31438,6 +31441,9 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
         const erased = try ptr.erase(s, ty.writable(), false, ty.alignment);
         return .{ .incomplete_pointer = .{ .ptr = erased.ptr, .identity = null, .writable = ty.writable(), .local = erased.local, .alignment = ty.alignment } };
+    }
+    if (value == .tuple_storage and ty.child.incomplete == null and !ty.writable() and ty.alignment == null and s.evaluation.depth == 0) {
+        return .{ .incomplete_pointer = .{ .ptr = value.tuple_storage.ptr, .identity = null, .writable = false, .local = true } };
     }
     var addr = try FieldAddress.fromLocal(value);
     const flags: Inst.FullPtrCastFlags = if (cast) |c| c.flags else .{};
@@ -66618,6 +66624,11 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         const child = (try p.typeOperand(ptr.elem)).toIndex() orelse break :captured;
         const slot = Program.generic.captureSlot(p.zir, child) orelse break :captured;
         const arg = try factory.capture(p, slot);
+        if (arg == .tuple_layout) {
+            const record = arg.tuple_layout.record orelse return error.UnsupportedCapture;
+            try s.requireAlignment(ctx.ptr, record.layout.alignment);
+            return .{ .captured_tuple_ptr = (try s.recordParameter(record, ctx.ptr)).tuple_storage };
+        }
         if (arg != .type_arg or arg.type_arg != .single_pointer) break :captured;
         const elem: Program.Element = .{ .address = try arg.type_arg.single_pointer.address() };
         try s.requireAlignment(ctx.ptr, elem.layout().alignment);
@@ -68504,6 +68515,16 @@ const CallArguments = struct {
         const by_value_record = ty.passing == .value and ty.elem == .record and !sig.optional_records.isSet(index) and !sig.error_params.isSet(index);
         if (op.value != null and !by_value_record) {
             if (sig.error_params.isSet(index) or sig.optional_pointers.isSet(index)) return error.UnsupportedSignature;
+            if (ty.elem == .scalar and ty.elem.scalar == .integer and ty.passing.isSingle() and op.enum_type == null) {
+                if (op.value.?.* != .pointer) return error.TypeMismatch;
+                var dest = Program.Result.Single.scalar(ty.elem.scalar, ty.passing);
+                dest.alignment = ty.alignment;
+                if (op.require_writable) dest.writable = true;
+                const ptr = try op.value.?.pointer.coerceTo(dest);
+                a.local_scalar = a.local_scalar or ptr.local_storage;
+                a.inputs[slot] = ptr.ptr;
+                return null;
+            }
             const saved_record = (ty.elem == .record or (ty.elem == .incomplete and !ty.elem.isOpaque())) and
                 (ty.passing == .read_only or ty.passing == .writable);
             if (!saved_record and (ty.elem != .scalar or (ty.passing != .value and !ty.passing.isSlice()) or ty.elem.scalar.wideOptional())) return error.UnsupportedSignature;
@@ -73162,6 +73183,10 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         // including defaults that occupy no space in the argument slot.
         if (value.struct_type.tuple.fields) |schema| scalar_tuple: {
             for (schema) |field| {
+                if (field.ty == .single_pointer and field.fixed == null) {
+                    _ = NamedParams.tupleSingle(field.ty.single_pointer) catch break :scalar_tuple;
+                    continue;
+                }
                 if (field.ty != .ref and field.ty != .small) break :scalar_tuple;
                 _ = field.ty.scalar() catch break :scalar_tuple;
                 if (field.fixed) |fixed| if (fixed != .bits) break :scalar_tuple;
@@ -73169,7 +73194,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
             const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
             for (schema, fields, 0..) |field, *out, index| out.* = .{
                 .name = try s.symbols.print("{d}", .{index}),
-                .ty = .{ .scalar = try field.ty.scalar() },
+                .ty = if (field.ty == .single_pointer) try NamedParams.tupleSingle(field.ty.single_pointer) else .{ .scalar = try field.ty.scalar() },
                 .fixed = field.fixed != null,
                 .offset = undefined,
                 .default_body = null,
