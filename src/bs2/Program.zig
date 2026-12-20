@@ -6603,7 +6603,10 @@ pub const Factory = struct {
                 if (item == .decl_val) {
                     const name = p.zir.nullTerminatedString(item.decl_val);
                     if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
-                    if (f.parent) |parent| return parent.aliasField(name, resolver);
+                    if (f.parent) |parent| {
+                        if (try resolver.siblingFieldRecord(parent, name)) |record| return .{ .record = record };
+                        return parent.aliasField(name, resolver);
+                    }
                 }
             }
         }

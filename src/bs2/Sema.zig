@@ -21260,6 +21260,19 @@ pub const NamedParams = struct {
         return parent.memberRecord(arena, &params.file.program, name, params);
     }
 
+    pub fn siblingFieldRecord(params: *NamedParams, outer: *const Program.Factory, name: []const u8) anyerror!?*const Program.Record {
+        const p = &params.file.program;
+        const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;
+        const decl = p.zir.getDeclaration(member);
+        const child = try Program.Factory.structDecl(p, decl, .layout_only) orelse return null;
+        var scope = params.enclosing orelse return null;
+        while (scope.factory != outer) scope = (scope.factory_parent orelse return null).*;
+        const parent = try params.sema.arena.create(Program.Enclosing);
+        parent.* = scope;
+        const record = try params.sema.factoryLayout(try params.sema.armScope(parent, decl, child));
+        return record;
+    }
+
     fn takesNestedUnion(p: *const Program, factory: *const Program.Factory, inst: Inst.Index) !bool {
         const call = names.setCall(&p.zir, inst) catch return false;
         const arg = call.argument;

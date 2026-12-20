@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory record holds a sibling struct with methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { base: u8 };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const Cell = struct {
+        \\            n: u8,
+        \\            pub fn read(self: Cell) u8 { return self.n; }
+        \\        };
+        \\        pub const Reader = struct {
+        \\            cell: Cell,
+        \\            pub fn init(data: u8) !Reader { return .{ .cell = .{ .n = data + opts.base } }; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(.{ .base = 3 });
+        \\export fn start() u8 {
+        \\    const a = A.Reader.init(2) catch unreachable;
+        \\    return a.cell.n;
+        \\}
+    , "start", 5);
+}
+
 test "nested factory methods return a captured record in an inferred error union" {
     var s = Session.init(gpa);
     defer s.deinit();
