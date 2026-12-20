@@ -1703,7 +1703,6 @@ test "a wrapped allocator lends its buffer but not its handle to a pointer table
     ;
     const wrapper =
         \\pub const Allocator = @import("mem/Allocator.zig");
-        \\pub fn wrap(a: Allocator) Wrapper { return .{ .inner = a }; }
         \\const Wrapper = struct {
         \\    inner: Allocator,
         \\    pub fn handle(self: *Wrapper) Allocator { return .{ .ptr = self, .vtable = &.{ .alloc = take } }; }
@@ -1740,9 +1739,13 @@ test "a wrapped allocator lends its buffer but not its handle to a pointer table
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkFiles(&s, &files, "start", 42);
-    files[0].bytes = root_head ++ "saved = @intFromPtr(ctx);" ++ root_tail;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    inline for (.{ "", "inline " }) |modifier| {
+        files[2].bytes = wrapper ++ "\npub " ++ modifier ++ "fn wrap(a: Allocator) Wrapper { return .{ .inner = a }; }";
+        files[0].bytes = root_head ++ "_ = ctx;" ++ root_tail;
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[0].bytes = root_head ++ "saved = @intFromPtr(ctx);" ++ root_tail;
+        try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    }
 
     // Unlike the validation wrapper, a failing allocator keeps counters
     // alongside the child handle. Its child may still publish a pointer.

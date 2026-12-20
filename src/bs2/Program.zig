@@ -2143,6 +2143,10 @@ pub const Record = struct {
     reified: ?*const StructFields.Reified = null,
     tuple_schema: ?[]const TupleField = null,
 
+    pub fn isAllocator(r: *const Record) bool {
+        return r.inst == .main_struct_inst and std.mem.eql(u8, r.file, "std:mem/Allocator.zig");
+    }
+
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
         const natural = switch (field.ty) {
             .array => |a| a.elem.layout().alignment,

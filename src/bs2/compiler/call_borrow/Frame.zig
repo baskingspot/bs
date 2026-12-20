@@ -438,7 +438,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                         .bytes = @intCast(interiors.items.len - 1),
                     };
                 }
-                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant, .line = Step.storeLine(v) };
+                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant, .line = Step.storeLine(v), .refinement = if (st.allocator_handle) .allocator_handle else .none };
             },
             .atomic_store => |st| .{ .op = .store, .dst = st.ptr, .src = st.value },
             inline .cmpxchg, .atomic_rmw => |st| blk: {

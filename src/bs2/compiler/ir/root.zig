@@ -790,7 +790,7 @@ pub const Value = struct {
         },
         // Only a typed pointer store can certify a field independently of
         // other addresses stored in the same allocation.
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false },
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false, variant: ?u8 = null, check_byte_pointer: bool = false, allocator_handle: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,

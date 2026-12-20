@@ -8416,7 +8416,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             if (ty.elem.record.hasBorrow(.context) and !ty.elem.record.hasBorrow(.slice)) handles.set(slot);
             // Only the standard Allocator interface promises a fresh extent.
             // A user-defined handle with the same layout need not own its result.
-            if (ty.elem.record.inst == .main_struct_inst and std.mem.eql(u8, ty.elem.record.file, "std:mem/Allocator.zig")) allocators.set(slot);
+            if (ty.elem.record.isAllocator()) allocators.set(slot);
             if (ty.elem.record.scalarFields()) {
                 scalar_records.set(slot);
                 scalar_types[slot] = ty.elem.record;
@@ -8648,7 +8648,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             s.retention.allocator_wrapper = s.retention.hidden_result;
         } else if (result == .record and result.record.fields.len == 1 and std.mem.eql(u8, result.record.file, "std:mem.zig")) {
             switch (result.record.fields[0].ty) {
-                .record, .record_storage => |r| if (r.inst == .main_struct_inst and std.mem.eql(u8, r.file, "std:mem/Allocator.zig")) {
+                .record, .record_storage => |r| if (r.isAllocator()) {
                     s.retention.allocator_wrapper = s.retention.hidden_result;
                 },
                 else => {},
@@ -55829,6 +55829,9 @@ fn volatileRecord(s: *Sema, ty: *const Program.Record, dst: ir.Ref, src: ir.Ref,
 fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
     const src = record.ptr;
     if (s.evaluation.depth != 0 and record.ty.layout.size != 0) return s.comptimeMove(dest, src, record.ty.layout.size);
+    // An inline wrapper has no call boundary to identify the handle.
+    // Mark only its Allocator words: sibling fields can supply the buffer.
+    const handle = record.ty.isAllocator();
     // Padding is not initialized. Copy only the declared fields.
     for (record.ty.fields, 0..) |declared, index| {
         var field = declared;
@@ -55961,7 +55964,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         }
         const width = try field.ty.storage();
         const value = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = src, .offset = field.offset } } });
-        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = dest, .offset = field.offset, .value = value } } });
+        _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = dest, .offset = field.offset, .value = value, .allocator_handle = handle } } });
     }
 }
 
