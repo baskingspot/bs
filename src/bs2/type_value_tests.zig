@@ -11,6 +11,25 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured nominal type selects inferred arithmetic after a sibling edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Layout(comptime T: anytype) type {
+        \\    comptime if (T.count == 0) @compileError("empty");
+        \\    return struct { pub const size = T.count; };
+        \\}
+        \\const Result = Layout(Ns.Page);
+        \\export fn start() usize { const R = Result; return R.size; }
+        \\const Ns = struct {
+        \\    pub const Page = struct {
+        \\        pub const count = (width - 9) / 4;
+        \\        const width: usize =
+    ;
+    try tests.checkSource(&s, source ++ "37; }; };", "start", 7);
+    try tests.checkSource(&s, source ++ "81; }; };", "start", 18);
+}
+
 test "captured record field uses a sibling alias to an imported specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

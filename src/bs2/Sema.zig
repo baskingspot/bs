@@ -91929,6 +91929,11 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     try s.checkConstantError(t.file, decl);
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .array_type, .array_type_sentinel => return s.scalarMember(t, decl),
+        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (decl.type_body == null) return s.scalarMember(t, decl),
+        else => {},
+    };
     const scope: names.Container = .{ .owner = t.index, .scope = .file };
     const reached = try s.arena.alloc(Files.Namespace, 1);
     reached[0] = .init(s.files.by_path.getIndex(t.file.path).?, t.index, null);
@@ -91937,7 +91942,6 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
         if (p.integer(ref)) |n| return .{ .integer = .{ .literal = n } } else |_| {}
     }
     if (ref.toIndex()) |i| {
-        if (p.tag(i) == .array_type or p.tag(i) == .array_type_sentinel) return s.scalarMember(t, decl);
         if (t.file != s.file) return error.UnsupportedUnionType;
         if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedUnionType;
         for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
