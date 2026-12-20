@@ -2802,6 +2802,20 @@ test "reflected child records keep their declaring file and distinct defaults" {
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "reflected enum fields without defaults return null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Code = enum(u8) { a, b, _ };
+        \\const Entry = extern struct { op: Code };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Entry).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0])) |_| return 1;
+        \\    return 17;
+        \\}
+    , "start", 17);
+}
+
 test "reflected optional fields distinguish missing defaults from null and false" {
     var s = Session.init(gpa);
     defer s.deinit();

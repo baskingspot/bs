@@ -9088,6 +9088,35 @@ test "comptime fallible receiver calls copy independent tagged results into fiel
     try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "const p = comptime parse(\"\"); return p.a.number; }", "main"));
 }
 
+test "fallible extern results copy arrays of named records with enum fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Code = enum(u8) { a, b, _ }; const Entry = ";
+    const tail =
+        \\struct { op: Code, pad: u8, flags: u16, word: u32 };
+        \\pub const Table = extern struct { count: u8, words: [3]u32, entries: [5]Entry };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn make() !lib.Table {
+        \\    var t: lib.Table = undefined;
+        \\    t.entries[4].flags = 39;
+        \\    t.count = 17;
+        \\    return t;
+        \\}
+        \\export fn start() u16 {
+        \\    const t = make() catch return 0;
+        \\    return t.entries[4].flags - t.count;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = head ++ "extern " ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 22);
+    files[1].bytes = head ++ tail;
+    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+}
+
 test "fallible record results resolve integer field aliases in their defining file" {
     var s = Session.init(gpa);
     defer s.deinit();

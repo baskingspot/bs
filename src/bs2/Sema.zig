@@ -52262,6 +52262,7 @@ const PointerLayout = struct {
                         if (mode == .value and r.hasBorrow(.any) and f.array_len <= std.math.maxInt(u32)) {
                             ty = .{ .array = .{ .elem = e, .len = @intCast(f.array_len) } };
                         } else ty.array_storage.copy = for (r.fields) |m| {
+                            if (m.ty == .tag) continue;
                             if (m.ty != .scalar or m.ty.scalar == .optional_context) break .unsupported;
                         } else .plain;
                     },
@@ -54835,7 +54836,7 @@ const PointerLayout = struct {
                     layout.* = try elem.layout().array(len);
                 } else {
                     // An undefined array of named elements needs only its extent.
-                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, field, .element, &reached);
+                    const specialized = if (named == null) try siblingFactoryLayout(s, ns, array.elem_type, field, .element, &reached) else null;
                     const elem = named orelse specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
                     layout.* = try elem.array(len);
                     field.array_len = len;
@@ -84859,6 +84860,10 @@ const RecordAttributes = struct {
         if (expected == .nominal_type and body == null) {
             const t = expected.nominal_type;
             if (!std.meta.eql(t, s.nominalIdentity(binding) orelse return error.TypeMismatch)) return error.TypeMismatch;
+            if (t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .enum_decl) {
+                const e = try s.fileEnum(t.file, t.index, null);
+                return .{ .inline_optional = try s.optionalEnum(s.baseline, e, null) };
+            }
             const d = t.structDeclaration() orelse return error.UnsupportedSignature;
             var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
             const record = try params.declaredRecord(d);
