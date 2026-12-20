@@ -6718,6 +6718,28 @@ test "a factory many-pointer result indexes captured rows by their stride" {
     , "start", 42);
 }
 
+test "a factory field pointing to void occupies an address but stores no payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct { data: *T, tag: u8 };
+        \\        fn entry(p: *void) Entry { return .{ .data = p, .tag = 42 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var byte: u8 = 7;
+        \\    const p: *void = @ptrCast(&byte);
+        \\    const v = Table(void).entry(p);
+        \\    if (@sizeOf(@TypeOf(v)) != 16) return 1;
+        \\    v.data.* = {};
+        \\    if (byte != 7) return 2;
+        \\    return v.tag;
+        \\}
+    , "start", 42);
+}
+
 test "a generic factory method returns an optional pointer to its captured scalar" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

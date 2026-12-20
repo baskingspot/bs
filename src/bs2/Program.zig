@@ -759,7 +759,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             }
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
             if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
-            if (f.type_body.len == 2 and ptr.elem.toIndex() == null) return .{ .single = try Element.Address.decode(ptr) };
+            if (f.type_body.len == 2 and ptr.elem.toIndex() == null) return .{ .single = .{
+                .child = if (ptr.elem == .void_type) .void_value else .{ .integer = try intType(ptr.elem) },
+                .passing = ptr.passing,
+            } };
             if (f.type_body.len < 3) return error.UnsupportedSignature;
             const elem = f.type_body[f.type_body.len - 3];
             if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
@@ -2004,7 +2007,7 @@ pub const Record = struct {
         optional: Payload,
         optional_record: *const Record,
         empty_error_record: *const Record,
-        single: Element.Address,
+        single: struct { child: Scalar, passing: pointer.Passing },
         tuple_enum_pointer: @FieldType(TypeValue, "tuple_pointer"),
         descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
@@ -2156,7 +2159,7 @@ pub const Record = struct {
             return switch (ty) {
                 .void_value => .{ .scalar = .void_value },
                 .scalar => |scalar| .{ .scalar = scalar },
-                .single => |ptr| .{ .address = ptr },
+                .single => |ptr| if (ptr.child == .integer) .{ .address = .init(ptr.child.integer, ptr.passing) } else null,
                 .record => |record| .{ .record = record },
                 else => null,
             };
@@ -5805,7 +5808,7 @@ pub const Factory = struct {
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
-        if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
+        if (ptr.passing.isSingle()) return .{ .single = .scalar(if (ty.is(.void_type)) .void_value else .{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
         if (ty == .single_pointer and !ptr.passing.terminated()) {
@@ -5895,8 +5898,6 @@ pub const Factory = struct {
                         return .{ .vector = v };
                     }
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
-                    if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
-                        return .{ .single = try arg.type_arg.single_pointer.address() };
                 }
                 if (arg == .inline_enum and field.ty == body[0].toRef()) {
                     const e = arg.inline_enum;
@@ -5907,7 +5908,10 @@ pub const Factory = struct {
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
                     if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
-                    if (ptr.child == .scalar and field.default_body == null) return .{ .single = try ptr.address() };
+                    if (ptr.child == .scalar and field.default_body == null) {
+                        const addr = try ptr.address();
+                        return .{ .single = .{ .child = ptr.child.scalar, .passing = addr.passing } };
+                    }
                 }
             }
             if (try f.capturedFieldType(p, body)) |ty| {
@@ -5994,7 +5998,7 @@ pub const Factory = struct {
                 if (ty == .descriptor_ptr) return .{ .descriptor_ptr = ty.descriptor_ptr };
                 if (ty != .single) return error.UnsupportedSignature;
                 return switch (ty.single.child) {
-                    .scalar => |scalar| .{ .single = .init(scalar.integer, ptr.passing) },
+                    .scalar => |scalar| .{ .single = .{ .child = scalar, .passing = ptr.passing } },
                     .record => |record| .{ .record_pointer = .{ .target = null, .captured = record, .writable = ty.single.writable } },
                     .incomplete => blk: {
                         const arg = try f.capture(p, generic.captureSlot(p.zir, body[0]).?);

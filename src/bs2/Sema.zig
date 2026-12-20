@@ -39719,7 +39719,15 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     if (ty == .single) {
-        const value = try s.coerceSingle(operand, depth, .scalar(ty.single.pointee().scalar, ty.single.passing));
+        if (operand == .undef) {
+            try s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = .{ .integer = usize_type } });
+            return false;
+        }
+        const value = try s.coerceSingle(operand, depth, .scalar(ty.single.child, ty.single.passing));
+        if (value == .scalar_ptr) {
+            try s.storeAddress(ptr, offset, value.scalar_ptr.ptr);
+            return value.scalar_ptr.local_storage;
+        }
         try s.storeAddress(ptr, offset, value.pointer.ptr);
         return value.pointer.local_storage;
     }
@@ -47211,7 +47219,7 @@ const PointerLayout = struct {
                     const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
                     const child = Program.intType(ptr.elem) catch null;
                     ty = if (child != null and !f.underaligned and (ptr.passing == .read_only or ptr.passing == .writable))
-                        .{ .single = .init(child.?, ptr.passing) }
+                        .{ .single = .{ .child = .{ .integer = child.? }, .passing = ptr.passing } }
                     else
                         p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
                             error.OutOfMemory => return err,
@@ -51387,7 +51395,19 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             };
         };
     };
-    const ptr = s.pointerAt(store.lhs) orelse return error.UnsupportedBody;
+    const ptr = s.pointerAt(store.lhs) orelse {
+        const base = s.pointerBase(store.lhs);
+        if (base == store.lhs) return error.UnsupportedBody;
+        const proj = s.localProjection(base) orelse return error.UnsupportedBody;
+        if (proj.obj != .record) return error.UnsupportedBody;
+        const record = proj.obj.record;
+        const field = record.ty.fields[try record.ty.fieldIndex(proj.name)];
+        if (field.ty != .single or field.ty.single.child != .void_value) return error.UnsupportedBody;
+        if (!field.ty.single.passing.writableSingle()) return error.TypeMismatch;
+        // A void store evaluates its RHS without reading the pointer word,
+        // which can itself be undefined.
+        return s.storeScalar(record.ptr, field.offset, .void_value, store.rhs, 0);
+    };
     if (!ptr.writable) return error.TypeMismatch;
     try s.storeThrough(ptr, store.rhs, 0);
 }
@@ -77352,7 +77372,13 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .ownership = .field,
             .local_storage = record.borrows_local,
         } },
-        .single => |ty| s.loadCursor(owner, &.element(try s.fieldPtr(record.ptr, f.offset), ty, record.borrows_local)),
+        .single => |ty| s.loadCursor(owner, &.{
+            .slot = try s.fieldPtr(record.ptr, f.offset),
+            .elem = .{ .scalar = ty.child },
+            .passing = ty.passing,
+            .optional = false,
+            .local_storage = record.borrows_local,
+        }),
         .optional_single => |ty| blk: {
             const value = try s.loadOptionalSingle(.{ .ty = ty, .ptr = try s.fieldPtr(record.ptr, f.offset), .local_storage = record.borrows_local });
             if (ty.child != .row) break :blk value;
