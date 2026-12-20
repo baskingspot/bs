@@ -48,6 +48,35 @@ test "mutable orelse break bypasses the payload loop on null" {
     , "start", 10);
 }
 
+test "optional nested record pointer joins a local fallback by declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Options = struct {
+        \\    arch: []const u8 = "native",
+        \\    diagnostics: ?*Diagnostics = null,
+        \\    const Diagnostics = struct { n: u8 = 0 };
+        \\};
+        \\const Other = struct { n: u8 = 0 };
+        \\fn parse(args: Options) u8 {
+        \\    var dummy:
+    ;
+    const body =
+        \\ = undefined;
+        \\    const d = args.diagnostics orelse &dummy;
+        \\    d.n = 42;
+        \\    return d.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var d: Options.Diagnostics = undefined;
+        \\    _ = parse(.{ .arch = "arm", .diagnostics = &d });
+        \\    return d.n + parse(.{ .arch = "arm" });
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Options.Diagnostics" ++ body, "start", 84);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ body, "start"));
+}
+
 test "inline for distinguishes a null break from an empty fallback slice" {
     var s = Session.init(gpa);
     defer s.deinit();

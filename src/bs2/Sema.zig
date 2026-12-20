@@ -47726,7 +47726,7 @@ const PointerLayout = struct {
                     error.OutOfMemory => return err,
                     else => break :optional,
                 };
-                if (named.record_pointer.local_child != null) break :optional;
+                if (named.record_pointer.local_child) |child| if (namespace.structIndex(&p.zir, child.toRef()) == null) break :optional;
                 named.record_pointer.optional = true;
                 ty = named;
             }
@@ -84409,13 +84409,15 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };
     }
-    if (arm_value == .record and arm_value.record.borrow != .none) {
+    if ((arm_value == .record and arm_value.record.borrow != .none) or arm_value == .incomplete_pointer) {
         var a = try FieldAddress.fromLocal(arm_value);
         const yes = try s.endArm(a.ptr);
         try second.beginElse(s, split);
         const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
         const b = try FieldAddress.fromLocal(other);
-        if (!a.matches(b.elem)) return error.TypeMismatch;
+        try s.checkPointee(a, b.elem, false);
+        if (b.elem == .record) a.elem = b.elem;
+        if (a.elem != .record) return error.UnsupportedExpression;
         a.ptr = try s.merge(split, yes, try s.endArm(b.ptr), .qword);
         a.writable = a.writable and b.writable;
         a.local = a.local or b.local;
@@ -84423,7 +84425,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         if (a.writer != b.writer) a.writer = null;
         if (a.alignment != b.alignment) a.alignment = .fromByteUnits(@min(alignmentBytes(a.elem, a.alignment), alignmentBytes(b.elem, b.alignment)));
         var joined = a.value();
-        if (arm_value.record.borrow == .immutable_data and other == .record and other.record.borrow == .immutable_data)
+        if (arm_value == .record and arm_value.record.borrow == .immutable_data and other == .record and other.record.borrow == .immutable_data)
             joined.record.borrow = .immutable_data;
         return joined;
     }
