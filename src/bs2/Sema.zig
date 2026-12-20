@@ -14073,6 +14073,18 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 }
             }
         }
+        if (e.factory != null) if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| {
+            if (isPacked(p, child.toRef())) {
+                try p.checkDecl(p.zir.getDeclaration(member));
+                const index = try names.findMember(&p.zir, .local, p.zir.typeDecls(child), path.fields[0]) orelse return error.MissingMember;
+                const decl = p.zir.getDeclaration(index);
+                try p.checkDecl(decl);
+                var walk: ScalarWalk = .{};
+                const value = try s.resolveScalar(.{ .file = s.file, .decl = decl, .index = null, .owner = child }, &walk, 0);
+                try s.visit(walk.reached.items);
+                return try s.scalarLocal(value);
+            }
+        };
         if (s.localOwner() == null) return err;
         if (p.zir.getDeclaration(member).type_body != null) {
             var target = path;
@@ -32667,7 +32679,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
     const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
-            if (ptr.elem != .address and ptr.elem != .row and ptr.elem != .record and ptr.elem != .slice and ptr.elem != .enumeration and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            if (ptr.elem != .address and ptr.elem != .row and ptr.elem != .record and ptr.elem != .packed_record and ptr.elem != .slice and ptr.elem != .enumeration and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
@@ -50011,7 +50023,7 @@ fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {
 fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     if (s.elementTarget(ref)) |target| {
         const addr = try s.checkedElement(ref, target, 0, use);
-        if (use == .init_record and addr == .packed_ptr) return .{ .packed_ptr = addr.packed_ptr };
+        if (addr == .packed_ptr) return .{ .packed_ptr = addr.packed_ptr };
         if (use == .init_record and addr == .incomplete_store) return .{ .tagged_field = .{
             .ptr = addr.incomplete_store.ptr,
             .ty = addr.incomplete_store.tagged orelse return error.TypeMismatch,
@@ -50957,6 +50969,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (element) |root| _ = s.locals.swapRemove(root);
     }
     if (element == store.lhs) return s.storePointer(s.cursorAt(store.lhs).?, store.rhs, 0);
+    if (element) |root| if (s.locals.get(root).? == .packed_ptr) {
+        const dest = try s.packedTarget(store.lhs, 0) orelse return error.TypeMismatch;
+        return dest.store(s, store.rhs, null);
+    };
     if (try s.fixedTarget(store.lhs)) |dest| return s.checkFixed(dest.record, dest.field, store.rhs, null, 0);
     if (s.elementTarget(store.lhs)) |target| {
         if (try s.fixedTarget(target.lhs)) |dest| {

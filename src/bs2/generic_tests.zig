@@ -5658,6 +5658,7 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\        fn read(self: @This()) T {
         \\            if (self.items == null) return self.size;
         \\            var it = self.items.? + 2;
+        \\            it[0].key = Entry.free;
         \\            it += 1;
         \\            if (it[0].isFree()) return 0;
         \\            self.items.?[3].clear();
@@ -5668,9 +5669,10 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\export fn start() u8 {
         \\    var t: Table(u8) = .{};
         \\    if (t.read() != 42) return 1;
-        \\    var bytes = [4]u8{ 1, 2, 3, 170 };
+        \\    var bytes = [4]u8{ 1, 2, 131, 170 };
         \\    t.init(&bytes);
         \\    if (t.read() != 3) return 2;
+        \\    if (bytes[2] != 133) return 3;
         \\    return bytes[3];
         \\}
     , "start", 5);
