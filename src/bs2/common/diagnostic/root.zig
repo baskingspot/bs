@@ -87,6 +87,7 @@ pub const Diagnostic = struct {
     reason: Reason,
     span: Span,
     notes: []const Note,
+    compile_log: []const u8 = "",
     /// File-level errors use 1:1 for display only. A real position can lack a byte span.
     file_only: bool,
 
@@ -108,6 +109,8 @@ pub const Diagnostic = struct {
         var owned = d;
         owned.file = try gpa.dupe(u8, d.file);
         errdefer gpa.free(owned.file);
+        owned.compile_log = try gpa.dupe(u8, d.compile_log);
+        errdefer gpa.free(owned.compile_log);
         const notes = try gpa.alloc(Note, d.notes.len);
         var copied: usize = 0;
         errdefer {
@@ -133,6 +136,7 @@ pub const Diagnostic = struct {
 
     pub fn deinit(d: Diagnostic, gpa: Allocator) void {
         gpa.free(d.file);
+        gpa.free(d.compile_log);
         for (d.notes) |note| note.deinit(gpa);
         gpa.free(d.notes);
         switch (d.reason) {
@@ -159,6 +163,7 @@ pub const Diagnostic = struct {
             try writeLocation(w, note.file orelse d.file, note.location);
             try w.print("note: {s}\n", .{note.message});
         }
+        if (d.compile_log.len != 0) try w.print("\nCompile Log Output:\n{s}", .{d.compile_log});
     }
 
     /// Use Zig string escapes, also escaping the field separator. A failed

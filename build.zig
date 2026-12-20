@@ -176,6 +176,9 @@ pub fn build(b: *std.Build) void {
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
     bs2.addImport("bit_cast", domains.add("compiler/bit_cast"));
+    const compile_log = domains.add("compiler/compile_log");
+    compile_log.addImport("diagnostic", diagnostic);
+    bs2.addImport("compile_log", compile_log);
     bs2.addImport("extern_type", domains.add("compiler/extern_type"));
     bs2.addImport("module_asm", domains.add("compiler/module_asm"));
     bs2.addImport("value_flow", domains.add("compiler/value_flow"));

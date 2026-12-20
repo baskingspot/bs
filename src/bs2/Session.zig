@@ -202,9 +202,16 @@ const Snapshot = struct {
         assembly: module_asm.Symbols = .empty,
         data_aliases: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
         weak_exports: std.array_hash_map.String([]const u8) = .empty,
+        logs: @import("compile_log").Logs = .{},
         needs_error_table: bool = false,
         needs_error_names: bool = false,
         panic_use: Sema.PanicUse = .none,
+
+        fn startEvaluation(q: *const Queue, scratch: Allocator, symbols: Allocator) Comptime {
+            var evaluation = Comptime.init(q.gpa, scratch, symbols);
+            evaluation.log.previous = &q.logs;
+            return evaluation;
+        }
 
         fn addUnit(q: *Queue, s: *Snapshot, key: []const u8, unit: Unit) !void {
             try s.units.put(q.gpa, key, unit);
@@ -361,6 +368,9 @@ const Snapshot = struct {
         }
 
         fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList(Sema.Target)) !void {
+            // An analysis that still needs input will restart from scratch.
+            // Publish its output only when we also follow its dependencies.
+            try q.logs.collect(q.scratch, sema.evaluation.log);
             for (sema.export_aliases.keys(), sema.export_aliases.values()) |name, target| {
                 if (!target.file.program.isFunctionDecl(target.decl)) {
                     const a = s.arena.allocator();
@@ -553,7 +563,7 @@ const Snapshot = struct {
 
     // The object has already failed. Check pending functions against the
     // files in hand, without following demands or publishing any more units.
-    fn remainingFunctions(s: *Snapshot, session: *Session, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
+    fn remainingFunctions(s: *Snapshot, session: *Session, queue: *Queue, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
         errdefer session.clearDiagnostic();
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
@@ -561,13 +571,14 @@ const Snapshot = struct {
             const f = work.function;
             _ = temporary.reset(.retain_capacity);
             s.files.reads_output_mode = false;
-            var evaluation = Comptime.init(session.gpa, scratch, a);
+            var evaluation = queue.startEvaluation(scratch, a);
             ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, f.quota);
             var sema = Sema.init(scratch, a, &s.files, f.decl, &evaluation);
             _ = sema.analyze(null) catch |err| {
-                if (try session.collectFailure(&sema, err)) break;
+                if (try session.collectFailure(queue, &sema, err)) break;
                 continue;
             };
+            try queue.logs.collect(queue.scratch, evaluation.log);
         }
     }
 
@@ -611,23 +622,27 @@ const Snapshot = struct {
                 const symbol = try scratch.print(":check:{d}:{s}:{d}", .{ check.file.path.len, check.file.path, @backingInt(check.index) });
                 var caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), symbol);
                 caller.enclosing = check.enclosing;
-                var evaluation = Comptime.init(session.gpa, scratch, a);
+                var evaluation = queue.startEvaluation(scratch, a);
                 evaluation.function_exports = .empty;
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
                     if (failed_check != null) {
-                        if (try session.collectFailure(&sema, err)) break;
+                        if (try session.collectFailure(queue, &sema, err)) break;
                         continue;
                     }
                     if (err == error.OutOfMemory) return err;
                     if (err == error.MissingFile) return s.files.missing.?;
+                    try queue.logs.collect(queue.scratch, evaluation.log);
                     try session.saveFailure(&sema, err);
                     if (!collect_errors or session.diagnostic == null) return err;
                     failed_check = err;
                     continue;
                 };
                 // After failure only diagnose the remaining independent blocks.
-                if (failed_check != null) continue;
+                if (failed_check != null) {
+                    try queue.logs.collect(queue.scratch, evaluation.log);
+                    continue;
+                }
                 for (evaluation.templates.items) |template| {
                     try module_asm.parse(queue.scratch, &queue.assembly, try queue.scratch.dupe(u8, template));
                 }
@@ -652,10 +667,12 @@ const Snapshot = struct {
                     _ = queue.tables.pop();
                     continue;
                 }
-                var evaluation = Comptime.init(session.gpa, scratch, a);
+                var evaluation = queue.startEvaluation(scratch, a);
                 var sema = Sema.init(scratch, a, &s.files, table.owner, &evaluation);
                 const literal = sema.globalTable(table) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
+                    if (err == error.OutOfMemory) return err;
+                    try queue.logs.collect(queue.scratch, evaluation.log);
                     try session.saveFailure(&sema, err);
                     return err;
                 };
@@ -739,7 +756,7 @@ const Snapshot = struct {
                 s.reused += 1;
                 continue;
             }
-            var evaluation = Comptime.init(session.gpa, scratch, a);
+            var evaluation = queue.startEvaluation(scratch, a);
             evaluation.spares = &graphs;
             ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
@@ -759,9 +776,10 @@ const Snapshot = struct {
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
                     if (err == error.OutOfMemory) return err;
+                    try queue.logs.collect(queue.scratch, evaluation.log);
                     try session.saveFailure(&sema, err);
                     if (collect_errors and session.diagnostic != null)
-                        try s.remainingFunctions(session, queue.work.values()[i + 1 ..], temporary);
+                        try s.remainingFunctions(session, queue, queue.work.values()[i + 1 ..], temporary);
                     return err;
                 };
             }
@@ -771,7 +789,7 @@ const Snapshot = struct {
                 if (binding.dependency.kind != .global or s.data.contains(binding.decl.symbol)) continue;
                 const cells = s.data.count();
                 const tables = queue.tables.items.len;
-                var context = Comptime.init(session.gpa, scratch, a);
+                var context = queue.startEvaluation(scratch, a);
                 var writer = Sema.init(scratch, a, &s.files, binding.decl, &context);
                 const cell: constant_data.Cell = .{ .decl = binding.decl, .global = binding.dependency.kind.global, .sema = &writer };
                 constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, cell) catch |err| {
@@ -2001,17 +2019,32 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
     var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
-    while (try d.snapshot.prepare(s, &d.queue.?, &scratch, emission)) |needed| {
+    const queue = &d.queue.?;
+    while (d.snapshot.prepare(s, queue, &scratch, emission) catch |err| {
+        if (s.diagnostic != null) {
+            errdefer s.clearDiagnostic();
+            if (try queue.logs.finish(queue.scratch)) |log| {
+                const extra = s.extra_diagnostics.items;
+                const last = if (extra.len == 0) &s.diagnostic.? else &extra[extra.len - 1];
+                last.compile_log = try s.gpa.dupe(u8, log.compile_log);
+            }
+        }
+        return err;
+    }) |needed| {
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
         try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, &s.diagnostic);
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
+    if (try queue.logs.finish(queue.scratch)) |log| {
+        try s.saveDiagnostic(log);
+        return error.ComptimeError;
+    }
     files.modules = .empty;
     files.retry = null;
     files.selections = null;
-    d.queue.?.work.deinit(s.gpa);
+    queue.work.deinit(s.gpa);
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
     return null;
@@ -2058,12 +2091,13 @@ pub fn diagnosticAt(s: *const Session, i: usize) ?Diagnostic {
 
 /// After a failure, only report sites we can check with the files in hand.
 /// Return true when the diagnostic budget is full.
-fn collectFailure(s: *Session, sema: *const Sema, err: anyerror) !bool {
+fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: anyerror) !bool {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (err == error.MissingFile) {
         sema.files.missing = null;
         return false;
     }
+    try queue.logs.collect(queue.scratch, sema.evaluation.log);
     const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
     // Several declarations can fail at the same site in a shared dependency.
     var i: usize = 0;

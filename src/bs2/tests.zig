@@ -17,6 +17,62 @@ const x86 = @import("x86.zig");
 
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+test "compile logs group repeated generic instantiations and preserve iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\export fn entry() void { inner(2); inner(1); inner(2); }
+        \\fn inner(comptime n: usize) void {
+        \\    comptime var i = 0;
+        \\    inline while (i < n) : (i += 1) {
+        \\        @compileLog("step", i);
+        \\    }
+        \\}
+    ));
+    var text: Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings(
+        \\tmp.zig:5:9: error: found compile log statement
+        \\tmp.zig:5:9: note: also here
+        \\
+        \\Compile Log Output:
+        \\@as(*const [4:0]u8, "step"), @as(comptime_int, 0)
+        \\@as(*const [4:0]u8, "step"), @as(comptime_int, 1)
+        \\@as(*const [4:0]u8, "step"), @as(comptime_int, 0)
+        \\
+    , text.written());
+}
+
+test "compile logs deduplicate type calls by argument across exports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\fn log(comptime T: type) type { @compileLog(@typeName(T)); return T; }
+        \\export fn first() void { _ = log(i32); _ = @typeName(log(i32)); }
+        \\export fn second() void { _ = log(i32); _ = log(u8); }
+    ));
+    try testing.expectEqualStrings("@as(*const [3:0]u8, \"i32\")\n@as(*const [2:0]u8, \"u8\")\n", s.diagnostic.?.compile_log);
+}
+
+test "compile logs accompany a later compile error without replacing it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\comptime {
+        \\    const a: i16 = undefined;
+        \\    const b: u16 = @bitCast(a);
+        \\    @compileLog(a +% 1, b, @as(i8, -2) -| 3);
+        \\    @compileError("broken");
+        \\}
+    ));
+    try testing.expectEqualStrings("broken", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("@as(i16, undefined), @as(u16, undefined), @as(i8, -5)\n", s.diagnostic.?.compile_log);
+}
+
 pub inline fn repeat(comptime text: []const u8, comptime n: usize) []const u8 {
     return comptime if (n == 0) "" else if (n % 2 == 0) repeat(text ++ text, n / 2) else text ++ repeat(text, n - 1);
 }
@@ -1744,9 +1800,10 @@ test "root constant checks survive failed edits and reject effects" {
     try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
     try testing.expectEqual(2, s.diagnostic.?.location.line);
     try testing.expectEqual(19, s.diagnostic.?.location.column);
-    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "const value: i8 = blk: { @compileLog(42); break :blk -128; };", "main"));
-    try testing.expect(s.diagnostic.?.reason == .unsupported_constant);
+    try testing.expectError(error.ComptimeError, s.compile(body ++ "const value: i8 = blk: { @compileLog(42); break :blk -128; };", "main"));
+    try testing.expectEqualStrings("@as(comptime_int, 42)\n", s.diagnostic.?.compile_log);
     try testing.expectError(error.TypeMismatch, s.compile(body ++ "const value = true;", "main"));
+    try testing.expectEqualStrings("", s.diagnostic.?.compile_log);
     try testing.expectEqual(8, s.diagnostic.?.reason.found_bool.bits);
     try testing.expect(s.diagnostic.?.reason.found_bool.signed);
     try testing.expectEqualStrings("value", body[s.diagnostic.?.span.start..s.diagnostic.?.span.end]);
@@ -2672,19 +2729,35 @@ test "object diagnostics follow export order across a failed edit and revert" {
     try testing.expectEqualSlices(u8, before, after);
 }
 
+test "compile logs discard a partial unit on embed retry and keep earlier units" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("obj.zig", null);
+    try testing.expectEqualStrings("data", (try s.supply(
+        \\comptime { @compileLog(4); }
+        \\export fn lazy() usize { @compileLog(9); return @embedFile("data").len; }
+    )).?);
+    try testing.expect(s.diagnostic == null);
+    try testing.expectError(error.ComptimeError, s.supply("bytes"));
+    try testing.expectEqualStrings("@as(comptime_int, 4)\n@as(comptime_int, 9)\n", s.diagnostic.?.compile_log);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+}
+
 test "failed object checks skip unavailable files without losing later diagnostics" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     s.collect_object_errors = true;
     _ = try s.request("obj.zig", null);
     try testing.expectError(error.ComptimeError, s.supply(
-        \\comptime { @compileError("first"); }
-        \\comptime { _ = @embedFile("data").len; }
-        \\comptime { @compileError("last"); }
+        \\comptime { @compileLog(1); @compileError("first"); }
+        \\comptime { @compileLog(2); _ = @embedFile("data").len; }
+        \\comptime { @compileLog(3); @compileError("last"); }
     ));
     try testing.expectEqualStrings("first", s.diagnosticAt(0).?.reason.lowering);
+    try testing.expectEqualStrings("", s.diagnosticAt(0).?.compile_log);
     try testing.expectEqual(3, s.diagnosticAt(1).?.location.line);
     try testing.expectEqualStrings("last", s.diagnosticAt(1).?.reason.lowering);
+    try testing.expectEqualStrings("@as(comptime_int, 1)\n@as(comptime_int, 3)\n", s.diagnosticAt(1).?.compile_log);
     try testing.expect(s.diagnosticAt(2) == null);
     _ = try s.request("obj.zig", null);
     try testing.expectEqualStrings("data", (try s.supply("comptime { _ = @embedFile(\"data\").len; }")).?);
@@ -2699,10 +2772,11 @@ test "object diagnostics skip unavailable embeds and survive allocation failure 
             s.collect_object_errors = true;
             _ = try s.request("obj.zig", null);
             _ = s.supply(
-                \\export fn first() void { @compileError("first"); }
-                \\export fn lazy() usize { return @embedFile("data").len; }
+                \\export fn first() void { @compileLog(15); @compileError("first"); }
+                \\export fn lazy() usize { @compileLog(20); return @embedFile("data").len; }
                 \\export fn second(x: @Vector(4, u32)) @Vector(4, u32) { return -x; }
                 \\export fn third(x: [10]u8) void { _ = x; }
+                \\export fn last() void { @compileLog(30); }
             ) catch |err| {
                 try testing.expect(s.state == .idle);
                 if (err == error.OutOfMemory) {
@@ -2714,6 +2788,7 @@ test "object diagnostics skip unavailable embeds and survive allocation failure 
                 try testing.expectEqual(3, s.diagnosticAt(1).?.location.line);
                 try testing.expectEqual(4, s.diagnosticAt(2).?.location.line);
                 try testing.expectEqualStrings("arrays are not allowed as a parameter type", s.diagnosticAt(2).?.notes[0].message);
+                try testing.expectEqualStrings("@as(comptime_int, 15)\n@as(comptime_int, 30)\n", s.diagnosticAt(2).?.compile_log);
                 try testing.expect(s.diagnosticAt(3) == null);
                 s.cancel();
                 return testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);

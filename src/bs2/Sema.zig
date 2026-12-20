@@ -13630,6 +13630,20 @@ fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
     const p = &s.file.program;
     const value = s.locals.get(operand) orelse blk: {
         if (operand.toIndex()) |i| switch (p.tag(i)) {
+            .extended => {
+                const ext = p.data(i).extended;
+                if (ext.opcode != .compile_log) return false;
+                const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
+                if (extra.data.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
+                var line: Io.Writer.Allocating = .init(s.arena);
+                for (p.zir.refSlice(extra.end, ext.small), 0..) |arg, n| {
+                    if (n != 0) line.writer.writeAll(", ") catch return error.OutOfMemory;
+                    s.logArgument(&line.writer, arg) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+                }
+                const site = sourceDiagnostic(s.file, p.tree.nodeToSpan(node), .{ .lowering = "found compile log statement" });
+                try s.evaluation.log.record(s.evaluation.scratch, site, line.written());
+                return true;
+            },
             .int, .as_node, .load, .add, .sub, .mul, .div, .negate, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
             else => return false,
         };
@@ -13880,6 +13894,34 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     try s.bindConst(ref, try s.bindingValue(ref, 0));
 }
 
+fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| {
+        const bytes = switch (p.tag(i)) {
+            .str => p.data(i).str.get(p.zir),
+            .type_name => try s.typeNameBytes(p.data(i).un_node.operand, 1),
+            else => null,
+        };
+        if (bytes) |str| return w.print("@as(*const [{d}:0]u8, \"{f}\")", .{ str.len, std.zig.fmtString(str) });
+    }
+    switch (try s.bindingValue(ref, 0)) {
+        .integer => |n| {
+            if (n == .literal) return w.print("@as(comptime_int, {d})", .{n.literal});
+            try w.print("@as({f}, ", .{diagnosticInt(n.value.ty)});
+            if (s.knownInt(n)) |v| return w.print("{d})", .{v});
+            return w.writeAll("[runtime value])");
+        },
+        .boolean => |v| switch (s.values.items[v].kind) {
+            .constant => |bits| return w.print("@as(bool, {})", .{bits != 0}),
+            else => return w.writeAll("@as(bool, [runtime value])"),
+        },
+        .type_value => |ty| return w.print("@as(type, {s})", .{try s.typeSpelling(ty)}),
+        .undef => |ty| return w.print("@as({s}, undefined)", .{try s.typeSpelling(ty)}),
+        .undefined_value => return w.writeAll("@as(@TypeOf(undefined), undefined)"),
+        else => return error.UnsupportedExpression,
+    }
+}
+
 // Binding, coercion and @TypeOf need no bits. Ordinary consumers go through
 // findLocal, just as a load of an unassigned variable goes through loadVariable.
 fn bindingValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
@@ -13931,6 +13973,34 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             }
             return .{ .undef = .{ .ref = .bool_type } };
         }
+    }
+    if (p.tag(i) == .bitcast) {
+        const cast = p.storeOperands(i);
+        const source = try s.undefinedValue(cast.rhs, depth + 1) orelse return null;
+        // Leave other types to bitCastOperand, including its invalid-type diagnostics.
+        if (source != .undef) return null;
+        const from = source.undef.integer() catch return null;
+        const target = (try s.boundType(cast.lhs)).integer() catch return null;
+        try BitCastType.checkAt(.{ .integer = target }, s, s.file, s.baseline, i, .{ .integer = from });
+        return .{ .undef = try scalarTypeValue(.{ .integer = target }) };
+    }
+    if (p.tag(i) == .addwrap or p.tag(i) == .subwrap or p.tag(i) == .add_sat or p.tag(i) == .sub_sat) {
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const left = try s.undefinedType(bin.lhs, depth + 1);
+        const right = try s.undefinedType(bin.rhs, depth + 1);
+        if (left == null and right == null) return null;
+        var ty = try (left orelse right.?).integer();
+        if (left != null and right != null) {
+            ty = try ty.peer(try right.?.integer());
+        } else {
+            const other = try s.bindingValue(if (left == null) bin.lhs else bin.rhs, depth + 1);
+            if (other != .integer) return error.TypeMismatch;
+            switch (other.integer) {
+                .literal => |n| if (!ty.fits(n)) return error.OutOfRange,
+                .value => |v| ty = if (left == null) try v.ty.peer(ty) else try ty.peer(v.ty),
+            }
+        }
+        return .{ .undef = try scalarTypeValue(.{ .integer = ty }) };
     }
     if (p.tag(i) == .float_from_int or p.tag(i) == .float_cast or p.tag(i) == .int_cast) {
         const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -65098,7 +65168,22 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         if (leaf.* == .field_address and (leaf.field_address.local or leaf.field_address.borrows_local)) return error.UnsupportedBody;
         return .{ .union_value = result.union_value };
     }
-    if (kind != .emitted) return s.expandFolded(&child, info, sig, named, inputs.len, kind, payload, inline_result, statements, body_start);
+    if (kind != .emitted) {
+        const log = &s.evaluation.log;
+        const start = log.text.items.len;
+        const result = try s.expandFolded(&child, info, sig, named, inputs.len, kind, payload, inline_result, statements, body_start);
+        if (start != log.text.items.len and kind == .type_value and !inline_result and inputs.len == 0 and decl.enclosing == null) {
+            for (decl.instance) |arg| if (arg != .type_arg) return result;
+            var key = decl;
+            key.instantiate(s.evaluation.scratch, decl.instance) catch |err| switch (err) {
+                error.UnsupportedSignature => return result,
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            };
+            try log.folded(s.evaluation.scratch, key.symbol, start);
+        }
+        return result;
+    }
     if (sig.result.indirectLayout() != null) child.return_ptr = inputs[try layout.hiddenReturn()];
     assert(layout.count == inputs.len);
     if (sig.result == .record and sig.result.record.fields.len == 0) child.return_ptr = try child.stackSpace(sig.result.record.layout);

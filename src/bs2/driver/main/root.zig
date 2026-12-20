@@ -458,10 +458,12 @@ const Revision = struct {
     fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
+        var log: []const u8 = "";
         if (session.diagnostic != null) {
             var i: usize = 0;
             while (session.diagnosticAt(i)) |diag| : (i += 1) {
                 const d = try r.resolvePaths(diag);
+                log = d.compile_log;
                 var text: Io.Writer.Allocating = .init(r.arena);
                 try d.writeMessage(&text.writer);
                 const src_path = try wip.addString(d.file);
@@ -485,7 +487,7 @@ const Revision = struct {
             const message = if (r.reading) |input| try r.arena.print("cannot read {f}: {t}", .{ std.zig.fmtString(input), err }) else @errorName(err);
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(message) });
         }
-        return wip.toOwnedBundle("");
+        return wip.toOwnedBundle(log);
     }
 };
 

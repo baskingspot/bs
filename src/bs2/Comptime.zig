@@ -80,6 +80,7 @@ pub const Vector = union(enum) {
 pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool };
 
 snapshots: std.ArrayList(Snapshot),
+log: @import("compile_log").Unit = .{},
 gpa: Allocator,
 spares: []std.heap.ArenaAllocator,
 scratch: Allocator,
