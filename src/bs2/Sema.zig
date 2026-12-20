@@ -188,6 +188,7 @@ const Descriptor = struct {
     local_storage: bool = false,
     table: ?Table = null,
 };
+const BackingArray = struct { ptr: ir.Ref, extent: subscript.Extent };
 const Sequence = struct {
     allow_zero: bool = false,
     // Only ?[]allowzero parameters lack a null address niche.
@@ -204,6 +205,8 @@ const Sequence = struct {
     sentinel: ?u64 = null,
     // Coercion can erase a sentinel type without removing the backing element.
     has_endpoint: bool = false,
+    // A comptime slice can change its length without resizing its array.
+    backing: ?*const BackingArray = null,
     // A subslice may inherit the sentinel while changing its address.
     sentinel_binding: ?u32 = null,
     alignment: ?std.mem.Alignment = null,
@@ -258,6 +261,46 @@ const Sequence = struct {
             .alignment = seq.alignment,
             .local_storage = seq.local_storage,
         };
+    }
+
+    fn backingArray(seq: Sequence, s: *Sema) !?*const BackingArray {
+        if (seq.backing != null or s.evaluation.depth == 0 or (!seq.array and !seq.array_ptr)) return seq.backing;
+        if (seq.elem != .scalar or seq.elem.scalar != .integer) return null;
+        const len = seq.fixedLen(s) catch return null;
+        const backing = try s.arena.create(BackingArray);
+        backing.* = .{ .ptr = seq.ptr, .extent = .{ .len = len, .sentinel = seq.sentinel } };
+        return backing;
+    }
+
+    // Concatenation reads the whole operand. An element access only needs
+    // its own slot, even when the descriptor extends beyond the allocation.
+    fn checkAccess(seq: Sequence, s: *Sema, node: ?Ast.Node.Index, index: ?ir.Ref) !void {
+        const backing = seq.backing orelse return;
+        if (s.query_depth != 0 or seq.elem != .scalar or seq.elem.scalar != .integer) return;
+        const stride = seq.elem.layout().size;
+        if (stride == 0) return;
+        const addr = try ir.baseAddress(s.values.items, seq.ptr) orelse return;
+        if (addr.base != backing.ptr) return;
+        const extent = backing.extent;
+        const capacity = try Program.Array.storageCount(extent.len, extent.sentinel);
+        const available = capacity -| (addr.offset / stride);
+        const len = seq.fixedLen(s) catch return;
+        if (index) |ref| {
+            const n = s.knownInt(.typed(usize_type, ref)) orelse return;
+            if (n < available) return;
+        } else if (len <= available) return;
+        const scratch = s.evaluation.scratch;
+        const ty = seq.elem.scalar.integer;
+        const name = try s.typeSpelling(.{ .small = ty });
+        const suffix = if (extent.sentinel) |bits| try scratch.print(":{d}", .{decode(ty, bits)}) else "";
+        const count = if (index == null) try scratch.print("[{d}]", .{len}) else "";
+        const qualifier = if (seq.writer == .none) "const " else "";
+        const message = try scratch.print("dereference of '*{s}{s}{s}' exceeds bounds of containing decl of type '[{d}{s}]{s}'", .{ qualifier, count, name, extent.len, suffix, name });
+        // assignmentFailure has the '=' site for a store.
+        if (node) |site| {
+            s.report(s.file, s.file.program.tree.nodeToSpan(site), .{ .lowering = message });
+        } else s.reason = .{ .lowering = message };
+        return error.TypeMismatch;
     }
 
     fn fixedLen(seq: Sequence, s: *const Sema) !u32 {
@@ -34278,6 +34321,7 @@ const SliceAddress = struct {
                 const passing = pointer.Passing.forMany(seq.writer == .none, seq.sentinel != null);
                 const ptr = (try s.manyArgument(rhs, .{ .elem = seq.elem, .passing = passing, .sentinel_bits = seq.exactSentinel(s) }, 0)).slice_ptr;
                 seq.ptr = ptr.ptr;
+                seq.backing = null;
                 seq.local_storage = ptr.local_storage;
                 seq.table = null;
             },
@@ -34998,6 +35042,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         else => return error.TypeMismatch,
     };
     if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
+    if (purpose == .store) try seq.checkAccess(s, null, index);
     if (use == .switch_capture or (use == .borrow and seq.elem == .union_storage and seq.elem.union_storage.tagged != null)) {
         const elem = if (seq.elem == .incomplete) try s.sliceUnionElement(seq.elem.incomplete) orelse return error.TypeMismatch else seq.elem;
         if (elem != .union_storage or underaligned(elem, seq.alignment)) return error.TypeMismatch;
@@ -46481,14 +46526,12 @@ const SentinelAccess = struct {
     load: ir.Ref,
     ptr: ir.Ref,
     end: ir.Ref,
-    arrays: []const Backing,
-
-    const Backing = struct { ptr: ir.Ref, extent: subscript.Extent };
+    arrays: []const BackingArray,
 
     // A many pointer can be reassigned before the load. Keep the candidate
     // allocation identities; only the interpreter can select the owner.
-    fn backingArrays(s: *Sema, elem: Program.Element) ![]const Backing {
-        var arrays: std.ArrayList(Backing) = .empty;
+    fn backingArrays(s: *Sema, elem: Program.Element) ![]const BackingArray {
+        var arrays: std.ArrayList(BackingArray) = .empty;
         for (s.locals.values()) |local| {
             if (local != .sequence) continue;
             const array = local.sequence;
@@ -46982,6 +47025,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         const seq = base.sequence;
         try s.checkBound(start, if (seq.sentinel != null) .lte else .lt, seq.len);
+        if (op == .elem_ptr_load) try seq.checkAccess(s, node, start);
         // Specializations and local namespaces include the literal in the
         // unit key. Keep external data loads relocatable across byte edits.
         const ptr = s.values.items[seq.ptr].kind;
@@ -47095,6 +47139,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         break :blk try s.binary(.sub, usize_type, .typed(usize_type, end), .typed(usize_type, start));
     };
     var view = seq;
+    view.backing = try seq.backingArray(s);
     view.table = seq.descriptorTable();
     if (!many and !open) {
         const bound = s.knownInt(.typed(usize_type, end));
@@ -49716,9 +49761,10 @@ fn arrayCat(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     var len: u32 = 0;
     var by_ptr = false;
     var sentinel: ?u64 = null;
-    for (parts) |part| switch (part) {
+    for (parts, sites) |part, site| switch (part) {
         .tuple => |t| len = try std.math.add(u32, len, @intCast(t.values.len)),
         .sequence => |seq| {
+            try seq.checkAccess(s, site, null);
             len = try std.math.add(u32, len, try seq.fixedLen(s));
             if (!try seq.knownExtent(s)) return error.RuntimeArgument;
             by_ptr = by_ptr or !seq.array;
@@ -79689,10 +79735,12 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
     {
         // Linux checks the address even for a zero-byte write.
         const boundary = alignmentBytes(elem, alignment);
+        value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
         return .{
             .elem = elem,
             .array = false,
-            .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) }),
+            .ptr = value.sequence.ptr,
+            .backing = try value.sequence.backingArray(s),
             .len = value.sequence.len,
             .alignment = alignment,
             .allow_zero = passing.allowZero(),
@@ -79725,6 +79773,7 @@ fn coerceSequence(s: *Sema, arg: Inst.Ref, source: Sequence, target: Program.Res
     const alignment = target.alignment;
     const writable = passing.isWritableSequence();
     var seq = source;
+    seq.backing = try source.backingArray(s);
     if (seq.allow_zero and !passing.allowZero()) return error.TypeMismatch;
     seq.allow_zero = passing.allowZero();
     const empty = passing.emptyView(seq.array_ptr, s.knownInt(.typed(usize_type, seq.len)), seq.sentinel);

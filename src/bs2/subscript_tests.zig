@@ -8000,6 +8000,27 @@ test "comptime sentinel checks use the last write and distinguish the bound from
     try tests.checkSource(&s, prefix ++ "[0..1 :-8]" ++ suffix, "start", 42);
 }
 
+test "comptime slice length writes leave the allocation unchanged until dereference" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const start = "export fn start() u8 { comptime { ";
+    const end = "; } return 42; }";
+    const empty = start ++ "var x: []u16 = &.{}; x.len = 2; ";
+    try testing.expectError(error.TypeMismatch, s.begin(empty ++ "_ = x ++ x" ++ end, "start"));
+    try testing.expectEqualStrings("dereference of '*[2]u16' exceeds bounds of containing decl of type '[0]u16'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(empty.len + "_ = ".len, s.diagnostic.?.span.main);
+    try tests.checkSource(&s, empty ++ "x.len = 0; _ = x ++ x" ++ end, "start", 42);
+
+    const tail = start ++ "var a: [3]u16 = undefined; var x: []u16 = a[1..2]; x.len += 2; ";
+    try testing.expectError(error.TypeMismatch, s.begin(tail ++ "x[2] = 42" ++ end, "start"));
+    try testing.expectEqualStrings("dereference of '*u16' exceeds bounds of containing decl of type '[3]u16'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(tail.len + "x[2] ".len, s.diagnostic.?.span.main);
+    try testing.expectError(error.TypeMismatch, s.begin(tail ++ "_ = a ++ x" ++ end, "start"));
+    try testing.expectEqualStrings("dereference of '*[3]u16' exceeds bounds of containing decl of type '[3]u16'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(tail.len + "_ = a ++ ".len, s.diagnostic.?.span.main);
+    try tests.checkSource(&s, tail ++ "x[1] = 42; _ = x[1]" ++ end, "start", 42);
+}
+
 test "discarding a function address at comptime still checks the slice return type" {
     var s = Session.init(gpa);
     defer s.deinit();
