@@ -695,7 +695,11 @@ const Address = struct {
     }
 
     inline fn sameSource(p: *const Address, q: Address) bool {
-        return p.base == q.base and p.second == q.second and p.third == q.third and p.links == q.links and
+        return p.links == q.links and p.sameOrigin(q);
+    }
+
+    inline fn sameOrigin(p: *const Address, q: Address) bool {
+        return p.base == q.base and p.second == q.second and p.third == q.third and
             p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
@@ -876,7 +880,16 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var item = value;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.via != item.via or old.first != item.first or !old.sameSource(item)) continue;
+        if (old.via != item.via or old.first != item.first or !old.sameOrigin(item)) continue;
+        if (old.links != item.links) {
+            // Only join recursive tails at the same ordered prefix. Zero
+            // means the walk ends there. Append the wider set so callers
+            // that have already processed the old paths see each new link.
+            if (old.links == 0 or item.links == 0 or old.offset != item.offset or old.relative != item.relative) continue;
+            item.links |= old.links;
+            if (item.links == old.links) return false;
+            continue;
+        }
         if ((old.offset == .any or old.offset == item.offset) and (old.relative == .any or old.relative == item.relative)) return false;
         siblings += 1;
         // Advancing a cursor in a loop can change its position within the

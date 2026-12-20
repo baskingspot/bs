@@ -170,6 +170,34 @@ test "a recursive walk follows link fields without publishing adjacent storage" 
     }
 }
 
+test "a forwarded walk keeps the final link without enumerating every subset" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const offsets = [_]u32{ 0, 0, 0, 0, 8, 16, 24, 32, 40, 48 };
+    var path: [offsets.len + 1]ir.Value = undefined;
+    path[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
+    for (offsets, 0..) |offset, i| path[i + 1] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = @intCast(i), .offset = offset } } };
+    const walk = try analyze(a, &path, &.{}, offsets.len);
+    const forward = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{1}, 3);
+    // Every link points back to the same node, so the result has its lifetime.
+    for ([_]Place{ .global, .local }) |place| {
+        var root: [9]ir.Value = undefined;
+        root[0] = if (place == .global) .{ .width = .qword, .kind = .{ .data = 0 } } else .{ .width = .qword, .kind = .{ .alloc = .{ .size = 56, .alignment = 8 } } };
+        for (offsets[3..], 1..) |offset, i| root[i] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = offset, .value = 0 } } };
+        root[8] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } };
+        const caller = try analyze(a, &root, &.{0}, 8);
+        const solved = try Frame.solve(a, testing.allocator, &.{ .init(walk, &.{}), .init(forward, &.{&.{0}}), .init(caller, &.{&.{1}}) });
+        try testing.expect(solved[1].closed());
+        try testing.expectEqual(place == .global, solved[2].closed());
+    }
+}
+
 test "a three-load path selects the row before the column" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
