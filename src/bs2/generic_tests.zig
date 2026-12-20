@@ -1647,6 +1647,29 @@ test "anytype forwards generated types through a common type parameter" {
     , "start", 42);
 }
 
+test "anytype pointee type compares with a nested imported enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Api = @import("api.zig");
+        \\fn set(out: anytype) void {
+        \\    if (@TypeOf(out.*) == Api.Node.Index) {
+        \\        out.* = .root;
+        \\        return;
+        \\    }
+        \\    out.n = 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var item = struct { n: u8 }{ .n = 1 };
+        \\    set(&item);
+        \\    return item.n;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Node = struct { pub const Index = enum(u32) { root, _ }; };" },
+    }, "start", 42);
+}
+
 test "anytype pointers distinguish imported file structs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

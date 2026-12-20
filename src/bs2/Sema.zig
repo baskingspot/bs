@@ -64015,6 +64015,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
             return .{ .known = std.meta.eql(a, b) == (op == .eq) };
         }
+        if (left == .enum_type or right == .enum_type) {
+            const peer = if (left == .enum_type) right else left;
+            if (peer == .type_value or peer == .struct_type or peer == .record_type) return .{ .known = op == .neq };
+        }
         if (left == .type_value or right == .type_value) {
             const ty = if (left == .type_value) left.type_value else right.type_value;
             const peer = if (left == .type_value) right else left;
@@ -64040,7 +64044,6 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
         if (left == .union_type and right == .union_type) return .{ .known = (left.union_type == right.union_type) == (op == .eq) };
-        if ((left == .enum_type and right == .type_value) or (right == .enum_type and left == .type_value)) return .{ .known = op == .neq };
         if ((left == .union_value or right == .union_value or left == .union_slot or right == .union_slot or left == .tagged_field or right == .tagged_field) and enumOfValue(left) == null and enumOfValue(right) == null) {
             const value = if (left == .enum_literal) right else left;
             const other = if (left == .enum_literal) left else right;
