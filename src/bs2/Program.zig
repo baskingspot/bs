@@ -8756,6 +8756,10 @@ pub const Signature = struct {
     fn resolveSlice(sig: *const Signature, slice: generic.Slice) !Result.Slice {
         const child = if (slice.parameter) |i| blk: {
             const elem = sig.instance[i];
+            if (elem == .type_arg and slice.sentinel == null) {
+                if (elem.type_arg.wordPair()) |int| break :blk Scalar{ .integer = int };
+                if (elem.type_arg.extendedFloat()) return .{ .elem = .{ .extended = elem.type_arg.ref }, .passing = pointer.Passing.forSlice(!slice.writable, false) };
+            }
             if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
             if (elem.type_arg.is(.void_type)) break :blk Scalar.void_value;
             break :blk try elem.type_arg.scalar();
@@ -9129,9 +9133,7 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
                 slice.alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice or slice.elem == .enumeration or (slice.elem == .scalar and slice.elem.scalar == .void_value)) {
-                    if (size != .slice) return error.UnsupportedSignature;
-                } else {
+                if (size != .slice) {
                     if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;
                     const info = try pointer.Info.init(slice.elem.scalar.integer, size, .{ .is_const = !spec.result.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = slice.alignment }, slice.sentinel());
                     slice.passing = info.passing();

@@ -22741,7 +22741,8 @@ pub const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
-            if (ptr.child.is(.void_type) and ptr.sentinel == null) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
+            if (ptr.sentinel == null and ptr.size == .slice and (ptr.child.is(.void_type) or ptr.child.wordPair() != null or ptr.child.extendedFloat() or
+                (ptr.child == .ref and Program.floatWidth(ptr.child.ref) != null))) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
                 if (ptr.size == .one and ptr.child == .array and ptr.child.array.sentinel == null and ptr.child.array.ty.elem == .integer) {
                     var single = Program.Result.arrayPointer(ptr.child.array.ty, if (ptr.attrs.is_const) .read_only else .writable);
@@ -29720,6 +29721,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
                                 if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
+                                if (child == .type_value and child.type_value.extendedFloat()) break :aggregate_elem .{ .extended = child.type_value.ref };
+                                if (child == .type_value) if (child.type_value.wordPair()) |int| break :aggregate_elem .{ .scalar = .{ .integer = int } };
+                                if (child == .type_value and child.type_value == .ref) if (Program.floatWidth(child.type_value.ref)) |width|
+                                    break :aggregate_elem .{ .scalar = .{ .float = width } };
                                 if (child == .type_value and child.type_value == .single_pointer and !child.type_value.single_pointer.optional)
                                     break :aggregate_elem .{ .address = try child.type_value.single_pointer.addressElement() };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
@@ -37257,7 +37262,7 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
             break :blk element;
         }
         break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
-    } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
+    } else if (ptr.child.extendedFloat()) .{ .extended = ptr.child.ref } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.valueScalar() };
     return .{
         .elem = elem,
         .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, ptr.sentinel != null).qualified(ptr.attrs.allow_zero),
@@ -38417,7 +38422,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = target.elem;
     switch (elem) {
-        .scalar, .row, .record, .record_address, .packed_record, .slice, .enumeration, .address => {},
+        .scalar, .extended, .row, .record, .record_address, .packed_record, .slice, .enumeration, .address => {},
         .vector => if (source != .sequence or !source.sequence.array_ptr or !source.sequence.elem.same(elem)) return error.UnsupportedExpression,
         .union_storage => |u| if (u.tagged) |tagged| {
             const local = switch (source) {
@@ -62424,6 +62429,12 @@ const ForInputs = struct {
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
                         }
                         if (seq.elem == .address) break :blk .{ .address_slot = try s.addressElement(seq, item.borrow, index) };
+                        if (seq.elem == .extended) break :blk .{ .extended_slot = .{
+                            .ptr = try s.elementPtr(seq, index),
+                            .ty = seq.elem.extended,
+                            .writable = writableElement(seq, item.borrow),
+                            .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
+                        } };
                         if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
                             break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
@@ -70493,7 +70504,7 @@ const PointerPeer = struct {
     }
 
     fn typeValue(peer: PointerPeer) !Local {
-        const child: Program.TypeValue = if (peer.elem == .address) blk: {
+        const child: Program.TypeValue = if (peer.elem == .extended and peer.facts.len == null) .{ .ref = peer.elem.extended } else if (peer.elem == .address) blk: {
             const addr = peer.elem.address;
             if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(addr.child orelse return error.UnsupportedSignature, addr.passing, null) };
@@ -80913,8 +80924,12 @@ const ArgumentBinding = struct {
                 return .fixed;
             }
             const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
-            const inline_scalar = seq.elem == .scalar and (seq.elem.scalar == .optional_context or seq.elem.scalar == .void_value);
-            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or inline_scalar)) {
+            const inline_scalar = seq.elem == .scalar and switch (seq.elem.scalar) {
+                .optional_context, .void_value, .float => true,
+                .integer => |int| int.isWordPair(),
+                else => false,
+            };
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or optional_many or inline_scalar)) {
                 try s.includeSequence(frame, arg, seq);
                 return named.inlineLocal(index, value);
             }

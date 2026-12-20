@@ -487,6 +487,53 @@ test "generic operands compute an integer cast width from a call and a lower bou
     , "probe", 41);
 }
 
+test "generic slice result preserves both words of integer elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(comptime T: type, xs: []T) error{Empty}![]align(@alignOf(T)) T {
+        \\    if (xs.len == 0) return error.Empty;
+        \\    const bytes: [*]align(@alignOf(T)) u8 = @ptrCast(xs.ptr);
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    return ptr[1..xs.len];
+        \\}
+        \\fn high(xs: anytype) u8 {
+        \\    if (@typeInfo(@TypeOf(xs)).pointer.child != u128) return 2;
+        \\    return @truncate(xs[0] >> 64);
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u128{ 1, 0x2a0000000000000000 };
+        \\    const tail = view(u128, &data) catch return 1;
+        \\    return high(tail);
+        \\}
+    , "start", 42);
+}
+
+test "generic floating slice captures write through reflected views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn View(comptime S: type) type {
+        \\    const p = @typeInfo(S).pointer;
+        \\    return @Pointer(.slice, p.attrs, p.child, null);
+        \\}
+        \\fn view(xs: anytype) View(@TypeOf(xs)) { return xs; }
+        \\fn fill(comptime T: type, xs: []T) void {
+        \\    for (view(xs), 0..) |*v, i| v.* = @as(T, @floatFromInt(i));
+        \\}
+        \\export fn start() u8 {
+        \\    const F =
+    ;
+    const suffix =
+        \\;
+        \\    var data: [3]F = undefined;
+        \\    fill(F, &data);
+        \\    return if (data[2] == 2 and data[1] == 1) 42 else 0;
+        \\}
+    ;
+    inline for (.{ "f128", "f16", "f32", "f64" }) |ty| try tests.checkSource(&s, prefix ++ ty ++ suffix, "start", 42);
+}
+
 test "generic operands lend both words to a computed byte view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
