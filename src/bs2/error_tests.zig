@@ -1331,6 +1331,33 @@ test "typed mutable try follows edits to the constructor's imported field" {
     }
 }
 
+test "try in a Self literal selects the field's constructor over the enclosing one" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct {
+        \\    n: u8,
+        \\    fn init(fail: bool) !Inner {
+        \\        if (fail) return error.Busy;
+        \\        return .{ .n = 31 };
+        \\    }
+        \\};
+        \\const Outer = struct {
+        \\    const Self = @This();
+        \\    inner: Inner = .{ .n = 0 },
+        \\    extra: u8,
+        \\    fn init(fail: bool) !Self {
+        \\        return Self{ .inner = try .init(fail), .extra = 4 };
+        \\    }
+        \\};
+        \\fn read(fail: bool) !u8 {
+        \\    const value = try Outer.init(fail);
+        \\    return value.inner.n + value.extra;
+        \\}
+        \\export fn start() u8 { return (read(false) catch 1) + (read(true) catch 7); }
+    , "start", 42);
+}
+
 test "typed try resolves a record constructor and propagates failure" {
     var s = Session.init(gpa);
     defer s.deinit();

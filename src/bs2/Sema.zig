@@ -2196,6 +2196,7 @@ return_enum: ?*const Enum = null,
 return_union: ?*const UnionType = null,
 return_packed: ?*const PackedParam = null,
 contextual_enum: ?struct { target: Inst.Ref, ty: *const Enum },
+contextual_record: ?struct { target: Inst.Ref, ty: *const Program.Record } = null,
 extended_argument: ?struct { call: Inst.Ref, ty: Inst.Ref } = null,
 deferred: std.ArrayList(Ast.Node.Index),
 exit_defers: []const Inst.Index,
@@ -31665,6 +31666,7 @@ fn storeSplat(s: *Sema, seq: Sequence, fill: ir.Ref) !void {
 fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
+    if (s.contextual_record) |ctx| if (ref == ctx.target) return ctx.ty;
     const i = ref.toIndex() orelse return null;
     const child = switch (p.tag(i)) {
         .elem_type => {
@@ -33310,7 +33312,14 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
         if (err != error.UnsupportedSignature or s.caller.enclosing == null) return err;
         if (p.tag(ref.toIndex() orelse return err) != .decl_val) return err;
         const name = try p.declName(ref);
-        if (try s.caller.lookup(name) != .sibling) return err;
+        const binding = try s.caller.lookup(name);
+        if (binding != .sibling) return err;
+        if (try p.isThisAlias(binding.sibling)) {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            const self = try params.siblingResult(ref) orelse return err;
+            if (self != .record) return err;
+            return .{ .record = self.record };
+        }
         const owner = s.methodOwnerName() catch return err;
         const path = try names.Path.init(.{ .decl = owner }, &.{name}).clone(s.arena);
         return (try s.recordFromPath(path) orelse return err).elem;
@@ -36489,6 +36498,9 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             },
             .record => |child| {
                 const p = &s.file.program;
+                const previous = s.contextual_record;
+                defer s.contextual_record = previous;
+                if (init_field.result_location != .none) s.contextual_record = .{ .target = init_field.result_location, .ty = child };
                 if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
                     if (RecordFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |conditional| {
                         if (try conditional.emit(s, try s.fieldPtr(ptr, offset + field.offset), child, i, depth)) borrows_local = true;
