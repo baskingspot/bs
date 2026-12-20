@@ -53575,10 +53575,16 @@ const PointerLayout = struct {
                 .fixed = false,
             };
         }
+        // Reflection can materialize a file declaration before a named use.
+        // Keep the cached record file-owned regardless of lookup order.
+        const name = ns.name orelse if (layout.factory == null and decl.name_strategy == .parent)
+            fileContainerName(file, ns.container) catch ""
+        else
+            "";
         const record = try arena.create(Program.Record);
         record.* = .{
             .file = file.path,
-            .name = try arena.dupe(u8, ns.name orelse ""),
+            .name = try arena.dupe(u8, name),
             .inst = ns.container,
             .factory = layout.factory,
             // Match the anonymous record built for the factory's methods.
@@ -75870,8 +75876,13 @@ fn borrowedAddress(s: *Sema, obj: Local, elem: Program.Element, writable: bool, 
     if (elem == .record) {
         if (!r.ty.sameType(elem.record)) return error.TypeMismatch;
     } else if (elem.incomplete) |identity| {
-        const ns = s.incomplete_types.get(identity) orelse return error.TypeMismatch;
-        if (!ns.identifies(s.files, r.ty)) return error.TypeMismatch;
+        if (s.factory_pointers.get(identity)) |factory| {
+            const expected = try s.factoryLayout(try factory.scope(s));
+            if (!r.ty.sameType(expected)) return error.TypeMismatch;
+        } else {
+            const ns = s.incomplete_types.get(identity) orelse return error.TypeMismatch;
+            if (!ns.identifies(s.files, r.ty)) return error.TypeMismatch;
+        }
     }
     try checkAlignment(.{ .record = r.ty }, r.field_alignment, alignment);
     if (writable and r.borrow != .writable) return error.TypeMismatch;

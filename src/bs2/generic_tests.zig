@@ -5227,6 +5227,36 @@ test "reflected argument tuples preserve integer and local record pointers throu
     ;
     try tests.checkSource(&s, tagged ++ "Input" ++ send, "start", 42);
     try testing.expectError(error.TypeMismatch, s.compile(tagged ++ "Other" ++ send, "start"));
+    const factory = head ++ erased ++
+        \\const Item = union(enum) { a: u8, b: u32 };
+        \\const Other = union(enum) { a: u8, b: u32 };
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        pub const Value = Elem;
+        \\        n: usize,
+        \\        fn bump(q: *@This()) void { q.n += 7; }
+        \\    };
+        \\}
+        \\const Options = struct { port: u16, buf: ?*[8]u8 = null };
+        \\fn update(q: *Queue(Item), opts: Options) void {
+        \\    if (opts.port == 80) q.bump();
+        \\}
+        \\export fn start() usize {
+        \\    var q = Queue(Item){ .n = 35 };
+        \\    var buf: [8]u8 = undefined;
+        \\    run(update, .{ &q, .{ .port = 80, .buf = &buf } });
+        \\    return q.n;
+        \\}
+    ;
+    try tests.checkSource(&s, factory, "start", 42);
+    for ([_][2][]const u8{
+        .{ "var q = Queue(Item)", "var q = Queue(Other)" },
+        .{ "var q", "const q" },
+    }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, factory ++ "\x00", edit[0], edit[1]);
+        defer testing.allocator.free(bad);
+        try testing.expectError(error.TypeMismatch, s.compile(bad[0 .. bad.len - 1 :0], "start"));
+    }
     const loan = head ++ erased ++
         \\const Handle = struct { ctx: *anyopaque };
         \\const Box = struct { n: usize };
