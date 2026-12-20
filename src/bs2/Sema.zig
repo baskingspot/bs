@@ -1508,6 +1508,7 @@ const Local = union(enum) {
     comptime_vector: struct { ty: Program.Vector, lanes: []Number, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
     target_pointer,
+    target_os,
     target_cpu,
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
@@ -15697,7 +15698,7 @@ const NamedParams = struct {
     inline_namespace: ?usize = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
-    target_pointers: std.bit_set.Static(Program.max_parameters) = .empty,
+    target_args: std.bit_set.Static(Program.max_parameters) = .empty,
     undefined_integers: std.bit_set.Static(Program.max_parameters) = .empty,
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
@@ -54273,6 +54274,21 @@ fn targetPointer(s: *Sema, arg: Inst.Ref, sig: *const Program.Signature, index: 
     return true;
 }
 
+fn targetOsArgument(s: *Sema, arg: Inst.Ref, sig: *const Program.Signature, index: usize, reached: *std.ArrayList(Files.Namespace)) !bool {
+    if (!sig.runtime(index) or sig.callbacks.isSet(index) or sig.named_params.isSet(index) or sig.optional_records.isSet(index) or sig.error_params.isSet(index)) return false;
+    const param = sig.parameter(index);
+    if (param.passing != .value or param.elem != .record) return false;
+    const p = &s.file.program;
+    switch (p.tag(arg.toIndex() orelse return false)) {
+        .field_ptr_load, .decl_val => if (!try s.targetField(arg, "os")) return false,
+        else => if ((s.locals.get(arg) orelse return false) != .target_os) return false,
+    }
+    var origin: Files.Origin = .empty;
+    const ns = try s.files.bind(.alias, s.arena, s.file, .init(.{ .import = "std" }, &.{ "Target", "Os" }), reached, &origin) orelse return error.TypeMismatch;
+    if (!ns.identifies(s.files, param.elem.record)) return error.TypeMismatch;
+    return true;
+}
+
 fn targetCpu(s: *Sema, operand: Inst.Ref, use: enum { value, receiver }) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return false;
@@ -64930,10 +64946,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             inline_only = true;
             continue;
         }
-        // Keep the target borrow in the expansion instead of materializing
-        // the entire target record just to read its CPU.
-        if (spec == null and op.value == null and try s.targetPointer(arg, &sig, index, &reached)) {
-            named.target_pointers.set(index);
+        // Keep target values symbolic so a field read doesn't materialize
+        // unrelated fields such as the OS version range.
+        if (spec == null and op.value == null and (try s.targetPointer(arg, &sig, index, &reached) or try s.targetOsArgument(arg, &sig, index, &reached))) {
+            named.target_args.set(index);
             inline_only = true;
             continue;
         }
@@ -65885,8 +65901,8 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
 fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, tuples: []const TupleValue) !Program.CallLayout {
     var layout: Program.CallLayout = .empty;
     for (params, 0..) |param, index| {
-        if (named.target_pointers.isSet(index)) {
-            try child.locals.put(child.arena, param.toRef(), .target_pointer);
+        if (named.target_args.isSet(index)) {
+            try child.locals.put(child.arena, param.toRef(), if (sig.passing[index] == .value) .target_os else .target_pointer);
             continue;
         }
         if (named.undefined_integers.isSet(index)) {
@@ -69351,6 +69367,12 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     };
     if (try s.localMemberValue(i, field)) |value| return value;
     if (try s.errorField(field.lhs, name, depth)) |value| return value;
+    if (std.mem.eql(u8, name, "tag") and (s.locals.get(referenceBase(p, field.lhs)) orelse .void_value) == .target_os) {
+        const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "Target", "Os", "Tag" }), null);
+        if (ty != .enum_type) return error.TypeMismatch;
+        const target = backend.target(s.files.abi, s.files.cpu);
+        return s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(target.os.tag) });
+    }
     if (std.mem.eql(u8, name, "cpu") and try s.targetCpu(i.toRef(), .value)) return .target_cpu;
     if (try s.typeInfoField(field)) |info| return info;
     if (try s.infoOwner(field.lhs)) |info| {

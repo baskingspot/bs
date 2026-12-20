@@ -9,6 +9,29 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "comptime calls pass the target OS by value across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const library: Session.Source = .{ .path = "std:std.zig", .bytes =
+        \\pub const Target = @import("Target.zig");
+        \\pub const process = struct { pub const Init = struct { pub const Minimal = struct {}; }; };
+    };
+    const target: Session.Source = .{ .path = "std:Target.zig", .bytes =
+        \\pub const Os = struct { tag: Tag, pub const Tag = enum { windows, linux }; };
+    };
+    const body =
+        \\const std = @import("std");
+        \\const system = @import("builtin").target.os;
+        \\export fn answer() u8 { return comptime check(system, 42); }
+        \\fn check(os: std.Target.Os, n: u8) u8 {
+        \\    return if (os.tag ==
+    ;
+    inline for (.{ ".linux", ".windows" }, .{ 42, 7 }) |tag, expected| {
+        const root: Session.Source = .{ .path = "root.zig", .bytes = body ++ " " ++ tag ++ ") n else 7; }" };
+        try helpers.checkFiles(&s, &.{ root, library, target }, "answer", expected);
+    }
+}
+
 test "comptime enum predicates and field queries follow the target alias" {
     var s = Session.init(gpa);
     defer s.deinit();
