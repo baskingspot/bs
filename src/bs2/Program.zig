@@ -2922,7 +2922,13 @@ pub const Element = union(enum) {
         return std.meta.eql(a, b);
     }
 
-    const PackedElement = struct { decl: StructFields.Declaration, layout: Layout };
+    const PackedElement = struct {
+        decl: StructFields.Declaration,
+        layout: Layout,
+        // A frozen array outlives the evaluator's factory scope. Rebind it
+        // from the declaring file rather than retaining scratch pointers.
+        alias: ?struct { file: *const Files.File, index: usize } = null,
+    };
 
     pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32, sentinel: ?u64 = null } {
         return switch (e) {

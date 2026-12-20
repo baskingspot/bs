@@ -11628,6 +11628,14 @@ const LayoutQuery = struct {
                             _ = try e.runtimeTag();
                             break :blk .{ .enumeration = e };
                         };
+                        if (binding == .file) if (p.decls.getIndex(name)) |index| {
+                            if (try q.sema.packedFactoryAlias(q.file.declaration(index))) |record| {
+                                var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
+                                var elem = try params.packedStorage(record);
+                                elem.packed_record.alias = .{ .file = q.file, .index = index };
+                                break :blk elem;
+                            }
+                        };
                         const ty = try q.resolveType(ref, 0);
                         if (ty == .array) {
                             const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel };
@@ -16841,11 +16849,11 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             try s.visit(walk.reached.items);
             return .{ .error_set = (try Program.ErrorSet.literal(owner, body[0])).explicit() };
         }
-        if (bound.owner != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and
+        if (bound.decl.kind == .@"const" and bound.decl.type_body == null and
             body.len == 2 and ref == body[0].toRef() and owner.tag(body[0]) == .extended)
         {
             switch (owner.data(body[0]).extended.opcode) {
-                .enum_decl => {
+                .enum_decl => if (bound.owner != null) {
                     try s.visit(walk.reached.items);
                     return .{ .enum_type = try s.fileEnum(bound.file, body[0], null) };
                 },
@@ -19794,11 +19802,26 @@ fn literalBits(value: Local, width: ir.Width, explicit: bool) !u64 {
 
 fn factoryAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?Files.BoundFactory {
     const p = &file.program;
-    const decl = p.decls.get(try p.declName(ref)) orelse return null;
+    const index = p.decls.getIndex(try p.declName(ref)) orelse return null;
+    return s.bindFactoryDecl(file.declaration(index), reached);
+}
+
+fn bindFactoryDecl(s: *Sema, alias: Files.Decl, reached: *std.ArrayList(Files.Namespace)) !?Files.BoundFactory {
+    const decl = alias.decl;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
-    const bound = try s.files.bindFactoryAlias(s.arena, file, decl.value_body orelse return null, reached) orelse return null;
-    try p.checkDecl(decl);
+    const bound = try s.files.bindFactoryAlias(s.arena, alias.file, decl.value_body orelse return null, reached) orelse return null;
+    try alias.file.program.checkDecl(decl);
     return bound;
+}
+
+fn packedFactoryAlias(s: *Sema, alias: Files.Decl) !?PackedType {
+    var walk: ScalarWalk = .{};
+    const bound = try s.bindFactoryDecl(alias, &walk.reached) orelse return null;
+    const scope = try s.boundFactoryScope(bound);
+    if (!isPacked(&bound.file.program, scope.owner.toRef())) return null;
+    const record = try s.specializedPacked(bound.file, scope.*, &walk, 0);
+    try s.visit(walk.reached.items);
+    return record;
 }
 
 fn resolvedFactoryScope(s: *Sema, alias: Files.FactoryAliasTarget, reached: *std.ArrayList(Files.Namespace)) !?*Program.Enclosing {
@@ -43477,7 +43500,7 @@ fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref 
         return s.packedBitCast(ty, i, 1);
     }
     const value = if (p.tag(i) == .call and !s.locals.contains(rhs))
-        try s.contextualCall(i, 0, .{ .container_type = ty.def })
+        try s.contextualCall(i, 0, .{ .container_type = ty.def, .specialization = ty.specialization })
     else
         try s.infer(rhs, 0, null);
     if (ty.carrier.bits() > 64) return s.wordPointer(.{ .record = ty }, value);
@@ -43619,6 +43642,7 @@ fn packedArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: PackedParam, de
     const value = contextual: {
         if (ty != .record or s.locals.contains(arg)) break :contextual try s.infer(arg, depth, null);
         const i = arg.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(i) == .call) break :contextual try s.contextualCall(i, depth, .{ .container_type = ty.record.def, .specialization = ty.record.specialization });
         if (p.tag(i) == .bitcast) {
             const cast = p.storeOperands(i);
             if (argumentType(p, call, cast.lhs)) return s.packedBitCast(ty.record, i, depth + 1);
@@ -44609,7 +44633,7 @@ fn typeList(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
     for (values, operands) |*value, operand| {
         value.* = try s.infer(operand, depth + 1, null);
         switch (value.*) {
-            .type_value, .reflected_pointer, .indirect_type, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            .type_value, .reflected_pointer, .indirect_type, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set, .factory => {},
             .inline_array_type => |a| if (a.len == null) return error.RuntimeArgument,
             else => return error.TypeMismatch,
         }
@@ -47783,7 +47807,10 @@ fn packedAddress(s: *Sema, elem: Program.Element, ptr: ir.Ref, alignment: ?std.m
     // owns its comptime checks when we reconstruct the element layout.
     const identity = &decl.file.program.zir.instructions.items(.data)[@backingInt(decl.inst)];
     if (s.incomplete_types.get(identity)) |ns| try walk.reached.append(s.arena, ns);
-    const record = try s.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
+    const record = if (elem.packed_record.alias) |alias|
+        try s.packedFactoryAlias(alias.file.declaration(alias.index)) orelse return error.UnsupportedSignature
+    else
+        try s.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
     return .{
         .carrier = record.carrier,
         .slot = .{ .ty = .{ .record = record }, .offset = 0 },
@@ -53419,7 +53446,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     switch (seq.elem) {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
-        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
+        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .named_address => |ptr| if (ptr.writable or !seq.local_storage) return error.UnsupportedBody,
         .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
@@ -75933,6 +75960,7 @@ const CallContext = struct {
     record: ?*const Program.Record = null,
     pointer_namespace: ?Files.Namespace = null,
     container_type: ?TypeDefinition = null,
+    specialization: ?*const Program.Enclosing = null,
     enum_type: ?*const Enum = null,
     payload: ?ir.Ref = null,
     names: ?*ErrorNames = null,
@@ -80253,14 +80281,9 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 selected = value.function;
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj == .union_type or (obj == .nominal_type and obj.nominal_type.isTaggedUnion())) {
+            if (obj == .union_type or (obj == .nominal_type and obj.nominal_type.pointer_mutable == null)) {
                 const ty = s.nominalIdentity(obj) orelse return error.UnsupportedExpression;
                 scope = try s.containerMethodScope(ty.file.path, ty.index);
-                target = .decl(member);
-                break :field try p.arguments(call.end, call.data.flags.args_len, buf);
-            }
-            if (obj == .nominal_type and obj.nominal_type.file == s.file and obj.nominal_type.pointer_mutable == null) {
-                scope = .{ .local = try s.localOrdinal(obj.nominal_type.index) };
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
@@ -80563,7 +80586,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (call_context.pointer_namespace) |ns| {
                 scope = .{ .file_namespace = ns };
             } else if (call_context.container_type) |def| {
-                scope = try s.containerMethodScope(def.file.path, def.ref.toIndex().?);
+                scope = if (call_context.specialization) |e| .{ .factory = e } else try s.containerMethodScope(def.file.path, def.ref.toIndex().?);
             } else if (call_context.enum_type orelse try s.enumTarget(field.lhs)) |ty| {
                 scope = try s.enumScope(ty);
             } else if (record != null and record.?.factory == null) {

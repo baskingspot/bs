@@ -9770,6 +9770,36 @@ test "a computed shift type wraps the complementary count at its own width" {
     , "start", 42);
 }
 
+test "type arrays preserve factory arguments and file namespaces in inline calls" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn Bits(T: type) type {
+        \\    return packed struct(u3) {
+        \\        lo: T, hi: u1,
+        \\        pub fn fromInt(x: u3) @This() { return @bitCast(x); }
+        \\        pub fn read(x: @This()) u8 { return x.lo; }
+        \\    };
+        \\}
+        \\const A = Bits(u2);
+        \\const B = packed struct(u3) {
+        \\    value: A,
+        \\    const table = blk: {
+        \\        var items: [4]A = undefined;
+        \\        for (0.., &items) |i, *item| item.* = .fromInt(i + 1);
+        \\        break :blk items;
+        \\    };
+        \\    pub fn fromInt(x: u3) B { return .{ .value = table[x] }; }
+        \\    pub fn read(x: B) u8 { return x.value.lo; }
+        \\};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for ([_]type{ A, B }) |T| n = n * 8 + T.read(.fromInt(2));
+        \\    return n;
+        \\}
+    , "start", 0o23);
+}
+
 test "type arrays preserve declaration identity, slice bounds and inline capture order" {
     var session = Session.init(gpa);
     defer session.deinit();
