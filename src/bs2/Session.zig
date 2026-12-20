@@ -173,7 +173,7 @@ const Snapshot = struct {
 
     const Work = union(enum) {
         function: struct { decl: Files.Decl, quota: u32 = 0 },
-        test_root: runner.Test,
+        test_root: struct { decl: Files.Decl, name: []const u8 },
     };
     const Queue = struct {
         // The two per-function maps grow throughout discovery. Return their
@@ -192,6 +192,7 @@ const Snapshot = struct {
         symbols: std.ArrayList([]const u8) = .empty,
         seen_files: std.ArrayList(bool) = .empty,
         seen_nested: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
+        seen_factories: std.StringHashMapUnmanaged(void) = .empty,
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
         tables: std.ArrayList(constant_data.GlobalTable) = .empty,
@@ -305,7 +306,16 @@ const Snapshot = struct {
                     }
                 }
             }
+            try q.discover(s, .init(index, container, owner));
+        }
+
+        fn discover(q: *Queue, s: *Snapshot, ns: Files.Namespace) !void {
             const selection = q.selection orelse return;
+            const index = ns.file;
+            const container = ns.container;
+            const owner = ns.name;
+            const file = s.files.by_path.values()[index];
+            const zir = &file.program.zir;
             // The module under test can be std itself. Keep one file identity
             // for imports and symbols, but report module-relative test names.
             const path = if (import_path.stdRelative(s.files.by_path.keys()[0]) != null)
@@ -332,13 +342,17 @@ const Snapshot = struct {
             for (tests) |t| {
                 // Dots in quoted identifiers and test strings can give two
                 // different namespace boundaries the same display name.
-                const symbol = if (owner) |name|
+                const symbol = if (ns.test_scope) |scope|
+                    try a.print(":factory-test:{d}:{s}:{s}", .{ scope.prefix.len, scope.prefix, t.name[t.function_start..] })
+                else if (owner) |name|
                     try a.print(":nested:{s}:{d}:{s}", .{ file.path, name.len, t.name })
                 else
                     try a.print(":test:{s}:{s}", .{ file.path, t.name });
                 try q.symbols.append(a, symbol);
                 try q.roots.append(q.scratch, q.work.count());
-                try q.work.put(q.gpa, symbol, .{ .test_root = t });
+                var target: Files.Decl = .init(file, zir.getDeclaration(t.decl), symbol);
+                if (ns.test_scope) |scope| target.enclosing = scope.*;
+                try q.work.put(q.gpa, symbol, .{ .test_root = .{ .decl = target, .name = t.name[t.function_start..] } });
             }
             try q.tests.appendSlice(a, tests);
         }
@@ -362,7 +376,10 @@ const Snapshot = struct {
             }
             try sema.orderedTargets(targets);
             for (targets.items) |target| for (target) |ns| {
-                try q.reach(s, ns.file, ns.container, ns.name);
+                // Sema already ran the specialized namespace's checks.
+                if (ns.test_scope) |scope| {
+                    if (!(try q.seen_factories.getOrPut(q.scratch, scope.prefix)).found_existing) try q.discover(s, ns);
+                } else try q.reach(s, ns.file, ns.container, ns.name);
             };
             // Rebinding a layout may reuse the caller even when a new export
             // or comptime block appeared in the record's namespace.
@@ -636,12 +653,10 @@ const Snapshot = struct {
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
             const quota = if (work == .function) work.function.quota else 0;
-            const file = if (work == .function) work.function.decl.file else s.files.by_path.values()[work.test_root.file_index];
-            const p = &file.program;
             const caller: Files.Decl = switch (work) {
-                .function => |f| f.decl,
-                .test_root => |t| .init(file, p.zir.getDeclaration(t.decl), key),
+                inline else => |item| item.decl,
             };
+            const file = caller.file;
             const decl = caller.decl;
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
@@ -687,7 +702,7 @@ const Snapshot = struct {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
-                    .test_root => |t| sema.analyzeTest(decl, t.name[t.function_start..]),
+                    .test_root => |root| sema.analyzeTest(decl, root.name),
                 }) catch |err| {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
@@ -865,7 +880,7 @@ const Snapshot = struct {
                 .file = file.path,
                 .source = source,
                 .instance_quota = quota,
-                .alignment = if (try p.declAlignment(decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
+                .alignment = if (try file.program.declAlignment(decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
                 .line = decl.src_line + 1,
                 .observed_column = if (reuse) old.?.observed_column else if (sema.observed_position) decl.src_column else null,
                 .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},

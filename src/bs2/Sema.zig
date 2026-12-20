@@ -3976,7 +3976,35 @@ fn factoryScope(s: *Sema, file: *const Files.File, value: Program.Factory) !File
         .element_owner = if (value.field_scope) |field| field.owner else null,
     };
     try s.checkNamespace(file, scope);
+    if (s.files.is_test and factory.origin == .file) {
+        for (file.program.zir.typeDecls(scope.owner)) |i| switch (file.program.zir.getDeclaration(i).kind) {
+            .@"test", .decltest, .unnamed_test => {
+                try s.visitFactoryTests(file, scope);
+                break;
+            },
+            else => {},
+        };
+    }
     return scope;
+}
+
+fn visitFactoryTests(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !void {
+    const factory = scope.factory.?;
+    const prefix = try file.typePrefix(s.arena);
+    const name = try s.factoryName(file, factory, prefix);
+    // The interpreter drops its graph before the queue analyzes the tests.
+    // Retain the specialization, never its graph-local layout cache.
+    const a = s.evaluation.symbols;
+    const saved = try a.create(Program.Enclosing);
+    saved.* = scope;
+    saved.prefix = try a.dupe(u8, scope.prefix);
+    saved.factory = try a.create(Program.Factory);
+    saved.factory.?.* = .init(factory.origin, factory.owner, try a.dupe(Inst.Index, factory.params), try Program.Argument.clone(a, factory.args));
+    saved.factory.?.scope = .checked;
+    const ns = try s.arena.alloc(Files.Namespace, 1);
+    ns[0] = .init(s.files.by_path.getIndex(file.path).?, scope.owner, name[prefix.len + 1 ..]);
+    ns[0].test_scope = saved;
+    try s.visit(ns);
 }
 
 fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !void {
@@ -24367,24 +24395,28 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
         .factory => |scope| blk: {
             const file = scope.factory_file orelse return error.UnsupportedExpression;
             const factory = scope.factory orelse return error.UnsupportedExpression;
-            if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
-            const args = try s.arena.alloc([]const u8, factory.args.len);
-            for (factory.args, args) |arg, *name| name.* = switch (arg) {
-                .type_arg => |ty| try s.typeSpelling(ty),
-                .record_type => |ty| record: {
-                    const r = ty.record;
-                    if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
-                    break :record try s.containerName(s.files.by_path.get(r.file).?, r.inst);
-                },
-                .inline_enum => |e| try s.containerName(e.key.file, e.key.index),
-                .inline_union => |u| try s.containerName(u.file, u.index),
-                else => return error.UnsupportedExpression,
-            };
-            break :blk names.factoryName(s.arena, try file.typePrefix(s.arena), file.program.decls.keys()[factory.origin.file], args);
+            break :blk s.factoryName(file, factory, try file.typePrefix(s.arena));
         },
         .error_set => |set| if (set.members == null) "anyerror" else error.UnsupportedExpression,
         else => error.TypeMismatch,
     };
+}
+
+fn factoryName(s: *Sema, file: *const Files.File, factory: *const Program.Factory, prefix: []const u8) ![]const u8 {
+    if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
+    const args = try s.arena.alloc([]const u8, factory.args.len);
+    for (factory.args, args) |arg, *name| name.* = switch (arg) {
+        .type_arg => |ty| try s.typeSpelling(ty),
+        .record_type => |ty| record: {
+            const r = ty.record;
+            if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
+            break :record try s.containerName(s.files.by_path.get(r.file).?, r.inst);
+        },
+        .inline_enum => |e| try s.containerName(e.key.file, e.key.index),
+        .inline_union => |u| try s.containerName(u.file, u.index),
+        else => return error.UnsupportedExpression,
+    };
+    return names.factoryName(s.arena, prefix, file.program.decls.keys()[factory.origin.file], args);
 }
 
 fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
@@ -33730,21 +33762,21 @@ fn initVectorRows(s: *Sema, array: Program.Array, v: Program.Vector, operands: [
     return .{ .sequence = seq };
 }
 
+fn typeList(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
+    const values = try s.arena.alloc(Local, operands.len);
+    for (values, operands) |*value, operand| {
+        value.* = try s.infer(operand, depth + 1, null);
+        switch (value.*) {
+            .type_value, .reflected_pointer, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            else => return error.TypeMismatch,
+        }
+    }
+    return .{ .type_list = .{ .values = values, .kind = .array } };
+}
+
 fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const elem = array.elem;
-    // Outside the evaluator, keep the actual types for binding inline captures.
-    // Evaluator loops still index their type IDs through simulated memory.
-    if (elem == .type_value and s.evaluation.depth == 0) {
-        const values = try s.arena.alloc(Local, array.storage.operands.len);
-        for (values, array.storage.operands) |*value, operand| {
-            value.* = try s.infer(operand, depth + 1, null);
-            switch (value.*) {
-                .type_value, .reflected_pointer, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
-                else => return error.TypeMismatch,
-            }
-        }
-        return .{ .type_list = .{ .values = values, .kind = .array } };
-    }
+    if (elem == .type_value and s.evaluation.depth == 0) return s.typeList(array.storage.operands, depth);
     try s.observeElement(elem);
     const layout = elem.layout();
     const storage = try array.layout();
@@ -46840,9 +46872,24 @@ fn loopValue(s: *Sema, block: Inst.Index, initial: LoopValue) !Local {
     return value.loadResult(s, block);
 }
 
-fn loopInput(s: *Sema, ref: Inst.Ref) !Local {
+fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Local {
+    const p = &s.file.program;
+    const elem = input.source.element;
+    // An interpreter type ID supports equality, but cannot specialize a
+    // call. Keep literal types for the unrolled body's by-value captures.
+    if (s.evaluation.depth != 0 and !elem.by_ref and !s.locals.contains(ref)) {
+        if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
+            const literal = try p.arrayInit(i);
+            if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type and (try p.arrayType(literal.ty)).elem_type == .type_type) {
+                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                const array = try query.array(literal, null);
+                return s.typeList(array.storage.operands, 0);
+            };
+        };
+    }
+    if (unroll) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (s.file.program.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
+    if (p.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
 }
 
@@ -47033,7 +47080,7 @@ const ForInputs = struct {
                 .element => |e| e,
             };
             const base = s.recordSource(elem.iterable);
-            const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
+            const iterable = try s.loopInput(base, input, f.unroll);
             if (elem.by_ref) item.borrow = elem.iterable;
             if (ReflectedList.from(iterable)) |list| {
                 if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument) f.unroll = true;

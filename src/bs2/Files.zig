@@ -531,6 +531,7 @@ pub const Namespace = struct {
     container: Inst.Index,
     parent: Inst.Index,
     name: ?[]const u8,
+    test_scope: ?*const Decl.Enclosing = null,
 
     pub fn init(file: usize, container: Inst.Index, name: ?[]const u8) Namespace {
         return .{ .file = file, .container = container, .parent = .main_struct_inst, .name = name };

@@ -1448,6 +1448,37 @@ fn build(s: *Session, source: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "file loops discover factory tests by declaration and type" {
+    const source =
+        \\fn Cases(comptime Element: type) type {
+        \\    return struct {
+        \\        const T = Element;
+        \\        test "small" { if (T == u8) return error.SkipZigTest; }
+        \\        test "large" { if (T == u32) return error.WrongWidth; }
+        \\    };
+        \\}
+        \\comptime { for ([_]type{ u32, u8, u32 }) |T| { _ = Cases(T); } }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try build(&s, source, &.{});
+    defer gpa.free(image);
+    const names = [_][]const u8{ "root.Cases(u32).test.small", "root.Cases(u32).test.large", "root.Cases(u8).test.small", "root.Cases(u8).test.large" };
+    const selected = s.committed.?.tests.?;
+    try testing.expectEqual(names.len, selected.len);
+    for (names, selected) |name, t| try testing.expectEqualStrings(name, t.name);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02\x00");
+
+    _ = try s.requestSelectedTests("root.zig", .{ .nested_name = "Cases(u32).test.large" });
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const one = try s.finish();
+    defer gpa.free(one);
+    try testing.expectEqual(1, s.committed.?.tests.?.len);
+    try testing.expectEqualStrings(names[1], s.committed.?.tests.?[0].name);
+    if (tests.native) try tests.executeOutput(one, .{ .exited = 1 }, "\x01");
+}
+
 test "discarding a namespace in a test reaches its unnamed tests" {
     var s = Session.init(gpa);
     defer s.deinit();
