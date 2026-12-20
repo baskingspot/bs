@@ -12084,6 +12084,28 @@ test "inline iteration reads nested file tuple literals" {
     , "start", 54);
 }
 
+test "file comptime loops freeze concatenated strings for runtime iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const stems = .{ .{ "a", "bc" }, .{ "", "d" } };
+        \\const table = blk: {
+        \\    var list: []const []const u8 = &[_][]const u8{};
+        \\    for (stems[0]) |a| {
+        \\        for (stems[1]) |b| {
+        \\            list = list ++ &[_][]const u8{a ++ b};
+        \\        }
+        \\    }
+        \\    break :blk list;
+        \\};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    for (table) |str| n = n * 4 + (str[str.len - 1] - 'a');
+        \\    return n;
+        \\}
+    , "start", 59);
+}
+
 test "nested tuple switch keeps the selected string length and sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -3843,7 +3843,17 @@ fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !voi
         if (ptr.passing != .slice or !(try query.element(ptr.elem)).same(string_element)) return error.TypeMismatch;
         i = cast.operand.toIndex() orelse return error.TypeMismatch;
     }
-    const refs = try aggregate.referenceOperands(&p.zir, i) orelse return error.UnsupportedBody;
+    const refs = try aggregate.referenceOperands(&p.zir, i) orelse typed: {
+        const value = switch (p.tag(i)) {
+            .array_init_ref => i,
+            .ref => (try LiteralTree.pointee(p, i.toRef())).toIndex() orelse return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
+        };
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const array = try query.array(try p.arrayInit(value), null, null);
+        if (!array.elem.same(string_element) or array.sentinel != null) return error.TypeMismatch;
+        break :typed array.storage.operands;
+    };
     if (refs.len > Comptime.max_values - list.items.len) return error.NoSpaceLeft;
     for (refs) |ref| try list.append(s.arena, try s.stringArgument(ref, 0));
 }
@@ -28537,6 +28547,45 @@ fn arrayViewBody(p: *const Program, body: []const Inst.Index, root: Inst.Index) 
     return true;
 }
 
+fn stringBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
+    const p = &s.file.program;
+    const decl = s.file.declaration(index);
+    const node = p.data(root).pl_node.src_node.toAbsolute(decl.decl.src_node);
+    var buf: [2]Ast.Node.Index = undefined;
+    const nodes = p.tree.blockStatements(&buf, node) orelse return null;
+    if (nodes.len < 2 or p.tree.nodeTag(nodes[nodes.len - 1]) != .@"break") return null;
+    const body = p.blockBody(root);
+    const load = (p.result(body) catch return null).toIndex() orelse return null;
+    if (p.tag(load) != .load) return null;
+    const addr = p.data(load).un_node.operand;
+    const slot = addr.toIndex() orelse return null;
+    if (p.tag(slot) != .alloc_comptime_mut) return null;
+    const ptr = try pointer.decode(&p.zir, p.data(slot).un_node.operand) orelse return null;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (ptr.passing != .slice or !(query.element(ptr.elem) catch return null).same(string_element)) return null;
+    if (depth >= 64 or s.inline_depth >= 16) return error.ExpressionTooDeep;
+    try p.checkDecl(decl.decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    // Fold in the declaration's scope. Only the final descriptors survive;
+    // finishFold rejects runtime work and preserves the initializer's reads.
+    var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
+    child.inline_depth = s.inline_depth + 1;
+    child.baseline = decl.decl.src_node;
+    child.comptime_argument = true;
+    child.resumeOutput(s);
+    if (try child.wrapStatements(nodes[0 .. nodes.len - 1], body[0 .. body.len - 1], depth + 1)) return error.UnsupportedBody;
+    try child.finishFold(s, s.values.items.len);
+    s.resumeOutput(&child);
+    try s.reads.appendSlice(s.arena, child.reads.items);
+    const local = child.locals.get(addr) orelse return error.UnsupportedBody;
+    if (local != .comptime_strings) return error.UnsupportedBody;
+    const strings = local.comptime_strings.value.items;
+    var tree: LiteralTree = .{};
+    _ = try tree.reserve(s.arena, @max(1, strings.len * 16), 8);
+    for (strings, 0..) |str, i| try tree.stringDescriptor(s.arena, @intCast(i * 16), str);
+    return .{ .sequence = .{ .elem = string_element, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = strings.len }, usize_type), .array = false } };
+}
+
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
 fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local {
@@ -28551,6 +28600,7 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
     const slice = arrayViewBody(p, body, root);
+    if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.stringBlock(found.file, root, depth);
     if (found == .sibling and !slice) return null;
     if (slice and decl.type_body != null) return null;
     if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(found.file, depth);
@@ -54785,7 +54835,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
         };
     }
     if (s.locals.get(ref)) |local| if (local == .record_list) return local;
-    if (unroll) return s.infer(elem.iterable, 0, null);
+    if (unroll or s.comptime_argument) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
@@ -55114,7 +55164,7 @@ const ForInputs = struct {
                     item.value = .{ .tuple = values };
                 },
                 inline .tuple, .type_list, .record_list => |tuple| {
-                    if (s.evaluation.depth != 0) f.unroll = true;
+                    if (s.evaluation.depth != 0 or s.comptime_argument) f.unroll = true;
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
                     item.value = .{ .tuple = tuple.values };
