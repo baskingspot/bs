@@ -11,6 +11,26 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constant record table constructors charge one branch per call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct {
+        \\    a: u8, b: u8,
+        \\    fn make(a: u8, b: u8) Row { return .{ .a = a, .b = b }; }
+        \\};
+        \\const rows = [_]Row{
+    ;
+    const tail =
+        \\Row.make(40, 2) };
+        \\fn read(i: usize) u8 { return rows[i].a + rows[0].b; }
+        \\export fn start() u8 { return read(999); }
+    ;
+    const row = "Row.make(1, 2),";
+    try tests.checkSource(&s, head ++ tests.repeat(row, 999) ++ tail, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ tests.repeat(row, 1000) ++ tail, "start"));
+}
+
 test "undefined consumers blame the call, tag operand or explicit discriminant" {
     var s = Session.init(gpa);
     defer s.deinit();

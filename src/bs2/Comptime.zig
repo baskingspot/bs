@@ -100,6 +100,7 @@ overflow_sites: std.ArrayList(Sema.OverflowSite),
 frame_errors: ?std.StringHashMapUnmanaged(Program.ErrorSet),
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
+receiver_wrappers: usize = 0,
 remaining: usize,
 lowering_limit: usize,
 quota: u32,
@@ -949,7 +950,12 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
-        try ctx.chargeLowering();
+        // A constant record array gets one synthetic wrapper per element.
+        // Bound those separately so a constructor can use the full call quota.
+        if (request == .wrapper and g.file_initializer != null) {
+            if (ctx.receiver_wrappers >= ctx.loweringLimit()) return error.BudgetExceeded;
+            ctx.receiver_wrappers += 1;
+        } else try ctx.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         sema.factory_constants = &g.factory_constants;
         const body = (switch (request) {
