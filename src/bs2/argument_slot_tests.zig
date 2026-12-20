@@ -6,6 +6,67 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "noreturn and noalias checks follow signature demand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const bad = "fn bad(_: noreturn) void {}\n";
+    const start = "export fn start() u8 { return 42; }";
+    try tests.checkSource(&s, bad ++ start, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(bad ++ "export fn start() u8 { bad(); return 0; }", "start"));
+    try testing.expectEqualStrings("parameter of type 'noreturn' not allowed", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(8, s.diagnostic.?.location.column);
+    try testing.expectError(error.TypeMismatch, s.begin("fn bad() *const noreturn {}\nexport fn start() u8 { _ = bad(); return 0; }", "start"));
+    try testing.expectEqualStrings("pointer to noreturn not allowed", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(17, s.diagnostic.?.location.column);
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn bad(_: u8, noalias _: i32) void {}\nexport fn start() u8 { bad(1, 2); return 0; }", "start"));
+    try testing.expectEqualStrings("non-pointer parameter declared noalias", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(15, s.diagnostic.?.location.column);
+    try tests.checkSource(&s,
+        \\fn copy(comptime T: type, noalias _: [*]T, noalias _: [*]const T) void {}
+        \\fn bytes(noalias _: []u8) void {}
+        \\comptime { _ = &copy; _ = &bytes; }
+        \\export fn start() u8 { return 42; }
+    , "start", 42);
+}
+
+test "variadic declarations and reified signatures name supported conventions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "fn foo(...) void {} comptime { _ = foo; }",
+        "fn foo(...) void {} export fn start() void { foo(); }",
+        "comptime { _ = fn (...) void; }",
+        "comptime { _ = @Fn(&.{u32}, &.{.{}}, u8, .{ .varargs = true }); }",
+    }, .{ 8, 8, 20, 43 }) |source, column| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedCallConv, s.supply(source));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(column, d.location.column);
+        try testing.expectEqualStrings("variadic function does not support 'auto' calling convention", d.reason.lowering);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqualStrings("supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'", d.notes[0].message);
+        try testing.expectEqual(column, d.notes[0].location.column);
+    }
+}
+
+test "noreturn coercions distinguish local casts and explicit returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply("export fn start() void { const x: noreturn = {}; _ = x; }"));
+    try testing.expectEqualStrings("cannot cast to noreturn", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(46, s.diagnostic.?.location.column);
+    inline for (.{ "return;", "return undefined;", "return error.Oops;" }, .{ 5, 12, 18 }) |stmt, column| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply("export fn start() noreturn {\n    " ++ stmt ++ "\n}"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("function declared 'noreturn' returns", d.reason.lowering);
+        try testing.expectEqual(column, d.location.column);
+        try testing.expectEqualStrings("'noreturn' declared here", d.notes[0].message);
+        try testing.expectEqual(19, d.notes[0].location.column);
+    }
+}
+
 test "method signature edits check receiver identity before explicit arity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

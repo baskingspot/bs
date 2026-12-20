@@ -2405,7 +2405,10 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
     const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return err;
     if (proto.ast.callconv_expr.unwrap()) |cc| try s.checkConventionArch(decl.file, cc);
     const span = switch (site) {
-        .declaration => return err,
+        .declaration => {
+            if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkFunctionConvention(decl.file, decl.decl, decl.enclosing);
+            return err;
+        },
         .result => tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return err),
         .parameter => |index| blk: {
             // anytype occupies a ZIR parameter but has no AST type node.
@@ -14388,7 +14391,8 @@ fn discardCall(s: *Sema, inst: Inst.Index) !bool {
 }
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
-    const zir = &s.file.program.zir;
+    const p = &s.file.program;
+    const zir = &p.zir;
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr_named) {
         const field = try s.file.program.namedField(i);
         if (try s.localAt(field.object, 0)) |value| if (s.nominalIdentity(value)) |ty| {
@@ -14402,12 +14406,24 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
         };
         return;
     }
+    // Taking a generic function's address at comptime needs its prototype,
+    // not an ABI for parameters that have not been specialized yet.
+    if (ref.toIndex()) |i| if (p.tag(i) == .decl_ref) {
+        const found = try s.caller.lookup(try p.declName(ref));
+        if (found == .file and p.tree.nodeTag(p.decls.values()[found.file].src_node) == .fn_decl) {
+            const decl = s.file.declaration(found.file);
+            const func = (try p.result(decl.decl.value_body.?)).toIndex().?;
+            if (Program.generic.hasGenericParameters(p.zir, func)) {
+                _ = try s.sourcePrototype(decl);
+                return;
+            }
+        }
+    };
     if (try s.functionBinding(ref, null)) |binding| {
         _ = try s.functionQuery(binding);
         return;
     }
     // Discarding an undefined record needs its type, never its storage.
-    const p = &s.file.program;
     if (s.locals.get(s.recordSource(ref))) |local| if (local == .undef) return;
     // A known union needs the tag check, but no pointer to its payload.
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr) if (s.localProjection(ref)) |field| {
@@ -16323,12 +16339,25 @@ const NamedParams = struct {
         return true;
     }
 
-    pub fn checkOpaqueResult(params: *const NamedParams, decl: Program.Decl, info: frontend.Zir.FnInfo) !void {
-        if (info.ret_ty_is_generic or info.inferred_error_set) return;
+    // Only resolve aliases for the slot that failed ABI lowering.
+    pub fn checkInvalidSlot(params: *const NamedParams, decl: Program.Decl, info: frontend.Zir.FnInfo, site: Program.generic.Site) !void {
         const s = params.sema;
+        if (s.diagnostic != null) return;
         const p = &params.file.program;
-        const ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+        const ref = switch (site) {
+            .declaration => return,
+            .parameter => |index| blk: {
+                const param = info.param_body[index];
+                if (p.tag(param) != .param) return;
+                break :blk try p.parameterType(param);
+            },
+            .result => blk: {
+                if (info.ret_ty_is_generic or info.inferred_error_set) return;
+                break :blk if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+            },
+        };
         var def: Files.MemberType = .direct(params.file, ref);
+        def.baseline = if (p.tree.nodeTag(decl.src_node) == .fn_decl) p.tree.nodeData(decl.src_node).node_and_node[0] else decl.src_node;
         if (ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = names.readLexical(&p.zir, ref, null, &fields) catch return;
@@ -16340,6 +16369,12 @@ const NamedParams = struct {
                 else => return,
             };
         };
+        if (def.ref.toIndex()) |i| if (def.file.program.tag(i) == .ptr_type) return s.checkPointerChild(def.file, def.baseline, i);
+        if (site == .parameter) {
+            if (def.ref != .noreturn_type and def.ref != .anyopaque_type) return;
+            const span = parameterSpan(p, decl.src_node, info.param_body[site.parameter]);
+            return s.rejectSlotType(params.file, span, .{ .type_value = .{ .ref = def.ref } }, .parameter);
+        }
         if (def.ref == .anyopaque_type) return params.rejectOpaqueResult(decl, .{ .type_value = .{ .ref = def.ref } });
         const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return;
         const t: NominalType = .{ .file = def.file, .index = owner };
@@ -16406,6 +16441,8 @@ const NamedParams = struct {
             node = variable.ast.init_node.unwrap() orelse return;
             ref = p.result(alias.value_body orelse return) catch return;
         }
+        if (position == .parameter and ref == .noreturn_type)
+            return s.rejectSlotType(file, span, .{ .type_value = .{ .ref = ref } }, .parameter);
         const issue = externIssue(p, null, ref, position) orelse return;
         const name = if (issue.decl) |decl| try s.containerName(file, decl.index) else p.tree.getNodeSource(node);
         const prefix: []const u8 = if (position == .result) "return type" else "parameter of type";
@@ -19378,10 +19415,13 @@ fn duplicateTag(s: *Sema, file: *const Files.File, span: Ast.Span, previous: Ast
     try s.addNote(&s.diagnostic.?, file, previous, try arena.print("previous occurrence in field '{s}'", .{first}));
 }
 
-fn constructorSpan(s: *Sema, node: Ast.Node.Index, index: usize) Ast.Span {
-    const tree = &s.file.program.tree;
+fn builtinArgNode(s: *Sema, node: Ast.Node.Index, index: usize) Ast.Node.Index {
     var buf: [2]Ast.Node.Index = undefined;
-    return tree.nodeToSpan(tree.builtinCallParams(&buf, node).?[index]);
+    return s.file.program.tree.builtinCallParams(&buf, node).?[index];
+}
+
+fn constructorSpan(s: *Sema, node: Ast.Node.Index, index: usize) Ast.Span {
+    return s.file.program.tree.nodeToSpan(s.builtinArgNode(node, index));
 }
 
 fn undefinedConstructorArg(s: *Sema, node: Ast.Node.Index, index: usize) error{Uninitialized} {
@@ -23136,6 +23176,7 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     };
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) {
+        try s.checkPointerChild(s.file, s.baseline, i);
         if (try p.callbackType(i, null)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         const ptr = p.data(i).ptr_type;
         if (ptr.flags.has_bit_range or ptr.size != .one or ptr.flags.is_allowzero or (ptr.flags.is_volatile and ptr.flags.has_align))
@@ -24658,6 +24699,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
         },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type == .noreturn_type) return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "cannot cast to noreturn", .{}, &.{});
             errdefer s.castPayloadRange(i);
             if (try s.recordCast(cast.dest_type, cast.operand, p.data(i).pl_node.src_node.toAbsolute(s.baseline), depth)) |value| return value;
             if (s.locals.get(cast.operand)) |src| if (src == .vector_storage) {
@@ -41981,9 +42023,7 @@ fn atomicCast(p: *const Program, operand: Inst.Ref) ?Inst.As {
 }
 
 fn builtinArg(s: *Sema, node: Ast.Node.Offset, index: usize) Ast.Node.Index {
-    const p = &s.file.program;
-    var buf: [2]Ast.Node.Index = undefined;
-    return p.tree.builtinCallParams(&buf, node.toAbsolute(s.baseline)).?[index];
+    return s.builtinArgNode(node.toAbsolute(s.baseline), index);
 }
 
 fn invalidAtomic(s: *Sema, node: Ast.Node.Offset, index: usize, message: []const u8) error{TypeMismatch} {
@@ -55407,7 +55447,18 @@ fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
     return s.returnNamedError(value.get(p.zir), result, p.tree.tokenToSpan(value.src_tok.toAbsolute(p.tree.firstToken(s.baseline))));
 }
 
+fn rejectNeverReturn(s: *Sema, span: Ast.Span) !void {
+    const tree = &s.file.program.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
+    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+    s.report(s.file, span, .{ .lowering = "function declared 'noreturn' returns" });
+    try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "'noreturn' declared here");
+    return error.TypeMismatch;
+}
+
 fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !void {
+    if (result == .never) return s.rejectNeverReturn(span);
     if (result == .bare_status) return s.endReturn(try s.coerce(.{ .literal = try s.returnStatus(name, result) }, byte));
     if (result == .bare_error) return s.endReturn(try s.bareErrorWord(result.bare_error, .{ .error_literal = .{ .name = name } }));
     if (result == .optional_union or (result == .error_array and result.error_array.wrapper == .optional_union)) {
@@ -55554,8 +55605,8 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
             const operand = ret.operand;
             const node = ret.src_node.toAbsolute(s.baseline);
             errdefer if (p.tree.nodeTag(node) == .@"return") s.statementFailure(node);
-            if (result == .never) return error.TypeMismatch;
             const expr = p.tree.nodeData(node).opt_node.unwrap();
+            if (result == .never) return s.rejectNeverReturn(p.tree.nodeToSpan(expr orelse node));
             if (operand != .void_value or (result != .plain_void and result != .error_void)) {
                 const value = expr orelse return error.UnsupportedBody;
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(value))).?;
@@ -62058,19 +62109,25 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
     if (!bits.is_var_args and (!bits.is_noinline or cc != .@"inline")) return;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
-    if (bits.is_var_args) {
-        var it = proto.iterate(&p.tree);
-        while (it.next()) |param| {
-            const token = param.anytype_ellipsis3 orelse continue;
-            if (p.tree.tokenTag(token) != .ellipsis3) continue;
-            const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(cc)});
-            s.report(file, p.tree.tokenToSpan(token), .{ .lowering = message });
-            try s.addNote(&s.diagnostic.?, file, p.tree.tokenToSpan(token), "supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'");
-            return error.UnsupportedCallConv;
-        }
-        unreachable;
-    }
+    if (bits.is_var_args) return s.rejectVariadicProto(file, proto, cc);
     s.report(file, p.tree.nodeToSpan(proto.ast.callconv_expr.unwrap().?), .{ .lowering = "'noinline' function cannot have calling convention 'inline'" });
+    return error.UnsupportedCallConv;
+}
+
+fn rejectVariadicProto(s: *Sema, file: *const Files.File, proto: Ast.full.FnProto, cc: FunctionType.Convention) !void {
+    const tree = &file.program.tree;
+    var it = proto.iterate(tree);
+    while (it.next()) |param| {
+        const token = param.anytype_ellipsis3 orelse continue;
+        if (tree.tokenTag(token) == .ellipsis3) return s.invalidVariadic(file, tree.tokenToSpan(token), cc);
+    }
+    unreachable;
+}
+
+fn invalidVariadic(s: *Sema, file: *const Files.File, span: Ast.Span, cc: FunctionType.Convention) anyerror {
+    const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(cc)});
+    s.report(file, span, .{ .lowering = message });
+    try s.addNote(&s.diagnostic.?, file, span, "supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'");
     return error.UnsupportedCallConv;
 }
 
@@ -70832,7 +70889,7 @@ fn structLabels(s: *Sema, ref: Inst.Ref) ![]const []const u8 {
 
 fn fieldAttributeAlignment(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref) !std.mem.Alignment {
     const a = try s.alignmentValue(ref);
-    if (a == .invalid) return s.alignmentFailure(s.file, s.builtinArg(s.baseline.toOffset(node), 4), a.invalid);
+    if (a == .invalid) return s.alignmentFailure(s.file, s.builtinArgNode(node, 4), a.invalid);
     return a.valid;
 }
 
@@ -70956,6 +71013,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
 fn reifyFn(s: *Sema, i: Inst.Index, baseline: Ast.Node.Index) !*const FunctionType {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyFn, p.data(i).extended.operand).data;
+    const node = args.node.toAbsolute(baseline);
     const types_inst = (try fnOperand(p, args.param_types)).toIndex() orelse return error.TypeMismatch;
     const types = try aggregate.referenceOperands(&p.zir, types_inst) orelse return error.UnsupportedSignature;
     if (types.len > Program.max_parameters) return error.UnsupportedSignature;
@@ -70966,16 +71024,14 @@ fn reifyFn(s: *Sema, i: Inst.Index, baseline: Ast.Node.Index) !*const FunctionTy
     for (params, types, attrs) |*param, ty, attr| {
         const slot = try s.prototypeSlot(ty);
         const kind = try typeId(slot.*);
-        if (kind == .@"opaque" or kind == .noreturn) return error.TypeMismatch;
+        if (kind == .@"opaque" or kind == .noreturn) {
+            try s.rejectSlotType(s.file, s.constructorSpan(node, 0), slot.*, .parameter);
+        }
         var buf: [1]aggregate.InitField = undefined;
         const fields = try attributeFields(p, attr, &buf);
         if (fields.len != 0 and !std.mem.eql(u8, fields[0].name, "noalias")) return error.TypeMismatch;
         const is_noalias = fields.len != 0 and try attributeBool(fields[0].operand);
-        if (is_noalias and kind != .pointer) switch (slot.*) {
-            .optional_pointer_type => |ptr| if (ptr.attrs.allow_zero) return error.TypeMismatch,
-            .type_value => |v| if (v != .single_pointer or v.single_pointer.allow_zero) return error.TypeMismatch,
-            else => return error.TypeMismatch,
-        };
+        if (is_noalias and !allowsNoalias(slot.*, kind)) return s.typeDiagnostic(s.builtinArgNode(node, 0), "non-pointer parameter declared noalias", .{}, &.{});
         param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = is_noalias };
     }
     const f = try s.arena.create(FunctionType);
@@ -70989,17 +71045,41 @@ fn reifyFn(s: *Sema, i: Inst.Index, baseline: Ast.Node.Index) !*const FunctionTy
             f.varargs = try attributeBool(field.operand);
         } else return error.TypeMismatch;
     }
-    if (f.varargs and f.convention != .c) {
-        const span = s.constructorSpan(args.node.toAbsolute(baseline), 3);
-        const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(f.convention)});
-        s.report(s.file, span, .{ .lowering = message });
-        try s.addNote(&s.diagnostic.?, s.file, span, "supported calling conventions: 'x86_64_sysv', 'x86_64_x32', 'x86_64_win'");
-        return error.UnsupportedCallConv;
-    }
+    if (f.varargs and f.convention != .c) return s.invalidVariadic(s.file, s.constructorSpan(node, 3), f.convention);
     return f;
 }
 
 const SlotUse = enum { parameter, result, error_payload };
+
+fn allowsNoalias(ty: Local, kind: std.lang.TypeId) bool {
+    if (kind == .pointer) return true;
+    return switch (ty) {
+        .optional_pointer_type => |ptr| !ptr.attrs.allow_zero,
+        .type_value => |v| v == .single_pointer and !v.single_pointer.allow_zero,
+        else => false,
+    };
+}
+
+fn parameterSpan(p: *const Program, baseline: Ast.Node.Index, param: Inst.Index) Ast.Span {
+    const token = p.data(param).pl_tok.src_tok.toAbsolute(p.tree.firstToken(baseline));
+    return p.tree.tokenToSpan(switch (p.tree.tokenTag(token - 1)) {
+        .keyword_noalias, .keyword_comptime => token - 1,
+        else => token,
+    });
+}
+
+pub fn reportNoalias(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, param: Inst.Index) void {
+    s.report(file, parameterSpan(&file.program, baseline, param), .{ .lowering = "non-pointer parameter declared noalias" });
+}
+
+fn checkPointerChild(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index) !void {
+    const p = &file.program;
+    const ptr = p.zir.extraData(Inst.PtrType, p.data(i).ptr_type.payload_index).data;
+    if (try p.typeOperand(ptr.elem_type) != .noreturn_type) return;
+    const source = p.tree.fullPtrType(ptr.src_node.toAbsolute(baseline)) orelse return error.TypeMismatch;
+    s.report(file, p.tree.nodeToSpan(source.ast.child_type), .{ .lowering = "pointer to noreturn not allowed" });
+    return error.TypeMismatch;
+}
 
 fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: SlotUse) !void {
     switch (ty) {
@@ -71009,7 +71089,7 @@ fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: SlotUse) !void {
         else => return,
     }
     const p = &s.file.program;
-    const span = if (use == .parameter) p.tree.tokenToSpan(p.data(inst).pl_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))) else blk: {
+    const span = if (use == .parameter) parameterSpan(p, s.baseline, inst) else blk: {
         const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
         if (p.tag(inst) == .error_union_type) break :blk p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[1]);
         var buf: [1]Ast.Node.Index = undefined;
@@ -71067,6 +71147,11 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
             const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
             f.convention = try convention(p, try fnOperand(p, ref));
         }
+        if (f.varargs and f.convention != .c) {
+            var buf: [1]Ast.Node.Index = undefined;
+            const proto = p.tree.fullFnProto(&buf, p.data(func).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedCallConv;
+            try s.rejectVariadicProto(s.file, proto, f.convention);
+        }
     }
     var noalias_bits = Program.generic.noaliasBits(p.zir, func, info);
     for (info.param_body[0..params.len], params) |i, *param| {
@@ -71078,6 +71163,10 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         if (extra.data.type.is_generic) continue;
         param.ty = try s.prototypeSlot(try p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)));
         try s.checkSlotType(i, param.ty.?.*, .parameter);
+        if (param.is_noalias and !allowsNoalias(param.ty.?.*, try typeId(param.ty.?.*))) {
+            s.reportNoalias(s.file, s.baseline, i);
+            return error.UnsupportedSignature;
+        }
     }
     if (info.ret_ty_is_generic) {
         // The reflected return is null in both cases, but !T still owns a

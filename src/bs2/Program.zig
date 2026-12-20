@@ -8552,7 +8552,10 @@ pub fn resolveFunction(p: *const Program, columns: Allocator, decl: Decl, instan
         return .{ .body = info.body, .params = params, .signature = sig };
     }
     if (naked and info.total_params_len != 0) return error.UnsupportedSignature;
-    var function_info = try p.parameters(columns, decl, info, noalias_bits, variadic, c_convention, resolver, context, site);
+    var function_info = p.parameters(columns, decl, info, noalias_bits, variadic, c_convention, resolver, context, site) catch |err| {
+        if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature) try resolver.checkInvalidSlot(decl, info, site.*);
+        return err;
+    };
     if (naked) {
         switch (function_info.signature.result) {
             .never, .plain_void => {},
@@ -9741,7 +9744,6 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     const params = info.param_body[0..info.total_params_len];
     const result_type = p.functionResult(decl, info, resolver, context, c_abi) catch |err| result: {
         site.* = .result;
-        if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature) try resolver.checkOpaqueResult(decl, info);
         if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature and decl.linkage == .@"export" and info.ret_ty_body.len != 0) {
             if (try p.vectorField(try p.result(info.ret_ty_body))) |field| {
                 if (!resolver.deferAbi(.result)) return err;
@@ -10181,7 +10183,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     while (noalias_bits != 0) : (noalias_bits &= noalias_bits - 1) {
         const index = @ctz(noalias_bits);
         errdefer site.* = .{ .parameter = index };
-        if (!sig.runtime(index) or sig.passing[index] == .value or sig.passing[index] == .array_value or sig.passing[index] == .minimal) return error.UnsupportedSignature;
+        if (!sig.runtime(index) or sig.passing[index] == .value or sig.passing[index] == .array_value or sig.passing[index] == .minimal) {
+            if (@TypeOf(resolver) != @TypeOf(null)) resolver.sema.reportNoalias(resolver.file, decl.src_node, params[index]);
+            return error.UnsupportedSignature;
+        }
     }
     return .{ .body = info.body, .params = params, .signature = sig };
 }
