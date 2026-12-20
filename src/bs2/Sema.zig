@@ -84179,6 +84179,8 @@ const ArgumentBinding = struct {
         if (value == .undefined_value) return .{ .singleton = .undefined };
         if (value == .type_value) return .{ .type_arg = value.type_value };
         if (value == .inline_array_type) return named.inlineLocal(index, value);
+        if (value == .nominal_type) if (value.nominal_type.structDeclaration()) |d|
+            return .{ .inline_struct = .{ .declared = d } };
         if (value == .struct_type and value.struct_type == .declared and value.struct_type.declared.schema().layout == .@"packed")
             return .{ .inline_struct = value.struct_type };
         if (value == .record_type) return .{ .record_type = value.record_type };

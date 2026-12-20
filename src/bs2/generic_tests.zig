@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime anytype factory captures a struct from a namespace path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct {
+        \\    pub const core = struct {
+        \\        pub const implementation = struct {
+        \\            pub const Item = struct { pub const width = 42; };
+        \\        };
+        \\    };
+        \\};
+        \\fn Box(comptime T: anytype) type {
+        \\    return struct { pub const size = T.width; };
+        \\}
+        \\const Result = Box(Ns.core.implementation.Item);
+        \\export fn start() u8 { const T = Result; return T.size; }
+    , "start", 42);
+}
+
 test "a namespace reexports a guarded root type call through its own import" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
