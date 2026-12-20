@@ -3441,6 +3441,25 @@ test "factory result forwards a specialized record with an array field" {
     , "start", 10);
 }
 
+test "a qualified result factory branches on a constant enum method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum(u6) {
+        \\    one, two, four,
+        \\    fn bytes(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\const ns = struct {
+        \\    fn Pick(comptime a: A) type {
+        \\        if (a.bytes() == 4) return u32;
+        \\        return u8;
+        \\    }
+        \\};
+        \\fn amount(comptime a: A) ns.Pick(a) { if (a == .four) return 300; return 7; }
+        \\export fn start() u8 { return @intCast(amount(.four) - 270 + amount(.one)); }
+    , "start", 37);
+}
+
 test "computed result follows the scalar or vector shape of a runtime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

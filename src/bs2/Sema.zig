@@ -61241,6 +61241,23 @@ fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir
     return if (comparison) info else null;
 }
 
+// A type factory can branch on a constant enum's integer representation.
+// Expand only straight-line projections, leaving all effects to the interpreter.
+fn enumProjectionBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir.FnInfo {
+    if (decl.decl.linkage != .normal or sig.result != .scalar or sig.result.scalar != .integer) return null;
+    if (sig.count != 1 or !sig.runtime(0) or sig.passing[0] != .value) return null;
+    const p = &decl.file.program;
+    const func = (p.result(decl.decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+    const info = p.zir.getFnInfo(func);
+    var projection = false;
+    for (info.body) |inst| switch (p.tag(inst)) {
+        .dbg_stmt, .restore_err_ret_index_unconditional, .ret_node, .int, .as_node, .shl, .shr, .as_shift_operand, .typeof_log2_int_type => {},
+        .backing_int => projection = true,
+        else => return null,
+    };
+    return if (projection) info else null;
+}
+
 // A borrowed enum cannot enter a persistent linkage name. Both receiver
 // methods and calls through a nested type alias expand in the current unit.
 fn borrowedMethod(s: *Sema, file: *const Files.File, factory: *Program.Factory, i: Inst.Index) !CallScope {
@@ -63860,12 +63877,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         return err;
     };
     const result_borrow = output.borrow;
+    var folded_projection = false;
     if (s.evaluation.depth != 0 and runtime_result and s.inline_depth < 16) {
         for (frame.words()) |ref| {
             if (s.values.items[ref].kind != .constant) break;
         } else if (comparisonBody(decl, &sig)) |body| {
             expansion = body;
             inline_only = true;
+        } else if (s.foldingLocals() and named.enums[0] != null) {
+            if (enumProjectionBody(decl, &sig)) |body| {
+                expansion = body;
+                inline_only = true;
+                folded_projection = true;
+            }
         }
     }
     // Keep inline float constructors in this frame: their constant bits can
@@ -63921,8 +63945,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
         // Expansion removes the call frame. Keep its quota charge on the
         // executed path, after the arguments and before the callee body.
+        // A folded projection leaves no IR for the interpreter to charge.
         if (s.query_depth == 0 and !runtime_call) {
-            if (kind == .emitted and s.evaluation.depth != 0)
+            if (kind == .emitted and s.evaluation.depth != 0 and !folded_projection)
                 _ = try s.add(.{ .width = .byte, .kind = .comptime_branch })
             else
                 try s.chargeBranch(i);
