@@ -12030,7 +12030,7 @@ const LayoutQuery = struct {
                 if (ty == .layout_int and rows == null) return q.wideElement(ty.layout_int);
                 if (ty == .single_pointer and (!ty.single_pointer.optional or ty.single_pointer.child == .scalar))
                     return .{ .address = try ty.single_pointer.addressElement() };
-                if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
+                if (ty == .pointer) return Program.Element.fromPointerInfo(ty.pointer);
                 if (ty == .vector) {
                     _ = ty.vector.storageLane() catch return error.UnsupportedVectorValue;
                     _ = try ty.vector.layout();
@@ -23962,7 +23962,7 @@ pub const NamedParams = struct {
         } else if (child == .union_type)
             try params.sema.unionSliceElement(child.union_type)
         else if (child == .type_value and child.type_value == .pointer)
-            .{ .slice = try .fromInfo(child.type_value.pointer) }
+            try Program.Element.fromPointerInfo(child.type_value.pointer)
         else switch (try params.runtimeResult(child)) {
             .plain_void => .{ .scalar = .void_value },
             .scalar => |scalar| .{ .scalar = scalar },
@@ -40207,10 +40207,10 @@ fn backedField(s: *Sema, attr: RecordAttributes, elem: Program.Element) !bool {
         const u = elem.union_storage;
         return ty.index == u.inst and std.mem.eql(u8, ty.file.path, u.ordinary_file.?);
     }
-    if (elem == .slice) {
+    if (elem == .slice or (elem == .address and elem.address.passing.isMany())) {
         const ty = try attr.fieldType(s);
         if (ty != .type_value or ty.type_value != .pointer) return false;
-        return elem.same(.{ .slice = try .fromInfo(ty.type_value.pointer) });
+        return elem.same(try Program.Element.fromPointerInfo(ty.type_value.pointer));
     }
     if (elem == .scalar and elem.scalar == .integer) {
         const ty = try attr.fieldType(s);

@@ -2990,6 +2990,12 @@ pub const Element = union(enum) {
         }
     };
 
+    pub fn fromPointerInfo(ptr: pointer.Info) !Element {
+        if (ptr.size == .slice) return .{ .slice = try .fromInfo(ptr) };
+        if (ptr.size != .many or ptr.attrs.alignment != null or (ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
+        return .{ .address = .init(ptr.child, ptr.passing()) };
+    }
+
     pub fn sliceType(ptr: pointer.Type) !Element {
         if (!ptr.passing.isSlice() or ptr.passing.allowZero() or ptr.passing == .slice_string) return error.UnsupportedSignature;
         return .{ .slice = .{

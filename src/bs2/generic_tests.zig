@@ -8217,6 +8217,18 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         try tests.checkFiles(&s, &files, "start", 43);
     }
     const rows = files[0].bytes;
+    files[0].bytes = "const lib = @import(\"lib.zig\");" ++ state ++ "id: u64, cost: [*]u8 }) };" ++
+        \\fn run(state: *State) u8 {
+        \\    var buf = [_]u8{ 3, 41, 7 };
+        \\    var data = [_][*]u8{ &buf, buf[1..].ptr };
+        \\    const bytes: [*]u8 = @ptrCast(&data);
+        \\    const xs = state.table.column(.cost, bytes);
+        \\    xs[1][0] += 2;
+        \\    return buf[1];
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 43);
     files[0].bytes = "const lib = @import(\"lib.zig\");" ++ state ++ "id: u64, cost: []const u8 }) };" ++
         \\fn run(state: *State) u8 {
         \\    var data = [_][]const u8{ "first", "*" };
