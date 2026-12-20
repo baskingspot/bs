@@ -3123,6 +3123,40 @@ test "an erased writer stores the reflected void error result" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a fallible factory result reflects each callback and short circuits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Counter = struct { value: u8 };
+        \\fn Box(T: type) type { return struct {
+        \\    token: ?*Counter, result: T,
+        \\    fn take(b: *@This()) T {
+        \\        const n = b.token orelse return b.result;
+        \\        n.value += 1;
+        \\        b.token = null;
+        \\        return b.result;
+        \\    }
+        \\}; }
+        \\const Failure = error{Busy};
+        \\fn run(f: anytype, n: *Counter, fail: bool) Failure!Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\    if (fail) return error.Busy;
+        \\    return .{ .token = n, .result = f() };
+        \\}
+        \\fn nothing() void {}
+        \\fn answer() u8 { return 40; }
+        \\export fn start() u8 {
+        \\    var n = Counter{ .value = 0 };
+        \\    var a = run(nothing, &n, false) catch return 1;
+        \\    a.take();
+        \\    a.take();
+        \\    var b = run(answer, &n, false) catch return 2;
+        \\    if (b.take() != 40) return 3;
+        \\    _ = run(answer, &n, true) catch return b.take() + n.value;
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "a computed factory result reflects the callback parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

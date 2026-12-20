@@ -68316,9 +68316,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, try s.infer(ref, depth + 1, null)));
     if (result == .error_void or result == .plain_void) {
+        const tag = if (ref.toIndex()) |i| p.tag(i) else null;
         if (try s.findLocal(ref)) |local| {
             if (local != .void_value) return s.invalidVoidReturn(node, ref, depth, local);
-        } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .deref) {
+        } else if (tag == .deref or tag == .field_ptr_load) {
             const value = try s.infer(ref, depth + 1, null);
             if (value != .void_value) return s.invalidVoidReturn(node, ref, depth, value);
         } else if (ref != .void_value) {
