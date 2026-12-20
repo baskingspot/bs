@@ -38263,6 +38263,17 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
 fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     const owner = (try p.typeOperand(ty)).toIndex() orelse return null;
+    if (p.tag(owner) == .field_type_ref) {
+        const args = try p.memberArgs(owner);
+        const name = args.literal orelse return null;
+        const parent = (try s.nominalLocal(args.owner) orelse return null).nominal_type;
+        const source = &parent.file.program;
+        if (parent.pointer_mutable != null or source.data(parent.index).extended.opcode != .union_decl) return null;
+        const member = try aggregate.member(&source.zir, parent.index, name) orelse return error.MissingMember;
+        const body = member.payload.body orelse return null;
+        const child = namespace.structIndex(&source.zir, try source.result(body)) orelse return null;
+        return try s.unionRecord(parent.file, parent.index, child);
+    }
     if (s.locals.get(owner.toRef())) |local| if (local == .record_type) {
         const record = local.record_type.record;
         _ = try s.observeRecord(record);
@@ -42659,7 +42670,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const target: SwitchDestination = .{
                     .dest = init_field.result_location,
                     .target = i,
-                    .slot = .{ .record = .{ .ptr = dst, .ty = child, .optional = true } },
+                    .slot = .{ .record = .{ .ptr = dst, .ty = child, .local_borrow = null } },
                 };
                 try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth);
                 continue;
@@ -48048,14 +48059,14 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 if (stores.values.count() != 0) return error.UnsupportedExpression;
                 const elem = try s.recordElement(ty);
                 if (elem != .record) return error.UnsupportedExpression;
-                const ptr = try s.stackSpace(elem.record.layout);
+                var local: RecordValue = .{ .ptr = try s.stackSpace(elem.record.layout), .ty = elem.record };
                 const target: SwitchDestination = .{
                     .dest = dest,
                     .target = i,
-                    .slot = .{ .record = .{ .ptr = ptr, .ty = elem.record, .optional = false } },
+                    .slot = .{ .record = .{ .ptr = local.ptr, .ty = elem.record, .local_borrow = &local.borrows_local } },
                 };
                 try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth);
-                return .{ .local = .{ .record = .{ .ptr = ptr, .ty = elem.record } } };
+                return .{ .local = .{ .record = local } };
             };
             defer s.endSelection(i, sel);
             if (sel.capture != .none or sel.tag_capture) return error.UnsupportedExpression;
@@ -59427,7 +59438,9 @@ fn bindSwitchConst(s: *Sema, inst: Inst.Index, binding: Inst.Index, result: Prog
 
 const SwitchDestination = struct {
     dest: Inst.Ref,
-    slot: union(enum) { tagged: UnionSlot, record: struct { ptr: ir.Ref, ty: *const Program.Record, optional: bool } },
+    // A local joins the borrow of every live arm. An optional field has
+    // no local binding and must reject any borrow from this frame.
+    slot: union(enum) { tagged: UnionSlot, record: struct { ptr: ir.Ref, ty: *const Program.Record, local_borrow: ?*bool } },
     target: Inst.Index,
 
     // The first prong identifies the pending field. Check each live write
@@ -59503,7 +59516,14 @@ const SwitchDestination = struct {
                 if (store.lhs != d.dest) return error.UnsupportedBody;
                 if (d.slot == .record) {
                     const child = d.slot.record;
-                    if (!child.optional or store.rhs != .null_value or stores.values.count() != 0) return error.UnsupportedBody;
+                    if (stores.values.count() != 0) return error.UnsupportedBody;
+                    if (child.local_borrow) |borrow| {
+                        if (child.ty.hasBorrow(.writable) or child.ty.hasBorrow(.record_address) or child.ty.hasBorrow(.context)) return error.UnsupportedBody;
+                        const source = try s.recordOperand(store.rhs, child.ty, depth + 1);
+                        borrow.* = borrow.* or source.borrows_local;
+                        return s.copyRecordFields(child.ptr, source);
+                    }
+                    if (store.rhs != .null_value) return error.UnsupportedBody;
                     return s.storePresence(child.ptr, child.ty.layout, .{ .known = false });
                 }
                 var rhs = store.rhs;
@@ -59522,7 +59542,7 @@ const SwitchDestination = struct {
                     const nested = try stores.record(&p.zir, last, try s.arena.alloc(aggregate.InitField, child.ty.fields.len));
                     if (try s.initRecord(child.ptr, 0, child.ty, nested, &stores, depth + 1)) return error.UnsupportedBody;
                     if (stores.values.count() != 0) return error.UnsupportedBody;
-                    if (!child.optional) return;
+                    if (child.local_borrow != null) return;
                     return s.storePresence(child.ptr, child.ty.layout, .{ .known = true });
                 }
                 var fields: [1]aggregate.InitField = undefined;

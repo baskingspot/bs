@@ -117,6 +117,58 @@ test "switch captures a qualified enum from an optional union slot" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ tail, "start"));
 }
 
+test "switch initializes an imported union field type from a capture or a literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Api = @import("api.zig");
+        \\fn read(n: u8) error{Invalid}!u8 {
+        \\    const value = Api.get(n);
+        \\    const row: @FieldType(Api.Value, "row") = switch (value) {
+        \\        .row => |r| r,
+        \\        .empty => .{ .bytes = &.{}, .bias = 3 },
+        \\        else => return error.Invalid,
+        \\    };
+        \\    return if (row.bytes.len == 0) row.bias else row.bytes[0] + row.bias;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(2)) |_| return 1 else |_| {}
+        \\    return (read(0) catch return 2) + (read(1) catch return 3);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Value = union(enum) { empty, row: struct { bytes: []const u8, bias: u8 }, invalid };
+        \\pub fn get(n: u8) Value {
+        \\    if (n == 0) return .empty;
+        \\    if (n == 1) return @unionInit(Value, "row", .{ .bytes = "!", .bias = 6 });
+        \\    return .invalid;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "switch initializes a record without losing a local borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { bytes: []const u8 };
+        \\fn select(n: u8) []const u8 {
+        \\    const data = [_]u8{n};
+        \\    const source = Row{ .bytes = &data };
+        \\    const row: Row = switch (n) {
+        \\        0 => source,
+        \\        else => .{ .bytes = "*" },
+        \\    };
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 { return select(0)[0]; }
+    ;
+    try tests.checkSource(&s, head ++ "return if (row.bytes[0] == 0) \"*\" else \"!\";" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return row.bytes;" ++ tail, "start"));
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
