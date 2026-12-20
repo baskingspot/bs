@@ -38,6 +38,30 @@ test "inline for captures qualified packed array constants" {
     , "start"));
 }
 
+test "generic aligned pointer to a packed record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct {
+        \\    marker: u32,
+        \\    bits: Bits,
+        \\    const Bits = packed struct(u32) { flag: bool, count: u31 };
+        \\    const Other = packed struct(u32) { flag: bool, count: u31 };
+        \\};
+        \\const Context = struct { state: *State };
+        \\fn read(comptime T: type, p: *align(@alignOf(u32)) const T) u32 { return p.count; }
+        \\export fn start() u32 {
+        \\    var state: State = .{ .marker = 7, .bits = .{ .flag = true, .count = 42 } };
+        \\    return sample(.{ .state = &state });
+        \\}
+        \\fn sample(ctx: Context) u32 {
+        \\    return read(State.
+    ;
+    const tail = ", &ctx.state.bits); }";
+    try tests.checkSource(&s, head ++ "Bits" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "indexed record store preserves neighboring packed bits and the other element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

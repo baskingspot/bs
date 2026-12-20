@@ -45284,7 +45284,7 @@ fn pointedPacked(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Packe
     const ns = s.incomplete_types.get(ptr.identity orelse return null) orelse return null;
     const record = try s.packedNamespace(ns) orelse return null;
     if (ptr.optional) return error.TypeMismatch;
-    return .{ .ptr = ptr.ptr, .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .alignment = ptr.alignment, .writable = ptr.writable, .borrowed = true };
+    return .{ .ptr = ptr.ptr, .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .alignment = ptr.alignment, .writable = ptr.writable, .borrowed = !ptr.local };
 }
 
 fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
@@ -45342,7 +45342,7 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
                 .slot = .{ .ty = .{ .record = child }, .offset = 0 },
                 .writable = r.writable(object),
                 .alignment = r.ty.fieldPointer(r.field_alignment, f),
-                .borrowed = r.borrow != .none,
+                .borrowed = r.borrow != .none and !r.local_projection,
             };
         }
         if (local != .incomplete_pointer) return null;
@@ -45353,7 +45353,7 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
         if (f.value != .packed_record) return null;
         if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
         const child = try s.packedChild(f.value.packed_record);
-        return .{ .ptr = try s.fieldPtr(ptr.ptr, f.offset), .carrier = child.carrier, .slot = .{ .ty = .{ .record = child }, .offset = 0 }, .writable = ptr.writable, .borrowed = true };
+        return .{ .ptr = try s.fieldPtr(ptr.ptr, f.offset), .carrier = child.carrier, .slot = .{ .ty = .{ .record = child }, .offset = 0 }, .writable = ptr.writable, .borrowed = !ptr.local };
     };
     const member = try parent.member(p.zir.nullTerminatedString(field.field_name_start));
     return member;
@@ -86926,8 +86926,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (sig.passing[index].isSingle()) {
                 const ptr = try s.packedTarget(arg, depth) orelse blk: {
                     const ref = arg.toIndex() orelse return error.TypeMismatch;
-                    if (p.tag(ref) == .field_ptr_named) {
-                        const field = try s.indexedField(ref, depth);
+                    if (p.tag(ref) == .field_ptr or p.tag(ref) == .field_ptr_named) {
+                        const field = try s.infer(arg, depth + 1, null);
                         if (field != .packed_ptr) return error.TypeMismatch;
                         break :blk field.packed_ptr;
                     }
@@ -86940,7 +86940,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     break :blk PackedPointer{ .ptr = addr, .carrier = ty.carrier, .slot = .{ .ty = .{ .record = ty }, .offset = 0 }, .writable = false };
                 };
                 frame.inputs[span.start] = try ptr.argument(s, record.*, sig.passing[index]);
-                frame.local.data = true;
+                if (!ptr.borrowed) frame.local.data = true;
                 continue;
             }
             if (sig.passing[index] != .value) return error.UnsupportedSignature;
