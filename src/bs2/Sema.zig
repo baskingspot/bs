@@ -14786,7 +14786,9 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
     if (symbol) |key| {
+        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
         const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
+        s.evaluation.budget.restore(saved);
         const frozen = result.result.record;
         var tree: LiteralTree = .{};
         _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
@@ -68264,6 +68266,27 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     if (optional and arg == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
+    if (!writable and elem == .incomplete and elem.incomplete != null and p.tag(address) == .field_ptr_named) {
+        const field = try p.namedField(address);
+        const obj = try s.localAt(field.object, depth + 1) orelse return error.TypeMismatch;
+        const ty = s.nominalIdentity(obj) orelse return error.TypeMismatch;
+        if (ty.pointer_mutable != null) return error.TypeMismatch;
+        const name = try s.stringArgument(field.name.toRef(), depth + 1);
+        const scope = try s.containerMethodScope(ty.file.path, ty.index);
+        if (scope != .file_namespace) return error.UnsupportedExpression;
+        const source = &ty.file.program;
+        const index = try names.findMember(&source.zir, .file, source.zir.typeDecls(ty.index), name) orelse return error.MissingMember;
+        const decl = source.zir.getDeclaration(index);
+        if (ty.file != s.file and !decl.is_pub) return error.PrivateFunction;
+        try source.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.type_body == null) return error.UnsupportedExpression;
+        const bound: Files.ScalarDecl = .{ .file = ty.file, .owner = ty.index, .decl = decl, .index = null };
+        const data = try s.dataDecl(bound);
+        var walk: ScalarWalk = .{};
+        try walk.reached.append(s.arena, scope.file_namespace);
+        const value = try s.readRecordConstant(bound, &walk, data.symbol) orelse return error.TypeMismatch;
+        return s.borrowedAddress(value, elem, false, alignment);
+    }
     const cursor = if (p.tag(address) == .load) s.cursorAt(p.data(address).un_node.operand) else null;
     if (p.tag(address) == .@"try" and !s.locals.contains(arg)) _ = try s.nestedTry(address, depth + 1);
     const source: Inst.Ref = switch (p.tag(address)) {

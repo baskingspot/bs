@@ -104,6 +104,28 @@ test "a local array of const pointers checks its nominal pointee on store and re
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Cpu.Model" ++ store ++ "array[1].n = 3;" ++ tail, "start"));
 }
 
+test "reflected addresses preserve the member's type, value and initializer quota" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn build(n: usize) u8 { var i: usize = 0; while (i < n) : (i += 1) {} return 42; }
+        \\const R = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\fn run(comptime T: type) u8 {
+        \\    const names = @typeInfo(T).@"struct".decl_names;
+        \\    var ptrs: [names.len]*const R = undefined;
+        \\    for (names, 0..) |name, i| ptrs[i] = &@field(T, name);
+        \\    return ptrs[0].n - ptrs[1].n;
+        \\}
+        \\export fn start() u8 { return comptime run(Items); }
+        \\const Items = struct { pub const a: R = .{ .n = build(
+    ;
+    const tail = " = .{ .n = 4 }; };";
+    try tests.checkSource(&s, head ++ "999) }; pub const b: R" ++ tail, "start", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "999) }; pub const b: Other" ++ tail, "start"));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "1000) }; pub const b: R" ++ tail, "start"));
+}
+
 test "returning a record after a helper call rechecks which local address the helper saves" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
