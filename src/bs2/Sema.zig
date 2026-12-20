@@ -33986,11 +33986,17 @@ fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
         slot.* = .{ .ty = name, .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
     }
     var inferred_from: ?[]const u8 = null;
+    var explicit_set: ?error_sets.Set = null;
     var result = f.result orelse return error.UnsupportedExpression;
-    if (result.* == .error_union_type and result.error_union_type.set == .inferred) {
-        const origin = result.error_union_type.set.inferred.origin;
-        const prefix = try s.containerName(origin.file, origin.owner);
-        inferred_from = try s.arena.print("{s}.{s}", .{ prefix, origin.file.program.zir.nullTerminatedString(origin.name) });
+    if (result.* == .error_union_type) {
+        switch (result.error_union_type.set) {
+            .explicit => |set| explicit_set = set,
+            .inferred => |source| {
+                const origin = source.origin;
+                const prefix = try s.containerName(origin.file, origin.owner);
+                inferred_from = try s.arena.print("{s}.{s}", .{ prefix, origin.file.program.zir.nullTerminatedString(origin.name) });
+            },
+        }
         result = result.error_union_type.payload;
     }
     const result_name = switch (result.*) {
@@ -34003,7 +34009,7 @@ fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
         .variadic = f.varargs,
         .convention = if (f.convention == .auto) null else @tagName(f.convention),
         .inferred_from = inferred_from,
-        .result = result_name,
+        .result = if (explicit_set) |set| try s.arena.print("{s}!{s}", .{ try s.errorSetName(set), result_name }) else result_name,
     };
 }
 
@@ -72711,7 +72717,20 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .nominal_type or right == .nominal_type or (left == .struct_type and left.struct_type == .declared) or (right == .struct_type and right.struct_type == .declared)) {
             if (left == .factory or right == .factory) return .{ .known = op == .neq };
             if (left == .reflected_pointer or right == .reflected_pointer) return .{ .known = op == .neq };
-            if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
+            if (left == .type_value or right == .type_value) {
+                const ty = if (left == .type_value) left.type_value else right.type_value;
+                const peer = if (left == .type_value) right else left;
+                if (ty == .single_pointer and peer == .nominal_type) {
+                    const t = peer.nominal_type;
+                    if (t.factory == null) if (t.pointer_mutable) |mutable| {
+                        const id = &t.file.program.zir.instructions.items(.data)[@backingInt(t.index)];
+                        var ptr = Program.Result.Single.init(.{ .incomplete = id }, .forSingle(mutable, false));
+                        ptr.alignment = t.alignment;
+                        return .{ .known = std.meta.eql(ty, ptr.typeValue()) == (op == .eq) };
+                    };
+                }
+                return .{ .known = op == .neq };
+            }
             const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
             return .{ .known = std.meta.eql(a, b) == (op == .eq) };
@@ -89788,6 +89807,13 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
         .never => .{ .type_value = .{ .ref = .noreturn_type } },
         .scalar => |ty| .{ .type_value = try scalarTypeValue(ty) },
         .optional_single => |ty| try optionalPointerShape(ty) orelse return error.UnsupportedSignature,
+        .error_single => |ty| blk: {
+            const set = ty.errors orelse return error.UnsupportedSignature;
+            if (ty.payload.child != .scalar and ty.payload.child != .incomplete) return error.UnsupportedSignature;
+            const payload = try s.arena.create(Local);
+            payload.* = .{ .type_value = ty.payload.typeValue() };
+            break :blk .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = payload } };
+        },
         .slice => |slice| if (slice.elem == .scalar and slice.elem.scalar == .integer and slice.sentinel_bits == null)
             try (PointerPeer{ .elem = slice.elem, .facts = viewFacts(slice, null) }).typeValue()
         else
