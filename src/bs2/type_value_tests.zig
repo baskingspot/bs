@@ -317,6 +317,30 @@ test "nested method returns a sibling record specialized by its parent" {
     , "start", 9);
 }
 
+test "factory method copies a sibling record constant across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Page(comptime n: u8) type {
+        \\    return struct {
+        \\        fn read() Row {
+        \\            var row: Row = Row.initial;
+        \\            row.bytes[1] = n;
+        \\            return row;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Page(3);
+        \\export fn start() u8 { const r = A.read(); return r.bytes[0] + r.bytes[1]; }
+        \\const width = 4;
+        \\const Row = struct {
+        \\    bytes: [width]u8,
+        \\    const initial: Row = .{ .bytes = @splat(
+    ;
+    try tests.checkSource(&s, source ++ "7) }; };", "start", 10);
+    try tests.checkSource(&s, source ++ "16) }; };", "start", 19);
+}
+
 test "nested method reads and calls through a sibling factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();

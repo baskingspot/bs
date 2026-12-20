@@ -43398,6 +43398,10 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         }
     };
     switch (p.tag(i)) {
+        .field_ptr_load => {
+            const record = try s.contextRecordType(type_ref) orelse try s.tryImportRecord(type_ref) orelse return null;
+            return try s.recordCopy(try s.recordOperand(rhs, record, 0));
+        },
         .@"try" => {
             const record = try s.contextRecordType(type_ref) orelse try s.tryImportRecord(type_ref) orelse
                 try s.factoryLayout(try s.initializerFactory(ty) orelse return null);
