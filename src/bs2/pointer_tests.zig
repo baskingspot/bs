@@ -10,6 +10,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic nested addresses preserve the pointer child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u8 {
+        \\    if (@TypeOf(p) != *const *const u8) unreachable;
+        \\    return p.*.*;
+        \\}
+        \\fn outer(p: anytype) u8 {
+        \\    const types = [_]type{ @TypeOf(p), @TypeOf(p.*) };
+        \\    if (types[0] == types[1] or @typeInfo(types[0]).pointer.child != types[1]) unreachable;
+        \\    return read(p.*);
+        \\}
+        \\export fn start() u8 { return outer(&&&@as(u8, 73)); }
+    , "start", 73);
+}
+
 test "nested methods bind enclosing vector aliases by address and by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

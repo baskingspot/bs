@@ -8450,6 +8450,14 @@ pub const Signature = struct {
                 }
                 if (arg_type.type_arg == .pointer and !ptr.many)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
+                if (arg_type.type_arg == .address_array and !ptr.many and !param.optional) {
+                    const array = arg_type.type_arg.address_array;
+                    const shape: NestedArray = .{ .len = array.len, .elem = .{ .address = array.elem } };
+                    sig.arrayParameter(index, .{ .len = array.len, .elem = .{ .integer = .usize } }, if (ptr.writable) .writable else .read_only);
+                    sig.nested_arrays.set(index);
+                    sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                    return;
+                }
                 if (arg_type.type_arg == .array and !ptr.many and !param.optional) {
                     const array = arg_type.type_arg.array;
                     sig.arrayParameter(index, array.ty, if (ptr.writable) .writable else .read_only);

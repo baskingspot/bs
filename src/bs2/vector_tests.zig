@@ -91,6 +91,24 @@ test "vector tuple coerces to an array with padded rows" {
     , "start", 26);
 }
 
+test "generic tuple preserves empty and pointer vectors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn lane(comptime A: type, a: *const A) u8 {
+        \\    if (@typeInfo(A).array.child != ?*const u8) unreachable;
+        \\    return if (a[2] == null) a[1].?.* else 0;
+        \\}
+        \\fn read(t: anytype) u8 {
+        \\    if (@TypeOf(t[0]) != @Vector(0, bool)) unreachable;
+        \\    const v = @typeInfo(@TypeOf(t[1])).vector;
+        \\    const a: [v.len]v.child = t[1];
+        \\    return lane(@TypeOf(a), &a);
+        \\}
+        \\export fn start() u8 { return read(.{ @Vector(0, bool){}, @Vector(3, ?*const u8){ &4, &73, null } }); }
+    , "start", 73);
+}
+
 test "nested record uses its enclosing vector alias and lane defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

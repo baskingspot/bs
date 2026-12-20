@@ -8,6 +8,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dependent overflow tuples pass multiword vectors at runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(2, u129);
+        \\fn same(expected: anytype, actual: @TypeOf(expected)) bool {
+        \\    return @reduce(.And, expected[0] == actual[0]) and @reduce(.And, expected[1] == actual[1]);
+        \\}
+        \\fn check(comptime T: type, x: T) bool {
+        \\    const expected = @addWithOverflow(T{ 1 << 128, 3 }, T{ 1 << 128, 7 });
+        \\    return same(expected, @addWithOverflow(x, T{ 1 << 128, 7 }));
+        \\}
+        \\export fn start() u8 {
+        \\    return if (check(V, V{ 1 << 128, 3 }) and !check(V, V{ 0, 3 })) 7 else 0;
+        \\}
+    , "start", 7);
+}
+
 test "dependent enum literal arguments compare their names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -17943,6 +17943,9 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     if (use == .implicit and s.folded_return != null and (local.* == .boolean or local.* == .float)) return;
     if (local.* == .tuple or local.* == .anonymous) {
         const fields = (if (local.* == .tuple) local.tuple.fields else local.anonymous.ty.fields) orelse return;
+        // A reference in a discarded generic branch doesn't require a
+        // scalar backing slot for a vector. Keep the inline snapshot.
+        for (fields) |field| if (field.ty == .vector) return;
         const slots = try s.arena.create(TupleStorage);
         slots.* = if (local.* == .tuple) try s.storeFields(fields, local.tuple.values, .tuple) else try s.storeFields(fields, local.anonymous.values, .auto);
         slots.read_only = true;
@@ -28413,6 +28416,12 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 }
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base, referenceBase(p, ref));
+                if (p.tag(i) == .ref and (base == .pointer_word or base == .constant_pointer)) {
+                    const child = try s.arena.create(Local);
+                    child.* = base;
+                    if (child.* == .pointer_word) child.pointer_word.binding = null;
+                    return .{ .constant_pointer = child };
+                }
                 if (p.tag(i) == .ref and base == .optional) {
                     const ptr = try s.stackOptional(base.optional);
                     return .{ .scalar_ptr = .{ .ty = .{ .optional = base.optional.ty }, .ptr = ptr, .writable = false, .local_storage = true } };
@@ -33859,6 +33868,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (base == .empty_tuple) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
+        .ref => if (base != ref) try s.infer(base, depth + 1, null) else null,
         .int, .int_big => if (base != ref) numberLocal(try p.integerLiteral(s.arena, base)) else null,
         .load => blk: {
             const ptr = p.data(inst).un_node.operand;
@@ -43963,7 +43973,7 @@ fn typeList(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
     for (values, operands) |*value, operand| {
         value.* = try s.infer(operand, depth + 1, null);
         switch (value.*) {
-            .type_value, .reflected_pointer, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            .type_value, .reflected_pointer, .indirect_type, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
             else => return error.TypeMismatch,
         }
     }
@@ -68777,6 +68787,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
             return .{ .known = equal == (op == .eq) };
         };
+        if ((left == .indirect_type and left.indirect_type.outer_refs != 0) or (right == .indirect_type and right.indirect_type.outer_refs != 0)) {
+            _ = try typeId(if (left == .indirect_type) right else left);
+            const equal = left == .indirect_type and right == .indirect_type and left.indirect_type.same(right.indirect_type);
+            return .{ .known = equal == (op == .eq) };
+        }
         if (left == .enum_array_type or right == .enum_array_type) {
             const equal = left == .enum_array_type and right == .enum_array_type and std.meta.eql(left.enum_array_type, right.enum_array_type);
             return .{ .known = equal == (op == .eq) };
@@ -70766,6 +70781,17 @@ fn opaquePointerShape(local: Local) ?@FieldType(Program.TypeValue, "single_point
     return .{ .child = .{ .incomplete = ptr.identity }, .writable = ptr.writable, .is_volatile = false, .optional = ptr.optional, .alignment = ptr.alignment };
 }
 
+fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
+    return .{ .single_pointer = .{
+        .child = if (a.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null },
+        .writable = a.passing.writableSingle(),
+        .is_volatile = a.passing.isVolatile(),
+        .allow_zero = a.passing.allowZero(),
+        .optional = a.optional,
+        .alignment = null,
+    } };
+}
+
 fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
     if (ty.nested) return null;
     if (ty.passing.isMany()) {
@@ -70794,6 +70820,7 @@ const IndirectType = struct {
     elem: Program.Element,
     layer: enum { slot, optional, payload },
     writable: bool = false,
+    outer_refs: u32 = 0,
 
     fn recordPointer(value: Local) !IndirectType {
         const ty = (try OptionalSingle.fromLocal(value)).ty;
@@ -70819,6 +70846,16 @@ const IndirectType = struct {
             return .{ .elem = .{ .slice = d.child }, .layer = .payload, .writable = d.writable };
         }
         const child = if (value == .constant_pointer) value.constant_pointer.* else value;
+        if (value == .constant_pointer) {
+            var inner = child;
+            var count: u32 = 1;
+            while (inner == .constant_pointer) : (count += 1) inner = inner.constant_pointer.*;
+            if (inner == .pointer_word) {
+                const word = inner.pointer_word;
+                if (word.size != .one or !word.value.integerPeer() or word.value.ty.alignment != null) return null;
+                return .{ .elem = .{ .address = .{ .child = word.value.ty.child.scalar.integer, .passing = word.value.ty.passing, .optional = word.optional } }, .layer = .payload, .outer_refs = count };
+            }
+        }
         if (child != .optional_single) return null;
         const ty = child.optional_single.ty;
         if (ty.nested or ty.passing != .read_only or ty.alignment != null) return null;
@@ -70831,14 +70868,17 @@ const IndirectType = struct {
             .optional_single => |v| v.local_storage,
             .record => |r| r.local_projection or r.borrows_local,
             .descriptor => |d| d.local_storage,
-            .constant_pointer => |p| p.optional_single.local_storage,
+            .constant_pointer => |p| p.* != .optional_single or p.optional_single.local_storage,
             else => unreachable,
         };
     }
 
     fn matches(ty: IndirectType, s: *Sema, value: Local) bool {
-        const other = of(s, value) orelse return false;
-        if (ty.layer != other.layer or ty.writable != other.writable) return false;
+        return ty.same(of(s, value) orelse return false);
+    }
+
+    fn same(ty: IndirectType, other: IndirectType) bool {
+        if (ty.layer != other.layer or ty.writable != other.writable or ty.outer_refs != other.outer_refs) return false;
         if (ty.elem == .record) return other.elem == .record and ty.elem.record.sameType(other.elem.record);
         return ty.elem.same(other.elem);
     }
@@ -73014,6 +73054,10 @@ fn fixedStruct(s: *Sema, element: Local) !?*const Program.StructFields {
 fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const TupleField {
     const fields = try s.evaluation.scratch.alloc(TupleField, elements.len);
     for (elements, fields) |element, *field| {
+        if (element.hasLanes()) {
+            field.* = .{ .ty = try vectorTypeValue(vectorLen(element), s.vectorElement(element).scalar) };
+            continue;
+        }
         const ty: Program.TypeValue = switch (element) {
             .tuple, .anonymous => {
                 field.* = .{ .ty = .{ .nested_struct = try s.fixedStruct(element) orelse return null }, .fixed = .{ .bits = 0 } };
@@ -73049,7 +73093,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 field.* = .{ .ty = .{ .single_pointer = .{ .child = .{ .incomplete = ptr.identity }, .writable = ptr.writable, .is_volatile = false, .optional = false, .alignment = null } } };
                 continue;
             },
-            .pointer, .scalar_ptr, .optional_single, .slice_ptr => {
+            .empty_vector, .indirect_vector, .pointer, .scalar_ptr, .optional_single, .slice_ptr => {
                 // Keep the address and its borrow in the value, never in a type default.
                 if (element == .slice_ptr and (element.slice_ptr.elem != .scalar or element.slice_ptr.elem.scalar != .integer)) return null;
                 field.* = .{ .ty = if (element == .slice_ptr)
@@ -73133,7 +73177,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
         };
         element.* = try s.inferArgument(null, operand, depth + 1);
-        if (element.hasLanes()) continue;
+        if (element.hasLanes() or element.* == .empty_vector or element.* == .indirect_vector) continue;
         if (element.* == .sequence) {
             const seq = element.sequence;
             if (seq.array and seq.elem == .scalar) {
@@ -73285,6 +73329,14 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
+        .empty_vector => needs_expansion = true,
+        .indirect_vector => |v| {
+            if (is_comptime) return error.RuntimeArgument;
+            if (v.ty.lane.isPointer()) {
+                frame.local.data = true;
+                needs_expansion = true;
+            }
+        },
         .union_value => |v| {
             if (is_comptime) return error.RuntimeArgument;
             // Expand the snapshot with its active field, including any loan
@@ -80113,6 +80165,8 @@ const ArgumentBinding = struct {
             for (value.tuple.values, shape, 0..) |element, *field, n| {
                 const field_ty: ?Program.TypeValue = if (value.tuple.fields) |types|
                     types[n].ty
+                else if (element == .indirect_vector)
+                    .{ .vector = element.indirect_vector.ty }
                 else if (element.hasLanes())
                     try vectorTypeValue(vectorLen(element), s.vectorElement(element).scalar)
                 else if (multiwordType(element)) |ty|
@@ -87066,6 +87120,15 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .indirect_type) {
             const ty = info.indirect_type;
             if (std.mem.eql(u8, name, "child")) {
+                if (ty.outer_refs > 1) {
+                    var child = ty;
+                    child.outer_refs -= 1;
+                    return .{ .indirect_type = child };
+                }
+                if (ty.elem == .address) {
+                    const ptr = singleAddressType(ty.elem.address);
+                    return pointerTypeValue(try .init(ptr, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
+                }
                 if (ty.layer == .slot) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .optional } };
                 if (ty.layer == .optional) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .payload, .writable = ty.writable } };
                 if (ty.elem == .record) return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(ty.elem.record.file).?, .ty = ty.elem.record } } };
@@ -87128,14 +87191,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             const mode = a.elem.passing;
             if (mode.isMany()) return .{ .type_value = .{ .pointer = try .fromPassing(a.elem.child.?, mode, null) } };
-            return .{ .type_value = .{ .single_pointer = .{
-                .child = if (a.elem.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null },
-                .writable = mode.writableSingle(),
-                .is_volatile = mode.isVolatile(),
-                .allow_zero = mode.allowZero(),
-                .optional = false,
-                .alignment = null,
-            } } };
+            return .{ .type_value = singleAddressType(a.elem) };
         }
         if (info == .record_array_info) {
             const a = info.record_array_info;
