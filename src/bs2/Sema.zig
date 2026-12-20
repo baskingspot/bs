@@ -28468,6 +28468,14 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, i, name) orelse return error.UnsupportedUnionType;
                     return slot.field(s, name, i.toRef());
                 }
+                if (obj == .tagged_field and obj.tagged_field.writable) {
+                    const src = obj.tagged_field;
+                    const index = try s.activeVariant(obj, p.zir.nullTerminatedString(field.field_name_start));
+                    const payload = try s.variantType(src.ty, index);
+                    if (payload != .scalar) return error.TypeMismatch;
+                    // The projected field does not prove the parent storage can escape.
+                    return recordBorrow(.{ .scalar = payload.scalar }, try s.fieldPtr(src.ptr, src.offset + src.ty.payloadOffset()), true, true);
+                }
                 if (obj != .record) {
                     try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
                     return error.TypeMismatch;
@@ -88882,6 +88890,11 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
         try s.storeUnion(slot, obj);
         return s.loadVariant(.{ .union_slot = slot }, name, site);
     }
+    const index = try s.activeVariant(obj, name);
+    return s.variantPayload(obj, index, if (site) |i| i.toRef() else .none);
+}
+
+fn activeVariant(s: *Sema, obj: Local, name: []const u8) !usize {
     const field = obj.tagged_field;
     const tagged = field.ty;
     const index = try tagged.index(name);
@@ -88890,7 +88903,7 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
     } else if (tagged.tag_offset) |pos| {
         _ = try s.checkActive(field.ptr, field.offset + pos, index, null);
     }
-    return s.variantPayload(obj, index, if (site) |i| i.toRef() else .none);
+    return index;
 }
 
 fn variantPointerType(p: *const Program, ref: Inst.Ref) !?pointer.Type {

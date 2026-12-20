@@ -133,6 +133,30 @@ test "indexed many pointer stores give ptrCast its destination type" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
 }
 
+test "a scalar payload address writes through the enclosing tagged field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = union(enum) { ready, remaining: u64 };
+        \\const Reader = struct { prefix: u64, state: State };
+        \\fn consume(r: *
+    ;
+    const tail =
+        \\ Reader) void {
+        \\    const p = &r.state.remaining;
+        \\    const n = p.*;
+        \\    p.* = n - 3;
+        \\}
+        \\export fn start() u64 {
+        \\    var r = Reader{ .prefix = 5, .state = .{ .remaining = 40 } };
+        \\    consume(&r);
+        \\    return r.prefix + r.state.remaining;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "nested methods bind enclosing vector aliases by address and by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
