@@ -45,6 +45,16 @@ test "optional extended float results forward presence independently of both wor
     , "run", 42);
 }
 
+test "generic pointer argument reads the address of an extended float parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ptr: anytype) u8 { return @intFromFloat(ptr.*); }
+        \\fn pass(x: anytype) u8 { return read(&x); }
+        \\export fn probe() u8 { return pass(@as(f80, 13)) + pass(@as(f128, 7)); }
+    , "probe", 20);
+}
+
 test "cast context rounds at the inner block type before widening" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

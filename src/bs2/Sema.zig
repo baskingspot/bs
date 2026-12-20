@@ -2374,7 +2374,7 @@ checking_defaults: std.ArrayList(*const Program.Record),
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
 // A binding owns its slot even if another binding shares its SSA value.
-const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
+const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, extended: @FieldType(Local, "extended_slot"), enumeration: @FieldType(Local, "enum_slot"), pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
@@ -15691,6 +15691,12 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
         const ty: Program.Scalar = .{ .integer = try e.ty.runtimeTag() };
         const ptr = try s.stackScalar(ty, e.ref, ty.layout().alignment);
         try s.const_addresses.put(s.arena, ref, .{ .enumeration = .{ .ty = e.ty, .ptr = ptr, .writable = false } });
+        return;
+    }
+    if (local.extendedType()) |ty| {
+        const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+        try s.storeExtended(ptr, ty, local.*);
+        try s.const_addresses.put(s.arena, ref, .{ .extended = .{ .ptr = ptr, .ty = ty, .writable = false } });
         return;
     }
     if (local.* == .float or local.* == .boolean) {
@@ -32344,6 +32350,7 @@ fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     }
     if (p.tag(i) == .ref) if (s.const_addresses.get(p.data(i).un_tok.operand)) |addr| {
         if (addr == .scalar) return .{ .scalar_ptr = addr.scalar };
+        if (addr == .extended) return .{ .extended_slot = addr.extended };
     };
     if (p.tag(i) != .optional_payload_unsafe_ptr) return null;
     const slot = s.locals.get(p.data(i).un_node.operand) orelse return null;
@@ -62619,6 +62626,10 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (opaquePointerShape(local)) |ptr| if (ptr.child.incomplete == null) return .{ .type_value = .{ .single_pointer = ptr } };
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
     if (local == .scalar_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = local.scalar_ptr.ty }, .writable = local.scalar_ptr.writable, .is_volatile = false, .optional = false, .alignment = local.scalar_ptr.alignment } } };
+    if (local == .extended_slot) {
+        const slot = local.extended_slot;
+        return pointerTypeValue(try .init(.{ .ref = slot.ty }, .one, .{ .is_const = !slot.writable, .is_volatile = false, .allow_zero = false, .alignment = slot.alignment }, null));
+    }
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .is_volatile = false, .optional = false, .alignment = null } } };
     if (local == .optional_record) return .{ .optional_record_type = local.optional_record.ty };
     if (local == .anonymous) return .{ .struct_type = .{ .anonymous = local.anonymous.ty } };
@@ -70156,6 +70167,10 @@ const ArgumentBinding = struct {
         if (value == .enum_slot) {
             if (value.enum_slot.local_storage) frame.local.data = true;
             value.enum_slot.local_storage = false;
+            return named.inlineLocal(index, value);
+        }
+        if (value == .extended_slot) {
+            frame.local.data = true;
             return named.inlineLocal(index, value);
         }
         if (value == .scalar_ptr or value == .wide_constant_ptr) {
