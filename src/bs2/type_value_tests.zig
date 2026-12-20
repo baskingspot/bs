@@ -11,6 +11,34 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured record field uses a sibling alias to an imported specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Page = struct {
+        \\    const Item = @import("row.zig").Item;
+        \\    row: Item,
+        \\    count: u8,
+        \\};
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn fill(v: u16) !T {
+        \\            if (v == 0) return error.Empty;
+        \\            return .{ .row = .{ .value = v }, .count = 4 };
+        \\        }
+        \\    };
+        \\}
+        \\const A = Wrap(Page);
+        \\export fn start() u16 { const a = A.fill(300) catch return 1; return a.row.value + a.count; }
+        },
+        .{ .path = "row.zig", .bytes =
+        \\fn Row(comptime U: type) type { return struct { value: U }; }
+        \\pub const Item = Row(u16);
+        },
+    }, "start", 304);
+}
+
 test "nested error union uses the enclosing specialization's array length" {
     var s = Session.init(gpa);
     defer s.deinit();

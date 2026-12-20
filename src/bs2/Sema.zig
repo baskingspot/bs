@@ -5521,6 +5521,11 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
 fn constantFactoryRecord(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
     const p = &file.program;
     const index = p.decls.getIndex(try p.declName(ref)) orelse return null;
+    return s.factoryRecordAt(file, index, reached);
+}
+
+fn factoryRecordAt(s: *Sema, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
+    const p = &file.program;
     const alias = p.decls.values()[index];
     if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
     const body = alias.value_body orelse return null;
@@ -56252,7 +56257,18 @@ const PointerLayout = struct {
                 return storage(s, file, scope, selected, field, level, reached);
             };
             const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
-                if (err != error.ExpectedNamespace or path.fields.len == 0) return err;
+                if (err != error.ExpectedNamespace) return err;
+                if (path.fields.len == 0) {
+                    const body = alias.value_body orelse return err;
+                    if (p.tag(body[0]) != .import) return err;
+                    var parts: [names.max_fields][]const u8 = undefined;
+                    const target = try SetWalk.path(p, body[0 .. body.len - 1], try p.result(body), &parts);
+                    if (target.start != .import or target.fields.len != 1) return err;
+                    const imported = try s.files.bind(.scalar, s.arena, file, target, reached, &origin);
+                    const record = try s.factoryRecordAt(imported.file, imported.index orelse return err, reached) orelse return err;
+                    if (field) |f| f.value = .{ .record = record };
+                    return record.layout;
+                }
                 const computed = try s.computedMemberType(file, scope, path, reached, depth) orelse return err;
                 const scalar = try computed.scalar();
                 if (field) |f| f.value = .{ .scalar = scalar };
