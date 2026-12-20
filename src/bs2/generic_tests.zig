@@ -16261,6 +16261,37 @@ test "imported generic method aliases follow the declaring file across edits" {
     }
 }
 
+test "generic method alias takes its parameter type from the factory's defining scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Set = u32;
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.read(.{}, @as(u8, 3)); }
+    ;
+    const api =
+        \\const Owner = @import("lib.zig").Owner;
+        \\const Flag = enum(u8) { fast = 30 };
+        \\const Set = bool;
+        \\pub const read = Owner.Methods(Flag).read;
+    ;
+    const methods =
+        \\    pub fn Methods(comptime F: type) type {
+        \\        return struct {
+        \\            pub fn read(set: Set, n: anytype) u8 { return @intCast(set.n + n + @backingInt(F.fast)); }
+        \\        };
+        \\    }
+        \\};
+    ;
+    inline for (.{ "u8 = 9", "u16 = 15", "u8 = 9" }, .{ 42, 48, 42 }) |field, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api },
+            .{ .path = "lib.zig", .bytes = "pub const Owner = struct { pub const Set = struct { n: " ++ field ++ " };" ++ methods },
+        }, "start", expected);
+    }
+}
+
 test "generic enum parameters keep the declaration selected by a comptime tag" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

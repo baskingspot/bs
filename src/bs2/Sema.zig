@@ -20243,6 +20243,9 @@ const NamedParams = struct {
                 if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
                     if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
                 };
+                if (scope.factory_parent != null and try f.signatureMember(p, ref) == null) {
+                    if (try params.siblingResult(ref)) |ty| return ty;
+                }
             };
             if (scope.factory == null and p.tag(i) == .decl_val) {
                 if (scope.source == null and nestedUnionSelf(p, scope, try p.declName(ref)))
