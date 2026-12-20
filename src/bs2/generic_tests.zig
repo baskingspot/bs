@@ -812,6 +812,42 @@ test "a file factory alias sizes an empty literal across edits" {
     try tests.checkSource(&s, "const Small = Table(2);\n" ++ body, "start", 38);
 }
 
+test "a file alias specializes an imported factory on an anonymous struct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Root = @This();
+        \\const api = @import("list.zig");
+        \\const List = api.List(struct { tag: u8, start:
+    ;
+    const tail =
+        \\ });
+        \\fn count(slice: Root.List.Slice) usize { return slice.len; }
+        \\export fn start() usize {
+        \\    var list = Root.List{};
+        \\    return count(list.add(.{ .tag = 4, .start = 30 }));
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " u32" ++ tail },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        len: usize = 0,
+        \\        pub const Slice = struct { len: usize };
+        \\        pub fn add(self: *@This(), item: T) Slice {
+        \\            self.len += @sizeOf(T);
+        \\            return .{ .len = self.len + item.tag + item.start };
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ " u16" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 38);
+}
+
 test "an imported factory alias binds integer arguments in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
