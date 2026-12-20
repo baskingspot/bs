@@ -26,6 +26,37 @@ test "a file constructor returning @This() follows imported field layouts" {
     try tests.checkFiles(&s, &files, "main", 'c');
 }
 
+test "a fallible file constructor can default a named optional tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Self = @This();
+        \\const Piece = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\text: []const u8,
+        \\part: ?Piece
+    ;
+    const tail =
+        \\,
+        \\pub fn parse(input: []const u8) error{Invalid}!Self {
+        \\    if (input.len == 0) return error.Invalid;
+        \\    return .{ .text = input };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const r = @import("Item.zig").parse("abc") catch return 1;
+        \\    if (r.part != null) return 2;
+        \\    return r.text[1];
+        \\}
+        },
+        .{ .path = "Item.zig", .bytes = head ++ " = null" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "main", 'b');
+    files[1].bytes = head ++ tail;
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "main"));
+}
+
 test "a selected void field accepts the corresponding void default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

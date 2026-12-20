@@ -20110,6 +20110,18 @@ fn unionCopy(s: *Sema, src: UnionSlot) !Local {
     return .{ .union_slot = .{ .ty = src.ty, .storage = src.storage, .ptr = ptr, .tagged = src.tagged, .borrows_local = src.borrows_local, .address_only = src.address_only } };
 }
 
+fn loadOptionalUnion(s: *Sema, src: ir.Ref, u: *const PointerLayout.TaggedUnion, borrows_local: bool) !Local {
+    // Snapshot only the present arm. A null field has no readable tag.
+    const split = (try s.optionalPresent(src, u.storage.layout.size)).runtime;
+    const copy = try s.unionCopy(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = src, .borrows_local = borrows_local });
+    var slot = copy.union_slot;
+    const yes = try s.endArm(slot.ptr);
+    try s.beginElse(split);
+    const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
+    slot.ptr = try s.merge(split, yes, no, .qword);
+    return .{ .optional_union_slot = slot };
+}
+
 fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     if (value == .union_slot) {
         if (value.union_slot.ty != slot.ty) return error.TypeMismatch;
@@ -43067,10 +43079,8 @@ const PointerLayout = struct {
                     const len = try fieldDimension(s, file, scope, a.len, depth, reached);
                     const element = try storage(s, file, scope, a.elem_type, null, depth + 1, reached);
                     break :blk try element.array(len);
-                } else if (p.tag(payload) == .extended and p.data(payload).extended.opcode == .union_decl) blk: {
-                    const shape = try taggedStorage(s, file, payload, "", null, depth, reached);
-                    if (field) |f| try f.unionStorage(s, file, payload, shape);
-                    break :blk shape.layout;
+                } else if (p.tag(payload) == .extended and p.data(payload).extended.opcode == .union_decl) {
+                    return optionalUnionStorage(s, file, payload, field, depth, reached);
                 } else break :opaque_payload;
                 const layout = try optionalStorage(storage_layout, field);
                 // An opaque payload may carry borrowed storage.
@@ -43258,6 +43268,8 @@ const PointerLayout = struct {
                 if (namespace.containerIndex(&member.file.program.zir, member.ref)) |index| {
                     if (member.file.program.data(index).extended.opcode == .struct_decl)
                         return recordFieldStorage(s, member.container(s.files, index), true, field, depth, reached);
+                    if (member.file.program.data(index).extended.opcode == .union_decl)
+                        return optionalUnionStorage(s, member.file, index, field, depth, reached);
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
                     // Only file-level names can replay directly.
@@ -43420,6 +43432,16 @@ const PointerLayout = struct {
     fn optionalStorage(payload: Layout, field: ?*Field) !Layout {
         const layout = try payload.withPresence(true);
         if (field) |f| f.value = .{ .optional_storage = .{ .layout = layout, .presence = payload.size } };
+        return layout;
+    }
+
+    fn optionalUnionStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const shape = try taggedStorage(s, file, owner, "", null, depth, reached);
+        const layout = try optionalStorage(shape.layout, field);
+        if (field) |f| {
+            try f.unionStorage(s, file, owner, shape);
+            f.value.optional_storage.has_slice = true;
+        }
         return layout;
     }
 
@@ -69647,16 +69669,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             if (ptr.optional) return error.TypeMismatch;
             if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedUnionAlignment;
             if (ptr.local) return error.UnsupportedBody;
-            const src = try s.fieldPtr(ptr.ptr, f.offset);
-            // Snapshot only the present arm. A null field has no readable tag.
-            const split = (try s.optionalPresent(src, u.storage.layout.size)).runtime;
-            const copy = try s.unionCopy(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = src });
-            var slot = copy.union_slot;
-            const yes = try s.endArm(slot.ptr);
-            try s.beginElse(split);
-            const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
-            slot.ptr = try s.merge(split, yes, no, .qword);
-            return .{ .optional_union_slot = slot };
+            return s.loadOptionalUnion(try s.fieldPtr(ptr.ptr, f.offset), u, false);
         };
         if (f.value == .layout_only or f.value == .record_slice) if (try f.loadRecordPointer(s, ptr, i.toRef())) |child| return child;
         if (optionalSentinelBytes(f.value)) return s.loadOptionalSentinelBytes(ptr.ptr, f.offset, ptr.local);
@@ -70280,6 +70293,10 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         },
         .optional_storage => blk: {
             const info = try PointerLayout.recordMember(s, record.ty, try record.ty.fieldIndex(f.name));
+            if (info.tagged_union) |u| {
+                if (record.field_alignment != null or info.underaligned) return error.UnsupportedUnionAlignment;
+                break :blk s.loadOptionalUnion(try s.fieldPtr(record.ptr, f.offset), u, record.borrows_local);
+            }
             if (try info.optionalSlices(&s.files.by_path.get(record.ty.file).?.program)) |array|
                 break :blk s.loadOptionalSlices(try s.fieldPtr(record.ptr, f.offset), array, !record.borrows_local and s.values.items[record.ptr].kind == .parameter);
             const child = try info.optionalPayload(s);
