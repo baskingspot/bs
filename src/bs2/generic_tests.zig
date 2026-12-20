@@ -22641,3 +22641,21 @@ test "nested factory method returns a slice of aliased rows" {
         \\export fn start() u8 { return Catalog(usize).read(2); }
     , "start", 42);
 }
+
+test "factory method parameter captures a local record alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Entry(comptime T: type) type { return struct { value: T }; }
+        \\fn Catalog(comptime T: anytype) type {
+        \\    const Item = Entry(T);
+        \\    return struct {
+        \\        fn read(item: Item) u8 { return @intCast(item.value); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const item: Entry(u16) = .{ .value = 42 };
+        \\    return Catalog(u16).read(item);
+        \\}
+    , "start", 42);
+}

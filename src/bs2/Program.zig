@@ -7317,7 +7317,7 @@ pub const Factory = struct {
             if (arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout != .@"packed") return arg;
             if (arg == .tuple_layout and arg.tuple_layout.record != null) return arg;
             if (arg == .explicit_error_record) return arg;
-            if (arg != .type_arg and arg != .record_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
+            if (arg != .type_arg and arg != .record_type and arg != .factory_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
             return arg;
         }
         if (p.tag(body[0]) != .typeof_builtin) return null;
@@ -12069,10 +12069,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                     .inline_struct => |t| try resolver.capturedStruct(t.declared.file, t.declared.inst),
                     else => unreachable,
                 });
-            } else if (arg == .record_type or arg == .tuple_layout) {
+            } else if (arg == .record_type or arg == .factory_type or arg == .tuple_layout) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
+                const record = if (arg == .tuple_layout) arg.tuple_layout.record.? else try Factory.resultRecord(arg, resolver) orelse return error.UnsupportedSignature;
                 sig.passing[index] = .value;
-                sig.setElement(index, .{ .record = if (arg == .record_type) arg.record_type.record else arg.tuple_layout.record.? });
+                sig.setElement(index, .{ .record = record });
             } else if (arg == .type_arg and arg.type_arg == .array and arg.type_arg.array.sentinel == null) {
                 sig.arrayParameter(index, arg.type_arg.array.ty, .value);
             } else if (arg == .type_arg and arg.type_arg == .vector) {
