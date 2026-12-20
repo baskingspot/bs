@@ -9984,7 +9984,10 @@ const LayoutQuery = struct {
             };
             if (p.tag(i) == .decl_val and q.scalar == null and q.file == q.sema.file)
                 return q.sema.recordElement(ref) catch |err| switch (err) {
-                    error.UnsupportedSignature => try q.taggedElement(ref) orelse return err,
+                    error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
+                        const ty = try q.resolveType(ref, 0);
+                        break :blk .{ .scalar = try ty.scalar() };
+                    },
                     else => return err,
                 };
         }

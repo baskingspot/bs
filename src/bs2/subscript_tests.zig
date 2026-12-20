@@ -52,6 +52,39 @@ test "copying back an input slice cannot publish a sibling stack slice" {
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ "scratch" ++ tail, "start"));
 }
 
+test "inferred array literals use imported integer aliases for runtime elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Word = @import("types.zig").Word;
+        \\fn read(items: []const Word, i: usize) Word {
+        \\    const a = [_]Word{items[i], if (i >= 1) items[i-1] else 0, if (i >= 2) items[i-2] else 0};
+        \\    return a[0] - a[1] + a[2];
+        \\}
+        \\export fn start() u8 { return @intCast(read(&[_]usize{ 260, 302 }, 1)); }
+        },
+        .{ .path = "types.zig", .bytes = "pub const Word = usize;" },
+    }, "start", 42);
+}
+
+test "referenced inferred array literals snapshot runtime elements in slice fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Word = @import("types.zig").Word;
+        \\const View = struct { items: []const Word, positive: bool };
+        \\fn read(x: Word) Word {
+        \\    const b: View = .{ .items = &[_]Word{x}, .positive = true };
+        \\    return b.items[0] >> 8;
+        \\}
+        \\export fn start() u8 { return @intCast(read(0x2a01)); }
+        },
+        .{ .path = "types.zig", .bytes = "pub const Word = usize;" },
+    }, "start", 42);
+}
+
 test "mutable and const slice parameters resolve imported integer aliases" {
     var s = Session.init(gpa);
     defer s.deinit();
