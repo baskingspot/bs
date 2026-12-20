@@ -10473,6 +10473,30 @@ test "editing only the sentinel binding retypes the caller's anonymous array" {
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 2001);
 }
 
+test "factory sentinel slices keep the bound across a method call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn F(comptime T: type) type {
+        \\    return struct {
+        \\        fn view(comptime end: T, xs: [:end]T) [:end]T { return xs; }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+    ;
+    const tail = "{3, 42}; const xs = F(u16).view(999, &a); return xs[";
+    const valid = head ++ "var a = [_:999]u16" ++ tail;
+    try tests.checkSource(&s, valid ++ "xs.len]; }", "start", 999);
+    try tests.checkSource(&s, valid ++ "xs.len + 1]; }", "start", error.OutOfBounds);
+    inline for (.{
+        "var a = [_:998]u16",
+        "var a = [_]u16",
+        "var a = [_:999]i16",
+        "const a = [_:999]u16",
+        "var a align(1) = [_:999]u16",
+    }) |decl| try testing.expectError(error.TypeMismatch, s.compile(head ++ decl ++ tail ++ "0]; }", "start"));
+}
+
 test "dependent sentinel admits len but traps at len plus one" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

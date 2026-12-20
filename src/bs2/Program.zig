@@ -7676,6 +7676,10 @@ pub const Signature = struct {
                     try resolver.mutableSliceElement(param.ty.slice.elem)
                 else
                     try resolver.namedSliceParameter(index, param.ty.slice.elem);
+                if (param.ty.slice.sentinel != null) {
+                    if (param.is_comptime or arg != .fixed or elem != .scalar) return error.UnsupportedSignature;
+                    return sig.scalarSliceParameter(index, try sig.scalarSlice(param.ty.slice, elem.scalar));
+                }
                 if (param.is_comptime) {
                     if (elem != .record or arg != .record_slice or param.ty.slice.writable or !elem.record.sameType(arg.record_slice.ty.record)) return error.TypeMismatch;
                     return;
@@ -7732,14 +7736,7 @@ pub const Signature = struct {
                     return sig.setElement(index, .{ .address = try ty.type_arg.single_pointer.addressElement() });
                 }
             }
-            const slice = try sig.resolveSlice(param.ty.slice);
-            sig.scalars[index] = slice.elem.scalar;
-            sig.passing[index] = slice.passing;
-            if (slice.sentinel_bits) |bits| {
-                sig.sentinel_slices.set(index);
-                sig.aggregate_info[index] = .{ .sentinel = bits };
-            }
-            return;
+            return sig.scalarSliceParameter(index, try sig.resolveSlice(param.ty.slice));
         }
         if (arg == .inferred_array) {
             const array = arg.inferred_array;
@@ -8000,6 +7997,15 @@ pub const Signature = struct {
         sig.scalars[index] = ptr.child.scalar;
     }
 
+    fn scalarSliceParameter(sig: *Signature, index: usize, slice: Result.Slice) void {
+        sig.scalars[index] = slice.elem.scalar;
+        sig.passing[index] = slice.passing;
+        if (slice.sentinel_bits) |bits| {
+            sig.sentinel_slices.set(index);
+            sig.aggregate_info[index] = .{ .sentinel = bits };
+        }
+    }
+
     fn pointerParameter(sig: *Signature, index: usize, ptr: pointer.Info) void {
         sig.alignments[index] = ptr.attrs.alignment;
         sig.passing[index] = ptr.passing();
@@ -8055,6 +8061,10 @@ pub const Signature = struct {
             if (elem.type_arg.is(.void_type)) break :blk Scalar.void_value;
             break :blk try elem.type_arg.scalar();
         } else try Scalar.fromElementRef(slice.elem);
+        return sig.scalarSlice(slice, child);
+    }
+
+    fn scalarSlice(sig: *const Signature, slice: generic.Slice, child: Scalar) !Result.Slice {
         const bits: ?u64 = if (slice.sentinel) |sentinel| blk: {
             if (sentinel == .zero) break :blk 0;
             const end = sig.instance[sentinel.parameter];
@@ -8358,6 +8368,12 @@ pub const Signature = struct {
                 break :blk try resolver.computedSlice(decl, spec.result.computed_slice, sig.instance);
             } else blk: {
                 const child = spec.result.slice;
+                if (@TypeOf(resolver) != @TypeOf(null) and child.namedChild() and child.sentinel != null) {
+                    const slot = generic.captureSlot(p.zir, child.elem.toIndex().?) orelse return error.UnsupportedSignature;
+                    const elem = try resolver.capturedSliceElement(slot);
+                    if (elem != .scalar) return error.UnsupportedSignature;
+                    break :blk try sig.scalarSlice(child, elem.scalar);
+                }
                 if (child.parameter == null and child.sentinel == null) {
                     if (@TypeOf(resolver) != @TypeOf(null)) if (child.elem.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
                         const ty = try resolver.signatureType(child.elem);

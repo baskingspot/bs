@@ -902,11 +902,13 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         // AstGen folds the coercion to u8, leaving no as_node.
         if (body.len == 1 and ptr.size == .slice and info.data.elem_type == .u8_type and zir.extra[info.end] == @backingInt(Inst.Ref.zero_u8))
             return .{ .slice = .{ .parameter = null, .sentinel = .zero, .elem = .u8_type, .writable = ptr.flags.is_mutable } };
-        if (body.len != 2) return error.UnsupportedSignature;
-        const first = zir.instructions.get(@backingInt(body[0]));
-        if (first.tag != .as_node or zir.extra[info.end] != @backingInt(body[0].toRef())) return error.UnsupportedSignature;
+        const captured = body.len == 3 and ptr.size == .slice and info.data.elem_type == body[0].toRef() and captureSlot(zir, body[0]) != null;
+        if (!captured and body.len != 2) return error.UnsupportedSignature;
+        const coercion = body[body.len - 2];
+        const first = zir.instructions.get(@backingInt(coercion));
+        if (first.tag != .as_node or zir.extra[info.end] != @backingInt(coercion.toRef())) return error.UnsupportedSignature;
         const cast = zir.extraData(Inst.As, first.data.pl_node.payload_index).data;
-        const child = try direct(info.data.elem_type, params);
+        const child: Type = if (captured) .{ .ref = info.data.elem_type } else try direct(info.data.elem_type, params);
         const sentinel = try direct(cast.operand, params);
         if (cast.dest_type != info.data.elem_type) return error.UnsupportedSignature;
         if (ptr.size == .many) {
