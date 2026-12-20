@@ -35,6 +35,31 @@ test "publishing a nested counter does not publish the neighboring slice" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "@intFromPtr(w.input.bytes.ptr); }", "start"));
 }
 
+test "writing one slice to two fields leaves a third field independent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Reader = struct { bytes: []u8, seek: usize };
+        \\const Buffers = struct { input: *Reader, a: []u8, b: []u8, count: usize };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 5, 7 };
+        \\    var input = Reader{ .bytes = &data, .seek = 1 };
+        \\    var pair = Buffers{ .input = &input, .a = &data, .b = &data, .count = 35 };
+        \\    var out = [_]u8{7};
+        \\    set(&pair, &out);
+        \\    return @intCast(saved + pair.a[0]);
+        \\}
+        \\fn set(pair: *Buffers, out: []u8) void {
+        \\    saved = pair.count;
+        \\    pair.a = out;
+        \\    out[0] = pair.input.bytes[1];
+    ;
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    try tests.checkSource(&s, source ++ "pair.b = out; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = @intFromPtr(pair.input.bytes.ptr); }", "start"));
+}
+
 test "compound update of a wide integer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

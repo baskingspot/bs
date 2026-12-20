@@ -714,8 +714,10 @@ const Scan = struct {
     }
 
     inline fn effectSlot(s: *Scan, e: Effect) *u16 {
+        // Two writes of the same value into distinct fields must not
+        // turn into a write to every field of the caller's record.
         // Use the high bits of both products: field offsets are often aligned.
-        const dst = e.to.base ^ @backingInt(e.to.via);
+        const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.via);
         const src = e.from.base ^ @backingInt(e.from.via);
         const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77;
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
@@ -723,6 +725,7 @@ const Scan = struct {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
                 old.to.via == e.to.via and old.from.via == e.from.via and
+                (e.to.via != .direct or old.to.offset == e.to.offset) and
                 (old.to.first == .direct) == (e.to.first == .direct) and
                 (old.from.first == .direct) == (e.from.first == .direct) and
                 std.meta.eql(old.requires, e.requires)) break;
