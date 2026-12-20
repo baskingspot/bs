@@ -44,6 +44,27 @@ test "an integer cast width can adjust the captured bit count" {
     , "start", 41);
 }
 
+test "a file container supplies the result type for a dot call in a generic function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\box: Box,
+        \\const Box = @import("box.zig");
+        \\const Self = @This();
+        \\pub fn init(n: u8) Self { return .{ .box = .{ .n = n } }; }
+        \\fn read(T: type, n: T) u8 {
+        \\    var item: @This() = .init(n);
+        \\    item.box.n += 1;
+        \\    return item.box.n;
+        \\}
+        \\export fn answer() u8 { return read(u8, 41); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "box.zig", .bytes = "n: u8," },
+    }, "answer", 42);
+}
+
 test "factory captures a wide integer of a dependent type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

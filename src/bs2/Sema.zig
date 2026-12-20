@@ -39824,6 +39824,10 @@ fn recordElement(s: *Sema, ty: Inst.Ref) anyerror!Program.Element {
     const ref = try s.localTypeOperand(ty);
     if (ref.toIndex()) |owner| if (p.tag(owner) == .extended) {
         if (try s.bodyRecord(owner)) |record| return .{ .record = record };
+        if (owner == .main_struct_inst and names.isThis(&p.zir, ty)) {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
+            if (try params.fileRecord(ty, .value)) |record| return .{ .record = record };
+        }
     };
     return p.element(ref) catch |err| {
         if (err != error.ExpectedName and err != error.UnsupportedSignature) return err;
