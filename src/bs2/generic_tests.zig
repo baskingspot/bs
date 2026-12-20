@@ -3355,6 +3355,28 @@ test "nested field calls a specialized sibling type's method" {
     , "start", 8);
 }
 
+test "factory method returns a const slice of a file alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Buffer(comptime n: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: [n]usize,
+        \\        used: usize,
+        \\        fn view(self: *const Self) []const Item { return self.items[0..self.used]; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const b: Buffer(3) = .{ .items = .{ 11, 40, 9 }, .used = 2 };
+        \\    const items = b.view();
+        \\    return items[1] + items.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nconst Item = usize;", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst Item = u16;", "start"));
+}
+
 test "nested method returns a slice of the enclosing factory's computed integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
