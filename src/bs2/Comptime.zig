@@ -370,8 +370,11 @@ pub const RecordOutput = struct {
                 if (ptr >= Graph.table_base) {
                     const index = (ptr - Graph.table_base) >> 32;
                     if (index >= graph.tables.items.len) return error.UnsupportedBody;
-                    if (graph.tables.items[index].binding.frozen_record) |source| {
-                        if (graph.file_initializer == null or record != out.ty or !source.ty.sameType(record)) return error.UnsupportedBody;
+                    const binding = graph.tables.items[index].binding;
+                    if (binding.frozen_record) |source| {
+                        // Copying a borrowed table would change the identity of its pointers.
+                        if (graph.file_initializer == null and !binding.returned_storage) return error.UnsupportedBody;
+                        if (record != out.ty or !source.ty.sameType(record)) return error.UnsupportedBody;
                         const offset: u32 = @truncate(ptr);
                         if (out.words.items.len >= source.words.items.len) return error.UnsupportedBody;
                         const word = source.words.items[out.words.items.len];

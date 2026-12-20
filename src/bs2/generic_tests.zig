@@ -7252,6 +7252,47 @@ test "a factory alias names the current specialization until edited to a distinc
         "export fn start() u8 { if (Box(u16).read() != 2) return 0; return Box(u8).read(); }", "start", 1);
 }
 
+test "a typed comptime block forwards a factory's frozen tuple projection across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        ptr: [*]const T,
+        \\        const Self = @This();
+        \\        inline fn make(comptime rows: anytype) Self {
+        \\            comptime {
+        \\                var items: [rows.len]T = undefined;
+        \\                fill(rows, &items);
+        \\                const frozen = items;
+        \\                const result = Self{ .ptr = &frozen };
+        \\                return result;
+        \\            }
+        \\        }
+        \\        fn fill(rows: anytype, items: []T) void {
+        \\            for (rows, 0..) |row, i| {
+        \\                items[i] = row.@"0".len + row.@"1";
+        \\            }
+        \\        }
+        \\        fn read(self: Self) T { return self.ptr[1]; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const x: List(usize) = comptime b: {
+        \\        var rows: [2]struct { []const u8, usize } = undefined;
+        \\        rows[0] = .{ "xyz", 13 };
+    ;
+    const suffix =
+        \\        break :b .make(rows);
+        \\    };
+        \\    return x.read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "rows[1] = .{ \"ab\", 40 };" ++ suffix, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "rows[1] = .{ \"longer\", 73 };" ++ suffix, "start", 79);
+}
+
 test "factory many-pointer defaults address the sibling array across returns and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

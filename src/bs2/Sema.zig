@@ -2162,6 +2162,7 @@ pub const Binding = struct {
     sealed_array: ?u32 = null,
     named_record: ?*const Inst.Data = null,
     frozen_record: ?*const Comptime.RecordOutput = null,
+    returned_storage: bool = false,
     string_descriptors: bool = false,
 };
 
@@ -2766,7 +2767,7 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
         if (s.evaluation.depth == 0 and owner.file.program.inlineBody(owner.decl) == null) return error.RuntimeArgument;
         if (value.result == .record) {
             const dest = s.return_ptr orelse return error.UnsupportedBody;
-            try s.storeFrozenRecord(dest, value.result.record);
+            try s.storeFrozenRecord(dest, value.result.record, .returned);
             try s.endReturn(dest);
         } else if (value.result == .array) {
             const ty = result orelse return error.UnsupportedBody;
@@ -3742,6 +3743,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 };
                 if (store.rhs == .undef and try s.bindRecordArray(store.lhs, target)) continue;
+                if (store.rhs == .undef and try s.bindTupleArray(store.lhs, target)) continue;
                 if (s.folded_return != null and store.rhs == .undef) if (target.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
                     const array = try p.arrayType(target);
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -4301,6 +4303,21 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .factory) for (local.factory.factory.?.args) |arg| {
         if (arg == .record_slice) return local;
     };
+    // Borrow only the specialization. The layout and its member cache
+    // can acquire pointers into this evaluation's arena.
+    if (local == .factory) capture: {
+        const source = local.factory.factory.?;
+        if (source.origin != .file or source.parent != null or source.field_scope != null or source.scratch_receiver) break :capture;
+        for (source.args) |arg| if (arg != .type_arg and arg != .function) break :capture;
+        const scope = try s.symbols.create(Program.Enclosing);
+        scope.* = local.factory.*;
+        const factory = try s.symbols.create(Program.Factory);
+        factory.* = source.*;
+        factory.record = null;
+        factory.members = .empty;
+        scope.factory = factory;
+        return .{ .factory = scope };
+    }
     if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
     if (local == .union_slice) {
         if (local.union_slice.len > Comptime.max_values) return error.NoSpaceLeft;
@@ -4946,6 +4963,16 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
     s.baseline = if (initializer.local) parent.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     const record = if (expected) |ty| switch (p.tag(value)) {
+        .block_comptime => blk: {
+            if (!initializer.local) return error.UnsupportedBody;
+            var buf: [2]Ast.Node.Index = undefined;
+            const node = p.data(value).pl_node.src_node.toAbsolute(s.baseline);
+            const plan = try comptime_call.valueBlock(p.tree, p.zir, node, value, &buf);
+            outputs.result = .{ .record = ty };
+            const result = try s.wrapValueBlock(value, plan, 0) orelse return s.finish(.qword);
+            if (result != .record or result.record.borrow != .none or !ty.sameType(result.record.ty)) return error.TypeMismatch;
+            break :blk result.record;
+        },
         .block => blk: {
             if (initializer.local) break :blk try s.recordOperand(value.toRef(), ty, 0);
             const body = s.caller.decl.value_body.?;
@@ -16983,16 +17010,19 @@ fn materializeGlobal(s: *Sema, global: *const Binding) !ir.Ref {
 
 fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
     const dest = try s.stackSpace(output.ty.layout);
-    try s.storeFrozenRecord(dest, output);
+    try s.storeFrozenRecord(dest, output, .borrowed);
     return dest;
 }
 
-fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput) !void {
+fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput, ownership: enum { returned, borrowed }) !void {
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
     const table = if (output.storage) |storage| blk: {
         var binding = s.inlineData(.{ .literal_aggregate = storage });
-        if (s.evaluation.depth != 0) binding.frozen_record = output;
+        if (s.evaluation.depth != 0) {
+            binding.frozen_record = output;
+            binding.returned_storage = ownership == .returned;
+        }
         break :blk try s.dataAddress(binding);
     } else null;
     for (output.words.items) |word| {
@@ -27843,6 +27873,15 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (value != .tagged_field or !value.tagged_field.ty.declaredBy(dest.file.path, dest.index)) return error.TypeMismatch;
                 return value;
             }
+            if (binding == .factory) if (cast.operand.toIndex()) |op| {
+                if (p.tag(op) == .call) return .{ .record = try s.recordOperand(cast.operand, try s.factoryLayout(binding.factory), depth + 1) };
+                if (p.tag(op) == .block_comptime and !s.locals.contains(cast.operand)) {
+                    const ty = try s.factoryLayout(binding.factory);
+                    const result = try s.evaluation.evaluate(s, s.caller, op, .{ .record = .{ .ty = ty, .local = true } });
+                    const output = result.result.record;
+                    return .{ .record = .{ .ty = ty, .ptr = try s.materializeRecord(output), .frozen = output } };
+                }
+            };
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
             if (target.singleton()) |kind| {
@@ -32313,7 +32352,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         const seq = try s.arrayStorage(.{ .record = records.ty }, records.items.len, null);
         for (records.items, 0..) |item, index| {
             const ptr = try s.fieldPtr(seq.ptr, @intCast(index * records.ty.layout.size));
-            try s.storeFrozenRecord(ptr, item.value);
+            try s.storeFrozenRecord(ptr, item.value, .borrowed);
         }
         try s.bindMutableAggregate(dest, .{ .sequence = seq });
         return null;
@@ -43616,7 +43655,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 const value = try s.evaluate(s.caller, body[body.len - 1], record.baseline);
                 if (value.result != .record or value.result.record.ty != field.ty.record) return error.TypeMismatch;
                 if (overridden) continue;
-                try s.storeFrozenRecord(try s.fieldPtr(ptr, offset + field.offset), value.result.record);
+                try s.storeFrozenRecord(try s.fieldPtr(ptr, offset + field.offset), value.result.record, .borrowed);
                 initialized += 1;
                 continue;
             }
@@ -47265,23 +47304,27 @@ fn bindArrayRecord(s: *Sema, ref: Inst.Ref, target: Inst.Ref) !bool {
     return true;
 }
 
+fn bindTupleArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref) !bool {
+    const p = &s.file.program;
+    if (p.tag(target.toIndex() orelse return false) != .array_type) return false;
+    const array = try p.arrayType(target);
+    if (!isTupleDecl(p, array.elem_type.toIndex() orelse return false)) return false;
+    const fields = try s.tupleType(array.elem_type) orelse return error.UnsupportedSignature;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const len = try query.length(array.len, 0);
+    if (len > Comptime.max_values / @max(1, fields.len)) return error.NoSpaceLeft;
+    const values = try s.arena.alloc(?Local, len);
+    @memset(values, null);
+    try s.locals.put(s.arena, ref, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .tuples = .{ .fields = fields, .values = values } } } });
+    return true;
+}
+
 fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !bool {
     const p = &s.file.program;
     const ty = (try p.typeOperand(target)).toIndex() orelse return false;
     if (p.tag(ty) != .array_type and p.tag(ty) != .array_type_sentinel) return false;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    if (rhs == .undef and p.tag(ty) == .array_type) {
-        const array = try p.arrayType(ty.toRef());
-        if (array.elem_type.toIndex()) |i| if (isTupleDecl(p, i)) {
-            const fields = try s.tupleType(array.elem_type) orelse return error.UnsupportedSignature;
-            const len = try query.length(array.len, 0);
-            if (len > Comptime.max_values / @max(1, fields.len)) return error.NoSpaceLeft;
-            const values = try s.arena.alloc(?Local, len);
-            @memset(values, null);
-            try s.locals.put(s.arena, ref, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .tuples = .{ .fields = fields, .values = values } } } });
-            return true;
-        };
-    }
+    if (rhs == .undef and try s.bindTupleArray(ref, ty.toRef())) return true;
     const spec = try query.arraySpec(ty.toRef());
     var cell: ComptimeArray = .{ .runtime_depth = s.runtime_depth, .spec = spec, .contents = .{ .types = null } };
     if (spec.elem == .type_value) {
@@ -57223,7 +57266,7 @@ const ForInputs = struct {
                 },
                 .comptime_array => |a| {
                     if (!elem.by_ref) {
-                        if ((a.slots != .numbers and a.slots != .records) or !a.slice) return error.UnsupportedBody;
+                        if (a.slots != .tuples and ((a.slots != .numbers and a.slots != .records) or !a.slice)) return error.UnsupportedBody;
                     } else if (base != elem.iterable) return error.UnsupportedBody;
                     f.unroll = true;
                     item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
@@ -73128,6 +73171,8 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 scope = try s.recordMethodScope(record.?);
             } else if (record != null and record.?.factory.?.origin == .file and borrowsScope(record.?.factory.?)) {
                 scope = try s.borrowedMethod(s.files.by_path.get(record.?.file).?, record.?.factory.?, i);
+            } else if (record != null and call_context.record != null and record.?.factory.?.origin == .file and record.?.factory.?.parent == null) {
+                scope = try s.constantMethodScope(record.?);
             } else if (record != null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedExpression) == .ret_type) {
                 const factory = record.?.factory orelse return error.UnsupportedExpression;
                 if (factory.origin == .local or factory.parent != null or !std.mem.eql(u8, record.?.file, s.file.path)) return error.UnsupportedExpression;
@@ -73862,12 +73907,14 @@ const ArgumentBinding = struct {
             _ = try s.checkTuple(value.anonymous.values, param.is_comptime, frame, &remaining, 0);
             return named.inlineLocal(index, value);
         }
+        if (value == .comptime_array and value.comptime_array.slots == .tuples and
+            ((param.is_comptime and declared_inline) or s.evaluation.depth != 0))
+        {
+            value.comptime_array.writable = false;
+            ctx.inline_only.* = true;
+            return named.inlineLocal(index, value);
+        }
         if (param.is_comptime and value != .tuple) {
-            if (declared_inline and value == .comptime_array and value.comptime_array.slots == .tuples) {
-                value.comptime_array.writable = false;
-                ctx.inline_only.* = true;
-                return named.inlineLocal(index, value);
-            }
             if (value.arrayValue() and value.sequence.elem == .record) {
                 const seq = value.sequence;
                 if (seq.writer != .none or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
