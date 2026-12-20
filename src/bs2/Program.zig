@@ -4651,6 +4651,7 @@ pub const TypeValue = union(enum) {
     // Tuple fields keep their nominal identity within this file revision.
     tuple_enum: *const Enum,
     tuple_error_set: error_sets.Set,
+    nested_struct: *const StructFields,
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment },
     optional_comptime_int,
@@ -4740,7 +4741,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -4802,7 +4803,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .nested_struct, .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
@@ -8392,6 +8393,11 @@ pub const Signature = struct {
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl or p.tag(i) == .optional_type) {
+                if (p.tag(i) == .optional_type) if (p.data(i).un_node.operand.toIndex()) |child| if (p.tag(child) == .ptr_type) {
+                    const slice = try p.optionalSlice(param.ty.ref) orelse return error.UnsupportedSignature;
+                    sig.optional_pointers.set(index);
+                    return sig.scalarSliceParameter(index, slice);
+                };
                 if (try p.errorParameterType(i, resolver)) |saved| {
                     const scalar = sig.errorParameter(index);
                     sig.aggregate_info[index] = .{ .error_type = saved };

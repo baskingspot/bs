@@ -13,6 +13,20 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "optional type casts preserve presence and child identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type, comptime include: bool) usize {
+        \\    const item: ?type = if (include) T else null;
+        \\    if (item == u8) return 3;
+        \\    if (item == null) return 7;
+        \\    return @bitSizeOf(item.?);
+        \\}
+        \\export fn start() usize { return size(u8, true) + size(u32, true) + size(u8, false); }
+    , "start", 42);
+}
+
 test "named comptime arrays specialize factory methods by contents and integer" {
     const source =
         \\const Pair = [2]u64;
@@ -5918,6 +5932,8 @@ test "recursive reflection preserves optionals through pointers and the declarin
         \\    if (comptime walk(*?*?*u8, &.{}, false)) return 2;
         \\    if (!comptime same(??u8, ??u8)) return 3;
         \\    if (comptime same(??u8, ??u16)) return 4;
+        \\    const Tree = struct { children: []const @This(), data: u8 };
+        \\    if (!comptime walk(Tree, &.{}, false)) return 5;
         \\    return 42;
         \\}
     , "start", 42);

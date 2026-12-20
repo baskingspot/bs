@@ -99,6 +99,107 @@ test "qualified factory child initializer resolves its own integer aliases" {
     , "start", 42);
 }
 
+test "optional reflected slice children distinguish records from bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(items: anytype) usize {
+        \\    const p = @typeInfo(@TypeOf(items)).pointer;
+        \\    const item: ?type = if (p.size == .slice) p.child else null;
+        \\    if (item == u8) return 1;
+        \\    return items.len + 41;
+        \\}
+        \\export fn start() usize {
+        \\    const Node = struct { children: []const @This() };
+        \\    var nodes = [_]Node{.{ .children = &.{} }};
+        \\    const view: []const Node = &nodes;
+        \\    return read(view);
+        \\}
+    , "start", 42);
+}
+
+test "generic calls borrow a read-only recursive slice without letting it escape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { children: []const @This() };
+        \\var saved: usize = 0;
+        \\export fn start() usize {
+        \\    var nodes = [_]Node{.{ .children = &.{} }};
+        \\    nodes[0].children = &nodes;
+        \\    const view: []const Node = &nodes;
+        \\    return read(view);
+        \\}
+        \\fn read(nodes: anytype) usize {
+    ;
+    try tests.checkSource(&s, head ++ "return nodes[0].children.len; }", "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(nodes[0].children.ptr); return saved; }", "start"));
+}
+
+test "generic functions distinguish missing, empty and nonempty optional slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(name: ?[]const u8, n: anytype) usize {
+        \\    const bytes = name orelse return n;
+        \\    if (bytes.len == 0) return 3;
+        \\    return bytes[1] + bytes.len;
+        \\}
+        \\export fn start() usize { return read(null, 4) + read("", 1) + read("a!", 2); }
+    , "start", 42);
+}
+
+test "generic depth inputs borrow optional temporaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u32 {
+        \\    if (@TypeOf(p) != *const ?u32) return 0;
+        \\    return p.* orelse 9;
+        \\}
+        \\export fn start() u32 { return read(&@as(?u32, 33)) + read(&@as(?u32, null)); }
+    , "start", 42);
+}
+
+test "generic depth inputs check tagged defaults even when overridden" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Options = struct { mode: union(enum) { count: usize, flag: bool } = .{ .flag = ";
+    const tail =
+        \\ } };
+        \\fn read(o: Options) usize { return switch (o.mode) { .count => |n| n, .flag => |b| if (b) 9 else 1 }; }
+    ;
+    const run = "export fn start() usize { return read(.{}) + read(.{ .mode = .{ .count = 33 } }); }";
+    try tests.checkSource(&s, head ++ "true" ++ tail ++ run, "start", 42);
+    try tests.checkSource(&s, head ++ "false" ++ tail ++ run, "start", 34);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "7" ++ tail ++ "export fn start() usize { return read(.{ .mode = .{ .count = 33 } }); }", "start"));
+}
+
+test "nested dot arguments infer named and positional fields independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: anytype) u8 { return v.a.x + v.b[1].x + v.c.y; }
+        \\const C = struct { y: u8 = 9 };
+        \\export fn start() u8 { return read(.{ .a = .{ .x = 30 }, .b = .{ 7, .{ .x = 3 } }, .c = C{} }); }
+    , "start", 42);
+}
+
+test "nested dot arguments expose child tuple types in field order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(v: anytype) u8 {
+        \\    const types = @typeInfo(@TypeOf(v)).@"struct".field_types;
+        \\    const inner = @typeInfo(types[1]).@"struct";
+        \\    if (types[0] != comptime_int or !inner.is_tuple or inner.field_types[0] != u16) return 1;
+        \\    if (inner.field_types[1] != comptime_int) return 2;
+        \\    return v[0] + v[1][1];
+        \\}
+        \\export fn start() u8 { return read(.{ 40, .{ @as(u16, 9), 2 } }); }
+    , "start", 42);
+}
+
 test "nested factory member width follows the outer specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

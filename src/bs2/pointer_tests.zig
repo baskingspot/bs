@@ -74,6 +74,37 @@ test "labeled argument gives each pointer cast the record parameter type" {
     , "start", 25);
 }
 
+test "recursive record slices use the declaring record as the element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { children: []const @This(), n: usize };
+        \\export fn start() usize {
+        \\    const nodes = [_]Node{ .{ .children = &.{}, .n = 3 }, .{ .children = &.{}, .n = 42 } };
+        \\    const root = Node{ .children = &nodes, .n = 1 };
+        \\    return root.children[1].n + root.children[0].children.len;
+        \\}
+    , "start", 42);
+}
+
+test "recursive record literals relocate each immutable link" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { next: ?*const @This(), n: u8 };
+        \\fn read(node: Node) u8 {
+        \\    const a = node.next orelse return 1;
+        \\    const b = a.next orelse return 2;
+        \\    if (b.next != null) return 3;
+        \\    return a.n * 10 + b.n;
+        \\}
+        \\export fn start() u8 { return read(Node{ .n = 8, .next = &Node{ .n = 4, .next = &Node{ .n =
+    ;
+    const tail = ", .next = null } } }); }";
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "7" ++ tail, "start", 47);
+}
+
 test "a computed array field on a recursive pointer lends its records to a writable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
