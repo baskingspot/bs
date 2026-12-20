@@ -73898,6 +73898,18 @@ fn reportComparison(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index,
     s.report(file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("operator {s} not allowed for type '{s}'", .{ symbol, name }) });
 }
 
+fn sameReflectedPointer(s: *Sema, a: pointer.Reflection, b: pointer.Reflection) !bool {
+    if (std.meta.eql(a, b)) return true;
+    if (a.child != .optional_schema or b.child != .optional_schema) return false;
+    // Two fields can spell the same optional child with distinct ZIR operands.
+    var outer = a;
+    outer.child = b.child;
+    if (!std.meta.eql(outer, b)) return false;
+    const lhs = s.nominalIdentity(try s.schemaChild(a.child.optional_schema)) orelse return false;
+    const rhs = s.nominalIdentity(try s.schemaChild(b.child.optional_schema)) orelse return false;
+    return std.meta.eql(lhs, rhs);
+}
+
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
     if (left == .optional_callback and right == .optional_callback) {
         if ((op != .eq and op != .neq) or !left.optional_callback.signature.eql(right.optional_callback.signature)) return error.TypeMismatch;
@@ -74245,7 +74257,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .reflected_pointer or right == .reflected_pointer) {
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
             if (left != .reflected_pointer or right != .reflected_pointer) return error.TypeMismatch;
-            return .{ .known = std.meta.eql(left.reflected_pointer, right.reflected_pointer) == (op == .eq) };
+            return .{ .known = try s.sameReflectedPointer(left.reflected_pointer, right.reflected_pointer) == (op == .eq) };
         }
         if (left.typeCell()) |a| if (right.typeCell()) |b| return .{ .known = a.sameAddress(b) == (op == .eq) };
         if (left == .type_value and right == .type_value) {
@@ -93156,12 +93168,6 @@ const ReflectedList = union(enum) {
                 return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
             },
             .record_fields => |r| {
-                // The resolved slot retains the captured pointee even when
-                // reflection runs outside the declaring function.
-                if (!r.attrs) if (r.record) |record| {
-                    if (index < record.fields.len and record.fields[index].ty == .indirect_optional)
-                        return .{ .indirect_type = .{ .elem = record.fields[index].ty.indirect_optional, .layer = .slot } };
-                };
                 const attrs: RecordAttributes = .{ .owner = r.owner, .index = index, .record = r.record, .factory = if (r.record) |record| record.factory else null };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
             },
@@ -93479,6 +93485,8 @@ const RecordAttributes = struct {
         // An anonymous field can capture a declaration of the enclosing
         // record. Its layout already resolved that name in the right scope.
         const p = &a.owner.file.program;
+        if (a.record) |record| if (a.index < record.fields.len and record.fields[a.index].ty == .indirect_optional)
+            return .{ .indirect_type = .{ .elem = record.fields[a.index].ty.indirect_optional, .layer = .slot } };
         if (a.record) |record| if (a.factory == null) {
             const ty = record.fields[a.index].ty;
             if (ty == .array and ty.array.elem == .record_address)
@@ -93541,6 +93549,15 @@ const RecordAttributes = struct {
         const expected = try a.fieldType(s);
         const p = &a.owner.file.program;
         const body = a.field().default_body;
+        if (expected == .indirect_type) {
+            if (binding != .indirect_type or !expected.indirect_type.same(binding.indirect_type)) return error.TypeMismatch;
+            if (body != null) return error.UnsupportedSignature;
+            return .{ .inline_optional = .null_value };
+        }
+        if (expected == .reflected_pointer and expected.reflected_pointer.size == .one and body == null) {
+            if (binding != .reflected_pointer or !try s.sameReflectedPointer(expected.reflected_pointer, binding.reflected_pointer)) return error.TypeMismatch;
+            return .{ .inline_optional = .null_value };
+        }
         if (s.nominalIdentity(expected)) |t| {
             if (!std.meta.eql(t, s.nominalIdentity(binding) orelse return error.TypeMismatch)) return error.TypeMismatch;
             if (t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .enum_decl) {

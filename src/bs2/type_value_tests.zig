@@ -9412,6 +9412,38 @@ test "pointer reflection retains captured optional child identity" {
     , "start", 42);
 }
 
+test "missing defaults check the captured optional pointer type, not its layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Reflect both the declaration and the materialized record.
+    inline for (.{
+        .{ "fn check(P: type) u8 { const T = @typeInfo(@typeInfo(P).optional.child).pointer.child;", "return check(?*Box); }" },
+        .{ "fn check(b: anytype) u8 { const T = @TypeOf(b);", "const b: Box = undefined; return check(b); }" },
+    }) |path| {
+        const prefix = path[0] ++
+            \\    const info = @typeInfo(T).@"struct";
+            \\    const F = info.field_types[0];
+            \\    if (F != info.field_types[1]) return 1;
+            \\    if (F == info.field_types[2]) return 2;
+            \\    if (F == info.field_types[3]) return 3;
+            \\    if (info.field_attrs[0].defaultValue(info.field_types[
+        ;
+        const suffix =
+            \\])) |_| return 4;
+            \\    if (info.field_attrs[3].defaultValue(info.field_types[3])) |_| return 5;
+            \\    return 42;
+            \\}
+            \\export fn start() u8 {
+            \\    const A = struct { n: u8 };
+            \\    const B = struct { n: u8 };
+            \\    const Box = struct { a: *const ?*const A, b: *const ?*const A, c: *const ?*const B, d: *const ?*const []const u8 };
+        ++ path[1];
+        try tests.checkSource(&s, prefix ++ "1" ++ suffix, "start", 42);
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "2" ++ suffix, "start"));
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "3" ++ suffix, "start"));
+    }
+}
+
 test "nested tagged union layout follows imported payload edits" {
     var session = Session.init(gpa);
     defer session.deinit();
