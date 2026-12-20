@@ -1597,6 +1597,31 @@ test "a constant receiver executes its constructor in the declaring file on ever
     }
 }
 
+test "an inferred constant receiver keeps its imported enum layout after evaluation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Item = @import("lib.zig").Item;
+        \\const item = Item.init(.second, false, .first);
+        \\export fn main() u8 { return item.read(); }
+    };
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub const Item = struct {
+        \\    kind: Kind, flag: bool, group: Group,
+        \\    pub const Kind = enum(u16) { first = 2, second = 37, _ };
+        \\    pub const Group = enum(u2) { second, first };
+        \\    pub fn init(kind: Kind, flag: bool, group: Group) Item {
+        \\        return .{ .kind = kind, .flag = flag, .group = group };
+        \\    }
+        \\    pub fn read(self: Item) u8 {
+        \\        if (self.flag or self.group != .first) return 0;
+        \\        return @intCast(@intFromEnum(self.kind));
+        \\    }
+        \\};
+    };
+    try helpers.checkFiles(&s, &.{ root, lib }, "main", 37);
+}
+
 test "unsupported types follow the imported signature and body across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

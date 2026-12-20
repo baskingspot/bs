@@ -5720,7 +5720,9 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             } else try parent.factoryScope(file, .init(f.origin, f.owner, params, try Program.Argument.clone(parent.symbols, f.args)));
             rec.ty = try parent.factoryLayout(&scope);
             if (!initializer.local and !ty.sameType(rec.ty)) return error.UnsupportedSignature;
-        } else if (!ty.fileOwned()) return error.UnsupportedSignature;
+        } else {
+            rec.ty = try parent.resultRecord(ty);
+        }
         if (initializer.local) for (rec.ty.fields) |field| {
             if (field.fixed or (field.ty != .scalar and field.ty != .slice)) return error.UnsupportedSignature;
         };
