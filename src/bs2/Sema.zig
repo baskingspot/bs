@@ -7470,24 +7470,41 @@ fn computedString(s: *Sema, query: LayoutQuery, owner: ?Inst.Index) !?Program.St
     return .{ .literal = p.data(i).str.get(p.zir) };
 }
 
-fn qualifiedArrayCall(s: *Sema, bound: Files.Decl) !?Inst.Index {
+fn resolvedArrayCall(s: *Sema, bound: Files.Decl, reached: *std.ArrayList(Files.Namespace)) !?Inst.Index {
     const decl = bound.decl;
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or bound.enclosing != null) return null;
-    const body = decl.value_body orelse return null;
+    var body = decl.value_body orelse return null;
     const p = &bound.file.program;
-    if (body.len < 2 or p.tag(body[body.len - 2]) != .field_call) return null;
+    var selected: std.ArrayList(Files.Namespace) = .empty;
+    if (body.len == 2 and p.tag(body[0]) == .block) {
+        const choice = p.conditional(body[0]) catch return null;
+        for ([_][]const Inst.Index{ choice.yes, choice.no }) |arm| {
+            if (arm.len >= 2 and error_flow.isCall(p.tag(arm[arm.len - 2]))) break;
+        } else return null;
+        // Resolve only the chosen callee. Its peer need not even be well typed.
+        // An arm that never returns a value belongs to ordinary evaluation.
+        body = s.files.selectedBody(s.arena, p, body, &selected) catch |err| switch (err) {
+            error.UnsupportedExpression, error.UnsupportedBody => return null,
+            else => return err,
+        };
+    } else if (body.len < 2 or p.tag(body[body.len - 2]) != .field_call) return null;
+    if (body.len < 2) return null;
     const call = Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], try p.result(body)) catch return null;
-    const receiver = p.zir.extraData(Inst.FieldCall, p.data(call.inst).pl_node.payload_index).data.obj_ptr;
     var fields: [names.max_fields][]const u8 = undefined;
-    const path = names.read(&p.zir, receiver, call.name, &fields) catch return null;
-    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const path = if (p.tag(call.inst) == .field_call) blk: {
+        const receiver = p.zir.extraData(Inst.FieldCall, p.data(call.inst).pl_node.payload_index).data.obj_ptr;
+        break :blk names.read(&p.zir, receiver, call.name, &fields) catch return null;
+    } else names.read(&p.zir, body[0].toRef(), null, &fields) catch return null;
+    var probe: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
-    const target = s.files.bind(.call, s.arena, bound.file, path, &reached, &origin) catch |err| switch (err) {
+    const target = s.files.bind(.call, s.arena, bound.file, path, &probe, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
         else => return null,
     };
     if (target.member != null or target.receiver != null or target.factory_method != null) return null;
-    return if (target.file.program.returnsArray(target.file.declaration(target.index).decl)) call.inst else null;
+    if (!target.file.program.returnsArray(target.file.declaration(target.index).decl)) return null;
+    try reached.appendSlice(s.arena, selected.items);
+    return call.inst;
 }
 
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace), owner: ?Inst.Index) !?Binding {
@@ -7502,7 +7519,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     }
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
     const str = try p.constantString(decl) orelse try s.computedString(query, owner);
-    const block = if (scope == .lexical) p.arrayBlock(decl, if (bound.enclosing) |e| e.container() else null) orelse try s.qualifiedArrayCall(bound) else null;
+    const block = if (scope == .lexical) p.arrayBlock(decl, if (bound.enclosing) |e| e.container() else null) orelse try s.resolvedArrayCall(bound, &walk.reached) else null;
     const cell = p.hasStorage(decl);
     var local_cell: ?Program.Global = null;
     const computed = if (block) |root| try s.blockArray(bound, root, query) else if (decl.kind == .@"var" and decl.type_body != null) blk: {

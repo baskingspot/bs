@@ -41,6 +41,24 @@ test "inferred calls through pointer captures borrow tuple arguments with factor
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = @intFromPtr(args[0]);" ++ tail, "start"));
 }
 
+test "selected array factory preserves the chosen element type across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const make = @import("make.zig").make;
+        \\const data = if (flag) make(u8, 2, 3) else make(u16, 512, 6);
+        \\export fn start() u16 { const a: [2]u16 = data; return a[0]; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "\nconst flag = false;" },
+        .{ .path = "make.zig", .bytes = "pub fn make(comptime T: type, a: T, b: T) [2]T { return .{a,b}; }" },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer gpa.free(image);
+    files[0].bytes = root ++ "\nconst flag = true;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "array results preserve qualified record elements across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
