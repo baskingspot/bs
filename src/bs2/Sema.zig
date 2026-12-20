@@ -18601,18 +18601,19 @@ fn coerceExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
         result.extended_pair.ty = target;
         return result;
     }
+    if (input == .float and s.values.items[input.float].kind != .constant) {
+        // Converting through f64 would quiet signaling NaNs before widening.
+        const op: ir.ExtendedWiden = .{ .args = .{input.float}, .from = s.values.items[input.float].width, .quad = target == .f128_type };
+        try s.bindMath(op.libcall());
+        const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_widen = op } });
+        return pairLocal(target, extendedCarrier(target), lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+    }
     if (s.runtimeInteger(input)) |ty| return s.extendedInteger(target, input, ty, false);
     return .{ .extended_float = try s.extendedCast(target, input, false) };
 }
 
 fn extendedOperand(s: *Sema, target: Inst.Ref, input: Local) !Wide {
     const ty = extendedCarrier(target);
-    if (input == .float and s.values.items[input.float].kind != .constant) {
-        const op: ir.ExtendedWiden = .{ .args = .{try s.coerceFloat(input, .qword)}, .quad = target == .f128_type };
-        try s.bindMath(op.libcall());
-        const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_widen = op } });
-        return .{ .ty = ty, .lo = lo, .hi = try s.add(.{ .width = .qword, .kind = .pair_high }) };
-    }
     const value = try s.coerceExtended(target, input);
     if (value == .extended_pair) return value.extended_pair.bits;
     return s.wideOperand(.{ .integer = .{ .literal = value.extended_float.bits() } }, ty);
@@ -18644,8 +18645,7 @@ fn castToExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
         const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_cast = op } });
         return pairLocal(target, ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
     }
-    if (input == .float and s.values.items[input.float].kind != .constant)
-        return .{ .extended_pair = .{ .ty = target, .bits = try s.extendedOperand(target, input) } };
+    if (input == .float) return s.coerceExtended(target, input);
     return .{ .extended_float = try s.extendedCast(target, input, true) };
 }
 

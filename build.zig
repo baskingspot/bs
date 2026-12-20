@@ -3134,8 +3134,8 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module) void {
             math.addArgs(&.{ "-u", "__bs_word_math" });
             math.addArgs(&.{ "-u", "__bs2_fma16" });
             inline for (.{ false, true }) |quad| {
-                math.addArgs(&.{ "-u", fused.symbol(quad), "-u", fused.widenSymbol(quad), "-u", fused.castSymbol(quad) });
-                inline for (.{ 16, 32, 64 }) |bits| math.addArgs(&.{ "-u", fused.narrowSymbol(quad, bits) });
+                math.addArgs(&.{ "-u", fused.symbol(quad), "-u", fused.castSymbol(quad) });
+                inline for (.{ 16, 32, 64 }) |bits| math.addArgs(&.{ "-u", fused.widenSymbol(quad, bits), "-u", fused.narrowSymbol(quad, bits) });
             }
             inline for (std.enums.values(extended.Op)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });

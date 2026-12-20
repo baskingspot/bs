@@ -293,15 +293,19 @@ pub const ExtendedCast = struct {
 
 pub const ExtendedWiden = struct {
     args: [1]Ref,
+    from: Width,
     quad: bool,
 
     pub fn libcall(m: ExtendedWiden) []const u8 {
-        return fused.widenSymbol(m.quad);
+        return fused.widenSymbol(m.quad, @backingInt(m.from));
     }
 
     fn eval(m: ExtendedWiden, scratch: []const u64) u128 {
         const x = scratch[m.args[0]];
-        return if (m.quad) fused.widen(f128, x) else fused.widen(f80, x);
+        return switch (m.from) {
+            inline .word, .dword, .qword => |w| if (m.quad) fused.widen(f128, FloatType(w), x) else fused.widen(f80, FloatType(w), x),
+            .byte => unreachable,
+        };
     }
 };
 
@@ -1533,7 +1537,9 @@ pub const Function = struct {
                 inline .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => |value, tag| {
                     const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
-                    for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                    const width: Width = if (tag == .extended_widen) value.from else .qword;
+                    if (width == .byte) return error.WidthMismatch;
+                    for (args) |ref| if (try f.widthOf(chain, index, i, ref) != width) return error.WidthMismatch;
                     if (tag == .divmod) {
                         const dst = f.values[args[4]].kind;
                         if (dst != .alloc or dst.alloc.size < 16 or dst.alloc.alignment < 16) return error.InvalidRef;

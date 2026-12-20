@@ -1061,6 +1061,30 @@ test "floatCast moves runtime lanes between scalar and extended vectors" {
     , "start", 42);
 }
 
+test "runtime widening to f128 preserves f32 bits after rounding" {
+    try checkFloatProgram(
+        \\fn bits(x: f32) u128 {
+        \\    const wide: f128 = x;
+        \\    return @bitCast(wide);
+        \\}
+        \\fn rounded(x: f128) u128 {
+        \\    const small: f32 = @floatCast(x);
+        \\    return bits(small);
+        \\}
+        \\export fn main() u8 {
+        \\    if (bits(-0.0) != 1 << 127) return 1;
+        \\    if (bits(0x1p-149) != 0x3f6a000000000000_0000000000000000) return 2;
+        \\    if (bits(@bitCast(@as(u32, 0xff800000))) != 0xffff000000000000_0000000000000000) return 3;
+        \\    if (bits(@bitCast(@as(u32, 0x7fc12345))) != 0x7fff82468a000000_0000000000000000) return 4;
+        \\    if (bits(@bitCast(@as(u32, 0x7f812345))) != 0x7fff02468a000000_0000000000000000) return 5;
+        \\    if (rounded(0x1.000001p0) != bits(1)) return 6;
+        \\    if (rounded(0x1.000003p0) != bits(0x1.000004p0)) return 7;
+        \\    if (rounded(0x1.000001000000000000001p0) != bits(0x1.000002p0)) return 8;
+        \\    return 42;
+        \\}
+    );
+}
+
 test "runtime floatCast preserves extended precision and rounds directly to the destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

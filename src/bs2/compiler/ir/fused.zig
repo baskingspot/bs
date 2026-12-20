@@ -17,12 +17,15 @@ pub fn castExtended(comptime T: type, raw: u128) u128 {
     return @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(@as(T, @floatCast(x))));
 }
 
-pub fn widenSymbol(quad: bool) []const u8 {
-    return if (quad) "__bs2_widen128" else "__bs2_widen80";
+pub fn widenSymbol(quad: bool, bits_in: u8) []const u8 {
+    return switch (bits_in) {
+        inline 16, 32, 64 => |n| if (quad) std.fmt.comptimePrint("__bs2_widen{d}_128", .{n}) else std.fmt.comptimePrint("__bs2_widen{d}_80", .{n}),
+        else => unreachable,
+    };
 }
 
-pub fn widen(comptime F: type, raw: u64) u128 {
-    const x: f64 = @bitCast(raw);
+pub fn widen(comptime F: type, comptime T: type, raw: u64) u128 {
+    const x: T = @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @truncate(raw)));
     return @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(@as(F, x)));
 }
 
