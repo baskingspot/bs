@@ -1485,6 +1485,7 @@ const TupleStorage = struct {
                 .slot = try s.fieldPtr(t.ptr, t.offsets[index]),
                 .elem = .{ .scalar = one.child },
                 .passing = one.passing,
+                .field_alignment = one.alignment,
                 .optional = false,
                 .local_storage = true,
             });
@@ -7656,7 +7657,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
             .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout } },
-            .single => |one| Program.Result.Single.scalar(one.child, one.passing).typeValue(),
+            .single => |one| one.result().typeValue(),
             .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
                 .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, .slice, slice.alignment) }
@@ -36987,7 +36988,7 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
             break :blk try params.unionElementType(ty.file, ty.index);
         }
         break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
-    } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
+    } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
     return .{
         .elem = elem,
         .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, ptr.sentinel != null).qualified(ptr.attrs.allow_zero),
@@ -44497,7 +44498,7 @@ fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program
             try s.storeAddress(ptr, offset, slot.ptr);
             return slot.local_storage;
         }
-        const value = try s.coerceSingle(operand, depth, .scalar(ty.single.child, ty.single.passing));
+        const value = try s.coerceSingle(operand, depth, ty.single.result());
         if (value == .scalar_ptr) {
             try s.storeAddress(ptr, offset, value.scalar_ptr.ptr);
             return value.scalar_ptr.local_storage;
@@ -46158,14 +46159,40 @@ fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []c
     return (try s.inlineString(.{ .literal = bytes })).sequence;
 }
 
-fn addressDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !Pointer {
+fn arraySliceDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, dest: Program.Result.Slice) !Sequence {
     const p = &file.program;
     const ref = try p.result(body);
-    const i = ref.toIndex() orelse return error.UnsupportedBody;
-    if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return error.UnsupportedBody;
-    if (i != body[body.len - 2] or p.tag(i) != .decl_ref) return error.UnsupportedBody;
+    if (!p.directAddressBody(body, ref)) return error.UnsupportedBody;
     const target: names.Path = .decl(try p.declName(ref));
     var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+    const bound = try s.bindConstant(file, target, &walk, null);
+    if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return error.UnsupportedBody;
+    try s.visit(&.{});
+    const binding = try s.dataBinding(target, .lexical, s.next_order, try s.dataDecl(bound), walk.reached, bound.owner) orelse return error.UnsupportedBody;
+    const seq = (try s.dataLocal(binding)).sequence;
+    if (!seq.array) return error.TypeMismatch;
+    return s.coerceSequence(.none, arrayAddress(seq).sequence, dest);
+}
+
+fn addressDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !Pointer {
+    if (body.len == 2 and file.program.tag(body[0]) == .decl_val) {
+        var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+        const target: names.Path = .decl(try file.program.declName(try file.program.result(body)));
+        const bound = try s.bindConstant(file, target, &walk, null);
+        if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return error.UnsupportedBody;
+        const one = try bound.file.program.alignedIntegerPointer(bound.decl.type_body orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
+        const addr = try s.directAddressDefault(bound.file, bound.owner orelse .main_struct_inst, bound.decl.value_body orelse return error.UnsupportedBody);
+        return addr.coerceTo(one.result());
+    }
+    return s.directAddressDefault(file, owner, body);
+}
+
+fn directAddressDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !Pointer {
+    const p = &file.program;
+    const ref = try p.result(body);
+    if (!p.directAddressBody(body, ref)) return error.UnsupportedBody;
+    const target: names.Path = .decl(try p.declName(ref));
+    var walk: ScalarWalk = .{ .container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file } };
     const bound = try s.bindConstant(file, target, &walk, null);
     if (bound.decl.kind != .@"const") return error.UnsupportedBody;
     try s.visit(&.{});
@@ -46351,7 +46378,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             } else {
                 const addr = try s.addressDefault(file, record.inst, body);
                 const dest = field.ty.single;
-                try s.storeAddress(ptr, offset + field.offset, (try addr.coerceTo(.scalar(dest.child, dest.passing))).ptr);
+                try s.storeAddress(ptr, offset + field.offset, (try addr.coerceTo(dest.result())).ptr);
             }
             initialized += 1;
             continue;
@@ -46711,6 +46738,12 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     const body = field.default_body orelse return error.UnsupportedBody;
                     if (field.ty == .slice) {
                         const slice = field.ty.slice;
+                        if (slice.elem == .slice and !slice.writable) {
+                            const seq = try s.arraySliceDefault(file, record.inst, body, .{ .elem = slice.elem, .passing = .slice });
+                            try s.writeSliceField(ptr, offset + field.offset, seq);
+                            initialized += 1;
+                            continue;
+                        }
                         if (slice.writable or !slice.elem.same(.byte) or alignmentBytes(slice.elem, slice.alignment) != 1) return error.TypeMismatch;
                     } else if (field.ty.sentinel_slice.end != .zero_byte) return error.TypeMismatch;
                     try s.writeSliceField(ptr, offset + field.offset, try s.stringDefault(file, record.inst, body, field.ty == .sentinel_slice));
@@ -57465,7 +57498,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 // A static address cannot attach a borrow to the caller's record.
                 if (field.ty != .single) return error.UnsupportedBody;
                 const one = field.ty.single;
-                const addr = try s.coerceSingle(store.rhs, 0, .scalar(one.child, one.passing));
+                const addr = try s.coerceSingle(store.rhs, 0, one.result());
                 if (addr != .pointer or !s.isDataAddress(addr.pointer.ptr)) return error.UnsupportedBody;
                 return s.storeAddress(field.ptr, field.offset, addr.pointer.ptr);
             }
@@ -75858,7 +75891,7 @@ const CallOperand = struct {
                 for (fields, record.fields, literal.operands, values) |field, member, arg, *value| {
                     if (member.ty == .single) {
                         const one = member.ty.single;
-                        const ptr = try s.coerceSingle(arg, depth, .scalar(one.child, one.passing));
+                        const ptr = try s.coerceSingle(arg, depth, one.result());
                         value.* = .typed(.{ .integer = usize_type }, ptr.pointer.ptr);
                         continue;
                     }
@@ -79597,7 +79630,7 @@ const ArgumentBinding = struct {
         }
         if (value == .slice_ptr) {
             const elem = value.slice_ptr.elem;
-            if (!param.is_comptime and (elem == .address or (elem == .scalar and elem.scalar == .optional_context))) {
+            if (!param.is_comptime and (elem == .address or elem == .slice or (elem == .scalar and elem.scalar == .optional_context))) {
                 if (value.slice_ptr.local_storage) frame.local.data = true;
                 return named.inlineLocal(index, value);
             }
@@ -86069,6 +86102,11 @@ const RecordAttributes = struct {
         if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) {
             const ptr = p.data(i).ptr_type;
             const elem = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+            if (try pointer.decode(&p.zir, elem)) |inner| if (inner.passing == .slice) {
+                const outer = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+                if (outer.passing != .slice) return error.UnsupportedSignature;
+                return aggregatePointerType(try Program.Element.sliceType(inner), .slice, null, .{ .is_const = true, .is_volatile = false, .allow_zero = false });
+            };
             if (names.isThis(&p.zir, elem)) {
                 const view = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
                 if (view.passing != .slice and view.passing != .mutable_slice) return error.UnsupportedSignature;
@@ -86118,6 +86156,12 @@ const RecordAttributes = struct {
             };
             return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
         }
+        if (expected == .reflected_pointer and expected.reflected_pointer.child == .pointer) {
+            if (binding != .reflected_pointer or !std.meta.eql(expected.reflected_pointer, binding.reflected_pointer)) return error.TypeMismatch;
+            const slice = try s.reflectedSliceType(expected.reflected_pointer);
+            const seq = if (body) |b| try s.arraySliceDefault(a.owner.file, a.owner.inst, b, slice) else try s.optionalSliceValue(slice, .null_value, 0);
+            return .{ .inline_optional = .{ .optional_slice = seq } };
+        }
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
         const ty = binding.type_value;
         if (ty == .optional) {
@@ -86128,11 +86172,14 @@ const RecordAttributes = struct {
         }
         if (ty == .vector and body == null) return .{ .inline_optional = try s.wrapWide(ty, null) };
         if (ty == .single_pointer) {
-            const addr = try ty.single_pointer.address();
-            const dest: Program.Result.OptionalSingle = .{
-                .child = addr.pointee(),
-                .passing = addr.passing,
+            const dest: Program.Result.OptionalSingle = if (try p.alignedIntegerPointer(a.field().type_body)) |one| .{
+                .child = .{ .scalar = one.child },
+                .passing = one.passing,
+                .alignment = one.alignment,
                 .nested = false,
+            } else blk: {
+                const addr = try ty.single_pointer.address();
+                break :blk .{ .child = addr.pointee(), .passing = addr.passing, .nested = false };
             };
             const value = if (body) |b|
                 try s.coerceOptionalPointer(dest, .{ .pointer = try s.addressDefault(a.owner.file, a.owner.inst, b) }, false)
@@ -87931,6 +87978,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .slot = try s.fieldPtr(record.ptr, f.offset),
             .elem = .{ .scalar = ty.child },
             .passing = ty.passing,
+            .field_alignment = ty.alignment,
             .optional = false,
             .local_storage = record.borrows_local,
         }),

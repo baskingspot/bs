@@ -1559,11 +1559,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk ptr;
         } else if (context != null and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .ptr_type and p.data(f.ty.toIndex().?).ptr_type.flags.has_align)
             try context.?.fieldType(p, arena, f, resolver)
+        else if (p.alignedIntegerPointer(f.type_body) catch return null) |one|
+            .{ .single = one }
         else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
                     if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
                     if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
+                } else if (slice == .slice and !slice.slice.writable and slice.slice.elem == .slice and context == null) {
+                    if (!p.directAddressBody(body, try p.result(body))) return null;
                 } else if (context == null or slice != .many) return null;
             }
             break :blk slice;
@@ -2165,7 +2169,7 @@ pub const Record = struct {
         optional: Payload,
         optional_record: *const Record,
         empty_error_record: *const Record,
-        single: struct { child: Scalar, passing: pointer.Passing },
+        single: SingleField,
         enum_pointer: @FieldType(TypeValue, "tuple_pointer"),
         descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
@@ -2320,7 +2324,7 @@ pub const Record = struct {
             return switch (ty) {
                 .void_value => .{ .scalar = .void_value },
                 .scalar => |scalar| .{ .scalar = scalar },
-                .single => |ptr| if (ptr.child == .integer) .{ .address = .init(ptr.child.integer, ptr.passing) } else null,
+                .single => |ptr| if (ptr.child == .integer and ptr.alignment == null) .{ .address = .init(ptr.child.integer, ptr.passing) } else null,
                 .record => |record| .{ .record = record },
                 else => null,
             };
@@ -3082,6 +3086,35 @@ pub fn undefinedStorage(p: *const Program, decl: Decl, declared: Inst.Ref, owner
         .{ .record = try p.storageRecord(child, owner) };
     if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
     return .{ .ty = elem, .storage = if (ptr) |info| .{ .pointer = .{ .passing = info.passing } } else .direct, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+}
+
+pub fn directAddressBody(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) bool {
+    const i = ref.toIndex() orelse return false;
+    if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return false;
+    return i == body[body.len - 2] and p.tag(i) == .decl_ref;
+}
+
+pub const SingleField = struct {
+    child: Scalar,
+    passing: pointer.Passing,
+    alignment: ?std.mem.Alignment = null,
+
+    pub fn result(field: SingleField) Result.Single {
+        var ty = Result.Single.scalar(field.child, field.passing);
+        ty.alignment = field.alignment;
+        return ty;
+    }
+};
+
+pub fn alignedIntegerPointer(p: *const Program, body: []const Inst.Index) !?SingleField {
+    if (body.len < 2 or body.len > 4) return null;
+    const ref = try p.result(body);
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .ptr_type or p.data(i).ptr_type.size != .one or !p.data(i).ptr_type.flags.has_align) return null;
+    const child = p.zir.extraData(Inst.PtrType, p.data(i).ptr_type.payload_index).data.elem_type;
+    const integer_ty = intType(child) catch return null;
+    const ptr = try p.alignedPointer(body, ref, null) orelse return null;
+    return .{ .child = .{ .integer = integer_ty }, .passing = ptr.ty.passing(), .alignment = ptr.alignment };
 }
 
 pub const StaticPointer = struct {

@@ -353,12 +353,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
 
 // Keep both levels of slice descriptors ahead of their string bytes. The
 // pointers then arrive in relocation order, with naturally aligned rows.
-fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref) !Data {
-    const rows = try scratch.alloc([]const Ref, operands.len);
-    var count: usize = operands.len;
+fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, operands: []const Ref, nested: bool, alignment: u32) !Data {
+    const rows = try scratch.alloc([]const Ref, if (nested) operands.len else 1);
+    const outer = if (nested) operands.len else 0;
+    var count: usize = outer;
     var size: usize = 0;
-    for (operands, rows) |op, *row| {
-        row.* = try aggregate.referenceOperands(&p.zir, op.toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
+    for (rows, 0..) |*row, i_row| {
+        row.* = if (nested) try aggregate.referenceOperands(&p.zir, operands[i_row].toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature else operands;
         count += row.len;
         for (row.*) |item| {
             const i = item.toIndex() orelse return error.UnsupportedSignature;
@@ -370,11 +371,13 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     const bytes = try arena.alloc(u8, @max(total, 1));
     @memset(bytes, 0);
     const pointers = try arena.alloc(Pointer, count);
-    var next = rows.len;
+    var next = outer;
     var cursor = count * 16;
     for (rows, 0..) |row, index| {
-        pointers[index] = .{ .offset = @intCast(index * 16), .target = symbol, .target_offset = if (row.len == 0) 0 else @intCast(next * 16), .encoding = .abs64 };
-        writeBits(bytes[index * 16 + 8 ..][0..8], row.len);
+        if (nested) {
+            pointers[index] = .{ .offset = @intCast(index * 16), .target = symbol, .target_offset = if (row.len == 0) 0 else @intCast(next * 16), .encoding = .abs64 };
+            writeBits(bytes[index * 16 + 8 ..][0..8], row.len);
+        }
         for (row) |item| {
             const str = p.data(item.toIndex().?).str.get(p.zir);
             pointers[next] = .{ .offset = @intCast(next * 16), .target = symbol, .target_offset = @intCast(cursor), .encoding = .abs64 };
@@ -384,7 +387,7 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             next += 1;
         }
     }
-    return .initialized(symbol, .rodata, bytes, 8, pointers);
+    return .initialized(symbol, .rodata, bytes, alignment, pointers);
 }
 
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
@@ -426,8 +429,10 @@ fn encodeArray(arena: Allocator, scratch: Allocator, p: *const Program, symbol: 
         },
         .uninitialized => return .bss(symbol, @max(1, layout.size), layout.alignment),
     };
-    if (kind == .rodata and elem == .slice and elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer)
-        return stringRows(arena, scratch, p, symbol, operands);
+    if (kind == .rodata and elem == .slice and array.sentinel == null) {
+        const nested = elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer;
+        if (nested or elem.same(Sema.string_element)) return stringRows(arena, scratch, p, symbol, operands, nested, layout.alignment);
+    }
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);

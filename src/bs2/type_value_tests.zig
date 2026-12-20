@@ -3369,6 +3369,50 @@ test "record address default retains global identity across edits" {
     try tests.checkSource(&s, "const amount: usize = 567;" ++ source, "start", 567);
 }
 
+test "aligned pointer defaults use the alias declaration's scope and alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const alias: *align(1) const usize = &amount;
+        \\const R = struct { p: *allowzero align(1) const usize = alias };
+        \\export fn start() usize {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    const p = info.field_attrs[0].defaultValue(info.field_types[0]) orelse return 1;
+        \\    const r = R{};
+        \\    if (r.p != p or p != &amount) return 2;
+        \\    return r.p.*;
+        \\}
+    ;
+    try tests.checkSource(&s, "const amount: usize = 123;" ++ source, "start", 123);
+    try tests.checkSource(&s, "const amount: usize = 567;" ++ source, "start", 567);
+}
+
+test "nested slice defaults follow edits to the named string array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { rows: []const []const u8 = &entries };
+        \\fn address(p: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(p)).pointer;
+        \\    if (info.size != .many or info.child != []const u8) return 0;
+        \\    return @intFromPtr(p);
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    const rows = info.field_attrs[0].defaultValue(info.field_types[0]) orelse return 1;
+        \\    const r = R{};
+        \\    if (r.rows.len != rows.len or rows.len != 2) return 2;
+        \\    if (r.rows[0][1] != 'b') return 3;
+        \\    var dest: R = undefined;
+        \\    dest.rows = rows;
+        \\    if (address(rows.ptr) != @intFromPtr(r.rows.ptr)) return 4;
+        \\    return dest.rows[1][0];
+        \\}
+    ;
+    try tests.checkSource(&s, "const entries: [2][]const u8 = [_][]const u8{ \"abc\", \"xyz\" };" ++ source, "start", 'x');
+    try tests.checkSource(&s, "const entries: [2][]const u8 = [_][]const u8{ \"ab\", \"qw\" };" ++ source, "start", 'q');
+}
+
 test "record default pointers reflect edits to the default expression's dependency" {
     var s = Session.init(gpa);
     defer s.deinit();
