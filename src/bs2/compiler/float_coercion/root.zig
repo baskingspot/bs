@@ -6,6 +6,44 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+pub const Cast = enum {
+    float_cast,
+    float_from_int,
+    int_from_float,
+
+    pub const Kind = enum { integer, float, comptime_int, comptime_float, other };
+    pub const Issue = union(enum) { result: []const u8, operand: []const u8, runtime_cast, needs_int, needs_float };
+
+    pub fn check(op: Cast, to: Kind, from: Kind, known: bool) ?Issue {
+        if (op == .int_from_float) {
+            if (to != .integer and to != .comptime_int) return .{ .result = "integer result" };
+        } else if (to != .float and to != .comptime_float) {
+            return .{ .result = if (op == .float_cast) "float or vector" else "float result" };
+        }
+        // An untyped integer literal can be used directly as a float.
+        if (op == .float_from_int) {
+            if (from != .integer and from != .comptime_int) return .{ .operand = "integer" };
+        } else if (from != .float and from != .comptime_float and from != .comptime_int) {
+            return .{ .operand = if (op == .float_cast) "float or vector" else "float" };
+        }
+        if (known) return null;
+        if (to == .comptime_int) return .needs_int;
+        if (to == .comptime_float) return if (op == .float_cast) .runtime_cast else .needs_float;
+        return null;
+    }
+};
+
+test "cast checks the result before the operand and only needs known values for comptime destinations" {
+    try testing.expectEqualStrings("integer result", Cast.check(.int_from_float, .float, .integer, false).?.result);
+    try testing.expectEqualStrings("float or vector", Cast.check(.float_cast, .comptime_float, .integer, true).?.operand);
+    try testing.expect(Cast.check(.float_cast, .float, .comptime_int, true) == null);
+    try testing.expect(Cast.check(.float_cast, .comptime_float, .float, false).? == .runtime_cast);
+    try testing.expect(Cast.check(.int_from_float, .comptime_int, .float, false).? == .needs_int);
+    try testing.expect(Cast.check(.float_from_int, .comptime_float, .integer, false).? == .needs_float);
+    try testing.expect(Cast.check(.float_from_int, .comptime_float, .integer, true) == null);
+    try testing.expect(Cast.check(.int_from_float, .integer, .float, false) == null);
+}
+
 pub fn wider(a: ir.Width, b: ir.Width) ir.Width {
     return if (@backingInt(a) > @backingInt(b)) a else b;
 }

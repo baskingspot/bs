@@ -1096,15 +1096,16 @@ pub fn capturedRecord(p: *const Program, owner: Inst.Index, ref: Inst.Ref, paren
 pub const Extrema = struct {
     refs: []const Inst.Ref,
     minimum: bool,
+    src_node: Ast.Node.Offset,
 
     pub fn read(p: *const Program, i: Inst.Index) ?Extrema {
         switch (p.tag(i)) {
-            .min, .max => |op| return .{ .refs = p.zir.refSlice(p.data(i).pl_node.payload_index, 2), .minimum = op == .min },
+            .min, .max => |op| return .{ .refs = p.zir.refSlice(p.data(i).pl_node.payload_index, 2), .minimum = op == .min, .src_node = p.data(i).pl_node.src_node },
             .extended => {
                 const ext = p.data(i).extended;
                 if (ext.opcode != .min_multi and ext.opcode != .max_multi) return null;
                 const extra = p.zir.extraData(Inst.NodeMultiOp, ext.operand);
-                return .{ .refs = p.zir.refSlice(extra.end, ext.small), .minimum = ext.opcode == .min_multi };
+                return .{ .refs = p.zir.refSlice(extra.end, ext.small), .minimum = ext.opcode == .min_multi, .src_node = extra.data.src_node };
             },
             else => return null,
         }

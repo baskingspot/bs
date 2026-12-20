@@ -359,6 +359,46 @@ test "linked binary128 division truncates an underflowing quotient without trapp
     try tests.execute(image, .{ .exited = 42 });
 }
 
+test "float conversion diagnostics distinguish result, operand and runtime failures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn a(x: f64) void { _ = @as(f64, @intFromFloat(x)); }
+        \\export fn b(x: i16) void { _ = @as(f64, @floatCast(x)); }
+        \\export fn c(x: f64) void { _ = @as(comptime_float, @floatCast(x)); }
+        \\export fn d(x: i16) void { _ = @as(comptime_float, @floatFromInt(x)); }
+        \\export fn e(x: f64) void { _ = @as(comptime_int, @intFromFloat(x)); }
+        \\export fn f(x: f64) void { _ = x *| x; }
+        \\export fn g() void { _ = @max(false, 3, 4); }
+        \\var source: f32 = 0.5;
+        \\var destination: f16 = source;
+        \\export fn h() void { _ = destination; }
+        \\const Choice = enum { green };
+        \\export fn j() void { _ = @min(0, Choice.green); }
+    ));
+    var buf: [1024]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var i: usize = 0;
+    while (s.diagnosticAt(i)) |d| : (i += 1) try d.write(&w);
+    try testing.expectEqualStrings(
+        \\obj.zig:1:41: error: expected integer result type, found 'f64'
+        \\obj.zig:2:52: error: expected float or vector type, found 'i16'
+        \\obj.zig:3:63: error: unable to cast runtime value to 'comptime_float'
+        \\obj.zig:4:66: error: unable to resolve comptime value
+        \\obj.zig:4:66: note: value casted to 'comptime_float' must be comptime-known
+        \\obj.zig:5:64: error: unable to resolve comptime value
+        \\obj.zig:5:64: note: value casted to 'comptime_int' must be comptime-known
+        \\obj.zig:6:34: error: invalid operands to binary expression: 'float' and 'float'
+        \\obj.zig:7:31: error: expected number, found 'bool'
+        \\obj.zig:9:24: error: expected type 'f16', found 'f32'
+        \\obj.zig:12:40: error: expected number, found 'obj.Choice'
+        \\obj.zig:11:16: note: enum declared here
+        \\
+    , w.buffered());
+}
+
 test "float conversion diagnostics distinguish fractions, range and precision" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
