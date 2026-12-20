@@ -555,6 +555,13 @@ pub const ScalarDecl = struct {
     field: ?[]const u8 = null,
     receiver: ?Receiver = null,
 
+    pub fn checkOptionalType(bound: ScalarDecl) !void {
+        const p = &bound.file.program;
+        const ty = bound.decl.type_body orelse return error.UnsupportedExpression;
+        if (bound.decl.kind != .@"const" or bound.decl.linkage != .normal or ty.len != 2 or
+            try p.result(ty) != ty[0].toRef() or p.tag(ty[0]) != .optional_type or p.data(ty[0]).un_node.operand != .type_type) return error.UnsupportedExpression;
+    }
+
     pub fn intInfoOperand(bound: ScalarDecl) ?Inst.Ref {
         if (bound.decl.type_body != null or bound.decl.linkage != .normal) return null;
         const p = &bound.file.program;
@@ -699,10 +706,26 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
             if (cast.dest_type != .bool_type) return error.TypeMismatch;
             return files.condition(p, cast.operand, budget);
         },
-        .is_non_null, .optional_payload_unsafe => |tag| {
-            const value = try p.osVersion(p.data(i).un_node.operand, files.linux_range);
-            if (tag == .is_non_null) return value != null;
-            return value orelse error.UnsupportedExpression;
+        .optional_payload_unsafe => return try p.osVersion(p.data(i).un_node.operand, files.linux_range) orelse error.UnsupportedExpression,
+        .is_non_null => {
+            const source = p.data(i).un_node.operand;
+            switch (p.tag(source.toIndex() orelse return error.UnsupportedExpression)) {
+                .field_call => return try p.osVersion(source, files.linux_range) != null,
+                .decl_val, .field_ptr_load => {},
+                else => return error.UnsupportedExpression,
+            }
+            // A namespace fallback is valid only when its declared ?type
+            // initializer selects null in the defining file.
+            const bound = files.predicateDecl(.scalar, p, source, budget) catch |err| switch (err) {
+                // A field of a value needs Sema, not namespace lookup.
+                error.ExpectedNamespace => return error.UnsupportedExpression,
+                else => return err,
+            };
+            try bound.checkOptionalType();
+            const owner = &bound.file.program;
+            const body = try files.selectedBody(budget.scratch, owner, bound.decl.value_body orelse return error.UnsupportedExpression, budget.reached);
+            if (try owner.scalarBody(body) != .null_value) return error.UnsupportedExpression;
+            return false;
         },
         else => {},
     }

@@ -12342,8 +12342,8 @@ const LayoutQuery = struct {
                     // A nested extern can use parent bounds and have its own
                     // comptime checks even when it has no standalone record.
                     if (err == error.UnsupportedDeclaration) return try q.conditionalShape(ref, depth) orelse err;
-                    // Files cannot select a ?type fallback. Only supersede the
-                    // record error if Sema resolves the selected enum.
+                    // Only supersede the record error if Sema can resolve
+                    // a selected enum beyond Files' predicate support.
                     if (err != error.UnsupportedExpression) return err;
                     const e = try q.sema.enumTarget(operand) orelse return err;
                     return q.integerShape(e.tag.bits());
@@ -22223,18 +22223,15 @@ const TypeDefinition = struct {
         const path = try names.read(&file.program.zir, operand, null, &fields);
         var origin: Files.Origin = .empty;
         const opt = try s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin);
-        const p = &opt.file.program;
-        const ty = opt.decl.type_body orelse return error.UnsupportedExpression;
-        if (opt.decl.kind != .@"const" or opt.decl.linkage != .normal or ty.len != 2 or
-            try p.result(ty) != ty[0].toRef() or p.tag(ty[0]) != .optional_type or p.data(ty[0]).un_node.operand != .type_type) return error.UnsupportedExpression;
+        try opt.checkOptionalType();
         var level = depth;
         const container = walk.container;
         defer walk.container = container;
         if (try s.selectedInitializer(opt, walk, &level) != .null_value) return error.UnsupportedExpression;
     }
 
-    // Files selects target predicates. Optional types and comparisons of
-    // imported types need Sema, including the namespaces they observe.
+    // Retry predicates that need scalar evaluation, including the
+    // namespaces they observe.
     fn selectedBody(s: *Sema, file: *const Files.File, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) ![]const Inst.Index {
         const p = &file.program;
         var walk: ScalarWalk = .{ .reached = reached.* };
@@ -51016,6 +51013,9 @@ const PointerLayout = struct {
                 return qualified;
             }
         }
+        // A selected arm has no direct declaration in the ZIR. Member
+        // lookup still knows which file-level declaration selected it.
+        if (member.parent == .main_struct_inst and member.prefix != null) return member.prefix;
         return fileContainerName(member.file, index) catch null;
     }
 
@@ -51514,11 +51514,12 @@ const PointerLayout = struct {
                     if (member.file.program.data(index).extended.opcode == .union_decl)
                         return optionalUnionStorage(s, member.file, index, field, depth, reached);
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
-                    const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
+                    const owner = try siblingEnumName(s, file, scope, member, index);
+                    const e = try s.fileEnum(member.file, index, owner);
                     // Replay observes the declaring container, not the alias used by the field.
                     var parts: [64][]const u8 = undefined;
                     const declaring = namespace.containerPath(&member.file.program.zir, index, &parts) catch
-                        return optionalStorage(integerLayout(s, e.tag), field);
+                        return optionalEnumStorage(s, e, owner, field);
                     const name = if (declaring.names.len == 1) declaring.names[0] else try std.mem.join(s.symbols, ":", declaring.names);
                     return optionalEnumStorage(s, e, name, field);
                 }

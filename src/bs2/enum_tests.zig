@@ -1512,11 +1512,12 @@ test "callback and implementation share the enum selected by a null optional typ
     const caller =
         \\const File = @import("file.zig");
         \\const Ops = struct { check: *const fn (@import("dir.zig").Mode) u8 };
+        \\fn choose() File.Mode { return if (File.Mode.enabled) .dir else unreachable; }
         \\fn check(mode: File.Mode) u8 {
         \\    if (@sizeOf(File.Mode) == 0) return 0;
         \\    return if (mode.bits() == 511) @sizeOf(@import("dir.zig").Mode) else 1;
         \\}
-        \\export fn start() u8 { const ops: Ops = .{ .check = check }; return ops.check(.dir); }
+        \\export fn start() u8 { const ops: Ops = .{ .check = check }; return ops.check(choose()); }
     ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = caller },
@@ -1525,9 +1526,11 @@ test "callback and implementation share the enum selected by a null optional typ
         \\const Options = @import("options.zig");
         \\pub const Mode = Options.Mode orelse if (Options.Bits != u0) enum(Options.Bits) {
         \\    dir = 511, _,
+        \\    pub const enabled = true;
         \\    pub fn bits(self: @This()) Options.Bits { return @backingInt(self); }
         \\} else enum(u16) {
         \\    dir = 7, _,
+        \\    pub const enabled = true;
         \\    pub fn bits(self: @This()) u16 { return @backingInt(self); }
         \\};
         },
