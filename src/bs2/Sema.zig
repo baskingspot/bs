@@ -22339,6 +22339,9 @@ pub const NamedParams = struct {
     pub fn factoryRecord(params: *NamedParams, arena: Allocator, owner: Inst.Index, field: aggregate.Field) anyerror!*const Program.Record {
         const p = &params.file.program;
         const body = field.type_body;
+        if (params.file == params.sema.file and owner != .main_struct_inst and p.tag(field.ty.toIndex().?) == .call and
+            p.zir.getStructDecl(owner).name_strategy == .anon and namespace.captures(&p.zir, owner).len == 0)
+            return params.generatedRecord(params.sema.caller.decl, field.ty.toIndex().?, null, null);
         // A nested field can call a method on a type already specialized by
         // the enclosing record. Its closure slot names the receiver there.
         if (body.len == 4 and p.tag(body[1]) == .dbg_stmt and body[2].toRef() == field.ty) if (Program.generic.captureSlot(p.zir, body[0])) |slot| {
@@ -76886,7 +76889,7 @@ fn localRecordArgument(s: *Sema, scope: Program.Enclosing) !Program.Argument {
     return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
 }
 
-const TypeUse = enum { ordinary, field_names, namespace };
+const TypeUse = enum { ordinary, field_names, namespace, result };
 
 fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: **const Local, depth: u32) !Program.Argument {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -76929,7 +76932,10 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, use: TypeUse, saved: 
     if (namespace.ownerIndex(&p.zir, ref)) |owner| {
         // An empty union has a namespace even though it has no value layout.
         const empty_union = p.data(owner).extended.opcode == .union_decl and p.zir.getUnionDecl(owner).field_names.len == 0;
-        if ((empty_union or hasFactoryField(p, owner)) and namespace.captures(&p.zir, owner).len == 0) {
+        // A result needs the record layout and its declaration identity, even
+        // when a field calls a type factory. Reflection can stay nominal.
+        const record_result = use == .result and p.data(owner).extended.opcode == .struct_decl;
+        if (!record_result and (empty_union or hasFactoryField(p, owner)) and namespace.captures(&p.zir, owner).len == 0) {
             const local = try s.arena.create(Local);
             local.* = .{ .nominal_type = .{ .file = s.file, .index = owner } };
             saved.* = local;
@@ -85553,6 +85559,7 @@ const ArgumentBinding = struct {
             break :blk .fixed;
         } else if (sig.typeArgument(param)) blk: {
             const use: TypeUse = if (returns_names) .field_names else use: {
+                if (g.result == .parameter and g.result.parameter == index) break :use .result;
                 if (g.result != .ref or g.result.ref != .type_type) break :use .ordinary;
                 const info = callee.zir.getFnInfo((try callee.result(decl.decl.value_body.?)).toIndex().?);
                 const owner = callee.returnedOwner(info) orelse break :use .ordinary;

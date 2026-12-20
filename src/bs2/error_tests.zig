@@ -50,6 +50,29 @@ test "fallible methods resolve file error aliases and sibling payload aliases in
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "fallible type parameters preserve inline record identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Empty};
+        \\fn Buffer(comptime n: usize) type {
+        \\    return struct { data: [n]u8 = undefined, len: usize = 0 };
+        \\}
+        \\fn read(comptime T: type, bytes: []const u8) E!T {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    return .{ .bytes = bytes, .buf = .{ .len = bytes.len } };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(struct { bytes: []const u8, buf: Buffer(16) }, "(") catch return 1;
+        \\    const b = read(struct { bytes: []const u8, buf: Buffer(16) }, "ab") catch return 2;
+        \\    if (@TypeOf(a) == @TypeOf(b)) return 3;
+        \\    if (b.buf.len != 2) return 4;
+        \\    if (read(@TypeOf(a), "")) |_| return 5 else |err| if (err != error.Empty) return 6;
+        \\    return a.bytes[0] + 2;
+        \\}
+    , "start", 42);
+}
+
 test "a tagged field switch initializes a fallible record through the return pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
