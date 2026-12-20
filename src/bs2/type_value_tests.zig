@@ -11,6 +11,33 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported tagged union sizes record factory payloads in the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("choice.zig");
+        \\export fn start() usize {
+        \\    var x: lib.Choice = undefined;
+        \\    _ = &x;
+        \\    const a: [8]u8 = @splat(0);
+        \\    const b: [@sizeOf(lib.Choice)]u8 = a;
+        \\    return b.len;
+        \\}
+    ;
+    const choice =
+        \\fn Payload(comptime n: comptime_int) type { return struct { bytes: [n]u8 }; }
+        \\pub const Choice = union(enum) { small: Payload(2), large: Payload(count) };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "choice.zig", .bytes = choice ++ "\nconst count = 7;" },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer gpa.free(image);
+    files[1].bytes = choice ++ "\nconst count = 8;";
+    try testing.expectError(error.ArrayLengthMismatch, s.compileFiles(&files, "start"));
+}
+
 test "tagged parameter carries a slice of records" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -871,7 +871,7 @@ const UnionType = struct {
     fields: switch_cases.UnionFields = .empty,
     computed: []?Int = &.{},
     factory_layouts: []?Layout = &.{},
-    factory_unions: std.AutoHashMapUnmanaged(Inst.Ref, *const Program.Record.Tagged) = .empty,
+    factory_payloads: std.AutoHashMapUnmanaged(Inst.Ref, Program.Record.FieldType) = .empty,
     alignments: []?std.mem.Alignment = &.{},
     payload_scopes: []const ?names.Container = &.{},
     payload_context: ?*Sema = null,
@@ -1058,7 +1058,7 @@ const UnionType = struct {
 
     fn qualifiedType(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         const tag = ty.file.program.tag(ref.toIndex() orelse return null);
-        if (tag == .call) if (ty.factory_unions.get(ref)) |nested| return .{ .tagged = nested };
+        if (tag == .call) return ty.factory_payloads.get(ref);
         if (tag != .field_ptr_load and tag != .import) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -12787,7 +12787,7 @@ const LayoutQuery = struct {
                 }
                 if (decl.kind == .tagged_enum and variants == null and body.len >= 2 and p.tag(body[body.len - 2]) == .call) {
                     const ty = try q.sema.namedUnion(q.file, owner);
-                    if (ty.factory_unions.count() != 0) return .{ .storage = try q.reifiedStorage(ty, depth, shapes) };
+                    if (ty.factory_payloads.count() != 0) return .{ .storage = try q.reifiedStorage(ty, depth, shapes) };
                 }
                 const ref = try p.scalarBody(body);
                 // A qualified payload in another file needs the union's scope,
@@ -25215,7 +25215,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
             if (def.file != s.file or def.file != owner) {
                 for (ty.fields.values(), 0..) |field, index| if (field.toIndex()) |inst| {
                     if (ty.factory_layouts.len != 0 and ty.factory_layouts[index] != null) continue;
-                    if (ty.factory_unions.contains(field)) continue;
+                    if (ty.factory_payloads.contains(field)) continue;
                     if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (ty.kind == .@"extern" and try ty.optionalRecord(s, field) != null) continue;
                     if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;
@@ -26347,7 +26347,7 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
             if (decl.tag == .inferred) {
                 var reached: std.ArrayList(Files.Namespace) = .empty;
                 if (try PointerLayout.unionFactory(s, file, i, field.type_body.?, field.payload, &reached, true)) |nested| {
-                    try ty.factory_unions.put(s.arena, field.payload, nested);
+                    try ty.factory_payloads.put(s.arena, field.payload, nested);
                     try s.visit(reached.items);
                     ty.qualified_payload = true;
                     break :payload field.payload;
@@ -58583,7 +58583,7 @@ const PointerLayout = struct {
 
     // A by-value use needs each arm's specialized record after the layout walk.
     // A storage query can keep the captures on the stack.
-    fn unionFactory(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace), comptime by_value: bool) !if (by_value) ?*const Program.Record.Tagged else ?Layout {
+    fn unionFactory(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace), comptime by_value: bool) !if (by_value) ?Program.Record.FieldType else ?Layout {
         const p = &file.program;
         const call = Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null;
         const scope: names.Container = .{ .owner = owner, .scope = .file };
@@ -58592,7 +58592,8 @@ const PointerLayout = struct {
         const target = file.declaration(binding.file);
         if (target.decl.linkage != .normal or p.tree.nodeTag(target.decl.src_node) != .fn_decl) return null;
         const info = p.zir.getFnInfo((try p.result(target.decl.value_body.?)).toIndex().?);
-        const index = p.returnedContainer(info, .union_decl) orelse return null;
+        const record = p.returnedOwner(info);
+        const index = record orelse p.returnedContainer(info, .union_decl) orelse return null;
         try p.checkDecl(target.decl);
         if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
         const args = try mixedArguments(s, file, scope, p.zir.getUnionDecl(owner).fields_baseline_src_node, call, target, null, null, reached);
@@ -58600,6 +58601,11 @@ const PointerLayout = struct {
         var scratch: Program.Factory = undefined;
         const factory = if (by_value) try s.symbols.create(Program.Factory) else &scratch;
         factory.* = .init(.{ .file = binding.file }, index, info.param_body[0..args.len], args);
+        if (record != null) {
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, index, null);
+            const fields = try factoryFields(s, ns, factory, reached);
+            return if (by_value) .{ .record = try fields.materialize(s, ns, .value) } else fields.layout;
+        }
         var decl = try union_decl.read(&p.zir, index);
         if (decl.tag != .ordinary and decl.tag != .inferred) return error.UnsupportedUnionTag;
         const count = p.zir.getUnionDecl(index).field_names.len;
@@ -58628,7 +58634,7 @@ const PointerLayout = struct {
             tagged.factory = factory;
             tagged.implicit_tag = Program.Record.Tagged.soleVariant(variants);
             tagged.safety_only = decl.tag == .ordinary;
-            return tagged;
+            return .{ .tagged = tagged };
         }
         const abi = backend.target(s.files.abi, s.files.cpu);
         return (try payload.finish(&abi, true, payload.inhabited, null)).layout;
