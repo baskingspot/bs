@@ -5,6 +5,40 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch initializes an untagged field from optional imported records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const data = @import("data.zig");
+        \\const Choice = union(enum) { first: ?data.Small, second: ?data.Large };
+        \\const Options = struct { choice: Choice };
+        \\const Box = struct { item: union { first: data.Small, second: data.Large }, marker: u8 };
+        \\fn read(options: Options, which: u8) u8 {
+        \\    return inspect(.{
+        \\        .item = switch (options.choice) {
+        \\            .first => |opt| if (opt) |v| .{ .first = v } else undefined,
+        \\            .second => |opt| if (opt) |v| .{ .second = v } else undefined,
+        \\        },
+        \\        .marker = 3,
+        \\    }, which);
+        \\}
+        \\fn inspect(box: Box, which: u8) u8 {
+        \\    if (which == 0) return box.marker;
+        \\    if (which == 1) return box.item.first.x;
+        \\    return box.item.second.y;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.{ .choice = .{ .first = null } }, 0) != 3) return 1;
+        \\    if (read(.{ .choice = .{ .first = .{ .x = 9 } } }, 1) != 9) return 2;
+        \\    return read(.{ .choice = .{ .second = .{ .x = 17, .y = 42 } } }, 2);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "data.zig", .bytes = "pub const Small = struct { x: u8 }; pub const Large = struct { x: u64, y: u8 };" },
+    }, "start", 42);
+}
+
 test "switch captures optional imported records in a union field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

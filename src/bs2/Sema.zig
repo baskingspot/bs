@@ -25911,6 +25911,17 @@ fn loadOptionalUnion(s: *Sema, src: ir.Ref, u: *const PointerLayout.TaggedUnion,
     return .{ .optional_union_slot = slot };
 }
 
+fn initUnionSlot(s: *Sema, slot: UnionSlot, value: Local) !void {
+    if (value == .undefined_value) return s.poison(slot.ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
+    if (value != .union_slot) return s.storeUnion(slot, value);
+    const src = value.union_slot;
+    if (src.ty != slot.ty) return error.TypeMismatch;
+    if (src.borrows_local) return error.UnsupportedBody;
+    if (!std.meta.eql(src.storage, slot.storage)) return error.UnsupportedUnionLayout;
+    // A whole arm may be undefined. Transfer its bytes without reading a tag.
+    try s.copyToFreshArray(slot.ptr, src.ptr, slot.storage.layout.size);
+}
+
 fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     if (value == .union_slot) {
         if (value.union_slot.ty != slot.ty) return error.TypeMismatch;
@@ -46834,7 +46845,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (record.projected or init_field.operand == .undef) return error.UnsupportedBody;
                 if (info.underaligned) return error.UnsupportedUnionAlignment;
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
-                try s.initUnionField(dst, u, false, init_field.operand, stores, depth);
+                try s.initUnionField(dst, u, false, init_field, stores, depth);
                 try s.storePresence(dst, u.storage.layout, .{ .known = true });
                 continue;
             }
@@ -47122,7 +47133,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 if (info.tagged_union) |u| {
                     if (record.projected) return error.UnsupportedBody;
-                    try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, info.underaligned, init_field.operand, stores, depth);
+                    try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, info.underaligned, init_field, stores, depth);
                     continue;
                 }
                 if (try info.callback()) |cb| {
@@ -58576,7 +58587,8 @@ fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const ag
     return source;
 }
 
-fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is_underaligned: bool, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is_underaligned: bool, field: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+    const operand = field.operand;
     const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr };
     if (operand == .undef) return s.poison(ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
     const value = blk: {
@@ -58588,11 +58600,14 @@ fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is
         };
         if (operand.toIndex()) |i| if (p.tag(i) == .call and !s.locals.contains(operand))
             break :blk try s.contextualCall(i, depth + 1, .{ .container_type = .{ .file = u.file, .ref = u.owner.toRef() } });
+        // Nested expression arms refer to the field type, not the outer record.
+        if (field.result_location.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
+            try s.locals.put(s.arena, field.result_location, .{ .union_type = slot.ty });
         break :blk try s.infer(operand, depth + 1, null);
     };
     if (value == .union_slot) {
         if (is_underaligned) return error.UnsupportedUnionAlignment;
-        return s.storeUnion(slot, value);
+        return s.initUnionSlot(slot, value);
     }
     if (value != .union_value) return error.UnsupportedUnionType;
     if (is_underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
@@ -96233,6 +96248,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var sequences: PointerPeers = .{};
     var pointers: RecordPointerPeers = .{};
     var records: RecordPeers = .{};
+    var union_peer: ?*const UnionType = null;
     var writer: Inst.Ref = .none;
     var local_pointer = false;
     var address_join = if (context == .scalar and arg_type == null)
@@ -96270,6 +96286,14 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
+        if (index == 0) union_peer = unionValueType(value);
+        if (union_peer) |ty| {
+            const slot = try s.unionSlot(ty, null);
+            try s.initUnionSlot(slot, value);
+            arm.* = .{ .split = split, .yes = try s.endArm(slot.ptr) };
+            try s.beginElse(split);
+            continue;
+        }
         if (index == nulls and context == .scalar and arg_type == null and value == .optional_single) {
             const ptr = value.optional_single;
             context = .{ .optional_pointer = ptr.ty };
@@ -96402,6 +96426,18 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (plain_enum != null and word != null) return error.TypeMismatch;
     if (captured) |u| try u.bind(s, sw, sw.fallback) else try s.bindSwitchCapture(key, sw, sw.fallback);
     if (arms.len == 0) return context.value(s, sw.fallback.result, depth + 1);
+    if (union_peer) |ty| {
+        const other = try context.value(s, sw.fallback.result, depth + 1);
+        if (s.early_returns.items.len != pending) return error.UnsupportedExpression;
+        var slot = try s.unionSlot(ty, null);
+        try s.initUnionSlot(slot, other);
+        var it = std.mem.reverseIterator(arms);
+        while (it.next()) |arm| {
+            if (arm.undef or arm.is_null) return error.UnsupportedExpression;
+            slot.ptr = try s.merge(arm.split, arm.yes, try s.endArm(slot.ptr), .qword);
+        }
+        return .{ .union_slot = slot };
+    }
     if (pointers.address != null) {
         var ptr = try pointers.arm(s, try context.value(s, sw.fallback.result, depth + 1));
         var it = std.mem.reverseIterator(arms);
@@ -97840,9 +97876,9 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     }
     if (arm_value == .union_value or arm_value == .union_slot) {
         const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
-        if (ty.kind != .tagged) return error.UnsupportedExpression;
+        if (ty.kind != .tagged and ty.kind != .ordinary) return error.UnsupportedExpression;
         var slot = try s.unionSlot(ty, null);
-        try s.storeUnion(slot, arm_value);
+        try s.initUnionSlot(slot, arm_value);
         const pending = s.early_returns.items.len;
         const width = if (s.inline_depth != 0 and s.body_result != null) s.body_result.?.storage().integer() else null;
         const supplied: [3]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slot.ptr } else undefined;
@@ -97850,7 +97886,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         try second.beginElse(s, split);
         const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
         const unused = if (width != null) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
-        const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
+        const other = if (else_ref == .undef) Local.undefined_value else try s.conditionalOperand(else_ref, depth + 1, null, null);
         const ptr = if (other == .tagged_field) blk: {
             const field = other.tagged_field;
             if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;
@@ -97858,7 +97894,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             break :blk try s.fieldPtr(field.ptr, field.offset);
         } else blk: {
             const other_slot = try s.unionSlot(ty, null);
-            try s.storeUnion(other_slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth, null) else other);
+            try s.initUnionSlot(other_slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth, null) else other);
             break :blk other_slot.ptr;
         };
         if (pending == s.early_returns.items.len) {
