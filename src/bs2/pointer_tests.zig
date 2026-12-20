@@ -19102,6 +19102,44 @@ test "a mutable pointer supplies the parent type to its initializer" {
     , "start", 42);
 }
 
+test "callbacks distinguish identically named fields of parents declared in different files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const other = @import("other.zig");
+        \\const Leaf = other.Leaf;
+        \\const Box = struct { ptr: *usize, child: Leaf };
+        \\var global: usize = 7;
+        \\fn dispatch(c: *Leaf, cb: *const fn (*Leaf) void) void { cb(c); }
+        \\export fn start() usize {
+        \\    var counter = other.Counter{ .count = &global, .child = .{ .n = 0 } };
+        \\    dispatch(&counter.child, other.save);
+        \\    var n: usize = 35;
+        \\    var box = Box{ .ptr = &n, .child = .{ .n = 0 } };
+        \\    dispatch(&box.child, visit);
+        \\    if (other.saved != @intFromPtr(&global)) return 0;
+        \\    return global + box.child.n;
+        \\}
+        \\fn visit(c: *Leaf) void {
+        \\    const b: *Box = @alignCast(@fieldParentPtr("child", c));
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "c.n = b.ptr.*; }" },
+        .{ .path = "other.zig", .bytes =
+        \\pub const Leaf = struct { n: usize };
+        \\pub const Counter = struct { count: *usize, child: Leaf };
+        \\pub var saved: usize = 0;
+        \\pub fn save(c: *Leaf) void {
+        \\    const counter: *Counter = @alignCast(@fieldParentPtr("child", c));
+        \\    saved = @intFromPtr(counter.count);
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "other.saved = @intFromPtr(b.ptr); }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "a callback can publish a projected slice through its parent's erased destination" {
     const head =
         \\const View = struct { bytes: []u8 };

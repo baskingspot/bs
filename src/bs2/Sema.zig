@@ -50201,11 +50201,11 @@ fn tupleMember(s: *Sema, obj: Local, name: []const u8) !Local {
     return s.tupleElement(obj, try aggregate.Tuple.memberIndex(len, name));
 }
 
-fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, name: []const u8, auto: bool) !ir.Ref {
+fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, key: u8) !ir.Ref {
     const before = s.values.items.len;
     const ptr = try s.fieldPtr(owner, offset);
     const projection = &s.values.items[ptr].kind;
-    if (auto and ptr >= before and projection.* == .binary and projection.binary.op == .add) projection.binary.field_key = fieldKey(name);
+    if (ptr >= before and projection.* == .binary and projection.binary.op == .add) projection.binary.field_key = key;
     return ptr;
 }
 
@@ -50232,7 +50232,7 @@ fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, ba
         .writable = record.writable(base),
         .alignment = record.ty.fieldPointer(record.field_alignment, member),
     } };
-    const ptr = try s.memberPtr(record.ptr, member.offset, member.name, record.ty.kind == .auto);
+    const ptr = try s.memberPtr(record.ptr, member.offset, fieldKey(record.ty, member.name));
     if (member.ty == .record_pointer) {
         const link = member.ty.record_pointer;
         if (link.is_volatile or link.array_len != null or link.alignment != null) return error.TypeMismatch;
@@ -50366,7 +50366,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const child = try s.packedChild(member.ty.packed_record);
             const natural = (Program.Scalar{ .integer = child.carrier }).layout().alignment;
             return .{ .packed_ptr = .{
-                .ptr = try s.memberPtr(obj.record.ptr, member.offset, name, ty.kind == .auto),
+                .ptr = try s.memberPtr(obj.record.ptr, member.offset, fieldKey(ty, name)),
                 .carrier = child.carrier,
                 .slot = .{ .ty = .{ .record = child }, .offset = 0 },
                 .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, natural, member.alignment),
@@ -50381,7 +50381,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const link = member.ty.single;
             return .{ .address_slot = .{
                 .cursor = .{
-                    .slot = try s.memberPtr(obj.record.ptr, member.offset, name, ty.kind == .auto),
+                    .slot = try s.memberPtr(obj.record.ptr, member.offset, fieldKey(ty, name)),
                     .elem = .{ .scalar = link.child },
                     .passing = link.passing,
                     .optional = false,
@@ -59416,7 +59416,8 @@ const PointerField = struct {
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
         const elem = try f.field.embeddedElement(s, f.file) orelse return null;
         const auto = f.file.program.zir.getStructDecl(f.owner.container).layout == .auto;
-        return recordBorrow(elem, try s.memberPtr(ptr.ptr, f.offset, f.field.raw.name, auto), ptr.writable, ptr.local);
+        const key = if (auto) declaredFieldKey(f.file.path, f.field.raw.name) else 0;
+        return recordBorrow(elem, try s.memberPtr(ptr.ptr, f.offset, key), ptr.writable, ptr.local);
     }
 
     fn loadRecordPointer(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
@@ -79565,7 +79566,7 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const kind = &s.values.items[address.ptr].kind;
     if (elem == .record and elem.record.kind == .auto and address.ptr >= start and kind.* == .binary and kind.binary.op == .sub_wrap) {
         kind.binary.pointer_check = .parent;
-        kind.binary.field_key = fieldKey(name);
+        kind.binary.field_key = fieldKey(elem.record, name);
     }
     // A forwarded field pointer says nothing about the lifetime of a
     // sibling table. Recovery permits reading it, not publishing it.
@@ -92975,9 +92976,15 @@ fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref,
     return value;
 }
 
-// Only unequal keys rule out a parent. Collisions keep extra callbacks.
-fn fieldKey(name: []const u8) u8 {
-    return @truncate(std.hash.Wyhash.hash(0, name));
+fn fieldKey(parent: *const Program.Record, name: []const u8) u8 {
+    if (parent.kind != .auto or parent.reified != null) return 0;
+    return declaredFieldKey(parent.file, name);
+}
+
+// The declaring file survives edits that renumber ZIR instructions. Only
+// unequal nonzero keys rule out a parent. Collisions keep extra callbacks.
+fn declaredFieldKey(file: []const u8, name: []const u8) u8 {
+    return @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, file), name));
 }
 
 fn fieldPtr(s: *Sema, ptr: ir.Ref, offset: u32) !ir.Ref {
@@ -93939,7 +93946,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .record => |child| .{
             .record = .{
                 .ty = child,
-                .ptr = try s.memberPtr(record.ptr, f.offset, f.name, record.ty.kind == .auto),
+                .ptr = try s.memberPtr(record.ptr, f.offset, fieldKey(record.ty, f.name)),
                 .init_end = record.init_end,
                 .field_alignment = record.ty.fieldPointer(record.field_alignment, f),
                 .writer = record.writer,
