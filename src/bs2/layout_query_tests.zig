@@ -2415,6 +2415,37 @@ test "untagged union tuple layout follows nested enum edits locally and across i
     }
 }
 
+test "destructuring an imported union tuple preserves sibling enum identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tree =
+        \\const Tree = @This();
+        \\data: []const Node.Data,
+        \\pub fn nodeData(tree: *const Tree) Node.Data { return tree.data[0]; }
+        \\pub const Node = struct {
+        \\    pub const Index = enum(u32) { a, _ };
+        \\    pub const Data = union { pair: struct { Index, Index }, token: u32 };
+        \\};
+    ;
+    const root =
+        \\const Tree = @import("Tree.zig");
+        \\fn read(tree: *const Tree) u32 {
+        \\    const a, const b = tree.nodeData().pair;
+        \\    return take(a) + @backingInt(b);
+        \\}
+        \\export fn start() u32 { var tree: Tree = undefined; return read(&tree); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "\nfn take(a: Tree.Node.Index) u32 { return @backingInt(a); }" },
+        .{ .path = "Tree.zig", .bytes = tree },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer s.gpa.free(image);
+    files[0].bytes = root ++ "\nconst Other = enum(u32) { a, _ }; fn take(a: Other) u32 { return @backingInt(a); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
+}
+
 test "imported union layout reaches a nested enum before its named value across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
