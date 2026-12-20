@@ -9364,6 +9364,7 @@ pub const Signature = struct {
                 .plain => payload,
                 .fallible => switch (payload) {
                     .single => |ptr| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_single = .{ .payload = ptr, .errors = set } },
+                    .array => |a| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_array = .{ .payload = a, .errors = set, .wrapper = .plain } },
                     .optional_slice => |slice| if (spec.optional_payload) return error.UnsupportedSignature else .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
                     .slice => .{ .error_slice = .{ .payload = payload.slice, .errors = set, .optional = spec.optional_payload } },
                     .record => .{ .error_record = .{ .payload = payload.record, .errors = set, .wrapper = if (spec.optional_payload) .optional else .plain } },

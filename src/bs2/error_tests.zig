@@ -5513,6 +5513,37 @@ test "a local result record captures the inline iteration's slice type" {
     , "start", 42);
 }
 
+test "fallible generic tables retain their slice elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    var out: T = undefined;
+        \\    fill(T, &out);
+        \\    return out;
+        \\}
+        \\fn fill(T: type, out: *T) void {
+        \\    out[0] = "abc";
+        \\    out[1] = "*";
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read([2][]const u8, false) catch return 1;
+        \\    if (a[0].len != 3 or a[1].len != 1) return 2;
+        \\    _ = read([2][]const u8, true) catch return a[1][0];
+        \\    return 3;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn fill(T: type, out: *T) void { out[0] = "abc"; }
+        \\export fn start() u8 {
+        \\    var a: [2][]u8 = undefined;
+        \\    fill([2][]const u8, &a);
+        \\    return a[0][0];
+        \\}
+    , "start"));
+}
+
 test "fallible vectors retain empty lane types and neighboring nonempty lanes" {
     var s = Session.init(gpa);
     defer s.deinit();

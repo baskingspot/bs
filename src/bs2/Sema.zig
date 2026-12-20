@@ -23094,6 +23094,11 @@ pub const NamedParams = struct {
             .inline_struct => |record| .{ .struct_type = record },
             .type_arg => |ty| if (ty == .single_pointer) .{ .type_value = ty } else return null,
             .inline_local => switch (params.inline_locals[slot].*) {
+                .inline_array_type => |a| {
+                    if (a.attrs != null or a.elem != .slice) return null;
+                    return .{ .array = .{ .elem = a.elem, .len = a.len orelse return error.RuntimeArgument } };
+                },
+                .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .reflected_pointer = ptr } else return null,
                 .optional_pointer_type => |ptr| .{ .optional_pointer_type = ptr },
                 else => return null,
             },
@@ -23156,7 +23161,7 @@ pub const NamedParams = struct {
                 _ = try Program.optionalScalarElement(ptr.child.optional);
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             }
-            if (ptr.sentinel == null and ptr.size == .slice and (ptr.child.is(.void_type) or ptr.child.wordPair() != null or ptr.child.extendedFloat() or
+            if (ptr.sentinel == null and ptr.size == .slice and (ptr.child.is(.void_type) or ptr.child.is(.bool_type) or ptr.child.wordPair() != null or ptr.child.extendedFloat() or
                 (ptr.child == .ref and Program.floatWidth(ptr.child.ref) != null))) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
                 if (ptr.size == .one and ptr.child == .array and ptr.child.array.sentinel == null and ptr.child.array.ty.elem == .integer) {
@@ -29305,7 +29310,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .type_slot) return .{ .type_id = try s.wordAt(base.type_slot, 0) };
             if (base != .sequence or !base.sequence.array_ptr) return s.invalidProjection(i, operand, base, error.TypeMismatch);
             const seq = base.sequence;
-            if (seq.elem == .row or seq.elem == .record or seq.elem == .vector or seq.elem == .address) return s.arrayCopy(seq);
+            if (seq.elem == .row or seq.elem == .record or seq.elem == .vector or seq.elem == .address or seq.elem == .slice) return s.arrayCopy(seq);
             if (seq.elem != .scalar) return error.TypeMismatch;
             if (seq.writer == .none) if (try s.staticAddress(seq.ptr)) |addr| {
                 const storage = s.values.items[addr.base].kind;
@@ -30288,6 +30293,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
                                 if (child == .enum_type) break :aggregate_elem .{ .enumeration = child.enum_type };
                                 if (child == .type_value and child.type_value.is(.void_type)) break :aggregate_elem .{ .scalar = .void_value };
+                                if (child == .type_value and child.type_value.is(.bool_type)) break :aggregate_elem .{ .scalar = .boolean };
                                 if (child == .type_value and child.type_value.extendedFloat()) break :aggregate_elem .{ .extended = child.type_value.ref };
                                 if (child == .type_value) if (child.type_value.wordPair()) |int| break :aggregate_elem .{ .scalar = .{ .integer = int } };
                                 if (child == .type_value and child.type_value == .ref) if (Program.floatWidth(child.type_value.ref)) |width|
@@ -36364,6 +36370,21 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
         const local = try s.typeBinding(target);
+        if (local == .reflected_pointer and local.reflected_pointer.size == .slice) {
+            const slice = try s.reflectedSliceType(local.reflected_pointer);
+            const slot = try s.newCursor(slice.elem, slice.passing, false);
+            slot.field_alignment = slice.alignment;
+            slot.sentinel_bits = slice.sentinel();
+            break :blk slot;
+        }
+        if (local == .inline_array_type and store.rhs == .undef) {
+            const a = local.inline_array_type;
+            if (a.attrs != null or a.elem != .slice) return error.UnsupportedSignature;
+            const seq = try s.arrayStorage(a.elem, a.len orelse return error.RuntimeArgument, null);
+            try s.scratch_tables.put(s.arena, seq.descriptorTable().?, .fresh);
+            try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+            return null;
+        }
         if ((local == .factory or local == .struct_type) and store.rhs == .undef) {
             if (local == .struct_type and local.struct_type == .tuple) {
                 const fields = local.struct_type.tuple.fields orelse return error.UnsupportedExpression;
@@ -48341,11 +48362,12 @@ fn descriptorElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !De
     const table = seq.descriptorTable();
     const scratch = if (table) |id| s.scratch_tables.getPtr(id) else null;
     if (scratch) |state| try state.write(null);
+    const local_array = seq.array_ptr and table != null and @backingInt(table.?) == seq.ptr and s.values.items[seq.ptr].kind == .alloc;
     return .{
         .ptr = try s.elementPtr(seq, index),
         .child = seq.elem.slice,
         .writable = writableElement(seq, base),
-        .ownership = if (seq.local_storage and (seq.array or scratch != null)) .owned else .borrowed,
+        .ownership = if (seq.local_storage and (seq.array or scratch != null or local_array)) .owned else .borrowed,
         .local_storage = seq.local_storage,
         .table = table,
     };
@@ -75357,7 +75379,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
         if (element.hasLanes() or element.* == .empty_vector or element.* == .indirect_vector) continue;
         if (element.* == .sequence) {
             const seq = element.sequence;
-            if (seq.array and seq.elem == .scalar) {
+            if (seq.array and (seq.elem == .scalar or (seq.elem == .slice and use == .argument))) {
                 // Immutable literal data already is a snapshot. Copying it to
                 // the frame would turn a static argument into a stack loan.
                 const ptr = s.values.items[seq.ptr].kind;
@@ -75370,7 +75392,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
             if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) continue;
-            if (!seq.array and !seq.array_ptr and (seq.elem == .record or seq.elem == .slice) and use == .argument) continue;
+            if (!seq.array and !seq.array_ptr and (seq.elem == .record or seq.elem == .slice or seq.elem.same(.{ .scalar = .boolean })) and use == .argument) continue;
             _ = try seq.sliceInfo(s);
             continue;
         }
@@ -75593,7 +75615,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         .sequence => |seq| {
             if (seq.local_storage) frame.local.data = true;
             if (seq.array) {
-                if (!is_comptime and seq.elem == .scalar and seq.writer == .none) {
+                if (!is_comptime and (seq.elem == .scalar or seq.elem == .slice) and seq.writer == .none) {
                     needs_expansion = true;
                     continue;
                 }
@@ -75605,7 +75627,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 needs_expansion = true;
                 continue;
             }
-            if (seq.elem == .record or seq.elem == .slice) needs_expansion = true;
+            if (seq.elem == .record or seq.elem == .slice or seq.elem.same(.{ .scalar = .boolean })) needs_expansion = true;
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;
@@ -78730,6 +78752,8 @@ const CallArguments = struct {
                     if (param != .inline_local) continue;
                     const local = pending.named.inline_locals[index].*;
                     if ((handle == .alloc and local == .tuple_storage) or local == .vector_out) return .frame;
+                    if (local == .cursor and local.cursor.passing.isSlice()) return .frame;
+                    if (local == .sequence and local.sequence.array_ptr and local.sequence.elem == .slice and s.values.items[local.sequence.ptr].kind == .alloc) return .frame;
                 }
             }
         }
@@ -80613,7 +80637,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
-            const snapshots = if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s) else .none;
+            const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
+            const snapshots = if ((sig.result.recordPayload() != null or table_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s) else .none;
             if (snapshots != .none) {
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;
@@ -80982,7 +81007,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
         };
         if (try s.infoOwner(call.data.obj_ptr)) |info| {
-            if (info == .pointer_info or info == .array_info or info == .address_array_info or info == .function_pointer_type) {
+            if (info == .pointer_info or info == .array_info or info == .address_array_info or info == .function_pointer_type or (info == .inline_array_type and info.inline_array_type.attrs == null)) {
                 if (call.data.flags.args_len != 0) return error.ArgumentCount;
                 const metadata: PointerMethod.Receiver = switch (info) {
                     .function_pointer_type => .{ .kind = .Pointer, .child = null, .sentinel = null },
@@ -80992,7 +81017,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         .sentinel = ptr.sentinel,
                     },
                     .array_info => |a| .{ .kind = .Array, .child = a.ty.elem, .sentinel = a.sentinel },
-                    .address_array_info => .{ .kind = .Array, .child = null, .sentinel = null },
+                    .address_array_info, .inline_array_type => .{ .kind = .Array, .child = null, .sentinel = null },
                     else => unreachable,
                 };
                 var path: Files.Origin = .empty;
@@ -82462,6 +82487,10 @@ const ArgumentBinding = struct {
         if (!param.is_comptime and value == .slice_address and value.slice_address.part == .whole) {
             const addr = value.slice_address;
             const cursor = s.cursorAt(addr.base) orelse return error.UnsupportedSignature;
+            if ((cursor.elem == .slice or cursor.elem.same(.{ .scalar = .boolean })) and addr.writable) {
+                frame.local.data = true;
+                return named.inlineLocal(index, .{ .cursor = cursor });
+            }
             if (cursor.elem != .scalar or cursor.elem.scalar != .integer or cursor.passing.allowZero()) return error.UnsupportedSignature;
             value = .{ .descriptor = .{
                 .ptr = cursor.slot,
@@ -82623,9 +82652,8 @@ const ArgumentBinding = struct {
             }
             const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
             const inline_scalar = seq.elem == .scalar and switch (seq.elem.scalar) {
-                .optional, .optional_context, .void_value, .float => true,
                 .integer => |int| int.isWordPair(),
-                else => false,
+                else => true,
             };
             if (!seq.array and !seq.array_ptr and (seq.elem == .slice or seq.elem == .extended or optional_many or inline_scalar)) {
                 try s.includeSequence(frame, arg, seq);
@@ -83382,6 +83410,28 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
                 const child = instance[ptr.child.parameter];
+                if (child == .inline_local and named.inline_locals[ptr.child.parameter].* == .reflected_pointer) {
+                    const ty = named.inline_locals[ptr.child.parameter].reflected_pointer;
+                    if (ty.size != .slice) break :pointer_param;
+                    if (!ptr.writable or param.optional or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
+                    const slot = s.cursorAt(arg) orelse return error.TypeMismatch;
+                    if (slot.optional or !std.meta.eql(slot.sequenceType(), try s.reflectedSliceType(ty))) return error.TypeMismatch;
+                    frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, .{ .cursor = slot });
+                    inline_only = true;
+                    continue;
+                }
+                if (child == .inline_local and named.inline_locals[ptr.child.parameter].* == .inline_array_type) {
+                    const a = named.inline_locals[ptr.child.parameter].inline_array_type;
+                    if (a.attrs != null or a.elem != .slice or !ptr.writable or param.optional or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
+                    const value = s.locals.get(arg) orelse return error.TypeMismatch;
+                    if (value != .sequence or (!value.arrayValue() and !value.sequence.array_ptr) or value.sequence.writer == .none or value.sequence.sentinel != null) return error.TypeMismatch;
+                    if (!a.matches(value.sequence.elem) or try value.sequence.fixedLen(s) != a.len) return error.TypeMismatch;
+                    frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, arrayAddress(value.sequence));
+                    inline_only = true;
+                    continue;
+                }
                 if (child == .type_arg and child.type_arg == .vector) {
                     if (!ptr.writable or param.optional or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
                     const v = child.type_arg.vector;
