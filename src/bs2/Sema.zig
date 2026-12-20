@@ -41586,14 +41586,27 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             // A literal initializes fresh storage. It need not support loading
             // the whole payload as a borrowed value through an alias.
             if (init_field.operand.toIndex()) |i| if (s.file.program.tag(i) == .validate_ptr_struct_init) {
-                const child = try info.optionalLayout(s);
                 const components = stores orelse return error.UnsupportedBody;
-                const nested = try components.record(&s.file.program.zir, i, try s.arena.alloc(aggregate.InitField, child.fields.len));
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
+                if (info.tagged_union) |u| {
+                    if (info.underaligned) return error.UnsupportedUnionAlignment;
+                    try s.initOptionalUnion(dst, u, i, components);
+                    continue;
+                }
+                const child = try info.optionalLayout(s);
+                const nested = try components.record(&s.file.program.zir, i, try s.arena.alloc(aggregate.InitField, child.fields.len));
                 if (try s.initRecord(dst, 0, child, nested, components, depth + 1)) return error.UnsupportedBody;
                 try s.storePresence(dst, child.layout, .{ .known = true });
                 continue;
             };
+            if (info.tagged_union) |u| {
+                if (record.projected or init_field.operand == .undef) return error.UnsupportedBody;
+                if (info.underaligned) return error.UnsupportedUnionAlignment;
+                const dst = try s.fieldPtr(ptr, offset + field.offset);
+                try s.initUnionField(dst, u, false, init_field.operand, stores, depth);
+                try s.storePresence(dst, u.storage.layout, .{ .known = true });
+                continue;
+            }
             field.ty = .{ .optional_record = try info.optionalPayload(s) };
         }
         const previous_record = s.contextual_record;
@@ -41860,33 +41873,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 if (info.tagged_union) |u| {
                     if (record.projected) return error.UnsupportedBody;
-                    const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(ptr, offset + field.offset) };
-                    if (init_field.operand == .undef) {
-                        try s.poison(slot.ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
-                        continue;
-                    }
-                    const value = blk: {
-                        const p = &s.file.program;
-                        if (init_field.operand.toIndex()) |i| if (p.tag(i) == .struct_init) {
-                            const literal = try s.readStruct(p, i);
-                            if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
-                                break :blk try s.unionLiteral(i, slot.ty, literal.fields, stores, depth + 1);
-                        };
-                        break :blk try s.infer(init_field.operand, depth + 1, null);
-                    };
-                    if (value == .union_slot) {
-                        if (info.underaligned) return error.UnsupportedUnionAlignment;
-                        try s.storeUnion(slot, value);
-                        continue;
-                    }
-                    if (value != .union_value) return error.UnsupportedUnionType;
-                    if (info.underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
-                    if (value.union_value.payload.* == .field_address) {
-                        const addr = value.union_value.payload.field_address;
-                        if (addr.local or addr.borrows_local) return error.UnsupportedUnionType;
-                        s.retention.stores_descriptor = true;
-                    }
-                    try s.storeUnion(slot, value);
+                    try s.initUnionField(try s.fieldPtr(ptr, offset + field.offset), u, info.underaligned, init_field.operand, stores, depth);
                     continue;
                 }
                 if (try info.callback()) |cb| {
@@ -51772,6 +51759,37 @@ fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const ag
     return source;
 }
 
+fn initUnionField(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, is_underaligned: bool, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) anyerror!void {
+    const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr };
+    if (operand == .undef) return s.poison(ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
+    const value = blk: {
+        const p = &s.file.program;
+        if (operand.toIndex()) |i| if (p.tag(i) == .struct_init) {
+            const literal = try s.readStruct(p, i);
+            if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
+                break :blk try s.unionLiteral(i, slot.ty, literal.fields, stores, depth + 1);
+        };
+        break :blk try s.infer(operand, depth + 1, null);
+    };
+    if (value == .union_slot) {
+        if (is_underaligned) return error.UnsupportedUnionAlignment;
+        return s.storeUnion(slot, value);
+    }
+    if (value != .union_value) return error.UnsupportedUnionType;
+    if (is_underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
+    if (value.union_value.payload.* == .field_address) {
+        const addr = value.union_value.payload.field_address;
+        if (addr.local or addr.borrows_local) return error.UnsupportedUnionType;
+        s.retention.stores_descriptor = true;
+    }
+    try s.storeUnion(slot, value);
+}
+
+fn initOptionalUnion(s: *Sema, ptr: ir.Ref, u: *const PointerLayout.TaggedUnion, inst: Inst.Index, components: *aggregate.Stores) !void {
+    try s.initUnionElement(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr, .writable = true }, inst, components);
+    try s.storePresence(ptr, u.storage.layout, .{ .known = true });
+}
+
 fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *aggregate.Stores) !void {
     if (!slot.writable) return error.TypeMismatch;
     var fields: [1]aggregate.InitField = undefined;
@@ -51893,10 +51911,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
         if (try s.optionalAggregateField(lhs)) |dest| {
             if (!dest.base.writable or dest.field.field.raw.fixed) return error.TypeMismatch;
             const ptr = try s.fieldPtr(dest.base.ptr, dest.field.offset);
-            if (dest.field.field.tagged_union) |u| {
-                try s.initUnionElement(.{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = ptr, .writable = true }, inst, components);
-                return s.storeScalar(ptr, u.storage.layout.size, .{ .integer = byte }, .one, 0);
-            }
+            if (dest.field.field.tagged_union) |u| return s.initOptionalUnion(ptr, u, inst, components);
             const child = try dest.field.field.optionalLayout(s);
             // Charge descriptor stores to the receiver before publishing presence.
             try s.initRecordAt(.{ .ty = child, .ptr = ptr, .borrow = .writable }, inst, components);

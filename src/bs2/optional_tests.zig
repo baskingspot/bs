@@ -1631,6 +1631,32 @@ test "nested try propagates errors before unwrapping an optional union field" {
     try tests.checkSource(&s, head ++ ".{ \"A\", \"\" }) catch 9; }", "start", 9);
 }
 
+test "a record literal initializes an optional union tag and slice before publishing presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Piece = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\const Item = struct { count: usize, part: ?Piece };
+        \\fn make(input: []const u8) Item {
+        \\    return .{ .count = 1, .part = .{ .decoded = input } };
+        \\}
+        \\export fn start() u8 {
+        \\    const item = make("abc");
+        \\    const text = item.part.?.
+    ;
+    try tests.checkSource(&s, head ++ "decoded; return text[item.count]; }", "start", 'b');
+    try tests.checkSource(&s, head ++ "raw; return text[item.count]; }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s,
+        \\const Piece = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\const Item = struct { part: ?Piece };
+        \\fn read(item: Item) u8 { const text = item.part.?.raw; return text[0]; }
+        \\export fn start() u8 {
+        \\    const input = "abcd";
+        \\    return read(Item{ .part = .{ .raw = input[2..4] } });
+        \\}
+    , "start", 'c');
+}
+
 test "an optional union field snapshots the active payload and checks presence before unwrap" {
     var s = Session.init(gpa);
     defer s.deinit();
