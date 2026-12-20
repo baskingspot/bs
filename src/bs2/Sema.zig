@@ -14184,6 +14184,7 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
         error.PrivateFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
+    if (bound.factory) |factory| try s.checkFactoryCaptures(bound.file, factory.*);
     const name = bound.field orelse return bound;
     const specialized = try s.projectedFactoryScope(bound, walk) orelse return bound;
     const source = specialized.factory_file.?;

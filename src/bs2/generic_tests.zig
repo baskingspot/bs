@@ -5922,6 +5922,31 @@ test "a file alias specializes an imported factory on an anonymous struct" {
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "an imported factory constant exposes a scalar with a qualified enum argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("rows.zig").Row;
+        \\export fn start() usize { return Row.width; }
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\const options = @import("options.zig");
+        \\pub const Row = Table(.wide, false);
+        \\fn Table(comptime size: options.Size, comptime extra: bool) type {
+        \\    return struct {
+        \\        pub const kind = size;
+        \\        pub const width: usize = if (extra) 43 else 42;
+        \\    };
+        \\}
+        },
+        .{ .path = "options.zig", .bytes = "pub const Size = enum { small, wide };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Size = enum { small, medium };";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "an imported factory alias binds integer arguments in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

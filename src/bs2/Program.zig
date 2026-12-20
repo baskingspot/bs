@@ -7527,6 +7527,10 @@ pub fn scalarFactory(callee: *const Program, index: usize, file: *const Files.Fi
         }
         if (!param.is_comptime or param.optional or param.ty != .ref) return error.UnsupportedSignature;
         if (Signature.namedComptime(callee, param)) {
+            if (try p.factoryEnumLiteral(expr, call.inst)) |literal| {
+                arg.* = literal;
+                continue;
+            }
             if (expr.len != 2 or expr[0].toRef() != ref or p.tag(expr[0]) != .decl_val) return null;
             const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return error.UnknownNamespace;
             const array = try Signature.arrayAlias(callee, alias) orelse return error.UnsupportedSignature;
@@ -7562,6 +7566,14 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
     const result_factory = try callee.returnedStruct(index, args) orelse return null;
     try callee.factoryArguments(spec, args, file, arena, call, files, reached) orelse return null;
     return result_factory;
+}
+
+// Sema validates the name and all computed tags in the parameter's scope.
+fn factoryEnumLiteral(p: *const Program, expr: []const Inst.Index, call: Inst.Index) !?Argument {
+    if (expr.len != 2 or p.tag(expr[0]) != .decl_literal or try p.result(expr) != expr[0].toRef()) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(expr[0]).pl_node.payload_index).data;
+    if (field.lhs != call.toRef()) return null;
+    return .{ .enum_arg = p.zir.nullTerminatedString(field.field_name_start) };
 }
 
 pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: []Argument, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?void {
@@ -7608,11 +7620,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 arg.* = .{ .array_arg = .{ .ty = array, .bytes = bytes } };
                 continue;
             }
-            if (p.tag(arm[0]) != .decl_literal) return null;
-            const field = p.zir.extraData(Inst.Field, p.data(arm[0]).pl_node.payload_index).data;
-            if (field.lhs != call.inst.toRef()) return null;
-            // Sema validates the name and all computed tags in the parameter's scope.
-            arg.* = .{ .enum_arg = p.zir.nullTerminatedString(field.field_name_start) };
+            arg.* = try p.factoryEnumLiteral(arm, call.inst) orelse return null;
             continue;
         }
         if (!param.is_comptime) return null;
