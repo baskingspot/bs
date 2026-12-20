@@ -7567,6 +7567,10 @@ pub const Signature = struct {
             return resolver.computedParameter(sig, index, decl, param);
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+                const child = try p.resolveType(.{ .ref = p.data(i).un_node.operand }, sig);
+                break :blk .{ .optional = try Payload.fromScalar(child) };
+            };
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type or param.ty == .reify_int) blk: {
             const ty: Scalar = if (param.ty == .any_type) arg.inferred else .{ .integer = try p.reifiedInt(param.ty, sig) };
@@ -7756,6 +7760,52 @@ pub const Signature = struct {
         return p.finishCallback(proto, resolver, resolver.sema.symbols, null, 0);
     }
 
+    fn capturedSlice(sig: *const Signature, p: *const Program, block: Inst.Index, params: []const generic.Parameter, decl: Decl, resolver: anytype) !Result.Slice {
+        const branch = try iteration.Branch.read(p.zir, block);
+        const test_inst = p.blockBody(block)[0];
+        if (branch.condition != test_inst.toRef() or p.tag(test_inst) != .is_non_null) return error.UnsupportedSignature;
+        const operand = p.data(test_inst).un_node.operand;
+        const arg = for (params, sig.instance) |param, value| {
+            if (param.inst.toRef() == operand and param.is_comptime and value == .value_arg and value.value_arg.ty == .optional) break value.value_arg;
+        } else return error.UnsupportedSignature;
+        const sentinel = switch (arg.value) {
+            .bits => |bits| bits,
+            .null_value => null,
+            .undef => return error.Uninitialized,
+        };
+        const arm = if (sentinel != null) branch.yes else branch.no;
+        if (arm.len < 3 or try p.breakTarget(arm[arm.len - 1]) != block) return error.UnsupportedSignature;
+        const cast = arm[arm.len - 2];
+        const index = arm[arm.len - 3];
+        if (try p.result(arm) != cast.toRef() or p.tag(cast) != .as_node or p.tag(index) != .ptr_type) return error.UnsupportedSignature;
+        const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+        if (as.dest_type != .type_type or as.operand != index.toRef()) return error.UnsupportedSignature;
+        const ptr = p.data(index).ptr_type;
+        if (ptr.size != .slice or ptr.flags.is_allowzero or ptr.flags.is_volatile or ptr.flags.has_addrspace or ptr.flags.has_bit_range or ptr.flags.has_sentinel != (sentinel != null)) return error.UnsupportedSignature;
+        const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+        const elem = try Scalar.fromElementRef(extra.data.elem_type);
+        if (elem != .integer) return error.UnsupportedSignature;
+        var prefix = arm[0 .. arm.len - 3];
+        if (sentinel != null) {
+            if (prefix.len < 2 or p.tag(prefix[0]) != .optional_payload_unsafe or p.data(prefix[0]).un_node.operand != operand or p.tag(prefix[1]) != .as_node) return error.UnsupportedSignature;
+            const end = p.zir.extraData(Inst.As, p.data(prefix[1]).pl_node.payload_index).data;
+            if (end.dest_type != extra.data.elem_type or end.operand != prefix[0].toRef() or p.zir.refSlice(extra.end, 1)[0] != prefix[1].toRef()) return error.UnsupportedSignature;
+            if (!std.meta.eql(elem, arg.ty.optional.scalar())) return error.UnsupportedSignature;
+            prefix = prefix[2..];
+        }
+        for (prefix) |step| switch (p.tag(step)) {
+            .dbg_stmt => {},
+            .field_call, .int => if (!ptr.flags.has_align or step.toRef() != p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0]) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        return .{
+            .elem = .{ .scalar = elem },
+            .passing = .forSlice(!ptr.flags.is_mutable, sentinel != null),
+            .sentinel_bits = sentinel,
+            .alignment = if (ptr.flags.has_align) try resolver.resultAlignment(decl, index, sig.instance) else null,
+        };
+    }
+
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
         if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
             const ptr = spec.result.pointer;
@@ -7807,6 +7857,13 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and spec.result == .ref) {
+            if (spec.result.ref.toIndex()) |block| if (p.tag(block) == .block) {
+                const slice = try sig.capturedSlice(p, block, spec.params, decl, resolver);
+                sig.result = .{ .error_slice = .{ .payload = slice, .errors = set, .optional = false } };
+                return;
+            };
+        }
         if (spec.optional_payload and spec.result == .ref) {
             const tagged = try p.taggedResult(spec.result.ref, resolver) orelse return error.UnsupportedSignature;
             sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };

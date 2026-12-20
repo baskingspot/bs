@@ -242,7 +242,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     if (bin.lhs == body[0].toRef() and bin.rhs == .comptime_int_type) break :blk .{ .ref = body[1].toRef() };
                 }
                 if (body.len == 2 and (captureSlot(zir, body[0]) != null or
-                    (tags[@backingInt(body[0])] == .optional_type and (inst.tag == .param or zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand == .comptime_int_type))) and
+                    (tags[@backingInt(body[0])] == .optional_type and (inst.tag == .param or zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand.toIndex() == null))) and
                     try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };
                 if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
@@ -504,6 +504,11 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
             const slice: Slice = .{ .parameter = if (child == .parameter) child.parameter else null, .elem = extra.data.elem_type, .writable = ptr.flags.is_mutable, .aligned = last };
             return .{ .params = args, .result = .{ .slice = slice }, .wrapper = .fallible, .error_set = set, .optional_payload = optional };
         }
+    }
+    if (!optional and body.len == 1 and body[0].toRef() == ref and zir.instructions.items(.tag)[@backingInt(body[0])] == .block) {
+        const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(body[0])].pl_node.payload_index);
+        if (block.data.body_len == 2 and zir.instructions.items(.tag)[@backingInt(zir.bodySlice(block.end, 2)[0])] == .is_non_null)
+            return .{ .params = args, .result = .{ .ref = ref }, .wrapper = .fallible, .error_set = set, .optional_payload = false };
     }
     const result = try typeExpr(zir, body, ref, params);
     if (optional and result != .slice and result != .parameter and result != .ref) return error.UnsupportedSignature;

@@ -1595,6 +1595,37 @@ test "factory methods specialize on signed comptime_int arguments" {
     try tests.checkSource(&s, head ++ "7" ++ tail, "answer", 44);
 }
 
+test "comptime optional byte arguments distinguish null from zero on forwarding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn byte(comptime x: ?u8) u8 { return x orelse 7; }
+        \\fn forward(comptime x: ?u8) u8 { return byte(x); }
+        \\export fn start() u8 { return forward(null) + forward(0) + forward(
+    ;
+    try tests.checkSource(&s, head ++ "35); }", "start", 42);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "256); }", "start"));
+    try tests.checkSource(&s, head ++ "null); }", "start", 14);
+}
+
+test "optional capture selects the sentinel of a fallible slice result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Bad};
+        \\fn choose(buf: []u8, comptime end: ?u8) E!(if (end) |v| [:v]u8 else []u8) {
+        \\    if (end) |v| return buf[0..2 :v];
+        \\    return buf;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2, 7 };
+        \\    const a = choose(&buf, null) catch return 0;
+        \\    const b = choose(&buf, 7) catch return 0;
+        \\    return @intCast(a.len + b.len + b[b.len]);
+        \\}
+    , "start", 12);
+}
+
 test "comptime integer arguments keep their optional and error union wrappers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

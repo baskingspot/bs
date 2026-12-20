@@ -2743,8 +2743,9 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             try s.bindInstance(info.param_body[0..info.total_params_len], &sig);
         }
         var dimension = if (array_dimension) (try p.arrayType(root.toRef())).len else blk: {
-            const extra = p.zir.extraData(Inst.PtrType, p.data(root).ptr_type.payload_index);
-            break :blk p.zir.refSlice(extra.end, 1)[0];
+            const ptr = p.data(root).ptr_type;
+            const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+            break :blk p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0];
         };
         if (!array_dimension) if (dimension.toIndex()) |block| if (p.tag(block) == .block) {
             const cond = try p.conditional(block);
@@ -18705,8 +18706,9 @@ const NamedParams = struct {
 
     pub fn resultAlignment(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!std.mem.Alignment {
         const p = &params.file.program;
-        const ptr = p.zir.extraData(Inst.PtrType, p.data(index).ptr_type.payload_index);
-        const alignment = p.zir.refSlice(ptr.end, 1)[0];
+        const ptr = p.data(index).ptr_type;
+        const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+        const alignment = p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0];
         if (alignment.toIndex()) |i| if (p.tag(i) == .field_ptr_load) return pointer.byteAlignment(try params.namedDimension(alignment));
         return pointer.byteAlignment(try params.resultDimension(decl, index, instance));
     }
