@@ -1576,7 +1576,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record, .record_storage => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .tuple_enum_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1962,6 +1962,7 @@ pub const Record = struct {
         optional_record: *const Record,
         empty_error_record: *const Record,
         single: Element.Address,
+        tuple_enum_pointer: @FieldType(TypeValue, "tuple_pointer"),
         descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
         // Copy and null initialization only. A null offset means the pointer itself encodes null.
@@ -2121,7 +2122,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
+                .record_pointer, .tuple_enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
                 .bare_error, .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
@@ -2155,6 +2156,7 @@ pub const Record = struct {
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             // The pointee can also be a field of a borrowed receiver.
             .single => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.passing == .writable)) return true,
+            .tuple_enum_pointer => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.mutable)) return true,
             .descriptor_ptr => if (access == .any or access == .descriptor or access == .record_address or access == .writable) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .indirect_optional => if (access == .any or access == .record_address) return true,

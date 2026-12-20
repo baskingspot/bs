@@ -3116,6 +3116,61 @@ test "a reflected pointer tuple parameter follows callback edits" {
     try testing.expectError(error.TypeMismatch, s.begin(body ++ other, "start"));
 }
 
+test "a computed tuple preserves the nominal type of a borrowed enum pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const State = enum(u32) { idle, ready };
+        \\const Other = enum(u32) { idle, ready };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u32 {
+        \\    var x: State = .ready;
+        \\    return run(callback, .{&x});
+        \\}
+        \\fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u32 {
+    ;
+    const end = "return @intFromEnum(args[0].*); }";
+    const callback = "fn callback(_: *State) void {}";
+    try tests.checkSource(&s, body ++ end ++ callback, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ end ++ "fn callback(_: *Other) void {}", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("var saved: usize = 0;" ++ body ++ "saved = @intFromPtr(args[0]);" ++ end ++ callback, "start"));
+    try tests.checkSource(&s, body ++ end ++ "fn callback(_: *const State) void {}", "start", 1);
+}
+
+test "a computed tuple resolves a pointed-to record with an imported field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "lib.zig", .bytes = "pub const Data = struct { n: u32 };" },
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { data: lib.Data };
+        \\fn callback(_: *Item) void {}
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u32 {
+        \\    var x = Item{ .data = .{ .n = 39 } };
+        \\    return run(callback, .{&x});
+        \\}
+        \\fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u32 {
+        \\    return @sizeOf(lib.Data) + args[0].data.n;
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = "pub const Data = struct { n: u32, pad: u32 = 0 };";
+    try tests.checkFiles(&s, &files, "start", 47);
+}
+
 test "a computed tuple lends a handle and a pointer only while the callback consumes them" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

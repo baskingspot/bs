@@ -1253,6 +1253,7 @@ const TupleStorage = struct {
         if (field.ty == .tuple_pointer) {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
             const ty = field.ty.tuple_pointer;
+            if (try s.tuplePointerEnum(field.ty)) |e| return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment } };
             return (FieldAddress{ .elem = .{ .record = try s.tupleFieldRecord(field.ty) }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
         }
         if (field.ty == .pointer or field.ty == .array_pointer) {
@@ -6281,6 +6282,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .scalar => |scalar| try scalarTypeValue(scalar),
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
+            .tuple_enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
                 .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, .slice, slice.alignment) }
             else
@@ -13158,6 +13160,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     walk.default_record = record;
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
+        .tuple_enum_pointer => unreachable,
         .scalar => |ty| blk: {
             if (!field.fixed and initializer == .undef) break :blk .undefined_default;
             if (initializer.toIndex()) |i| eval: {
@@ -18331,6 +18334,8 @@ const NamedParams = struct {
             if (item.fixed != null) return error.UnsupportedSignature;
             const ty: Program.Record.FieldType = if (item.ty == .tuple_record) .{
                 .record = try s.tupleFieldRecord(item.ty),
+            } else if (item.ty == .tuple_pointer and try s.tuplePointerEnum(item.ty) != null) .{
+                .tuple_enum_pointer = item.ty.tuple_pointer,
             } else if (item.ty == .tuple_pointer) .{ .record_pointer = .{
                 .target = null,
                 .captured = try s.tupleFieldRecord(item.ty),
@@ -38160,7 +38165,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value.descriptor.ptr } } });
                 borrows_local = borrows_local or value.descriptor.local_storage;
             },
-            .record_slice => return error.UnsupportedBody,
+            .record_slice, .tuple_enum_pointer => return error.UnsupportedBody,
             .sentinel_slice => {
                 const seq = if (optionalSentinelBytes(field.ty))
                     try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
@@ -60489,9 +60494,19 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     return if (kind == .constant) .{ .bits = kind.constant } else null;
 }
 
+fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
+    const r = NominalType.fromTuple(s.files, ty).?;
+    const p = &r.file.program;
+    if (p.tag(r.index) != .extended or p.data(r.index).extended.opcode != .enum_decl) return null;
+    return try s.fileEnum(r.file, r.index, null);
+}
+
 fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
     const r = NominalType.fromTuple(s.files, ty).?;
-    return try r.file.program.recordType(r.index) orelse error.UnsupportedSignature;
+    if (try r.file.program.recordType(r.index)) |record| return record;
+    if (ty != .tuple_pointer or namespace.structIndex(&r.file.program.zir, r.index.toRef()) == null) return error.UnsupportedSignature;
+    const name = fileContainerName(r.file, r.index) catch return error.UnsupportedSignature;
+    return s.resolveValueRecord(.init(s.files.by_path.getIndex(r.file.path).?, r.index, name));
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
@@ -63257,6 +63272,19 @@ const CallOperand = struct {
                         continue;
                     }
                     const ty = field.ty.tuple_pointer;
+                    if (member.ty == .tuple_enum_pointer) {
+                        const e = (try s.tuplePointerEnum(field.ty)).?;
+                        const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
+                        const ptr = try obj.enumAddress(e, ty.mutable, .{
+                            .elem = .{ .scalar = .{ .integer = try e.runtimeTag() } },
+                            .passing = if (ty.mutable) .writable else .read_only,
+                            .alignment = ty.alignment,
+                            .array_len = 0,
+                            .tagged_optional = false,
+                        });
+                        value.* = .typed(.{ .integer = usize_type }, ptr);
+                        continue;
+                    }
                     const child = member.ty.record_pointer.captured.?;
                     const addr = try s.recordAddress(arg, .{ .record = child }, ty.mutable, false, ty.alignment, depth);
                     try frame.rememberRecord(s.arena, .{ .base = addr.base, .ty = child, .writable = ty.mutable, .local = addr.local, .local_address = addr.local });
@@ -72523,6 +72551,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
+        .tuple_enum_pointer => error.UnsupportedExpression,
         .type_fields => |a| blk: {
             const fields = a.fields.?;
             const values = try s.arena.alloc(Local, fields.len);
