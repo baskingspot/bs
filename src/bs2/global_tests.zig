@@ -6,6 +6,59 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record arrays distinguish omitted, null and present optional integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { tag: u16, n: ?u8 = null };
+        \\const rows = [_]Row{ .{ .tag = 3 }, .{ .tag = 4, .n = null }, .{ .tag = 5, .n = 0 }, .{ .tag = 6, .n =
+    ;
+    const tail =
+        \\ } };
+        \\export fn start() u8 {
+        \\    if (rows[0].n != null or rows[1].n != null) return 1;
+        \\    if (rows[2].n.? != 0 or rows[3].tag != 6) return 2;
+        \\    return rows[3].n.?;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "42" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "true" ++ tail, "start"));
+}
+
+test "record arrays relocate optional record pointers in their declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Model = struct { id: u8 };
+        \\const Other = struct { id: u8 };
+        \\const Catalog = struct {
+        \\    const one: Model = .{ .id = 17 };
+        \\    const two: Model = .{ .id = 42 };
+        \\    const wrong: Other = .{ .id = 42 };
+        \\};
+        \\const Lookup = struct {
+        \\    const C = Catalog;
+        \\    const Row = struct { a: ?*const Model = null, b: ?*const Model = null };
+        \\    const rows = [_]Row{ Row{}, Row{ .a = &C.one, .b = null }, Row{ .b = &C.
+    ;
+    const tail =
+        \\ } };
+        \\    fn get(n: usize, second: bool) ?*const Model {
+        \\        for (&rows, 0..) |row, i| if (i == n) return if (second) row.b else row.a;
+        \\        return null;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    if (Lookup.get(0, false) != null or Lookup.get(1, true) != null) return 1;
+        \\    if (Lookup.get(1, false) != &Catalog.one) return 2;
+        \\    return Lookup.get(2, true).?.id;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "two" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "one" ++ tail, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "wrong" ++ tail, "start"));
+}
+
 test "namespace integers in static arrays follow edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

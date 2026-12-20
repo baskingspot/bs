@@ -44532,6 +44532,26 @@ fn checkRecordAddress(s: *Sema, record: *const Program.Record, field: @FieldType
     return s.typeDiagnosticAt(s.file, span, "{s}", .{msg.text}, &.{msg.note.?});
 }
 
+pub fn arrayRecordPointer(s: *Sema, record: *const Program.Record, field: Program.Record.Field, operand: Inst.Ref) !*const Binding {
+    if (field.ty != .record_pointer) return error.UnsupportedSignature;
+    const link = field.ty.record_pointer;
+    if (link.writable or link.array_len != null or link.optional_child != null) return error.UnsupportedSignature;
+    switch (s.file.program.tag(operand.toIndex() orelse return error.TypeMismatch)) {
+        .decl_ref, .field_ptr => {},
+        else => return error.TypeMismatch,
+    }
+    s.baseline = s.caller.decl.src_node;
+    const value = try s.inferArgument(null, operand, 0);
+    const child = try s.pointee(record, link, .value);
+    if (value != .record or value.record.borrow != .immutable_data or child != .record or !child.record.sameType(value.record.ty)) return error.TypeMismatch;
+    try checkAlignment(child, value.record.field_alignment, link.alignment);
+    const ptr = s.values.items[value.record.ptr].kind;
+    if (ptr != .data) return error.UnsupportedSignature;
+    const binding = try s.arena.create(Binding);
+    binding.* = s.bindings.items[ptr.data];
+    return binding;
+}
+
 fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, operand: Inst.Ref, depth: u32) !ir.Ref {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.TypeMismatch;

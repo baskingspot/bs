@@ -495,6 +495,37 @@ const Snapshot = struct {
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
+        // A row can point at a table with relocations of its own. Materialize
+        // those targets before publishing the array, even on a text hit.
+        fn linkedArray(q: *Queue, s: *Snapshot, writer: *Sema, array: Program.Array) !void {
+            const a = s.arena.allocator();
+            var addresses: std.ArrayList(constant_data.Address) = .empty;
+            var data = try constant_data.linkedArray(writer, &addresses, &q.tables, array);
+            const pointers = try a.alloc(Pointer, addresses.items.len);
+            for (addresses.items, pointers) |address, *ptr| {
+                if (address != .evaluated) return error.UnsupportedSignature;
+                const binding = address.evaluated.binding;
+                const target = switch (binding.dependency.kind) {
+                    .global => |g| blk: {
+                        if (binding.decl.decl.is_threadlocal) return error.RuntimeArgument;
+                        try constant_data.globals(a, q.scratch, &s.files, &s.data, &q.tables, .{ .decl = binding.decl, .global = g, .sema = writer });
+                        break :blk binding.decl.symbol;
+                    },
+                    .literal_aggregate => |literal| blk: {
+                        const name = if (binding.dependency.target != null) binding.decl.symbol else literal.symbol orelse return error.UnsupportedSignature;
+                        try q.table(s, name, literal, writer.queries.items);
+                        break :blk name;
+                    },
+                    else => return error.UnsupportedSignature,
+                };
+                ptr.* = .{ .offset = address.evaluated.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
+            }
+            std.mem.sort(Pointer, pointers, {}, constant_data.Table.lessThan);
+            data.pointers = pointers;
+            try data.validate();
+            try s.data.put(a, writer.caller.symbol, data);
+        }
+
         // Like an array binding, replay reuses the caller's displacement
         // but materializes this revision's bytes and targets exactly once.
         fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table, queries: []const Sema.Binding) anyerror!void {
@@ -964,13 +995,27 @@ const Snapshot = struct {
             // Data is rebuilt even on a text hit. Its calls can demand lazy
             // imports, so publish neither partial cells nor tables on retry.
             for (sema.bindings.items) |binding| {
-                if (binding.dependency.kind != .global or s.data.contains(binding.decl.symbol)) continue;
+                const kind = binding.dependency.kind;
+                switch (kind) {
+                    .global => {},
+                    .data => |array| {
+                        if (binding.dependency.target == null or array.elem != .record or array.storage != .operands) continue;
+                        for (array.elem.record.fields) |field| {
+                            if (field.ty == .record_pointer) break;
+                        } else continue;
+                    },
+                    else => continue,
+                }
+                if (s.data.contains(binding.decl.symbol)) continue;
                 const cells = s.data.count();
                 const tables = queue.tables.items.len;
                 var context = queue.startEvaluation(scratch, a);
                 var writer = Sema.init(scratch, a, &s.files, binding.decl, &context);
-                const cell: constant_data.Cell = .{ .decl = binding.decl, .global = binding.dependency.kind.global, .sema = &writer };
-                constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, cell) catch |err| {
+                const written = if (kind == .data)
+                    queue.linkedArray(s, &writer, kind.data)
+                else
+                    constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, .{ .decl = binding.decl, .global = kind.global, .sema = &writer });
+                written catch |err| {
                     if (err != error.MissingFile) return err;
                     s.data.shrinkRetainingCapacity(cells);
                     queue.tables.shrinkRetainingCapacity(tables);
