@@ -70067,8 +70067,15 @@ const ArgumentBinding = struct {
                 if (!ns.identifies(s.files, record)) break :blk ty;
                 break :blk .{ .record_type = try s.recordTypeArgument(record) orelse break :blk ty };
             }
-            if (g.result == .slice and g.result.slice.parameter == index and ty == .inline_struct) {
+            if (g.result == .slice and g.result.slice.parameter == index) {
                 // The slice ABI and its alignment expression need the same element layout.
+                if (ty == .inline_local and named.inline_locals[index].* == .union_type) {
+                    const u = named.inline_locals[index].union_type;
+                    if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
+                    const elem = try named.unionElementType(u.file, u.owner);
+                    break :blk .{ .inline_union = .{ .file = u.file, .index = u.owner, .storage = elem.union_storage } };
+                }
+                if (ty != .inline_struct) break :blk ty;
                 const t = anonymousRecordDecl(ty.inline_struct) orelse break :blk ty;
                 const elem = try named.capturedStruct(t.file, t.inst);
                 break :blk .{ .inline_struct = .{ .record = .{ .file = t.file, .ty = elem.record } } };
