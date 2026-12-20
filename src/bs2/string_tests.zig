@@ -7,6 +7,28 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "target switch selects an imported string alias for concatenation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const path = @import("path.zig");
+        \\export fn start() usize {
+        \\    const name = "a" ++ path.sep ++ "b";
+        \\    return name.len + name[1];
+        \\}
+    };
+    inline for (.{ "/", "::" }, .{ 50, 62 }) |sep, expected| {
+        const path: Session.Source = .{ .path = "path.zig", .bytes =
+            \\const native_os = @import("builtin").os.tag;
+            \\pub const sep = switch (native_os) {
+            \\    .windows, .uefi => "!",
+            \\    else => posix,
+            \\};
+        ++ "\nconst posix = \"" ++ sep ++ "\";" };
+        try tests.checkFiles(&s, &.{ root, path }, "start", expected);
+    }
+}
+
 test "imported namespace string members rebind bytes and sentinel lengths across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

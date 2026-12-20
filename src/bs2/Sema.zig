@@ -4868,12 +4868,33 @@ fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Name
     };
 }
 
+// Replay starts at the spelling used by the caller. A pointer alias
+// borrows the selected string's symbol, even after edits.
+fn stringAlias(s: *Sema, file: *const Files.File, index: usize) !Files.Decl {
+    const p = &file.program;
+    var current = index;
+    for (0..Program.alias_limit) |_| {
+        const decl = p.decls.values()[current];
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break;
+        const body = p.selectedSwitch(decl.value_body orelse break, s.files.platform()) catch break;
+        if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) break;
+        try p.checkDecl(decl);
+        current = p.decls.getIndex(try p.declName(body[0].toRef())) orelse break;
+    }
+    if (current != index and try p.constantString(p.decls.values()[current]) != null) {
+        try p.checkDecl(p.decls.values()[current]);
+        return file.declaration(current);
+    }
+    return file.declaration(index);
+}
+
 fn qualifiedData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !?Binding {
     if (bound.index == null) {
         if (bound.owner == null or bound.field != null or bound.receiver != null) return null;
         if (try bound.file.program.constantString(bound.decl) == null) return null;
     }
-    return s.dataBinding(target, .lexical, order, try s.dataDecl(bound), reached, bound.owner);
+    const decl = if (bound.index) |index| try s.stringAlias(bound.file, index) else try s.dataDecl(bound);
+    return s.dataBinding(target, .lexical, order, decl, reached, bound.owner);
 }
 
 fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
@@ -4885,22 +4906,7 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     const name = target.start.decl;
     const bound = switch (try s.caller.lookup(name)) {
         .missing => return null,
-        .file => |index| blk: {
-            // Replay starts at the spelling used by the caller. A pointer
-            // alias borrows the original string's symbol, even after edits.
-            const p = &s.file.program;
-            var current = index;
-            for (0..Program.alias_limit) |_| {
-                const decl = p.decls.values()[current];
-                if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break;
-                const body = decl.value_body orelse break;
-                if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) break;
-                try p.checkDecl(decl);
-                current = p.decls.getIndex(try p.declName(body[0].toRef())) orelse break;
-            }
-            if (current != index and try p.constantString(p.decls.values()[current]) != null) break :blk s.file.declaration(current);
-            break :blk s.file.declaration(index);
-        },
+        .file => |index| try s.stringAlias(s.file, index),
         .sibling => |index| blk: {
             const e = s.caller.enclosing.?;
             const p = &s.file.program;
@@ -72615,8 +72621,8 @@ fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
     const found = try s.importedDecl(target, &reached) orelse return null;
     if (use == .store and !found.file.program.hasStorage(found.decl)) return null;
     if (try s.fileLiteral(found, reached.items)) |local| return local;
-    var binding = if (found.index) |index|
-        try s.dataBinding(target, .lexical, s.next_order, found.file.declaration(index), reached, null) orelse return null
+    var binding = if (found.index != null)
+        try s.qualifiedData(target, s.next_order, found, reached) orelse return null
     else if (found.decl.kind == .@"var")
         try s.globalData(target, s.next_order, found, reached)
     else {

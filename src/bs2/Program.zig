@@ -402,7 +402,7 @@ fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
     return p.selectedSwitch(decl.value_body orelse return error.UnsupportedSignature, null);
 }
 
-fn selectedSwitch(p: *const Program, body: []const Inst.Index, platform: ?backend.Platform) ![]const Inst.Index {
+pub fn selectedSwitch(p: *const Program, body: []const Inst.Index, platform: ?backend.Platform) ![]const Inst.Index {
     const i = (try p.result(body)).toIndex() orelse return body;
     if (p.tag(i) != .switch_block) return body;
     try p.checkSelector(body, i);
