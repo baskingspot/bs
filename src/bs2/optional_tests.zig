@@ -452,11 +452,52 @@ test "factory method writes an optional record pointer through a reference" {
     , "start", 42);
 }
 
+test "reverse through an optional record pointer field address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { key: u8, next: ?*Node };
+        \\const List = struct { count: usize, first: ?*Node };
+        \\fn reverse(indirect: *?*Node) void {
+        \\    if (indirect.* == null) return;
+        \\    var current: *Node = indirect.*.?;
+        \\    while (current.next) |next| {
+        \\        current.next = next.next;
+        \\        next.next = indirect.*;
+        \\        indirect.* = next;
+        \\    }
+        \\}
+        \\fn remove(list: *List, node: *const Node) void {
+        \\    var cur = list.first.?;
+        \\    while (cur.next != node) cur = cur.next.?;
+        \\    cur.next = node.next;
+        \\}
+        \\export fn start() u8 {
+        \\    var tail = Node{ .key = 42, .next = null };
+        \\    var head = Node{ .key = 7, .next = &tail };
+        \\    var list = List{ .count = 2, .first = &head };
+        \\    reverse(&list.first);
+        \\    if (list.count != 2 or list.first.?.next.?.key != 7 or head.next != null) return 1;
+        \\    remove(&list, &head);
+        \\    if (tail.next != null) return 2;
+        \\    return list.first.?.key;
+        \\}
+    , "start", 42);
+}
+
 test "optional record pointer references preserve slot constness, payload type and lifetime" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head = "const Node = struct { n: u8 }; ";
     const tail = "export fn start() u8 { var slot: ?*Node = null; set(&slot); return 42; }";
+    const field = head ++ "const Other = struct { n: u8 }; const Box = struct { slot: ?*Node }; ";
+    const call = "export fn start() u8 { var box = Box{ .slot = null }; set(&box.slot); return 42; }";
+    inline for (.{ "*?*const Node", "*?*Other", "**Node" }) |ptr| {
+        try testing.expectError(error.TypeMismatch, s.compile(field ++ "fn set(_: " ++ ptr ++ ") void {}" ++ call, "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.compile(field ++
+        "fn set(p: *?*Node) void { p.* = null; }" ++
+        "export fn start() u8 { const box = Box{ .slot = null }; set(&box.slot); return 42; }", "start"));
     try tests.checkSource(&s, head ++
         "fn read(p: *const ?*Node) ?*Node { return p.*; }" ++
         "fn set(p: *?*Node) void { p.* = read(p); }" ++ tail, "start", 42);
@@ -470,6 +511,9 @@ test "optional record pointer references preserve slot constness, payload type a
     try testing.expectError(error.UnsupportedBody, s.compile(head ++
         "fn set(p: *?*Node) void { var node: Node = undefined; p.* = &node; }" ++ tail, "start"));
     const save = head ++ "fn save(p: *?*Node, node: *Node) void { p.* = node; }";
+    try testing.expectError(error.UnsupportedBody, s.compile(save ++
+        "const Box = struct { slot: ?*Node };" ++
+        "fn set(p: *?*Node) void { var node: Node = undefined; var box = Box{ .slot = null }; save(&box.slot, &node); p.* = box.slot; }" ++ tail, "start"));
     try testing.expectError(error.UnsupportedBody, s.compile(save ++
         "fn set(p: *?*Node) void { var node: Node = undefined; save(p, &node); }" ++ tail, "start"));
     try testing.expectError(error.UnsupportedBody, s.compile(save ++

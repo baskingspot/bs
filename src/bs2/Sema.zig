@@ -551,7 +551,8 @@ const Cursor = struct {
     borrow_slot: ?ir.Ref = null,
 
     fn pointsToRecord(cursor: *const Cursor) bool {
-        return cursor.elem == .record and cursor.passing.isSingle() and !cursor.optional and cursor.word_view == null;
+        return (cursor.elem == .record or (cursor.elem == .incomplete and cursor.elem.incomplete != null)) and
+            cursor.passing.isSingle() and !cursor.optional and cursor.word_view == null;
     }
 
     fn sequenceType(cursor: Cursor) Program.Result.Slice {
@@ -36258,6 +36259,10 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     }
     const address = try FieldAddress.fromLocal(value);
     if (value == .pointer and value.pointer.allow_zero and !cursor.passing.allowZero()) return error.TypeMismatch;
+    if (value == .incomplete_pointer and cursor.elem == .record) {
+        const ptr = try s.incompleteRecordAddress(value.incomplete_pointer, cursor.elem, cursor.passing.writableSingle(), false, cursor.field_alignment);
+        return s.storeCursorAddress(cursor, ptr.ptr, ptr.local);
+    }
     if (address.elem == .record and cursor.elem == .incomplete) {
         try s.checkPointee(address, cursor.elem, cursor.passing.writableSingle());
     } else if (!address.matches(cursor.elem) or (cursor.passing.writableSingle() and !address.writable) or (address.is_volatile and !cursor.passing.isVolatile())) return error.TypeMismatch;
@@ -57685,9 +57690,12 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         const ptr = dest.incomplete_pointer;
         if (!ptr.writable) return error.TypeMismatch;
         if (try s.pointedUnion(ptr)) |slot| {
+            if (obj == .cursor and p.tag(parent) != .make_ptr_const) return error.UnsupportedBody;
             return .{ .base = base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = try s.unionMember(slot, name) };
         }
         const f = try s.pointerField(ptr.identity, name);
+        const link = f.value == .record_pointer and f.value.record_pointer.optional and !f.value.record_pointer.is_volatile;
+        if (obj == .cursor and p.tag(parent) != .make_ptr_const and (intermediate or !link)) return error.UnsupportedBody;
         if (!intermediate and f.value == .layout_only) if (try f.field.singleInteger(&f.file.program)) |single| {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
@@ -57697,7 +57705,6 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             field.* = f;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .optional_error_field = field };
         }
-        const link = f.value == .record_pointer and f.value.record_pointer.optional and !f.value.record_pointer.is_volatile;
         if (!intermediate and (f.value == .packed_record or link)) {
             if (link and ptr.optional) return error.TypeMismatch;
             if (f.field.raw.fixed or f.field.underaligned) return error.UnsupportedBody;
@@ -57765,8 +57772,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
     const index = try r.ty.fieldIndex(name);
     const f = r.ty.fields[index];
     if (f.fixed) return error.UnsupportedBody;
-    // A reassignable pointer cannot own a borrow stored in its pointee.
-    if (obj == .cursor and f.ty != .scalar and f.ty != .tag) return error.UnsupportedBody;
+    const link = f.ty == .record_pointer and f.ty.record_pointer.optional and !f.ty.record_pointer.is_volatile;
+    if (obj == .cursor and f.ty != .scalar and f.ty != .tag and (intermediate or !link)) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
     const direct = try FieldTarget.member(s, .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = f.ty, .direct_index = index }, index, intermediate);
@@ -58649,8 +58656,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         // Clearing a link cannot publish a borrow through an alias.
         if (field.ty == .record_pointer and store.rhs == .null_value)
             return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
-        // A temporary receiver disappears after this store and cannot own a borrow.
-        const temporary_link = element != null and field.record != null and field.ty == .record_pointer;
+        // Neither a temporary nor a reassignable pointer can own a borrow in its pointee.
+        const temporary_link = field.record != null and field.ty == .record_pointer and (element != null or s.locals.get(field.base).? == .cursor);
         if (temporary_link or (field.ty == .single and field.record == null)) {
             if (try s.storePointerField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0)) return error.UnsupportedBody;
             if (store.rhs != .undef) s.retention.stores_descriptor = true;
@@ -77791,7 +77798,7 @@ const CallArguments = struct {
     slice_temps: std.AutoHashMapUnmanaged(Inst.Ref, Descriptor) = .empty,
     descriptor_table: ?Table = null,
     writable_tables: std.ArrayList(?Table) = .empty,
-    pointer_slots: std.ArrayList(struct { local: ?*OptionalSingle, writable: bool }) = .empty,
+    pointer_slots: std.ArrayList(struct { local: ?*OptionalSingle, owner: ?Inst.Ref, writable: bool }) = .empty,
 
     fn aliasesRecord(a: *const CallArguments, s: *const Sema) !bool {
         var slots = a.record_addresses.iterator(.{});
@@ -78437,16 +78444,25 @@ const CallArguments = struct {
             }
             a.local.data = true;
         } else if (sig.optional_pointer_slots.isSet(index)) {
-            const obj = s.pointerLocal(arg) orelse return error.TypeMismatch;
-            const src = switch (obj) {
-                .single_slot => |v| v.*,
-                .borrowed_single_slot => |v| if (v.writable or ty.passing == .read_only) v.slot else return error.TypeMismatch,
-                else => return error.TypeMismatch,
+            const passing = pointer.Passing.forSingle(sig.writable_children.isSet(index), false);
+            var owner: ?Inst.Ref = null;
+            var local: ?*OptionalSingle = null;
+            const src = if (s.pointerLocal(arg)) |obj| blk: {
+                const source = switch (obj) {
+                    .single_slot => |v| v.*,
+                    .borrowed_single_slot => |v| if (v.writable or ty.passing == .read_only) v.slot else return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                };
+                if (!source.ty.child.same(ty.elem) or source.ty.nested or source.ty.alignment != null or source.ty.passing != passing) return error.TypeMismatch;
+                if (obj == .single_slot) local = obj.single_slot;
+                break :blk source;
+            } else blk: {
+                const field = s.localProjection(arg) orelse return error.TypeMismatch;
+                if (field.obj == .record and field.obj.record.borrow == .none) owner = field.base;
+                break :blk try s.optionalFieldSlot(.{ .child = ty.elem, .passing = passing, .nested = false }, arg, depth);
             };
-            if (!src.ty.child.same(ty.elem) or src.ty.nested or src.ty.alignment != null or
-                src.ty.passing != pointer.Passing.forSingle(sig.writable_children.isSet(index), false)) return error.TypeMismatch;
-            try a.pointer_slots.append(s.arena, .{ .local = if (obj == .single_slot) obj.single_slot else null, .writable = ty.passing == .writable });
-            if (obj == .borrowed_single_slot and src.local_storage) a.local.data = true;
+            try a.pointer_slots.append(s.arena, .{ .local = local, .owner = owner, .writable = ty.passing == .writable });
+            if (local == null and src.local_storage) a.local.data = true;
             a.inputs[slot] = src.ptr;
         } else if (sig.optional_pointers.isSet(index) and !erased_record) {
             if (ty.passing.isArray() and arg == .null_value) {
@@ -79029,6 +79045,10 @@ const CallArguments = struct {
             } else false;
             if (local) for (a.pointer_slots.items) |slot| {
                 if (!slot.writable) continue;
+                if (slot.owner) |owner| {
+                    try s.locals.getPtr(owner).?.record.borrowLocal(s.in_loop);
+                    continue;
+                }
                 const dest = slot.local orelse return error.UnsupportedBody;
                 if (s.in_loop and !dest.local_storage) return error.UnsupportedBody;
                 dest.local_storage = true;
