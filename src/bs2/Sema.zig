@@ -17953,9 +17953,17 @@ const NamedParams = struct {
     pub fn capturedOptionalPointer(params: *NamedParams, i: Inst.Index) !?Program.Result.OptionalSingle {
         const scope = params.enclosing orelse return null;
         const f = scope.factory orelse return null;
-        if (f.pointee == null or Program.generic.captureSlot(params.file.program.zir, i) == null) return null;
-        const child = try params.factoryOptionalPointer(f);
-        return child;
+        const slot = Program.generic.captureSlot(params.file.program.zir, i) orelse return null;
+        if (f.pointee != null) return try params.factoryOptionalPointer(f);
+        const arg = f.capture(&params.file.program, slot) catch return null;
+        return opaqueOptionalPointer(arg);
+    }
+
+    fn opaqueOptionalPointer(arg: Program.Argument) !?Program.Result.OptionalSingle {
+        if (arg != .type_arg or arg.type_arg != .single_pointer) return null;
+        const ptr = arg.type_arg.single_pointer;
+        if (!ptr.optional or ptr.child != .incomplete or ptr.child.incomplete != null) return null;
+        return .{ .child = .{ .incomplete = null }, .passing = (try ptr.addressElement()).passing, .nested = false };
     }
 
     // AstGen rejects ambiguous references. A nested struct's own name
@@ -44827,7 +44835,11 @@ fn atomicPointerCell(s: *Sema, ref: Inst.Ref, elem: Inst.Ref, write: bool, depth
         },
         .layout_only => blk: {
             const f = r.ty.factory orelse return null;
-            if (f.pointee == null) return null;
+            if (f.pointee == null) {
+                const actual = try s.opaqueFactoryField(r.ty, field.name) orelse return null;
+                if (!std.meta.eql(try s.boundType(elem), try scalarTypeValue(.{ .optional_context = actual.passing == .writable }))) return error.TypeMismatch;
+                break :blk actual;
+            }
             if (!std.meta.eql(try s.boundType(elem), f.args[0].type_arg)) return error.TypeMismatch;
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             break :blk try params.factoryOptionalPointer(f);
@@ -77956,10 +77968,27 @@ fn externalProjection(s: *Sema, projection: call_borrow.Projection) !bool {
     return true;
 }
 
+// Resolve the direct capture at load time. The extern slot can also be
+// viewed through a different factory specialization by a pointer cast.
+fn opaqueFactoryField(s: *Sema, record: *const Program.Record, name: []const u8) !?Program.Result.OptionalSingle {
+    const factory = record.factory orelse return null;
+    const p = &s.files.by_path.get(record.file).?.program;
+    const index = try record.fieldIndex(name);
+    var fields = p.zir.getStructDecl(record.inst).iterateFields();
+    for (0..index) |_| _ = fields.next();
+    const body = fields.next().?.type_body;
+    if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+    const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
+    return NamedParams.opaqueOptionalPointer(factory.capture(p, slot) catch return null);
+}
+
 fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
     if (s.evaluation.depth != 0 and record.opaqueView()) return error.UnsupportedExpression;
     var f = declared;
     f.ty = try s.fieldValueType(record.ty, declared.ty, .access);
+    if (f.ty == .layout_only) if (try s.opaqueFactoryField(record.ty, f.name)) |ptr| {
+        f.ty = .{ .optional_context = ptr.passing == .writable };
+    };
     if (f.fixed) return switch (f.ty) {
         .scalar => s.scalarLocal(try s.fixedScalar(record.ty, f)),
         .array, .record => blk: {

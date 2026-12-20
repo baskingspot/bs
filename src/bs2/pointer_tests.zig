@@ -7642,7 +7642,7 @@ test "factory pointer loads and stores check specialization, const and local lif
     try testing.expectEqual(17, try mem.load(value, 4));
 }
 
-test "atomic loads of optional pointers rebind the named child across edits" {
+test "atomic loads of optional pointers rebind named and opaque children across edits" {
     const cell =
         \\pub fn Cell(comptime T: type) type {
         \\    return extern struct {
@@ -7667,9 +7667,20 @@ test "atomic loads of optional pointers rebind the named child across edits" {
     const edited = "const B = struct { next: ?*B, id: u32 }; const A = struct { next: ?*A, id: u32 };";
     files[0].bytes = first ++ "const Child = A;" ++ root;
     try tests.checkFiles(&s, &files, "start", 62);
-    files[0].bytes = edited ++ "const Child = A;" ++ root;
-    try tests.checkFiles(&s, &files, "start", 62);
-    {
+    const erased =
+        \\const cells = @import("cell.zig");
+        \\const Pool = struct { head: cells.Cell(?*anyopaque) };
+        \\var pool: Pool = .{ .head = .init(null) };
+        \\fn read(t: *Pool) ?*anyopaque {
+        \\    const ptr = t.head.load(true) orelse return null;
+        \\    if (t.head.raw == null) return null;
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 { return if (read(&pool) == null) 62 else 1; }
+    ;
+    for ([_][:0]const u8{ edited ++ "const Child = A;" ++ root, erased }) |source| {
+        files[0].bytes = source;
+        try tests.checkFiles(&s, &files, "start", 62);
         var fresh = Session.init(testing.allocator);
         defer fresh.deinit();
         try fresh.beginFiles(&files, "start");
