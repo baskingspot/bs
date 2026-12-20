@@ -40919,14 +40919,16 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
         },
         .record => |r| blk: {
             const init_inst = operand.toIndex() orelse return error.TypeMismatch;
-            // A declaration constant can leave descriptors undefined or
-            // empty. An arbitrary runtime operand may borrow local storage.
-            if (r.hasBorrow(.any) and (p.tag(init_inst) != .decl_literal or !r.fileOwned())) return error.UnsupportedBody;
             if (!s.locals.contains(operand) and (p.tag(init_inst) == .struct_init_empty_result or p.tag(init_inst) == .struct_init)) {
                 const literal = try s.readStruct(p, init_inst);
-                if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .splat_op_result_ty)
+                if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .splat_op_result_ty) {
+                    // Local record arrays already treat their elements as
+                    // borrowing the frame, just like an explicit array literal.
+                    if (r.hasBorrow(.any) and !seq.local_storage) return error.UnsupportedBody;
                     break :blk (try s.recordInit(seq.elem, literal.fields, null, depth + 1)).record.ptr;
+                };
             }
+            if (r.hasBorrow(.any) and (p.tag(init_inst) != .decl_literal or !r.fileOwned())) return error.UnsupportedBody;
             const value = try s.recordOperand(operand, r, depth + 1);
             if (value.borrows_local) return error.UnsupportedBody;
             break :blk value.ptr;
@@ -46202,14 +46204,15 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const obj = s.locals.get(operand);
             const union_addr = obj != null and (obj.? == .union_slot or obj.? == .union_value);
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
-            if (union_addr or captured != null or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
+            const projected = tag == .field_ptr and s.localProjection(operand) != null;
+            if (union_addr or captured != null or projected or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
                     try (try s.pointedUnion(captured.?)).?.argument(elem, field.writable, null)
                 else
                     try s.recordAddress(operand, elem, field.writable, field.optional, null, depth);
-                local = addr.local;
+                local = projected or addr.local;
                 break :blk addr.ptr;
             }
         }
