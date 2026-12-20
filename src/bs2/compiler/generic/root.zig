@@ -196,6 +196,15 @@ pub fn captureSlot(zir: Zir, i: Inst.Index) ?u16 {
     return inst.data.extended.small;
 }
 
+/// Named field types add declaration loads before the tuple instruction.
+pub fn directTupleResult(zir: Zir, body: []const Inst.Index) bool {
+    if (body.len < 2) return false;
+    for (body[0 .. body.len - 2]) |i| {
+        if (zir.instructions.items(.tag)[@backingInt(i)] != .decl_val) return false;
+    }
+    return true;
+}
+
 /// A fixed field belongs to the tuple type, not to the returned value.
 pub fn comptimeTuple(zir: Zir, tuple: Inst.Index) bool {
     const inst = zir.instructions.get(@backingInt(tuple));
@@ -436,7 +445,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 };
                 break :result .{ .ref = tuple.toRef() };
             }
-            if (ext.opcode == .tuple_decl and (body.len == 2 or isInline(zir, func) or comptimeTuple(zir, tuple) or
+            if (ext.opcode == .tuple_decl and (directTupleResult(zir, body) or isInline(zir, func) or comptimeTuple(zir, tuple) or
                 captureSlot(zir, body[0]) != null))
             {
                 if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;

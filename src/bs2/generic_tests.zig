@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic method returns a float and a named enum in a runtime tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Exactness = enum { inexact, exact };
+        \\const Number = struct {
+        \\    zero: bool,
+        \\    fn pair(self: Number, comptime Float: type) struct { Float, Exactness } {
+        \\        if (self.zero) return .{ 0.0, .exact };
+        \\        return .{ 1.5, .inexact };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    const n: Number = .{ .zero = false };
+        \\    const result = n.pair(f32);
+        \\    if (result[0] != 1.5 or result[1] != .inexact) return 1;
+        \\    const zero: Number = .{ .zero = true };
+        \\    const wide = zero.pair(f64);
+        \\    if (wide[0] != 0.0 or wide[1] != .exact) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a nested factory result keeps the captured enum pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

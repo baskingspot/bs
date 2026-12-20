@@ -51708,7 +51708,7 @@ const PointerLayout = struct {
                 if (try valueRecord(s, ns, reached)) |record| field.value = .{ .record = record };
             };
             switch (field.value) {
-                .scalar, .optional, .optional_error => {},
+                .scalar, .tag, .optional, .optional_error => {},
                 .slice, .record, .record_pointer => if (params == null) {
                     readable = false;
                 },
@@ -78706,7 +78706,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // when the function returns from several control-flow paths.
             if (!declared_inline and callee.data(v).extended.opcode == .tuple_decl and !Program.generic.comptimeTuple(callee.zir, v)) {
                 const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
-                if (callee.zir.getFnInfo(func).ret_ty_body.len == 2) break :result .emitted;
+                if (Program.generic.directTupleResult(callee.zir, callee.zir.getFnInfo(func).ret_ty_body)) break :result .emitted;
             }
             inline_only = true;
             break :result .inline_tuple;
