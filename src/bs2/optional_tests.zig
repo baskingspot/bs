@@ -215,6 +215,30 @@ test "a named tagged union result distinguishes a record payload from absence" {
     , "start", 39);
 }
 
+test "a fallible tagged result initializes a clearable optional without losing the snapshot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = union(enum) { str: []const u8, end };
+        \\fn next(b: bool) error{Bad}!Token {
+        \\    if (b) return .{ .str = "abc" };
+        \\    return error.Bad;
+        \\}
+        \\fn read(b: bool, clear: bool) error{Bad}!usize {
+        \\    var tok: ?Token = try next(b);
+        \\    const old = tok.?;
+        \\    if (clear) tok = null;
+        \\    if (tok == null) return old.str.len;
+        \\    return tok.?.str.len + 10;
+        \\}
+        \\export fn start() usize {
+        \\    if ((read(true, true) catch return 1) != 3) return 2;
+        \\    if ((read(false, false) catch 42) != 42) return 3;
+        \\    return read(true, false) catch 4;
+        \\}
+    , "start", 13);
+}
+
 test "optional union snapshots survive reassignment and loop continuation" {
     var s = Session.init(gpa);
     defer s.deinit();

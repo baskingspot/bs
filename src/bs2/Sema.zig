@@ -1495,6 +1495,7 @@ const Local = union(enum) {
     constant_pointer: *const Local,
     optional_union: Emitted,
     optional_tagged: Emitted,
+    optional_tagged_slot: OptionalTaggedSlot,
     optional_presence: ir.Ref,
     union_status: CapturedError,
     slice_success: struct { set: error_sets.Set, value: Sequence },
@@ -8952,7 +8953,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (mutable and initial == .indirect_vector and initial.indirect_vector.ty.lane.isPointer())
                         value = .{ .indirect_vector_slot = try initial.indirect_vector.snapshot(s) };
                     const needs_slots = (mutable or aligned != null) and (value == .tuple or value == .anonymous);
-                    if (needs_slots or (mutable and (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot or value == .union_array or value == .optional_record or value == .optional_array or value == .optional_tuple))) {
+                    if (needs_slots or (mutable and (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot or value == .union_array or value == .optional_record or value == .optional_tagged or value == .optional_array or value == .optional_tuple))) {
                         try s.bindMutableAggregate(ref, value);
                         if (aligned) |a| if (s.locals.getPtr(ref)) |bound| try s.alignAggregate(bound, a);
                         store = null;
@@ -25758,6 +25759,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
                 if (local == .optional_array) return local;
                 if (local == .optional_records) return .{ .optional_records = try s.snapshotOptionalRecords(local.optional_records) };
                 if (local == .optional_record_slot) return local.optional_record_slot.load(s);
+                if (local == .optional_tagged_slot) return local.optional_tagged_slot.load(s);
                 if (local == .optional_record_storage) {
                     const storage = local.optional_record_storage;
                     var value = try s.loadOptionalRecord(storage.ptr, storage.ty);
@@ -25875,6 +25877,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (slot == .optional_vector_slot) break :blk try slot.optional_vector_slot.load(s);
                 if (slot == .optional_array or slot == .optional_wide) break :blk slot;
                 if (slot == .optional_record_slot) break :blk try slot.optional_record_slot.load(s);
+                if (slot == .optional_tagged_slot) break :blk try slot.optional_tagged_slot.load(s);
                 if (slot == .optional_record or slot == .optional_tagged or slot == .optional_union_slot or slot == .optional_union or slot == .error_names or slot == .reflected_type) break :blk slot;
                 if (slot != .optional_string and slot != .optional_slice and slot != .optional_single and slot != .many_constant and !slot.isC()) return error.TypeMismatch;
                 break :blk slot;
@@ -34767,6 +34770,20 @@ fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     return true;
 }
 
+// The successful call owns the payload. Clearing the local only clears its
+// pointer, so an earlier unwrap still names the original tagged value.
+const OptionalTaggedSlot = struct {
+    ptr: ir.Ref,
+    payload: Emitted,
+
+    fn load(slot: OptionalTaggedSlot, s: *Sema) !Local {
+        var value = slot.payload;
+        value.value = try s.wordAt(slot.ptr, 0);
+        value.result_ptr = value.value;
+        return .{ .optional_tagged = value };
+    }
+};
+
 fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
     var value = initial;
     switch (value) {
@@ -34774,6 +34791,10 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
         .packed_words => |v| if (v.ty == .record) return s.bindPacked(ref, v.ty.record, v.ptr) else return error.UnsupportedBody,
         .record => value.record.writer = ref,
         .optional_records => value.optional_records.writer = ref,
+        .optional_tagged => |t| {
+            const slot = try s.stackInteger(.{ .ty = usize_type, .ref = t.value }, true);
+            value = .{ .optional_tagged_slot = .{ .ptr = slot.ptr, .payload = t } };
+        },
         .optional_tuple => |t| {
             const tag = try s.stackInteger(.{ .ty = byte, .ref = t.present }, true);
             value = .{ .optional_tuple_slot = .{ .payload = t.payload, .tag = tag.ptr } };
@@ -36404,6 +36425,22 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         }
         if (try s.optionalCallbackValue(ty, rhs, 0)) |value| return value;
         if (try s.optionalAggregateType(child)) |binding| return s.optionalAggregateValue(binding, rhs, stores);
+        if (rhs.toIndex()) |j| if (p.tag(j) == .@"try" and child.toIndex() != null and p.tag(child.toIndex().?) == .decl_val) {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            if (try params.taggedResult(child)) |tagged| {
+                const value = try s.infer(rhs, 0, null);
+                if (value != .tagged_field or !tagged.sameType(value.tagged_field.ty)) return error.TypeMismatch;
+                const src = value.tagged_field;
+                const ptr = try s.fieldPtr(src.ptr, src.offset);
+                return .{ .optional_tagged = .{
+                    .ty = .{ .optional_tagged = tagged },
+                    .value = ptr,
+                    .result_ptr = ptr,
+                    .borrows_local = src.borrows_local,
+                    .address_only = src.address_only,
+                } };
+            }
+        };
         if (try s.localUnion(child)) |u| if (u.kind == .@"extern") {
             if (rhs == .null_value) return .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) };
             const value = try s.typedAggregate(child, rhs, stores) orelse return error.TypeMismatch;
@@ -51268,6 +51305,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_array_slot) return dest.optional_array_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_vector_slot) return dest.optional_vector_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tuple_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tuple_slot.tag, 0, .{ .integer = byte }, .zero, 0);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tagged_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tagged_slot.ptr, 0, .{ .integer = usize_type }, .zero, 0);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_storage) return s.assignOptionalLocal(dest.optional_record_storage, store.rhs, null);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_slot) {
         const slot = dest.optional_record_slot;
