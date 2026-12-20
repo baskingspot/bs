@@ -9,6 +9,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "iterator length condition unwraps an optional slice exactly once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Items = struct {
+        \\    calls: u8,
+        \\    fn next(self: *Items) ?[]const u8 {
+        \\        self.calls += 1;
+        \\        if (self.calls == 1) return "";
+        \\        if (self.calls == 2) return "abc";
+        \\        return null;
+        \\    }
+        \\};
+        \\fn check(it: *Items) error{End,NonEmpty}!u8 {
+        \\    if ((it.next() orelse return error.End).len != 0) return error.NonEmpty;
+        \\    return 39;
+        \\}
+        \\export fn start() u8 {
+        \\    var it = Items{ .calls = 0 };
+        \\    const n = check(&it) catch return 1;
+        \\    if (it.calls != 1) return 2;
+        \\    if (check(&it)) |_| return 3 else |err| if (err != error.NonEmpty) return 4;
+        \\    if (it.calls != 2) return 5;
+        \\    if (check(&it)) |_| return 6 else |err| if (err != error.End) return 7;
+        \\    return n + it.calls;
+        \\}
+    , "start", 42);
+}
+
 test "optional union fallback keeps the declared tag and type across edits" {
     const head =
         \\pub const Label = union(enum) {

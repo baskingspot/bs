@@ -31211,6 +31211,12 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
     return .{ .integer = try s.expression(ref, depth, arg_type) };
 }
 
+fn slicePayload(slice: Sequence) Local {
+    var seq = slice;
+    seq.present = null;
+    return .{ .sequence = seq };
+}
+
 fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     try s.checkPayloadTest(i.toRef());
@@ -31220,11 +31226,12 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (s.pointerLocal(i.toRef())) |payload| if (payload == .descriptor) return payload;
             if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateBorrow(source, false)) |value| return value;
             const slot = s.locals.get(referenceBase(p, operand)) orelse return error.UnsupportedExpression;
-            // AstGen asks for a reference when slicing an orelse expression.
-            // Its many pointer already addresses the elements, unlike |*p|.
-            if (slot == .optional_single and slot.optional_single.ty.passing.isMany() and
-                p.tree.nodeTag(p.data(i).un_node.src_node.toAbsolute(s.baseline)) == .@"orelse")
-                return slot.optional_single.payload();
+            // AstGen requests a reference for projections on orelse. Unlike
+            // |*p|, these use the slice or many pointer itself.
+            if (p.tree.nodeTag(p.data(i).un_node.src_node.toAbsolute(s.baseline)) == .@"orelse") {
+                if (slot == .optional_slice) return slicePayload(slot.optional_slice);
+                if (slot == .optional_single and slot.optional_single.ty.passing.isMany()) return slot.optional_single.payload();
+            }
             if (slot == .optional_record_slot) {
                 var record = (try slot.optional_record_slot.load(s)).optional_record;
                 record.borrow = .writable;
@@ -31380,11 +31387,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             }
             if (value == .optional_error) return .{ .captured_error = value.optional_error };
             if (value == .optional_identity) return .{ .error_identity = value.optional_identity };
-            if (value == .optional_slice) {
-                var seq = value.optional_slice;
-                seq.present = null;
-                return .{ .sequence = seq };
-            }
+            if (value == .optional_slice) return slicePayload(value.optional_slice);
             if (value == .incomplete_pointer and value.incomplete_pointer.optional) {
                 var ptr = value.incomplete_pointer;
                 ptr.optional = false;
@@ -73351,8 +73354,8 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
                 return s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);
             };
             const slot = s.locals.get(ptr) orelse s.locals.get(referenceBase(p, ptr)) orelse try s.localAt(ptr, depth + 1) orelse return error.UnsupportedCondition;
-            if (slot == .optional_single and slot.optional_single.ty.passing.isMany()) {
-                // The payload must reuse the pointer tested here, even for a call.
+            if (slot == .optional_slice or (slot == .optional_single and slot.optional_single.ty.passing.isMany())) {
+                // The payload must reuse the value tested here, even for a call.
                 try s.locals.put(s.arena, referenceBase(p, ptr), slot);
                 return s.optionalCompare(.neq, slot);
             }
