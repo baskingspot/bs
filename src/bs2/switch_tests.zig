@@ -5558,6 +5558,56 @@ test "type switches partition aliases by identity even after selecting a primiti
     try testing.expectEqualStrings("struct declared here", d.notes[1].message);
 }
 
+test "switch capture diagnostics use the declared operand even before loading it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    const source =
+        \\const Kind = enum(u8) { red, green, _ };
+        \\const e: error{Closed,Busy} = error.Busy;
+        \\export fn a(k: Kind) void { switch (k) { .red => |_, tag| _ = tag, else => {} } }
+        \\export fn b() void { switch (e) { error.Busy => |*v| _ = v, else => {} } }
+        \\export fn c() void { var k: Kind = undefined; _ = &k; switch (k) { inline else => {} } }
+    ;
+    try testing.expectError(error.TypeMismatch, s.supply(source));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("cannot capture tag of non-union type 'obj.Kind'", d.reason.lowering);
+    try testing.expectEqualStrings("tag", source[d.span.start..d.span.end]);
+    try testing.expectEqualStrings("enum declared here", d.notes[0].message);
+    try testing.expectEqualStrings("error set cannot be captured by reference", s.diagnosticAt(1).?.reason.lowering);
+    try testing.expectEqualStrings("cannot enumerate values of type 'obj.Kind' for 'inline else'", s.diagnosticAt(2).?.reason.lowering);
+}
+
+test "switch capture diagnostics check value peers before pointer peers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() void {
+        \\    const U = union(enum) { small: u8, large: u16, address: *u8 };
+        \\    var u: U = undefined;
+        \\    switch ((&u).*) { .small,
+    ;
+    const tail = " => |*ptr| _ = ptr, else => {} } }";
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(head ++ " .address" ++ tail));
+    try testing.expectEqualStrings("capture group with incompatible types", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("incompatible types: 'u8' and '*u8'", s.diagnostic.?.notes[0].message);
+    try testing.expectEqual(3, s.diagnostic.?.notes.len);
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(head ++ " .large" ++ tail));
+    try testing.expectEqualStrings("incompatible types: '*u8' and '*u16'", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("this coercion is only possible when capturing by value", s.diagnostic.?.notes[3].message);
+    try tests.checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const U = union(enum) { small: u8, large: u16 };
+        \\    var u: U = .{ .small = 42 };
+        \\    _ = &u;
+        \\    return switch (u) { inline .small, .large => |v, tag| if (tag == .small) v else @intCast(v) };
+        \\}
+    , "answer", 42);
+}
+
 test "object diagnostics retain independent switch failures in demand order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

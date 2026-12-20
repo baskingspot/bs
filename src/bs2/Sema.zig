@@ -6337,7 +6337,16 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     var deferred_abi: ?Program.generic.Site = null;
     var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing, .deferred_abi = &deferred_abi };
     var site: Program.generic.Site = .declaration;
-    const info = p.resolveFunction(s.arena, decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
+    const info = p.resolveFunction(s.arena, decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| {
+        // An unsupported ABI can still have a known source parameter type.
+        if (err == error.UnsupportedSignature and decl.linkage == .@"export" and p.tree.nodeTag(decl.src_node) == .fn_decl) {
+            const func = (try p.result(decl.value_body.?)).toIndex().?;
+            for (p.zir.getFnInfo(func).body) |i| {
+                if (p.tag(i) == .switch_block or p.tag(i) == .switch_block_ref) try s.checkSwitchCaptures(i);
+            }
+        }
+        return s.signatureFailure(s.caller, site, err);
+    };
     s.return_enum = named.result;
     if (named.packed_result) |*ty| s.return_packed = ty;
     s.retention.auto_callback = !info.signature.variadic and !info.signature.c_abi and !info.signature.naked;
@@ -7340,6 +7349,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
+        if (p.tag(inst) == .switch_block or p.tag(inst) == .switch_block_ref) try s.checkSwitchCaptures(inst);
         // AstGen emits nothing at registration. Each exit carries the
         // active bodies in reverse order, after the return operand.
         while (count < statements.len) : (count += 1) {
@@ -74121,6 +74131,200 @@ fn resolvedTypeArm(s: *Sema, i: Inst.Index, key: NamedParams.TypeKey) !switch_ca
     const p = &s.file.program;
     var labels: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     return switch_cases.selectTypeLabels(p.zir, i, key, &labels, s.arena, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
+}
+
+// Check the source type before loading storage or specializing an inline
+// prong. In particular, an undefined operand still has a capture type.
+fn checkSwitchCaptures(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    const block = p.zir.getSwitchBlock(i);
+    const enumerate = !block.has_under and block.else_case != null and block.else_case.?.is_inline;
+    if (!enumerate and !switch_cases.hasCapture(block)) return;
+    const ty = s.switchCaptureType(block.main_operand) orelse return;
+    const node = block.switch_src_node_offset.toAbsolute(s.baseline);
+    const sw = p.tree.fullSwitch(node) orelse return;
+    // A switch loop still dispatches at runtime even with a literal seed.
+    // For a constant switch only the selected prong needs a capture.
+    var selected: ?Ast.Node.Index = null;
+    if (!block.has_continue) {
+        var value = block.main_operand;
+        if (value.toIndex()) |op| switch (p.tag(op)) {
+            .as_node => value = p.zir.extraData(Inst.As, p.data(op).pl_node.payload_index).data.operand,
+            .decl_val, .decl_ref => {
+                const decl = p.decls.get(p.data(op).str_tok.get(p.zir)).?;
+                if (decl.kind == .@"const") value = p.result(decl.value_body orelse return) catch return;
+            },
+            else => {},
+        };
+        if (value.toIndex()) |v| switch (p.tag(v)) {
+            .error_value, .enum_literal => {
+                if (enumerate) return;
+                const name = p.data(v).str_tok.get(p.zir);
+                outer: for (sw.ast.cases) |case| {
+                    const values = p.tree.fullSwitchCase(case).?.ast.values;
+                    if (values.len == 0) selected = case;
+                    for (values) |item| {
+                        if (p.tree.nodeTag(item) != .error_value and p.tree.nodeTag(item) != .enum_literal) return;
+                        if (std.mem.eql(u8, p.tree.tokenSlice(p.tree.lastToken(item)), name)) {
+                            selected = case;
+                            break :outer;
+                        }
+                    }
+                }
+                if (selected == null) return;
+            },
+            .int => if (enumerate or sw.ast.cases.len > 1) return,
+            else => {},
+        } else if (enumerate or sw.ast.cases.len > 1) return;
+    }
+    for (sw.ast.cases) |case| {
+        if (selected != null and selected != case) continue;
+        const c = p.tree.fullSwitchCase(case).?;
+        if (enumerate and c.ast.values.len == 0) try s.checkCaptureType(ty, p.tree.nodeToSpan(case), .enumerate);
+        const payload = c.payload_token orelse continue;
+        const by_ref = p.tree.tokenTag(payload) == .asterisk;
+        const comma = payload + 1 + @as(u32, @intFromBool(by_ref));
+        if (by_ref) try s.checkCaptureType(ty, p.tree.tokenToSpan(payload), .reference);
+        if (p.tree.tokenTag(comma) == .comma) try s.checkCaptureType(ty, p.tree.tokenToSpan(comma + 1), .tag);
+        if (c.inline_token == null and c.ast.values.len > 1) try s.checkCaptureGroup(ty, c, by_ref);
+    }
+}
+
+fn switchCaptureType(s: *Sema, operand: Inst.Ref) ?Inst.Ref {
+    const p = &s.file.program;
+    var i = operand.toIndex() orelse return switch (operand) {
+        .bool_true, .bool_false => .bool_type,
+        .zero, .one, .negative_one => .comptime_int_type,
+        else => null,
+    };
+    if (p.tag(i) == .load or p.tag(i) == .deref or p.tag(i) == .ref_deref) {
+        i = p.data(i).un_node.operand.toIndex() orelse return null;
+        if (p.tag(i) != .alloc_mut and p.tag(i) != .alloc) return null;
+    }
+    const raw = switch (p.tag(i)) {
+        .alloc_mut, .alloc => p.data(i).un_node.operand,
+        .param => p.parameterType(i) catch return null,
+        .int => return .comptime_int_type,
+        .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type,
+        .call => s.directResultType(i) orelse return null,
+        .decl_val, .decl_ref => blk: {
+            if (s.caller.enclosing != null) return null;
+            const decl = p.decls.get(p.data(i).str_tok.get(p.zir)) orelse return null;
+            break :blk p.result(decl.type_body orelse return null) catch return null;
+        },
+        else => return null,
+    };
+    const ty = p.typeOperand(raw) catch return null;
+    const name = p.declName(ty) catch return ty;
+    if (s.caller.enclosing != null) return null;
+    const decl = p.decls.get(name) orelse return null;
+    return p.result(decl.value_body orelse return null) catch null;
+}
+
+fn checkCaptureType(s: *Sema, ty: Inst.Ref, span: Ast.Span, use: enum { tag, reference, enumerate }) !void {
+    const p = &s.file.program;
+    const scratch = s.evaluation.scratch;
+    const idx = ty.toIndex();
+    const errors = ty == .anyerror_type or (idx != null and p.tag(idx.?) == .error_set_decl);
+    if (use == .reference) {
+        if (!errors) return;
+        s.report(s.file, span, .{ .lowering = "error set cannot be captured by reference" });
+        return error.TypeMismatch;
+    }
+    var enum_node: ?Ast.Node.Index = null;
+    const name = if (idx) |i| switch (p.tag(i)) {
+        .extended => switch (p.data(i).extended.opcode) {
+            .union_decl => {
+                const decl = p.zir.getUnionDecl(i);
+                if (use != .tag or (decl.kind != .@"packed" and decl.kind != .packed_explicit)) return;
+                s.report(s.file, span, .{ .lowering = "cannot capture tag of packed union" });
+                const site = p.tree.nodeToSpan(decl.src_node);
+                try s.addNote(&s.diagnostic.?, s.file, site, "union declared here");
+                try s.addNote(&s.diagnostic.?, s.file, site, "consider using a tagged union");
+                return error.TypeMismatch;
+            },
+            .enum_decl => blk: {
+                const decl = p.zir.getEnumDecl(i);
+                if (use == .enumerate and !decl.nonexhaustive) return;
+                enum_node = decl.src_node;
+                break :blk try s.containerName(s.file, i);
+            },
+            else => return,
+        },
+        .error_set_decl => if (use == .tag) try s.errorSetName((try Program.ErrorSet.literal(p, i)).explicit()) else return,
+        .ptr_type => try s.typeSpelling((try s.pointerReflection(p.data(i).ptr_type)).runtimeType() orelse return),
+        .int_type => if (use == .tag) try s.typeSpelling(p.typeValue(ty)) else return,
+        else => return,
+    } else if (use == .tag or ty == .anyerror_type or ty == .comptime_int_type or ty == .type_type or Program.floatWidth(ty) != null)
+        try s.typeSpelling(p.typeValue(ty))
+    else
+        return;
+    const message = if (use == .tag) try scratch.print("cannot capture tag of non-union type '{s}'", .{name}) else try scratch.print("cannot enumerate values of type '{s}' for 'inline else'", .{name});
+    s.report(s.file, span, .{ .lowering = message });
+    if (enum_node) |node| try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "enum declared here");
+    return error.TypeMismatch;
+}
+
+fn checkCaptureGroup(s: *Sema, ty: Inst.Ref, c: Ast.full.SwitchCase, by_ref: bool) !void {
+    const p = &s.file.program;
+    const i = ty.toIndex() orelse return;
+    if (p.tag(i) != .extended or switch_cases.Target.aggregate(p.zir, i) != .tagged_union) return;
+    var decl = union_decl.read(&p.zir, i) catch return;
+    var fields: switch_cases.UnionFields = .empty;
+    while (decl.next() catch return) |field| try fields.put(s.arena, field.name, field.payload);
+    const Item = struct { ref: Inst.Ref, node: Ast.Node.Index };
+    var peer: ?Item = null;
+    var conflict: ?[2]Item = null;
+    var pointers = false;
+    for (c.ast.values) |node| {
+        if (p.tree.nodeTag(node) != .enum_literal) return;
+        const ref = fields.get(p.tree.tokenSlice(p.tree.nodeMainToken(node))) orelse return;
+        const next: Item = .{ .ref = ref, .node = node };
+        const prev = peer orelse {
+            peer = next;
+            continue;
+        };
+        if (prev.ref == ref) continue;
+        const a = p.typeValue(prev.ref).integer() catch null;
+        const b = p.typeValue(ref).integer() catch null;
+        if (a != null and b != null) {
+            const ab = a.?.canCoerceTo(b.?);
+            const ba = b.?.canCoerceTo(a.?);
+            if (ab and ba) continue;
+            if (ab or ba) {
+                if (by_ref and conflict == null) {
+                    conflict = .{ prev, next };
+                    pointers = true;
+                }
+                if (ab) peer = next;
+                continue;
+            }
+        } else {
+            const other = if (a != null) ref else if (b != null) prev.ref else return;
+            if (other != .bool_type and other != .void_type and p.tag(other.toIndex() orelse return) != .ptr_type) return;
+        }
+        conflict = .{ prev, next };
+        pointers = false;
+        break;
+    }
+    const pair = conflict orelse return;
+    const scratch = s.evaluation.scratch;
+    var names_buf: [2][]const u8 = undefined;
+    for (pair, &names_buf) |item, *name| {
+        const value = if (item.ref.toIndex()) |idx| switch (p.tag(idx)) {
+            .ptr_type => (try s.pointerReflection(p.data(idx).ptr_type)).runtimeType() orelse return,
+            else => p.typeValue(item.ref),
+        } else p.typeValue(item.ref);
+        name.* = try s.typeSpelling(value);
+        if (pointers) name.* = try scratch.print("*{s}", .{name.*});
+    }
+    const span = p.tree.tokenToSpan(c.payload_token.?);
+    s.report(s.file, span, .{ .lowering = "capture group with incompatible types" });
+    const d = &s.diagnostic.?;
+    try s.addNote(d, s.file, span, try scratch.print("incompatible types: '{s}' and '{s}'", .{ names_buf[0], names_buf[1] }));
+    for (pair, names_buf) |item, name| try s.addNote(d, s.file, p.tree.nodeToSpan(item.node), try scratch.print("type '{s}' here", .{name}));
+    if (pointers) try s.addNote(d, s.file, span, "this coercion is only possible when capturing by value");
+    return error.TypeMismatch;
 }
 
 fn unreachableElse(s: *Sema, node: Ast.Node.Index, explicit: bool) !void {
