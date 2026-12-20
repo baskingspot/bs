@@ -330,7 +330,7 @@ test "folded and runtime unary bits agree with individual logical bits" {
     for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| for (0..65) |bits| {
         if (bits == 0 and sign == .signed) continue;
         const ty = try Int.init(sign, @intCast(bits));
-        const range = Range.init(ty);
+        const range: Range = .init(ty);
         const size = range.last - range.first + 1;
         const width = ir.Width.forBits(ty.bits()).?;
         const mixed = range.first + @mod(0x8123_4567_89ab_cde2, size);

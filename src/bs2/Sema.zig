@@ -14087,7 +14087,8 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 var walk: ScalarWalk = .specialization(s.file, factory);
                 if (try s.factoryProjection(s.file, i, &walk, 0)) |value| {
                     try s.visit(walk.reached.items);
-                    return try s.scalarLocal(value);
+                    const local = try s.scalarLocal(value);
+                    return local;
                 }
             }
         }
@@ -14100,7 +14101,8 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 var walk: ScalarWalk = .{};
                 const value = try s.resolveScalar(.{ .file = s.file, .decl = decl, .index = null, .owner = child }, &walk, 0);
                 try s.visit(walk.reached.items);
-                return try s.scalarLocal(value);
+                const local = try s.scalarLocal(value);
+                return local;
             }
         };
         if (s.localOwner() == null) return err;
@@ -63169,7 +63171,8 @@ fn nestedRecordSymbol(s: *Sema, file: *const Files.File, inst: Inst.Index) !?[]c
         error.UnknownNamespace => return null,
         else => return err,
     };
-    return try s.symbols.print("{s}:{s}", .{ file.path, try std.mem.join(s.arena, ":", path.names) });
+    const symbol = try s.symbols.print("{s}:{s}", .{ file.path, try std.mem.join(s.arena, ":", path.names) });
+    return symbol;
 }
 
 fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argument.RecordType {
@@ -81418,7 +81421,8 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
     if (dispatch.tail_label) |target| if (switch_cases.directExit(zir, arm.body, .@"break")) |exit| {
         if (try s.file.program.breakTarget(exit) == target) {
             try s.voidBreakOperand(exit);
-            return try s.variables.clone(s.arena);
+            const variables = try s.variables.clone(s.arena);
+            return variables;
         }
     };
     if (dispatch.destination) |dest| switch (switch_cases.armEnd(zir, dest.target, arm.body)) {
