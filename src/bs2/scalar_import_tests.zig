@@ -1189,6 +1189,47 @@ test "an imported record default initializes omitted children without replacing 
     try tests.checkFiles(&s, &files, "start", 2620);
 }
 
+test "a qualified default preserves the child layout when copying a file record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Target = @import("options.zig");
+        \\fn change(input: Target) Target {
+        \\    var result = input;
+        \\    result.address.len += 1;
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Target = .{};
+        \\    const b = change(.{ .address = .{ .bytes = undefined, .len = 21 } });
+        \\    return a.address.len * 10 + b.address.len;
+        \\}
+    ;
+    const options =
+        \\address: Address = Address.empty,
+        \\pub const Address = struct {
+        \\    bytes: [11]u8,
+        \\    len: u8,
+        \\    pub const empty: Address = .{ .bytes = undefined, .len =
+    ;
+    inline for (.{ "2", "5" }, .{ 42, 72 }) |len, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "options.zig", .bytes = options ++ len ++ " }; };" },
+        }, "start", expected);
+    }
+    // An override still demands a well-typed default, even at the same layout.
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const One = struct { len: u8 };
+        \\const Two = struct { len: u8, pub const empty: Two = .{ .len = 8 }; };
+        \\const Options = struct { address: One = Two.empty };
+        \\export fn start() u8 {
+        \\    const b = Options{ .address = .{ .len = 21 } };
+        \\    return b.address.len;
+        \\}
+    , "start"));
+}
+
 test "by-value file parameters replay imported handle layouts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

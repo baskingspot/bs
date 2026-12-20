@@ -13026,7 +13026,7 @@ pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: 
 
 // Follow an untyped sibling constant through its selected branch. A named
 // record's annotation suffices for @TypeOf; only a value use needs its bytes.
-fn factoryRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst.Index, walk: *ScalarWalk) !?Files.ScalarDecl {
+fn qualifiedRecordConstant(s: *Sema, file: *const Files.File, body: []const Inst.Index, walk: *ScalarWalk) !?Files.ScalarDecl {
     const container = walk.container;
     defer walk.container = container;
     const p = &file.program;
@@ -20698,7 +20698,7 @@ const NamedParams = struct {
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
         const body = params.file.program.blockBody(field.ty.toIndex().?);
-        if (try params.sema.factoryRecordConstant(params.file, body, &walk)) |bound| record: {
+        if (try params.sema.qualifiedRecordConstant(params.file, body, &walk)) |bound| record: {
             const annotation = bound.decl.type_body orelse break :record;
             const ref = try bound.file.program.scalarBody(annotation);
             if (bound.file.program.tag(ref.toIndex() orelse break :record) != .decl_val) break :record;
@@ -45061,16 +45061,18 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const p = &file.program;
             const body = field.default_body.?;
             const initializer = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
-            if (record.factory) |f| if (p.tag(initializer) == .decl_val or p.tag(initializer) == .field_ptr_load) {
-                var walk: ScalarWalk = .specialization(file, f);
-                const bound = try s.factoryRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
+            if (p.tag(initializer) == .field_ptr_load or (record.factory != null and p.tag(initializer) == .decl_val)) {
+                var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
+                    .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
+                };
+                const bound = try s.qualifiedRecordConstant(file, body, &walk) orelse return error.UnsupportedBody;
                 const value = try s.recordConstant(bound, &walk) orelse return error.TypeMismatch;
                 if (value != .record or !field.ty.record.sameType(value.record.ty)) return error.TypeMismatch;
                 if (overridden) continue;
                 try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), value.record.ptr, field.ty.record.layout.size);
                 initialized += 1;
                 continue;
-            };
+            }
             if (p.tag(initializer) == .decl_literal) {
                 const value: Local = if (field.ty.record.factory != null)
                     .{ .record = try s.factoryDefault(p, field, field.ty.record, depth) }
@@ -51320,6 +51322,7 @@ const PointerLayout = struct {
                         if (body.len < 2 or rhs != body[body.len - 2].toRef()) {
                             ty = .layout_only;
                         } else switch (p.tag(body[body.len - 2])) {
+                            .field_ptr_load => {},
                             .struct_init_empty_result, .decl_literal => if (body.len != 2) {
                                 ty = .layout_only;
                             },
