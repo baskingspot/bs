@@ -9428,6 +9428,35 @@ test "undefined qualified tagged union local receives a payload through its addr
     , "start", 42);
 }
 
+test "imported options carry a nullable record in a tagged payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("api.zig").Table;
+        \\export fn start() u32 {
+        \\    const missing = comptime Table.read(.{});
+        \\    return missing + Table.read(.{}) + Table.read(.{ .handle = .{ .entry = .{ .n = 28 } } });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Data = @import("data.zig");
+        \\pub const Table = struct {
+        \\    const Handle = union(enum) { empty, entry: ?Data.Entry };
+        \\    const Detail = struct { entry: Data.Entry };
+        \\    const Options = struct { handle: Handle = .{ .entry = null }, detail: ?Detail = null };
+        \\    pub fn read(opts: Options) u32 {
+        \\        const entry = opts.handle.entry orelse return 7;
+        \\        return entry.n;
+        \\    }
+        \\};
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const Entry = struct { n: u32 };
+        },
+    }, "start", 42);
+}
+
 test "imported fallible result uses a sibling enum in a tagged payload" {
     var s = Session.init(gpa);
     defer s.deinit();

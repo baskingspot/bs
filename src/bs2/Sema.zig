@@ -15341,6 +15341,15 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
         .tagged => |tagged| blk: {
+            if (initializer.toIndex()) |i| if (p.tag(i) == .struct_init) {
+                const literal = try s.readStruct(p, i);
+                if (literal.ty != record.inst.toRef() or literal.fields.len != 1) return error.TypeMismatch;
+                const item = literal.fields[0];
+                const index = try tagged.index(item.name);
+                // For a null payload the tag alone identifies the default.
+                if (item.operand != .null_value or try tagged.payload(index) != .optional_record) return error.TypeMismatch;
+                break :blk .{ .integer = .{ .number = index, .ty = byte } };
+            };
             const index = try tagged.index(try literalName(p, initializer));
             if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
             break :blk .{ .integer = .{ .number = index, .ty = byte } };
@@ -20335,7 +20344,10 @@ const NamedParams = struct {
         for (record.fields, 0..) |field, index| switch (field.ty) {
             .scalar => |ty| if (ty == .optional_context) return false,
             .optional, .tag, .optional_tag, .slice, .record_pointer, .optional_context, .optional_error => {},
-            .optional_storage => |opt| if (!opt.has_slice or (try PointerLayout.recordMember(s, record, index)).optional_child == null) return false,
+            .optional_storage => |opt| {
+                const member = try PointerLayout.recordMember(s, record, index);
+                if (member.optional_child == null or (!opt.has_slice and (try member.optionalLayout(s)).publishesBorrow())) return false;
+            },
             .record => |child| if (!try copyableResult(s, child)) return false,
             // The caller needs the extent even for an error-only result.
             // copyRecordFields checks the element before copying live storage.
@@ -20347,7 +20359,7 @@ const NamedParams = struct {
                 switch (try s.variantType(t, i)) {
                     .void_value, .tag => {},
                     .scalar => |ty| if (ty == .optional_context) return false,
-                    .record => |r| if (r.hasBorrow(.any)) return false,
+                    .record, .optional_record => |r| if (r.hasBorrow(.any)) return false,
                     .error_union => |eu| if (eu.integer == null and (eu.record orelse return false).hasBorrow(.any)) return false,
                     else => return false,
                 }
@@ -44396,6 +44408,7 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
         .void_value => try s.checkVoidPayload(item.operand, depth),
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .optional => |opt| try s.storeOptional(ptr, base, try s.optionalValue(opt, item.operand, depth + 1)),
+        .optional_record => |r| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, base), r, item.operand, stores),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
         .tagged => |nested| return s.initVariant(ptr, base, nested, item.operand, stores, depth + 1, null),
         .error_union => |eu| {
@@ -45721,7 +45734,11 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         var dest = offset + field.offset;
         if (field.ty == .tagged) {
             const tagged = field.ty.tagged;
+            // At comptime padding stays undefined, but null still needs a presence byte.
             try s.clearVariant(ptr, dest, tagged.layout);
+            if (s.evaluation.depth != 0) if (tagged.variants[@intCast(default.integer.number)].resolved) |ty| {
+                if (ty.* == .optional_record) try s.storePresence(try s.fieldPtr(ptr, dest + tagged.payloadOffset()), ty.optional_record.layout, .{ .known = false });
+            };
             dest += tagged.tag_offset orelse return error.UnsupportedBody;
         }
         const value = switch (default) {
@@ -52968,7 +52985,25 @@ const PointerLayout = struct {
                     } else item.layout_only = storage_layout;
                 }
                 break :blk storage_layout;
-            } else if (try p.optionalPayload(ref)) |opt| blk: {
+            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .optional_type) blk: {
+                const child = p.data(ref.toIndex().?).un_node.operand;
+                if (child.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = try names.read(&p.zir, child, null, &fields);
+                    const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, path);
+                    var origin: Files.Origin = .empty;
+                    const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+                    const inst = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
+                    const ns = member.container(s.files, inst);
+                    const storage_layout = try recordFieldStorage(s, ns, true, null, depth, reached);
+                    if (variants) |items| {
+                        const r = try member.file.program.recordType(inst) orelse try valueRecord(s, ns, reached) orelse return error.UnsupportedSignature;
+                        if (r.publishesBorrow()) return error.UnsupportedSignature;
+                        try items[seen.count() - 1].resolve(arena, .{ .optional_record = r });
+                    }
+                    break :blk storage_layout;
+                };
+                const opt = (try p.optionalPayload(ref)).?;
                 if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .optional = opt });
                 break :blk try opt.optionalLayout();
             } else (try Program.Scalar.fromElementRef(ref)).layout();
@@ -85510,6 +85545,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = variantBorrows(obj, index, payload) });
     }
     if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
+    if (payload == .optional_record) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.loadOptionalRecord(try s.fieldPtr(field.ptr, pos), payload.optional_record);
+    }
     if (payload == .optional) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.loadOptional(field.ptr, pos, payload.optional);
