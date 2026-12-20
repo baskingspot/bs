@@ -4930,6 +4930,7 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             if (field.ty != .slice and field.ty != .sentinel_slice) return error.UnsupportedSignature;
             for (literal.fields) |item| {
                 if (!std.mem.eql(u8, item.name, field.name)) continue;
+                if (item.operand == .null_value and field.ty == .sentinel_slice and field.ty.sentinel_slice.optional) break;
                 if (p.tag(item.operand.toIndex() orelse return error.UnsupportedSignature) != .str) return error.UnsupportedSignature;
                 break;
             } else return error.UnsupportedSignature;
