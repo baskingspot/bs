@@ -95,6 +95,106 @@ test "anytype preserves the status and payload of fallible extended floats" {
     , "run", 42);
 }
 
+test "a returned union switch runs cleanup after each result or failed try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { one: u8, many: u32 };
+        \\fn get(n: u8) error{Bad}!u32 {
+        \\    if (n == 3) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn read(n: u8, p: *u8) error{Bad}!Value {
+        \\    defer p.* += 10;
+        \\    return switch (n) {
+        \\        1 => .{ .one = p.* },
+        \\        else => .{ .many = try get(n) },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 5;
+        \\    const a = read(1, &n) catch return 1;
+        \\    const b = read(2, &n) catch return 2;
+        \\    _ = read(3, &n) catch return n + a.one + @as(u8, @intCast(b.many));
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
+test "inline try exits before joining an enum with null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { zero, other = 9, _ };
+        \\fn get(n: u8) error{Bad}!E {
+        \\    if (n == 2) return error.Bad;
+        \\    return .zero;
+        \\}
+        \\inline fn read(n: u8) error{Bad}!u8 {
+        \\    const e = if (n == 0) null else try get(n);
+        \\    return @intCast(@backingInt(e orelse .other));
+        \\}
+        \\fn check(n: u8) u8 { return read(n) catch 33; }
+        \\export fn start() u8 { return check(0) + check(1) + check(2); }
+    , "start", 42);
+}
+
+test "discarded catch switches can resume after a void handler outside loops" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{Missing, Fatal}!u8 {
+        \\    if (n == 1) return error.Missing;
+        \\    if (n == 2) return error.Fatal;
+        \\    return 99;
+        \\}
+        \\fn mark(p: *u8) error{Full}!void { if (p.* > 20) return error.Full; p.* += 10; }
+        \\fn check(n: u8, p: *u8) error{Fatal, Full}!void {
+        \\    _ = read(n) catch |err| switch (err) {
+        \\        error.Missing => try mark(p),
+        \\        else => |e| return e,
+        \\    };
+        \\    p.* += 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    check(0, &n) catch return 1;
+        \\    check(1, &n) catch return 2;
+        \\    check(2, &n) catch return n;
+        \\    return 3;
+        \\}
+    , "start", 12);
+}
+
+test "labeled null recovery runs only for the selected optional enum error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { ok = 19, _ };
+        \\fn get(n: u8) error{Missing, Fatal}!?E {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Missing;
+        \\    if (n == 2) return error.Fatal;
+        \\    return .ok;
+        \\}
+        \\fn recover(n: u8, count: *u8) error{Fatal}!u8 {
+        \\    const item = get(n) catch |err| switch (err) {
+        \\        error.Fatal => |e| return e,
+        \\        error.Missing => blk: { count.* += 1; break :blk null; },
+        \\    };
+        \\    if (item) |v| return @intCast(@backingInt(v));
+        \\    return 4;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const a = recover(0, &count) catch return 1;
+        \\    const b = recover(1, &count) catch return 2;
+        \\    const c = recover(3, &count) catch return 3;
+        \\    return recover(2, &count) catch return a + b + c + 15 * count;
+        \\}
+    , "start", 42);
+}
+
 test "generic indirect error arguments keep the payload and remap the status" {
     var s = Session.init(gpa);
     defer s.deinit();

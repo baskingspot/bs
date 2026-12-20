@@ -535,7 +535,19 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
             } else {
                 if (steps.len == 1) {
                     if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
-                } else if (steps.len != 2 or steps[0].toRef() != label or zir.instructions.items(.tag)[@backingInt(steps[0])] != .decl_val) return error.UnsupportedExpression;
+                } else {
+                    const root: Inst.Tag = if (steps.len == 2) .decl_val else .decl_ref;
+                    if (zir.instructions.items(.tag)[@backingInt(steps[0])] != root) return error.UnsupportedExpression;
+                    var path = steps[0].toRef();
+                    for (steps[1 .. steps.len - 1]) |step| {
+                        const inst = zir.instructions.get(@backingInt(step));
+                        if (inst.tag == .dbg_stmt) continue;
+                        const expected: Inst.Tag = if (step.toRef() == label) .field_ptr_load else .field_ptr;
+                        if (inst.tag != expected or zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs != path) return error.UnsupportedExpression;
+                        path = step.toRef();
+                    }
+                    if (path != label) return error.UnsupportedExpression;
+                }
                 const identity = try labels.typeIdentity(label);
                 const slot = try seen.getOrPut(arena.?, identity);
                 if (slot.found_existing) {
@@ -1343,7 +1355,7 @@ const Reader = struct {
                 if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression;
             },
             .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
-            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
+            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .field_ptr_named_load, .ref, .int_from_bool, .int_from_ptr, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .from_backing_int_arg_ty, .from_backing_int => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .type_info => if (i.toRef() != value) {
@@ -1467,6 +1479,7 @@ const Reader = struct {
                 }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
+                    .field_ptr_named_load => if (r.zir.extraData(Inst.FieldNamed, query.data.pl_node.payload_index).data.field_name != i.toRef()) return error.UnsupportedExpression,
                     .validate_struct_init_ty => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .block_comptime => {
                         // @Int and @Vector can wrap both operands in separate blocks.

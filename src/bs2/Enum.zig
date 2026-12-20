@@ -53,6 +53,14 @@ fields: std.array_hash_map.String(Int.Literal),
 // index. Only the declaration owns the arbitrary-precision integers.
 large_values: ?[]Number = null,
 
+// Separate lowerings may resolve one declaration twice. Reified enums can
+// share an instruction without sharing a type.
+pub fn sameType(a: *const Enum, b: *const Enum) bool {
+    if (a == b) return true;
+    const p = &a.key.file.program;
+    return std.meta.eql(a.key, b.key) and p.tag(a.key.index) == .extended and p.data(a.key.index).extended.opcode == .enum_decl;
+}
+
 pub fn number(e: *const Enum, index: usize) Number {
     if (e.large_values) |values| return values[index];
     return .{ .small = e.fields.values()[index] };

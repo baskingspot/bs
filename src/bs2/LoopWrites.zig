@@ -168,6 +168,31 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             const store = p.storeOperands(inst);
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
         },
+        .@"defer" => {
+            // A scoped assignment can be the only write to a loop input.
+            const action = p.data(inst).@"defer";
+            for (p.zir.bodySlice(action.index, action.len)) |i| {
+                if (p.tag(i) != .store_node) continue;
+                const store = p.storeOperands(i);
+                switch (p.tag(store.lhs.toIndex() orelse continue)) {
+                    .alloc_mut, .resolve_inferred_alloc => {},
+                    else => continue,
+                }
+                const target = try bindings.loopStore(input.snapshot, store);
+                if (target != .scratch) {
+                    try w.record(store.lhs, target);
+                    continue;
+                }
+                // The cleanup can initialize the next iteration, even if
+                // a direct store classified this local as scratch first.
+                try bindings.seedLoopVariable(store.lhs);
+                if (std.mem.findScalar(Inst.Ref, w.scratch.slice(), store.lhs)) |index| {
+                    w.scratch.len -= 1;
+                    w.scratch.refs[index] = w.scratch.refs[w.scratch.len];
+                }
+                try w.record(store.lhs, .scalar);
+            }
+        },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
             if (try memorySlot(input, dest, bindings)) continue;

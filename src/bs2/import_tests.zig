@@ -64,6 +64,95 @@ test "foreign nested pointer fields follow their declaring record across edits" 
     try helpers.checkFiles(&s, &files, "start", 42);
 }
 
+test "a fallible record return initializes an imported union tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("api.zig").Node;
+        \\const Group = struct { len: usize, data: Node.Data, trailing: bool };
+        \\fn make(items: []const Node.Index) error{Full}!Group {
+        \\    if (items.len > 2) return error.Full;
+        \\    return Group{
+        \\        .len = items.len,
+        \\        .data = .{ .pair = .{
+        \\            if (items.len >= 1) items[0].convert() else .none,
+        \\            if (items.len >= 2) items[1].convert() else .none,
+        \\        } },
+        \\        .trailing = false,
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const a = make(&.{.first}) catch return 1;
+        \\    const b = make(&.{.first, .second}) catch return 2;
+        \\    return @backingInt(a.data.pair[1]) + @backingInt(b.data.pair[1]);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Node = struct {
+        \\    pub const Index = enum(u32) {
+        \\        first = 2, second = 35,
+        \\        pub fn convert(i: Index) Opt { return @fromBackingInt(@backingInt(i)); }
+        \\    };
+        \\    pub const Opt = enum(u32) { none = 7, _ };
+        \\    const Flags = packed struct(u32) { count: u31, last: bool };
+        \\    const Range = struct { start: Index, end: Index };
+        \\    pub const Data = union { pair: struct { Opt, Opt }, flags: struct { Index, Flags }, range: Range };
+        \\};
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 42);
+}
+
+test "anytype distinguishes imported nested records with the same leaf name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn read(x: anytype) u16 { return @backingInt(x.index); }
+        \\export fn start() u16 {
+        \\    return read(api.A.Pair{ .index = .first }) + read(api.B.Pair{ .index = .second });
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const A = struct {
+        \\    const Index = enum(u8) { first = 7 };
+        \\    pub const Pair = struct { index: Index };
+        \\};
+        \\pub const B = struct {
+        \\    const Index = enum(u16) { second = 305 };
+        \\    pub const Pair = struct { index: Index };
+        \\};
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 312);
+}
+
+test "imported union tuple literals resolve payloads in the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = @import("api.zig").Node;
+        \\fn read(flag: bool) u16 {
+        \\    var buf: [1]Node.Data = undefined;
+        \\    buf[0] = .{ .pair = .{ .first, if (flag) Node.get() else .first } };
+        \\    return @backingInt(buf[0].pair[1]);
+        \\}
+        \\export fn start() u16 { return read(true) - read(false); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Node = struct {
+        \\    const Index = enum(u16) { first = 7, last = 315 };
+        \\    pub fn get() Index { return .last; }
+        \\    pub const Data = union { pair: struct { Index, Index }, token: u32 };
+        \\};
+        },
+    };
+    try helpers.checkFiles(&s, &files, "start", 308);
+}
+
 test "file field switch binds a constant union payload for the array length and default" {
     var s = Session.init(gpa);
     defer s.deinit();

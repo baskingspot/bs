@@ -4418,6 +4418,172 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
     if (native) try execute(image, .{ .exited = 19 });
 }
 
+test "a labeled while condition advances only on matching switch arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn takeZ(bytes: []const u8, p: *usize) error{Bad}!bool {
+        \\    if (p.* == bytes.len) return false;
+        \\    if (bytes[p.*] == '?') return error.Bad;
+        \\    if (bytes[p.*] != 'z') return false;
+        \\    p.* += 1;
+        \\    return true;
+        \\}
+        \\fn count(bytes: []const u8, p: *usize) error{Bad}!u8 {
+        \\    var n: u8 = 0;
+        \\    while (more: {
+        \\        const saved = p.*;
+        \\        if (saved < bytes.len and switch (bytes[saved]) {
+        \\            'x', 'y' => take: {
+        \\                p.* += 1;
+        \\                break :take true;
+        \\            },
+        \\            else => false,
+        \\        }) break :more true;
+        \\        p.* = saved;
+        \\        if (try takeZ(bytes, p)) break :more true;
+        \\        p.* = saved;
+        \\        break :more false;
+        \\    }) n += 1;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var pos: usize = 0;
+        \\    const a = count("xy!", &pos) catch return 1;
+        \\    const b = count("xyz", &pos) catch return 2;
+        \\    _ = count("xyz?", &pos) catch return a * 20 + b + @as(u8, @intCast(pos));
+        \\    return 3;
+        \\}
+    , "start", 44);
+}
+
+test "fallible boolean guards break from a returned block before rollback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn step(p: *u8) error{Full}!bool {
+        \\    p.* += 1;
+        \\    if (p.* == 5) return error.Full;
+        \\    return p.* != 3;
+        \\}
+        \\fn run(p: *u8) error{Full}!bool {
+        \\    return done: {
+        \\        const saved = p.*;
+        \\        if (try step(p) and try step(p)) break :done true;
+        \\        p.* = saved;
+        \\        break :done false;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    if (!(run(&n) catch return 1)) return 2;
+        \\    if (run(&n) catch return 3) return 4;
+        \\    var k: u8 = 3;
+        \\    _ = run(&k) catch return n * 10 + k;
+        \\    return 6;
+        \\}
+    , "start", 25);
+}
+
+test "a nested deferred assignment carries its local across loop edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() u8 {
+        \\    var previous: u8 = 1;
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        if (i == 1) {
+        \\            defer previous = 7;
+        \\            continue;
+        \\        }
+        \\        if (i == 3) {
+        \\            defer previous = 20;
+        \\            break;
+        \\        }
+        \\        {
+        \\            defer previous = i + 2;
+        \\            sum += previous;
+        \\        }
+        \\        sum += previous;
+        \\    }
+        \\    return sum + previous;
+        \\}
+    , "start", 34);
+}
+
+test "switch redispatch keeps break and continue targeting the surrounding loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() u8 {
+        \\    var i: u8 = 0;
+        \\    var sum: u8 = 0;
+        \\    while (i < 5) : (i += 1) {
+        \\        sw: switch (i) {
+        \\            0 => continue :sw 1,
+        \\            1 => { sum += 3; continue; },
+        \\            3 => break,
+        \\            else => {},
+        \\        }
+        \\        sum += 10;
+        \\    }
+        \\    return sum + i;
+        \\}
+    , "start", 19);
+}
+
+test "null and a runtime enum peer infer an optional enum in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const E = enum(u32) { zero, other = 9, _ };
+        \\fn choose(flag: bool, tag: E) u8 {
+        \\    const a = if (flag) null else tag;
+        \\    const b = if (flag) tag else null;
+        \\    return @intCast(@intFromEnum(a orelse .other) + @intFromEnum(b orelse .other));
+        \\}
+        \\export fn start() u8 {
+        \\    return choose(true, .zero) * 10 + choose(false, .other);
+        \\}
+    , "start", 108);
+}
+
+test "a tagged union assignment selects a payloadless field after a payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() u8 {
+        \\    var state: union(enum) { empty, seen, number: u8 } = .{ .number = 9 };
+        \\    state = .seen;
+        \\    return switch (state) {
+        \\        .empty => 1,
+        \\        .seen => 42,
+        \\        .number => |n| n,
+        \\    };
+        \\}
+    , "start", 42);
+}
+
+test "a nested deferred assignment initializes a later loop iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\export fn start() u8 {
+        \\    var previous: u8 = undefined;
+        \\    var i: u8 = 0;
+        \\    while (true) : (i += 1) {
+        \\        if (i == 0) {
+        \\            defer previous = 42;
+        \\            continue;
+        \\        }
+        \\        return previous;
+        \\    }
+        \\}
+    , "start", 42);
+}
+
 test "a nested defer restores the indexed slice before the loop advances" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

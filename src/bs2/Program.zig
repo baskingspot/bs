@@ -5811,6 +5811,7 @@ pub const Factory = struct {
         }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             if (arg == .record_type) return .{ .single = .init(.{ .record = arg.record_type.record }, ptr.passing) };
+            if (arg == .inline_enum) return .{ .single = .init(.{ .enumeration = arg.inline_enum }, ptr.passing) };
             if (arg == .inline_union) {
                 const u = arg.inline_union;
                 const key = &u.file.program.zir.instructions.items(.data)[@backingInt(u.index)];
@@ -8299,7 +8300,7 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
                 slice.alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice) {
+                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice or slice.elem == .enumeration) {
                     if (size != .slice) return error.UnsupportedSignature;
                 } else {
                     if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;

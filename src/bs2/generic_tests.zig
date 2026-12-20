@@ -332,6 +332,29 @@ test "pointer result of a nested factory member keeps the enclosing specializati
     , "start", 42);
 }
 
+test "inline field type switches select enum and integer projections" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u32) { first = 4 }; };
+        \\const Pair = struct { left: Node.Index, right: u32 };
+        \\fn read(extra: anytype) u32 {
+        \\    const info = @typeInfo(@TypeOf(extra)).@"struct";
+        \\    var sum: u32 = 0;
+        \\    inline for (info.field_names, info.field_types) |name, T| {
+        \\        const data: u32 = switch (T) {
+        \\            Node.Index => @backingInt(@field(extra, name)),
+        \\            u32 => @field(extra, name),
+        \\            else => @compileError("unexpected field"),
+        \\        };
+        \\        sum = sum * 10 + data;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u32 { return read(Pair{ .left = .first, .right = 2 }); }
+    , "start", 42);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

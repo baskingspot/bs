@@ -211,6 +211,67 @@ test "fallible generic enum results preserve the tag and error" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "generic fallible aligned slices keep enum identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u16) { first = 7, last = 513 };
+        \\fn view(comptime T: type, bytes: []align(2) u8) error{Empty}![]align(@alignOf(T)) T {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes.ptr);
+        \\    return ptr[0..bytes.len / @sizeOf(T)];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [6]u8 align(2) = undefined;
+        \\    const items = view(E, &bytes) catch return 1;
+        \\    items[0] = .first;
+        \\    items[1] = .last;
+        \\    @memcpy(items[2..], items[0..1]);
+        \\    if (items[2] != .first) return 2;
+        \\    @memmove(items[1..], items[0..2]);
+        \\    return bytes[4] * 10 + bytes[5];
+        \\}
+    , "start", 12);
+}
+
+test "byte slices cast to enum slices preserve stride and tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct { const Tag = enum(u16) { a = 7, b = 513 }; };
+        \\fn view(bytes: []const u8) []const Packet.Tag {
+        \\    return @ptrCast(@alignCast(bytes));
+        \\}
+        \\export fn start() u16 {
+        \\    const bytes: [4]u8 align(2) = .{ 7, 0, 1, 2 };
+        \\    const items = view(&bytes);
+        \\    return @backingInt(items[items.len - 1]);
+        \\}
+    , "start", 513);
+}
+
+test "fallible factory methods return pointers to captured enums" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u16) { a = 7, b = 42 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []const T,
+        \\        fn at(self: *const @This(), i: usize) error{Bounds}!*const T {
+        \\            if (i >= self.items.len) return error.Bounds;
+        \\            return &self.items[i];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    const list: List(E) = .{ .items = &.{ .a, .b } };
+        \\    const p = list.at(1) catch return 1;
+        \\    return @backingInt(p.*);
+        \\}
+    , "start", 42);
+}
+
 test "mutable locals use the imported switch-selected enum" {
     var s = Session.init(gpa);
     defer s.deinit();
