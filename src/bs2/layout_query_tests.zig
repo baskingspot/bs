@@ -5,6 +5,53 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern aggregate arrays resolve named elements in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\const Item = extern struct { kind: u8, data: u32 };
+        \\pub const Packet = extern struct { tag: u8, items: [3]Item, tail: u16 };
+        \\pub const Overlay = extern union { items: [3]Item, other: u64 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Item = u16;
+        \\export fn start() u8 {
+        \\    if (@sizeOf(api.Packet) != 32 or @alignOf(api.Packet) != 4) return 1;
+        \\    if (@offsetOf(api.Packet, "items") != 4 or @offsetOf(api.Packet, "tail") != 28) return 2;
+        \\    if (@sizeOf(api.Overlay) != 24 or @alignOf(api.Overlay) != 8) return 3;
+        \\    return 0;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, api }, "start", 0);
+}
+
+test "extern aggregate arrays use sibling unions including tail padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = extern struct {
+        \\    const Cell = extern union { a: u64, b: [9]u8 };
+        \\    tag: u8,
+        \\    payload: [2]Cell,
+        \\};
+        \\export fn start() u8 {
+        \\    if (@sizeOf(S) != 40 or @alignOf(S) != 8) return 1;
+        \\    if (@offsetOf(S, "payload") != 8) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "extern aggregate arrays reject named elements with automatic layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "struct", "union" }) |kind| {
+        try testing.expectError(error.UnsupportedUnionType, s.begin("const Item = struct { x: u32 }; const T = extern " ++ kind ++ " { items: [2]Item };" ++
+            "export fn start() usize { return @sizeOf(T); }", "start"));
+    }
+}
+
 test "layout of a reflected nested array distinguishes the pointer and child" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

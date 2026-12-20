@@ -11604,9 +11604,32 @@ const LayoutQuery = struct {
         return ptr.passing.isMany() and !ptr.passing.acceptsZero();
     }
 
+    // A name inside an array needs the same ABI check as a direct extern
+    // field, in the aggregate's scope rather than the caller's.
+    fn externArrayElement(q: LayoutQuery, owner: Inst.Index, elem: Inst.Ref, depth: u32) !?Layout {
+        const p = &q.file.program;
+        const i = elem.toIndex() orelse return null;
+        if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return null;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, elem, null, &fields);
+        var walk: ScalarWalk = .{};
+        const active = if (q.scalar) |ctx| ctx.walk else &walk;
+        const outer = active.container;
+        defer active.container = outer;
+        active.container = try namespace.lexicalScope(&p.zir, &p.decls, owner, path);
+        const layout = try PointerLayout.externNamed(q, elem, active, null, depth);
+        if (q.scalar == null) try q.sema.visit(walk.reached.items);
+        return layout;
+    }
+
     fn externUnionField(q: LayoutQuery, owner: Inst.Index, ty: Inst.Ref, depth: u32) !?Shape {
         const p = &q.file.program;
         if (ty.toIndex()) |i| switch (p.tag(i)) {
+            .array_type => {
+                const a = try p.arrayType(ty);
+                if (try q.externArrayElement(owner, a.elem_type, depth + 1)) |elem|
+                    return .{ .layout = try elem.array(try q.length(a.len, depth + 1)), .bits = null };
+            },
             .decl_val, .field_ptr_load, .extended => |tag| named: {
                 // Local union payload lookup has already followed the declaration.
                 if (tag == .extended) {
@@ -12200,11 +12223,15 @@ const LayoutQuery = struct {
                     if (q.scalar == null and p.tag(i) == .decl_val and ty.toIndex() != null and p.tag(ty.toIndex().?) == .field_call) {
                         if (try q.sema.tryImportRecord(i.toRef())) |record| break :blk try q.recordLayout(record);
                     }
-                    // A callback alias can have a storage layout without a
-                    // first-class type value. Resolve just this field.
+                    // A sibling array element or callback alias may need the
+                    // field's declaring scope to resolve its storage.
                     const shape_info = q.shape(ty, depth + 1, shapes) catch |err| blk_field: {
                         const idx = ty.toIndex() orelse return err;
-                        if (err != error.UnsupportedSignature or (p.tag(idx) != .field_ptr_load and p.tag(idx) != .decl_val)) return err;
+                        switch (p.tag(idx)) {
+                            .array_type => if (err != error.MissingMember) return err,
+                            .field_ptr_load, .decl_val => if (err != error.UnsupportedSignature) return err,
+                            else => return err,
+                        }
                         break :blk_field try q.externUnionField(inst, ty, depth + 1) orelse return err;
                     };
                     layouts[field.idx] = shape_info.layout;
@@ -12238,6 +12265,14 @@ const LayoutQuery = struct {
         const def = try q.unionDefinition(ref, &walk.reached) orelse return null;
         const owner = def.extended().?;
         const kind = def.file.program.zir.getUnionDecl(owner).kind;
+        // Payload refs and the shape cache are local to the defining ZIR.
+        const nested: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+        var shapes: Shapes = .empty;
+        if (kind == .@"extern") {
+            const info = try nested.containerShape(owner, depth, &shapes);
+            try s.visit(walk.reached.items);
+            return info;
+        }
         if (kind != .auto and kind != .tagged_enum) return null;
         const ty = s.namedUnion(def.file, owner) catch |err| switch (err) {
             // A payload alias can name an imported record that has no
@@ -12250,9 +12285,6 @@ const LayoutQuery = struct {
             },
             else => return err,
         };
-        // Payload refs and the shape cache are local to the defining ZIR.
-        const nested: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
-        var shapes: Shapes = .empty;
         const storage = try nested.reifiedStorage(ty, depth, &shapes);
         try s.visit(walk.reached.items);
         return .{ .layout = storage.layout, .bits = null };
@@ -54785,8 +54817,9 @@ const PointerLayout = struct {
                     }
                 }
             } else if (tag == .array_type) {
-                if (order == .@"extern") try checkExternField(p, f.ty);
                 const array = try p.arrayType(if (f.ty == original) try p.scalarBody(f.type_body) else f.ty);
+                const named = if (order == .@"extern") try q.externArrayElement(ns.container, array.elem_type, depth + 1) else null;
+                if (order == .@"extern" and named == null) try checkExternField(p, f.ty);
                 const scope = walk.container;
                 if (ns.parent != .main_struct_inst) if ((try p.typeOperand(array.len)).toIndex()) |bound| {
                     if (p.tag(bound) == .decl_val)
@@ -54803,7 +54836,7 @@ const PointerLayout = struct {
                 } else {
                     // An undefined array of named elements needs only its extent.
                     const specialized = try siblingFactoryLayout(s, ns, array.elem_type, field, .element, &reached);
-                    const elem = specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
+                    const elem = named orelse specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
                     layout.* = try elem.array(len);
                     field.array_len = len;
                     field.value = .{ .array_storage = .{ .layout = layout.*, .copy = if (specialized != null) .plain else .unsupported } };
