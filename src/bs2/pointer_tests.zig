@@ -14133,19 +14133,26 @@ test "a fallible group launch needs completion even when a later submission fail
         \\export fn start() u32 { var n: usize = 1; run(&n) catch return result; return 1; }
         \\fn run(n: *usize) Io.Failure!void {
         \\    const io = @import("std").Pool.io(n);
-        \\    var value: u32 = 40;
+        \\    var value: u32 = 0;
         \\    var item = Item{ .n = &value };
         \\    var group: Io.Group = .{ .token = 0, .pad = 0 };
-        \\    defer group.cancel(io);
+    ;
+    const submissions =
+        \\    const values = [_]u32{ 7, 40 };
+        \\    value = values[n.*];
         \\    for (0..2) |_| {
         \\        try group.concurrent(io, add, .{&item});
         \\        try group.concurrent(io, sub, .{&item});
         \\    }
-        \\}
+        \\    if (@returnAddress() == 0) return error.Busy;
     ;
-    files[0].bytes = multiple ++ "fn sub(item: *Item) void { item.n.* = 38; }";
+    const scoped = multiple ++ "defer group.cancel(io);" ++ submissions ++ "}";
+    const sub = "fn sub(item: *Item) void { item.n.* = 38; }";
+    files[0].bytes = scoped ++ sub;
     try tests.checkFiles(&s, &files, "start", 42);
-    files[0].bytes = multiple ++ "var saved: ?*Item = null; fn sub(item: *Item) void { saved = item; }";
+    files[0].bytes = multiple ++ submissions ++ "group.cancel(io); }" ++ sub;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = scoped ++ "var saved: ?*Item = null; fn sub(item: *Item) void { saved = item; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     const fixed =
         \\const Io = @import("std").Io;

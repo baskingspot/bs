@@ -290,7 +290,8 @@ pub const Future = struct {
         // the scheduler must stay the same through completion.
         fn privateSlot(f: ir.Function, ref: Ref, start: usize, allow_load: bool) bool {
             for (f.values[start..]) |v| switch (v.kind) {
-                .alloc, .data, .constant, .merge, .loop_param, .trace_save => {},
+                .alloc, .data, .constant, .merge, .loop_param, .trace_save, .return_address => {},
+                .bounds => |a| if (a.index == ref or a.len == ref) return false,
                 .load => |a| if (!allow_load and a.ptr == ref) return false,
                 .store => |a| if (a.ptr == ref or a.value == ref) return false,
                 .binary => |a| if (a.lhs == ref or a.rhs == ref) return false,
