@@ -196,6 +196,7 @@ pub fn build(b: *std.Build) void {
         bs2.addImport(name, module);
     }
     bs2.import_table.get("error_flow").?.addImport("error_sets", error_sets);
+    bs2.import_table.get("comptime_call").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
     const ir = domains.add("compiler/ir");
@@ -246,10 +247,11 @@ pub fn build(b: *std.Build) void {
         const deps = component.import_table;
         for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
     }
-    // Both names and aggregate (via iteration) are dependencies of the
+    // Both names and aggregate are dependencies of the
     // syntax group, so their own tests need a different root module.
     domains.group("declaration_tests").addImport(frontend.name, frontend.module);
     const syntax = domains.group("syntax_tests");
+    syntax.addImport("aggregate", bs2.import_table.get("aggregate").?);
     syntax.addImport("error_sets", error_sets);
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);

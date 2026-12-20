@@ -1,10 +1,11 @@
 //! File-level comptime declarations and explicit comptime expressions in
 //! successful Zig 0.17 AstGen output.
-//! Sema owns name resolution, argument bodies, execution and result types.
+//! Sema owns name resolution, argument evaluation, execution and result types.
 
 const std = @import("std");
 const testing = std.testing;
 
+const aggregate = @import("aggregate");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
@@ -22,6 +23,77 @@ pub fn action(mode: std.lang.CallModifier, evaluating: bool) error{UnsupportedEx
         .always_tail => if (evaluating) .ordinary else error.UnsupportedExpression,
         .never_tail, .never_inline => if (evaluating) error.UnsupportedExpression else .keep_frame,
     };
+}
+
+pub const Arguments = struct {
+    refs: []const Inst.Ref = &.{},
+    nodes: []const Ast.Node.Index = &.{},
+    tuple: ?Inst.Ref = null,
+};
+
+/// Only an unfrozen anonymous @call literal supplies individual operands.
+/// A saved tuple has one diagnostic site and must not replay its initializer.
+/// Refs borrow ZIR; nodes borrow the tree or the caller's small literal buffer.
+pub fn arguments(tree: Ast, zir: Zir, node: Ast.Node.Index, ref: Inst.Ref, frozen: bool, limit: usize, buf: *[2]Ast.Node.Index) !Arguments {
+    if (ref == .empty_tuple) return .{};
+    // @call has three parameters, so its parameter slice always belongs to the tree.
+    var scratch: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&scratch, node).?;
+    if (tree.fullArrayInit(buf, params[2])) |tuple| {
+        const inst = ref.toIndex() orelse return error.TypeMismatch;
+        if (zir.instructions.items(.tag)[@backingInt(inst)] == .array_init_anon and !frozen) {
+            if (tuple.ast.elements.len > limit) return error.UnsupportedSignature;
+            return .{ .nodes = tuple.ast.elements, .refs = (try aggregate.arrayInit(&zir, inst)).operands };
+        }
+    }
+    return .{ .tuple = ref, .nodes = params[2..3] };
+}
+
+test "@call pairs literal operands with their sites but keeps frozen and named tuples whole" {
+    const source =
+        \\fn f() void {}
+        \\test {
+        \\    const saved = .{true, false};
+        \\    @call(.auto, f, .{true, false});
+        \\    @call(.auto, f, saved);
+        \\    @call(.auto, f, .{});
+        \\}
+    ;
+    var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+    defer tree.deinit(testing.allocator);
+    try testing.expectEqual(0, tree.errors.len);
+    var zir = try frontend.AstGen.generate(testing.allocator, tree);
+    defer zir.deinit(testing.allocator);
+    try testing.expect(!zir.hasCompileErrors());
+
+    var buf: [2]Ast.Node.Index = undefined;
+    const nodes = tree.blockStatements(&buf, tree.nodeData(tree.rootDecls()[1]).opt_token_and_node[1]).?[1..];
+    var refs: [3]Inst.Ref = undefined;
+    var count: usize = 0;
+    for (zir.instructions.items(.tag), zir.instructions.items(.data)) |tag, data| {
+        if (tag != .builtin_call) continue;
+        refs[count] = zir.extraData(Inst.BuiltinCall, data.pl_node.payload_index).data.args;
+        count += 1;
+    }
+    try testing.expectEqual(3, count);
+    const literal = try arguments(tree, zir, nodes[0], refs[0], false, 2, &buf);
+    try testing.expectEqual(null, literal.tuple);
+    try testing.expectEqualSlices(Inst.Ref, &.{ .bool_true, .bool_false }, literal.refs);
+    try testing.expect(literal.nodes.ptr == &buf);
+    try testing.expectEqualStrings("true", tree.getNodeSource(literal.nodes[0]));
+    try testing.expectEqualStrings("false", tree.getNodeSource(literal.nodes[1]));
+    try testing.expectError(error.UnsupportedSignature, arguments(tree, zir, nodes[0], refs[0], false, 1, &buf));
+    for ([_][]const u8{ ".{true, false}", "saved" }, 0..) |site, i| {
+        const plan = try arguments(tree, zir, nodes[i], refs[i], i == 0, 2, &buf);
+        try testing.expectEqual(refs[i], plan.tuple);
+        try testing.expectEqual(0, plan.refs.len);
+        try testing.expectEqual(1, plan.nodes.len);
+        try testing.expectEqualStrings(site, tree.getNodeSource(plan.nodes[0]));
+    }
+    const empty = try arguments(tree, zir, nodes[2], refs[2], false, 0, &buf);
+    try testing.expectEqual(null, empty.tuple);
+    try testing.expectEqual(0, empty.refs.len);
+    try testing.expectEqual(0, empty.nodes.len);
 }
 
 pub const Declaration = struct {

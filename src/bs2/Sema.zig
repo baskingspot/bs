@@ -59276,20 +59276,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             return result;
         }
         direct_callee = call.callee;
-        if (call.args == .empty_tuple) break :builtin &.{};
-        const params = p.tree.builtinCallParams(&storage.builtin_buf, node).?;
-        if (p.tree.fullArrayInit(&storage.tuple_buf, params[2])) |tuple| {
-            const inst = call.args.toIndex() orelse return error.TypeMismatch;
-            const frozen = s.outer != null and s.outer.?.locals.contains(call.args);
-            if (p.tag(inst) == .array_init_anon and !frozen) {
-                args.nodes = tuple.ast.elements;
-                if (args.nodes.len > buf.len) return error.UnsupportedSignature;
-                break :builtin (try aggregate.arrayInit(&p.zir, inst)).operands;
-            }
-        }
-        args.tuple = call.args;
-        args.nodes = params[2..3];
-        break :builtin &.{};
+        const frozen = s.outer != null and s.outer.?.locals.contains(call.args);
+        const plan = try comptime_call.arguments(p.tree, p.zir, node, call.args, frozen, buf.len, &storage.tuple_buf);
+        args.tuple = plan.tuple;
+        args.nodes = plan.nodes;
+        break :builtin plan.refs;
     } else if (p.tag(i) == .call) direct: {
         const call = p.zir.extraData(Inst.Call, d.pl_node.payload_index);
         // A local container captures its enclosing method's sibling by name.
