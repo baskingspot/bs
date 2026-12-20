@@ -29,6 +29,39 @@ test "file record literal uses both comptime lengths of an imported factory alia
     try tests.checkFiles(&s, &files, "start", 25);
 }
 
+test "named record default copies a factory constructor result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Cell = @import("lib.zig").Cell(2, 5);
+        \\const seed: Cell = Cell.init(35);
+        \\const Holder = struct { cell: Cell = seed };
+        \\export fn start() u8 {
+        \\    const v: Holder = .{};
+        \\    return v.cell.value;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime a: u8, comptime b: u8) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        pub fn init(x: u8) @This() { return .{ .value = x + a + b }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const Cell = @import("lib.zig").Cell(2, 5);
+        \\const Other = @import("lib.zig").Cell(5, 2);
+        \\const seed: Other = Other.init(35);
+        \\const Holder = struct { cell: Cell = seed };
+        \\export fn start() u8 { const v: Holder = .{}; return v.cell.value; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "file record literal copies a constant with an empty mutable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

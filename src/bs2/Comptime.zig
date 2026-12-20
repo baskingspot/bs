@@ -556,7 +556,12 @@ pub const Outputs = struct {
     }
 };
 
-pub const Initializer = struct { ty: ?*const Program.Record, local: bool, named_storage: bool = false };
+pub const Initializer = struct {
+    ty: ?*const Program.Record,
+    local: bool,
+    named_storage: bool = false,
+    factory_receiver: ?Inst.Ref = null,
+};
 pub const Expression = struct { node: Node, tuples: []const ?[]const Program.TupleField = &.{} };
 pub const Request = union(enum) { expression: Expression, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };

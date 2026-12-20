@@ -327,13 +327,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
             break :blk arg.len == 2 and p.tag(arg[0]) == .str and p.data(arg[0]).str.get(p.zir).len == 0 and try Program.generic.operand(p.zir, i, arg[1]) == arg[0].toRef();
         } else false;
         if (call.flags.args_len != 0 and !empty_string) {
-            try writer.evaluateRecord(scratch, bytes, record, i, record);
+            try writer.evaluateRecord(scratch, bytes, record, i, null);
         } else {
             const method = try writer.member(defaults, record, p.zir.nullTerminatedString(call.field_name_start));
             try writer.construct(scratch, bytes, record, defaults, method, if (empty_string) .empty_slice else .none);
         }
     } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .call) {
-        try writer.evaluateRecord(scratch, bytes, record, global.operand.toIndex().?, record);
+        try writer.evaluateRecord(scratch, bytes, record, global.operand.toIndex().?, null);
     } else {
         const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
         try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
@@ -532,9 +532,9 @@ const GlobalWriter = struct {
         try w.addresses.append(scratch, .{ .named = .{ .field = slot, .name = "" } });
     }
 
-    fn evaluateRecord(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, i: Inst.Index, expected: ?*const Program.Record) !void {
+    fn evaluateRecord(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, i: Inst.Index, factory_receiver: ?Ref) !void {
         const sema = w.sema orelse return error.UnsupportedDeclaration;
-        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = expected, .local = false } });
+        const value = try sema.evaluation.evaluate(sema, w.decl, i, .{ .record = .{ .ty = child, .local = false, .factory_receiver = factory_receiver } });
         const record = value.result.record;
         if (!record.ty.sameType(child)) return error.TypeMismatch;
         for (record.words.items) |word| {
@@ -568,7 +568,29 @@ const GlobalWriter = struct {
         writer.decl.decl.src_node = record.baseline;
         writer.source = .nested_literal;
         writer.scope = record;
-        const initial = try writer.decl.file.program.globalInit(body, null, child);
+        const file = writer.decl.file;
+        const source = &file.program;
+        const initial = try source.globalInit(body, null, child);
+        if (initial.operand.toIndex()) |i| if (source.tag(i) == .decl_val) {
+            const scope: ?names.Container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file };
+            const binding = try names.lookup(&source.zir, &source.decls, scope, try source.declName(initial.operand));
+            if (binding != .file) return error.UnsupportedExpression;
+            writer.decl = file.declaration(binding.file);
+            const decl = writer.decl.decl;
+            try source.checkDecl(decl);
+            if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
+            const annotation = try source.scalarBody(decl.type_body orelse return error.UnsupportedExpression);
+            const init = try source.globalInit(decl.value_body orelse return error.UnsupportedExpression, null, child);
+            const expr = init.operand.toIndex() orelse return error.TypeMismatch;
+            var receiver: ?Ref = null;
+            if (child.factory != null) {
+                if (source.tag(expr) != .field_call) return error.UnsupportedExpression;
+                receiver = source.zir.extraData(Inst.FieldCall, source.data(expr).pl_node.payload_index).data.obj_ptr;
+                if (!std.mem.eql(u8, try source.declName(annotation), try source.declName(receiver.?))) return error.TypeMismatch;
+            } else try w.checkType(scratch, file, null, annotation, child);
+            writer.offset += offset;
+            return writer.evaluateRecord(scratch, bytes, child, expr, receiver);
+        };
         try writer.nested(scratch, bytes, child, initial.operand, record.inst, offset);
     }
 
@@ -606,7 +628,7 @@ const GlobalWriter = struct {
                     if (err != error.UnsupportedExpression) return err;
                     // A method can forward the receiver to another constructor.
                     w.addresses.shrinkRetainingCapacity(start);
-                    return next.evaluateRecord(scratch, bytes, child, i, child);
+                    return next.evaluateRecord(scratch, bytes, child, i, null);
                 };
             }
             const c = try names.setCall(&source.zir, i);

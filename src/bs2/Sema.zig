@@ -5196,6 +5196,23 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
     s.outer = if (initializer.local) parent else null;
     s.baseline = if (initializer.local) parent.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
+    if (initializer.factory_receiver) |receiver| {
+        // The alias names a type, not a value returned by a constructor.
+        // Rebind its captures here, in the constant's own evaluation graph.
+        const name = try p.declName(receiver);
+        const alias = p.decls.get(name) orelse return error.UnknownNamespace;
+        try p.checkDecl(alias);
+        if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
+        const body = alias.value_body orelse return error.UnsupportedSignature;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const call = (try p.result(body)).toIndex() orelse return error.TypeMismatch;
+        if (p.tag(call) != .field_call and p.tag(call) != .call) return error.TypeMismatch;
+        const record = try PointerLayout.directFactoryRecord(s, s.file, body, call, &reached);
+        try s.visit(reached.items);
+        if (!expected.?.sameType(record)) return error.TypeMismatch;
+        const scope = try s.constantMethodScope(record);
+        try s.locals.put(s.arena, receiver, .{ .factory = scope.factory });
+    }
     const record = if (expected) |ty| switch (p.tag(value)) {
         .block_comptime => blk: {
             if (!initializer.local) return error.UnsupportedBody;
