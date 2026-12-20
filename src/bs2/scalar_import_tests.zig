@@ -226,6 +226,24 @@ test "projected optional integer keeps its type through orelse return" {
     try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
 }
 
+test "an imported tuple table checks its length before runtime indexing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\fn pick(i: u8) u32 {
+        \\    if (i >= data.table.len) return 7;
+        \\    const pair = data.table[i];
+        \\    return pair[0] + pair[1];
+        \\}
+        \\export fn start() u32 { return pick(1) + pick(2); }
+        },
+        .{ .path = "data.zig", .bytes = "pub const table = [2]struct { u32, u5 }{ .{ 9, 1 }, .{ 32, 3 } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a root constant reads a table's outer length and validates rows on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

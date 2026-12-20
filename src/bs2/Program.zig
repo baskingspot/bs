@@ -1309,7 +1309,9 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
             if (owner) |container| if (ref.toIndex()) |idx| if (generic.captureSlot(p.zir, idx)) |slot| {
                 if (try p.capturedVectorField(container, slot)) |ty| break :elem .{ .vector = ty.vector };
             };
-            break :elem try p.plainElement(try p.typeOperand(ref));
+            const ty = try p.typeOperand(ref);
+            if (p.countType(ty)) |int| break :elem .{ .scalar = .{ .integer = int } };
+            break :elem try p.plainElement(ty);
         };
         field.ty = switch (elem) {
             .scalar => |t| .{ .scalar = t },
