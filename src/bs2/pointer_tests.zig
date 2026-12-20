@@ -6640,6 +6640,39 @@ test "an owned context borrowing local bytes may consume a second local slice" {
     , "start"));
 }
 
+test "appendSlice may copy local words but cannot publish the slice through its handle" {
+    const head =
+        \\const Sink = struct { saved: []const u32 };
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Parser = struct {
+        \\    handle: Handle,
+        \\    extra: List,
+        \\    fn expr(p: *Parser, n: u32) !void {
+        \\        try p.extra.appendSlice(p.handle, &.{ n, n + 2 });
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var sink = Sink{ .saved = &.{} };
+        \\    var p = Parser{ .handle = .{ .ptr = &sink }, .extra = .{ .total = 0 } };
+        \\    p.expr(20) catch return 0;
+        \\    return p.extra.total;
+        \\}
+        \\const List = struct {
+        \\    total: u32,
+        \\    fn appendSlice(l: *List, h: Handle, words: []const u32) error{Bad}!void {
+        \\        const sink: *Sink = @ptrCast(@alignCast(h.ptr));
+        \\        if (sink.saved.len != 0) return error.Bad;
+        \\        l.total = words[0] + words[1];
+    ;
+    const tail = " } };";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink.saved = words;" ++ tail, "start"));
+    try testing.expectEqual(7, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
 test "a copied handle cannot retain a shorter lived slice through its context" {
     const source =
         \\const R = struct { buf: ?[]u8 };
