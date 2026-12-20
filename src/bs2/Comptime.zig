@@ -934,7 +934,14 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     .invalid_type => return error.TypeMismatch,
                     .computed => "reached @compileError (computed message unsupported)",
                     .capture => |capture| capture.names.names.keys()[slots[capture.ref] - 1],
-                    .bytes => |bytes| try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len),
+                    .bytes => |parts| blk: {
+                        var text: std.ArrayList(u8) = .empty;
+                        for (parts) |part| {
+                            const bytes = try readBytes(ctx.scratch, &graph.mem, slots[part.ptr], slots[part.len]);
+                            try text.appendSlice(ctx.scratch, bytes);
+                        }
+                        break :blk text.items;
+                    },
                 };
                 parent.diagnostic = diagnostic;
                 if (message) |text| {

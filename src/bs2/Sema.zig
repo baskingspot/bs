@@ -3213,12 +3213,28 @@ pub const ErrorReturn = struct {
 const UnexpectedError = struct { status: ir.Ref, errors: ?Program.ErrorSet, payload: ?*const ErrorNames = null };
 
 pub const DeferredError = struct {
-    const Message = union(enum) { reached, unexpected_error: UnexpectedError, invalid_error_code: ir.Ref, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
+    const Part = struct { ptr: ir.Ref, len: ir.Ref };
+    const Message = union(enum) { reached, unexpected_error: UnexpectedError, invalid_error_code: ir.Ref, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: []const Part, union_access: UnionAccess, sentinel: SentinelAccess };
 
     block: usize,
     diagnostic: Diagnostic,
     message: Message,
 };
+
+// A loop capture can give each iteration a different message length. Keep
+// the slices separate until the interpreter reaches the failing iteration.
+fn diagnosticParts(s: *Sema, ref: Inst.Ref, parts: *std.ArrayList(DeferredError.Part), depth: u32) !void {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .array_cat and !s.locals.contains(ref)) {
+        const bin = p.storeOperands(i);
+        try s.diagnosticParts(bin.lhs, parts, depth + 1);
+        return s.diagnosticParts(bin.rhs, parts, depth + 1);
+    };
+    const value = try s.concatOperand(ref, depth);
+    if (value != .sequence or !value.sequence.elem.same(.{ .scalar = .{ .integer = byte } })) return error.TypeMismatch;
+    try parts.append(s.arena, .{ .ptr = value.sequence.ptr, .len = value.sequence.len });
+}
 
 const Stop = union(enum) { trap, breakpoint, unreachable_code, unexpected_error: UnexpectedError, assembly, null_slice, null_payload, panic: []const u8 };
 
@@ -3331,25 +3347,28 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
             // coerces the error value to its argument type.
             .message = if (p.tag(msg) == .error_name) .{ .capture = value.captured_error } else .invalid_type,
         });
-    } else if (p.tag(msg) == .block_comptime) {
-        const extra = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
-        const body = p.zir.bodySlice(extra.end, extra.data.body_len);
-        if (body.len < 2 or try p.exitTarget(body[body.len - 1], .break_inline) != msg) return error.UnsupportedBody;
-        const root = body[body.len - 2];
-        if (try p.result(body) != root.toRef()) return error.UnsupportedBody;
+    } else if (p.tag(msg) == .block_comptime or p.tag(msg) == .array_cat) {
+        const body = if (p.tag(msg) == .block_comptime) blk: {
+            const extra = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
+            const body = p.zir.bodySlice(extra.end, extra.data.body_len);
+            if (body.len < 2 or try p.exitTarget(body[body.len - 1], .break_inline) != msg) return error.UnsupportedBody;
+            if (try p.result(body) != body[body.len - 2].toRef()) return error.UnsupportedBody;
+            break :blk body[0 .. body.len - 1];
+        } else &[_]Inst.Index{msg};
+        const root = body[body.len - 1];
         var message: DeferredError.Message = undefined;
-        if (body.len == 2 and p.tag(root) == .error_name) {
+        if (body.len == 1 and p.tag(root) == .error_name) {
             const value = s.locals.get(p.data(root).un_node.operand) orelse return error.UnsupportedBody;
             if (value != .captured_error) return error.UnsupportedBody;
             message = .{ .capture = value.captured_error };
         } else if (p.tag(root) == .array_cat) {
-            for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+            for (body) |part| switch (p.tag(part)) {
                 .str, .int, .array_type, .validate_array_init_ty, .array_init_elem_type, .array_init_ref, .array_cat => {},
                 else => return error.UnsupportedBody,
             };
-            const seq = (try s.infer(root.toRef(), 0, null)).sequence;
-            if (seq.elem != .scalar or seq.elem.scalar != .integer or seq.elem.scalar.integer != byte) return error.TypeMismatch;
-            message = .{ .bytes = .{ .ptr = seq.ptr, .len = try seq.fixedLen(s) } };
+            var parts: std.ArrayList(DeferredError.Part) = .empty;
+            try s.diagnosticParts(root.toRef(), &parts, 0);
+            message = .{ .bytes = parts.items };
         } else if (error_flow.isCall(p.tag(root))) {
             // A computed diagnostic need not be evaluated on an untaken edge.
             message = .computed;

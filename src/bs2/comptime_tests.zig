@@ -3565,6 +3565,26 @@ test "selected compile errors concatenate a comptime slice after tuple reflectio
     try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
 }
 
+test "comptime loops concatenate diagnostics only on the failing iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum { red, blue, green };
+        \\comptime {
+        \\    for ([_]Kind{ .red, .blue }) |k| {
+        \\        if (k == .
+    ;
+    const tail =
+        \\) { @compileError("bad '" ++ @tagName(k) ++ "'"); }
+        \\    }
+        \\}
+        \\export fn start() u8 { return 42; }
+    ;
+    try tests.checkSource(&s, head ++ "green" ++ tail, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "blue" ++ tail, "start"));
+    try testing.expectEqualStrings("bad 'blue'", s.diagnostic.?.reason.lowering);
+}
+
 test "comptime diagnostics read the caught error or byte only on the failing path" {
     var s = Session.init(gpa);
     defer s.deinit();
