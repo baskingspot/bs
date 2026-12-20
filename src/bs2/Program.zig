@@ -5156,6 +5156,7 @@ pub const Argument = union(enum) {
     undef_arg: TypeValue,
     extended_float: ExtendedFloat,
     vector_arg: VectorArg,
+    partial_vector: PartialVector,
     wide_int: WideInt,
     spill: Spill,
     void_value,
@@ -5252,6 +5253,28 @@ pub const Argument = union(enum) {
     pub const WideInt = struct { ty: Int, number: Int.Literal };
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const VectorArg = struct { ty: Vector, lanes: []const wide_literal.Number };
+    // Keep holes out of VectorArg: its arithmetic consumers require numbers.
+    pub const PartialVector = struct {
+        ty: Vector,
+        lanes: []const ?wide_literal.Number,
+
+        fn same(a: PartialVector, b: PartialVector) bool {
+            if (!std.meta.eql(a.ty, b.ty)) return false;
+            for (a.lanes, b.lanes) |x, y| {
+                if ((x == null) != (y == null)) return false;
+                if (x) |n| if (n.order(y.?) != .eq) return false;
+            }
+            return true;
+        }
+
+        fn clone(v: PartialVector, arena: Allocator) !PartialVector {
+            const lanes = try arena.dupe(?wide_literal.Number, v.lanes);
+            for (lanes) |*lane| if (lane.*) |*n| {
+                if (n.* == .spill) n.spill = try n.spill.clone(arena);
+            };
+            return .{ .ty = v.ty, .lanes = lanes };
+        }
+    };
     pub const Field = union(CallLayout.Field) { void_value, literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
     // Only type and scalar arguments, so replay can copy the bindings
     // and re-read the returned member from this revision's ZIR.
@@ -5302,6 +5325,7 @@ pub const Argument = union(enum) {
             },
             .source_location => |x| b == .source_location and x.line == b.source_location.line and x.column == b.source_location.column and
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
+            .partial_vector => |x| b == .partial_vector and x.same(b.partial_vector),
             .vector_arg => |x| blk: {
                 if (b != .vector_arg or !std.meta.eql(x.ty, b.vector_arg.ty)) return false;
                 for (x.lanes, b.vector_arg.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
@@ -5386,6 +5410,7 @@ pub const Argument = union(enum) {
                 ty.symbol = try arena.dupe(u8, ty.symbol);
             }
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
+            if (arg.* == .partial_vector) arg.partial_vector = try arg.partial_vector.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
                 for (lanes) |*lane| if (lane.* == .spill) {
@@ -6793,7 +6818,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_error_void, .explicit_error_void, .factory_type => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_error_void, .explicit_error_void, .factory_type, .partial_vector => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -7657,10 +7682,12 @@ pub const Signature = struct {
             if (param.ty != .any_type and sig.constantFloatType(p, param.ty) != ty) return error.UnsupportedSignature;
             return;
         }
-        if (arg == .vector_arg) {
+        if (arg == .vector_arg or arg == .partial_vector) {
             if (param.is_comptime and param.ty == .any_type) return;
+            if (@TypeOf(resolver) != @TypeOf(null) and param.is_comptime and param.ty == .type_call)
+                return resolver.computedParameter(sig, index, decl, param);
             const ty = sig.comptimeVector(param) orelse return error.UnsupportedSignature;
-            if (!std.meta.eql(ty, arg.vector_arg.ty)) return error.UnsupportedSignature;
+            if (!std.meta.eql(ty, if (arg == .vector_arg) arg.vector_arg.ty else arg.partial_vector.ty)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .wide_int or (arg == .spill and arg.spill.ty != null)) {
@@ -8620,7 +8647,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
+            .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

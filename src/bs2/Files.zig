@@ -358,13 +358,19 @@ pub const Decl = struct {
             .float_literal => |bits| try name.writer.print("F{x:0>32}", .{bits}),
             .extended_float => |v| try name.writer.print("vr{s}:{d}", .{ @tagName(v.ref()), v.bits() }),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
-            .vector_arg => |v| {
+            inline .vector_arg, .partial_vector => |v, tag| {
                 try name.writer.writeByte('[');
                 try writeType(&name.writer, .{ .vector = v.ty });
-                for (v.lanes) |lane| switch (lane) {
-                    .small => |n| try name.writer.print("{d};", .{n}),
-                    .spill => |n| try n.writeKey(&name.writer),
-                };
+                for (v.lanes) |lane| {
+                    const number = if (tag == .vector_arg) lane else lane orelse {
+                        try name.writer.writeAll("?;");
+                        continue;
+                    };
+                    switch (number) {
+                        .small => |n| try name.writer.print("{d};", .{n}),
+                        .spill => |n| try n.writeKey(&name.writer),
+                    }
+                }
                 try name.writer.writeByte(']');
             },
             .spill => |v| {

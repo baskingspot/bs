@@ -413,6 +413,122 @@ test "partial vector logs fold defined lanes at their declared width" {
     try testing.expectEqualStrings("@as(@Vector(2, u8), .{ 5, undefined }), @as(@Vector(2, u8), .{ undefined, 255 }), @as(@Vector(2, u8), .{ 239, undefined })\n", s.diagnostic.?.compile_log);
 }
 
+test "partial vector arguments use the computed count type in a namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const src =
+        \\const std = @import("std");
+        \\fn Count(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => std.math.Log2Int(T),
+        \\        .vector => |v| @Vector(v.len, std.math.Log2Int(v.child)),
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\fn use(comptime T: type, comptime x: T, comptime y: Count(T)) void {
+        \\    _ = struct {
+        \\        const a: Count(T) = y;
+        \\        comptime { _ = x << a; }
+        \\    };
+        \\}
+        \\comptime { use(@Vector(2,u500), .{ 1, undefined }, .{ undefined, 0 }); }
+        \\export fn start() u8 { return 7; }
+    ;
+    try testing.expectError(error.Uninitialized, s.beginFiles(&.{
+        .{ .path = Files.root, .bytes = src },
+        .{ .path = "std:std.zig", .bytes = "pub const math = @import(\"math.zig\");" },
+        .{ .path = "std:math.zig", .bytes = "pub fn Log2Int(comptime T: type) type { return if (T == u500) u9 else unreachable; }" },
+    }, "start"));
+    try testing.expectEqualStrings("when computing vector element at index '0'", s.diagnostic.?.notes[0].message);
+}
+
+test "partial vector arguments capture float mode" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const src =
+        \\const std = @import("std");
+        \\fn use(comptime T: type, comptime x: T, comptime y: T) void {
+        \\    const Scalar = switch (@typeInfo(T)) { .float, .int => T, .vector => |v| v.child, else => unreachable };
+        \\    const mode: std.builtin.FloatMode = switch (@typeInfo(Scalar)) { .float => .optimized, .int => .strict, else => unreachable };
+        \\    _ = struct {
+        \\        var b: T = y;
+        \\        comptime { @setFloatMode(mode); _ = x / b; }
+        \\    };
+        \\}
+        \\comptime { use(@Vector(2,f128), .{ undefined, undefined }, .{ undefined, 0 }); }
+        \\export fn start() u8 { return 7; }
+    ;
+    try testing.expectError(error.Uninitialized, s.beginFiles(&.{
+        .{ .path = Files.root, .bytes = src },
+        .{ .path = "std:std.zig", .bytes = "pub const builtin = lang; pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const FloatMode = enum { strict, optimized };" },
+    }, "start"));
+    try testing.expectEqual(0, s.diagnostic.?.notes.len);
+}
+
+test "partial vector arguments fold only defined float lanes across a capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn use(comptime T: type, comptime x: T, comptime y: T) void {
+        \\    _ = struct {
+        \\        const a: T = y;
+        \\        comptime { const z = x * a; if (z[0] != 42) @compileError("wrong lane"); }
+        \\    };
+        \\}
+        \\comptime { use(@Vector(2,f32), .{ 6, undefined }, .{ 7, 9 }); }
+        \\export fn start() u8 { return 7; }
+    , "start", 7);
+}
+
+test "partial vector arguments preserve defined lanes and captured operand order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn use(comptime T: type, comptime x: T, comptime y: T) void {
+        \\    _ = struct {
+        \\        const a: T = y;
+        \\        comptime { _ = x + a; }
+        \\    };
+        \\}
+        \\comptime { use(@Vector(2,u8), .{ 170,
+    ;
+    const tail = " }); } export fn start() u8 { return 7; }";
+    try tests.checkSource(&s, head ++ "170 }, .{ 1, 2" ++ tail, "start", 7);
+    inline for (.{ "undefined, 0", "0, 0" }, .{ 28, 24 }, .{ "0", "1" }) |rhs, col, lane| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ "undefined }, .{ " ++ rhs ++ tail, "start"));
+        try testing.expectEqual(col, s.diagnostic.?.location.column);
+        try testing.expectEqualStrings("when computing vector element at index '" ++ lane ++ "'", s.diagnostic.?.notes[0].message);
+    }
+    try tests.checkSource(&s,
+        \\fn first(comptime T: type, comptime x: T) u8 { return x[0]; }
+        \\export fn start() u8 { return first(@Vector(2,u8), .{ 170, undefined }) - first(@Vector(2,u8), .{ 128, undefined }); }
+    , "start", 42);
+}
+
+test "partial vector specialization distinguishes lane positions from Debug fill bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\fn show(comptime T: type, comptime x: T) void {
+        \\    @compileLog(x[0], x[1]);
+        \\}
+        \\export fn entry() void {
+        \\    show(@Vector(2,u8), .{ 170, undefined });
+        \\    show(@Vector(2,u8), .{ undefined, 170 });
+        \\    show(@Vector(2,u8), .{ 170, undefined });
+        \\    show(@Vector(2,u8), .{ 128, undefined });
+        \\}
+    ));
+    try testing.expectEqualStrings(
+        \\@as(u8, 170), @as(u8, undefined)
+        \\@as(u8, 128), @as(u8, undefined)
+        \\@as(u8, undefined), @as(u8, 170)
+        \\
+    , s.diagnostic.?.compile_log);
+}
+
 test "a runtime count observes the whole undefined vector before individual lanes" {
     var s = Session.init(gpa);
     defer s.deinit();

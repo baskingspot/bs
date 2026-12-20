@@ -1,6 +1,26 @@
 const std = @import("std");
 const Tag = @import("frontend").Zir.Inst.Tag;
 
+// Diagnostics need only the first hole and whether every lane is a hole.
+pub const Lanes = struct {
+    first: ?usize = null,
+    whole: bool = true,
+
+    pub fn observe(lanes: *Lanes, index: usize, undef: bool) void {
+        if (!undef) lanes.whole = false;
+        if (undef and lanes.first == null) lanes.first = index;
+    }
+};
+
+test "lane summary agrees with every eight-lane undefined mask" {
+    for (0..256) |mask| {
+        var lanes: Lanes = .{};
+        for (0..8) |i| lanes.observe(i, mask & (@as(usize, 1) << @intCast(i)) != 0);
+        try std.testing.expectEqual(if (mask == 0) null else @as(?usize, @ctz(mask)), lanes.first);
+        try std.testing.expectEqual(mask == 255, lanes.whole);
+    }
+}
+
 pub fn float(tag: Tag, strict: bool) bool {
     return switch (tag) {
         .add, .sub, .mul, .negate => true,

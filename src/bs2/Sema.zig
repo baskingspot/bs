@@ -1613,6 +1613,7 @@ const Local = union(enum) {
     indirect_vector: IndirectVector,
     indirect_vector_slot: IndirectVector,
     vector_arg: Program.Argument.VectorArg,
+    partial_vector: Program.Argument.PartialVector,
     spill: Program.Argument.Spill,
     optional: Optional,
     optional_slice: Sequence,
@@ -4104,6 +4105,12 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
         }
         return switch (binding.arg) {
             .source_location => |loc| .{ .source_location = loc },
+            .vector_arg => |v| .{ .vector_arg = v },
+            .partial_vector => |v| .{ .partial_vector = v },
+            .undef_arg => |ty| .{ .undef = ty },
+            .wide_int => |v| .{ .wide_int = v },
+            .spill => |v| .{ .spill = v },
+            .extended_float => |v| .{ .extended_float = v },
             .type_arg => |ty| .{ .type_value = ty },
             .string => |str| if (p.tag(binding.param) == .param_comptime)
                 try s.comptimeBytes(str.view())
@@ -4372,7 +4379,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_union_type or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
-    if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
+    if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg or local == .partial_vector) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
@@ -7732,6 +7739,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .wide_int => |v| .{ .wide_int = v },
             .extended_float => |v| .{ .extended_float = v },
             .vector_arg => |v| .{ .vector_arg = v },
+            .partial_vector => |v| .{ .partial_vector = v },
             .undef_arg => |ty| .{ .undef = ty },
             .spill => |v| .{ .spill = v },
             .record_slice => |r| .{ .record_slice = r },
@@ -7795,6 +7803,10 @@ fn setFloatMode(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const data = p.zir.extraData(Inst.UnNode, p.data(inst).extended.operand).data;
     if (data.node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
     const name = literalName(p, data.operand) catch blk: {
+        if (data.operand.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i) != null) {
+            s.float_mode = try s.langEnum(std.lang.FloatMode, "FloatMode", data.operand, p.tree.nodeToSpan(stmt), 0);
+            return;
+        };
         var scratch: [3][]const u8 = undefined;
         const path = names.read(&p.zir, data.operand, null, &scratch) catch return error.UnsupportedBody;
         if (path.fields.len != 3 or !p.stdNamespace(path.start) or
@@ -16477,6 +16489,9 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         };
     }
     const p = &s.file.program;
+    if (s.caller.enclosing != null) if (try s.capturedNumber(ref, false)) |value| {
+        if (value == .undef) return value;
+    };
     if (Program.comparisonOp(p.tag(i)) != null) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         if (bin.lhs == .undef or bin.rhs == .undef) {
@@ -18310,7 +18325,12 @@ fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local 
 fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
     // Local aliases already have precise declaration reads for replay.
     if (try s.rootEnum(owner)) |ty| return ty;
-    const path: names.Path = if (std.mem.cutScalar(u8, owner, ':')) |parts| .init(.{ .decl = parts[0] }, &.{parts[1]}) else .decl(owner);
+    const path: names.Path = if (std.mem.cutPrefix(u8, owner, "std:lang:")) |name|
+        .init(.{ .import = "std" }, &.{ "lang", name })
+    else if (std.mem.cutScalar(u8, owner, ':')) |parts|
+        .init(.{ .decl = parts[0] }, &.{parts[1]})
+    else
+        .decl(owner);
     const value = try s.resolveType(s.file, path, null);
     if (value != .enum_type) return error.UnsupportedSignature;
     return value.enum_type;
@@ -18328,6 +18348,7 @@ const NamedParams = struct {
     call: ?*std.ArrayList(Files.Namespace) = null,
     dimension_tuples: []?[]const TupleField = &.{},
     inline_namespace: ?usize = null,
+    computed_vector: ?Program.Vector = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
     target_args: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -20737,6 +20758,14 @@ const NamedParams = struct {
         }
         if (result != .type_value) return error.TypeMismatch;
         const ty = result.type_value;
+        if (ty == .vector and param.is_comptime and !param.optional) {
+            switch (sig.instance[index]) {
+                .value_arg => params.computed_vector = ty.vector,
+                inline .vector_arg, .partial_vector => |v| if (!std.meta.eql(v.ty, ty.vector)) return error.TypeMismatch,
+                else => return error.UnsupportedSignature,
+            }
+            return;
+        }
         sig.scalars[index] = if (!param.is_comptime and !param.optional and ty.extendedFloat())
             sig.extendedParameter(index, ty.ref)
         else if (!param.is_comptime and !param.optional and ty.indirectInt() != null)
@@ -27087,6 +27116,18 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 if (try s.declaredSequence(found, depth)) |seq| return seq;
                 if (try s.addressConstant(null, decl)) |value| return value;
                 if (decl.type_body) |body| if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null) {
+                    if (try s.capturedNumber(ref, true)) |value| {
+                        const ty = try s.boundType(try p.result(body));
+                        const actual: Program.TypeValue = switch (value) {
+                            inline .vector_arg, .partial_vector => |v| .{ .vector = v.ty },
+                            .extended_float => |f| .{ .ref = f.ref() },
+                            .wide_int => |n| .{ .layout_int = n.ty },
+                            .spill => |n| .{ .layout_int = n.ty orelse return error.TypeMismatch },
+                            else => try s.projectionOperand(ref, value) orelse return error.TypeMismatch,
+                        };
+                        if (!std.meta.eql(ty, actual)) return error.TypeMismatch;
+                        return value;
+                    }
                     if (try constantSplat(p, decl)) |root| {
                         const captured = try s.boundType(try p.result(body));
                         if (captured == .vector) return s.vectorSplat(captured.vector, p.storeOperands(root).rhs, depth + 1);
@@ -28171,6 +28212,12 @@ fn booleanVectorOperand(s: *Sema, value: Local) !Local {
 }
 
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
+    if (lhs == .partial_vector or rhs == .partial_vector) return s.foldPartialVector(tag, lhs, rhs);
+    if (lhs == .vector_arg and rhs == .vector_arg) {
+        const v = lhs.vector_arg.ty;
+        if (v.lane != .layout_int and !v.lane.child().extendedFloat() and !v.lane.child().is(.bool_type) and std.meta.eql(v, rhs.vector_arg.ty))
+            return s.binaryValue(i, tag, try s.argumentLanes(lhs.vector_arg), try s.argumentLanes(rhs.vector_arg));
+    }
     if ((tag == .bit_and or tag == .bit_or or tag == .xor) and try s.bareSet(lhs) != null and try s.bareSet(rhs) != null) {
         s.reason = .{ .lowering = error_bitwise };
         return error.TypeMismatch;
@@ -28906,6 +28953,28 @@ fn vectorAbs(s: *Sema, value: Local) !Local {
     const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
     for (refs, 0..) |*r, j| r.* = (try s.integerAbs(.typed(lane, try s.vectorLane(value, @intCast(j))))).value.ref;
     return .{ .int_vector = .{ .lane = lane.magnitude(), .refs = refs } };
+}
+
+fn foldPartialVector(s: *Sema, tag: Inst.Tag, lhs: Local, rhs: Local) !Local {
+    const v = if (lhs == .partial_vector) lhs.partial_vector.ty else rhs.partial_vector.ty;
+    const child = v.lane.child();
+    if (!concreteFloat(child) or !s.floatPropagatesUndefined(tag)) return error.UnsupportedVectorValue;
+    for ([_]Local{ lhs, rhs }) |operand| switch (operand) {
+        inline .vector_arg, .partial_vector => |arg| if (!std.meta.eql(arg.ty, v)) return error.TypeMismatch,
+        else => return error.UnsupportedVectorValue,
+    };
+    const op = try floatArithmetic(tag);
+    const lanes = try s.arena.alloc(?Number, v.len);
+    for (lanes, 0..) |*lane, i| {
+        lane.* = null;
+        const x = if (lhs == .vector_arg) lhs.vector_arg.lanes[i] else lhs.partial_vector.lanes[i] orelse continue;
+        const y = if (rhs == .vector_arg) rhs.vector_arg.lanes[i] else rhs.partial_vector.lanes[i] orelse continue;
+        lane.* = .{ .small = if (child.extendedFloat())
+            (try foldExtended(op, .fromBits(child.ref, x.small), .fromBits(child.ref, y.small))).bits()
+        else
+            try op.foldBits(Program.floatWidth(child.ref).?, @intCast(x.small), @intCast(y.small)) };
+    }
+    return .{ .partial_vector = .{ .ty = v, .lanes = lanes } };
 }
 
 fn foldVectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, b: Program.Argument.VectorArg) !Local {
@@ -45912,16 +45981,16 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base == .indirect_vector_slot and lane == .packed_words) return s.loadWide(lane.packed_words.ptr, v.ty.lane.layout_int);
         return lane;
     }
-    if (base == .vector_arg and op == .elem_ptr_load) {
-        const v = base.vector_arg;
-        const index = try s.tupleIndex(start_ref, depth, v.lanes.len);
-        const n = v.lanes[index];
-        if (v.ty.lane.child().extendedFloat()) return .{ .extended_float = .fromBits(v.ty.lane.ref, n.small) };
-        if (v.ty.lane == .layout_int) return switch (n) {
-            .small => |value| .{ .wide_int = .{ .ty = v.ty.lane.layout_int, .number = value } },
-            .spill => |value| .{ .spill = .{ .ty = v.ty.lane.layout_int, .number = value } },
+    if ((base == .vector_arg or base == .partial_vector) and op == .elem_ptr_load) {
+        const v = if (base == .vector_arg) base.vector_arg.ty else base.partial_vector.ty;
+        const index = try s.tupleIndex(start_ref, depth, v.len);
+        const n = if (base == .vector_arg) base.vector_arg.lanes[index] else base.partial_vector.lanes[index] orelse return .{ .undef = v.lane.child() };
+        if (v.lane.child().extendedFloat()) return .{ .extended_float = .fromBits(v.lane.ref, n.small) };
+        if (v.lane == .layout_int) return switch (n) {
+            .small => |value| .{ .wide_int = .{ .ty = v.lane.layout_int, .number = value } },
+            .spill => |value| .{ .spill = .{ .ty = v.lane.layout_int, .number = value } },
         };
-        const ty = try v.ty.lane.child().scalar();
+        const ty = try v.lane.child().scalar();
         return .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .constant = @intCast(n.small) } }));
     }
     if (base == .process and base.process.field == .vector and op == .slice_start) {
@@ -65746,6 +65815,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .empty_vector) return .{ .type_value = .{ .vector = local.empty_vector } };
     if (local == .indirect_vector) return .{ .type_value = .{ .vector = local.indirect_vector.ty } };
     if (local == .vector_arg) return .{ .type_value = .{ .vector = local.vector_arg.ty } };
+    if (local == .partial_vector) return .{ .type_value = .{ .vector = local.partial_vector.ty } };
     if (local == .optional_wide) return .{ .type_value = (try optionalScalarType(local.optional_wide.child)).? };
     if (local == .slice_address) {
         const shape = try local.slice_address.shape(s);
@@ -68150,6 +68220,10 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
 fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Program.Vector) !?Program.Argument {
     const p = &s.file.program;
     if (try s.findLocal(arg)) |value| {
+        if (value == .partial_vector) {
+            if (!std.meta.eql(value.partial_vector.ty, ty)) return error.TypeMismatch;
+            return .{ .partial_vector = value.partial_vector };
+        }
         if (value != .vector_arg) return null;
         if (!std.meta.eql(value.vector_arg.ty, ty)) return error.TypeMismatch;
         return .{ .vector_arg = value.vector_arg };
@@ -68163,26 +68237,33 @@ fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Pro
     if (p.tag(i) != .array_init and p.tag(i) != .array_init_anon) return null;
     const array = try aggregate.arrayInit(&p.zir, i);
     if (array.ty != call.toRef() and array.ty != .none) return error.UnsupportedExpression;
-    return .{ .vector_arg = try s.vectorNumbers(array, depth, ty) };
+    return try s.vectorNumbers(array, depth, ty);
 }
 
-fn vectorNumbers(s: *Sema, array: aggregate.ArrayInit, depth: u32, ty: Program.Vector) !Program.Argument.VectorArg {
+fn vectorNumbers(s: *Sema, array: aggregate.ArrayInit, depth: u32, ty: Program.Vector) !Program.Argument {
     if (array.operands.len != ty.len) return error.TypeMismatch;
-    const lanes = try s.symbols.alloc(Number, ty.len);
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
-    for (lanes, array.operands) |*lane, operand| {
-        if (ty.lane == .layout_int) {
-            const value = try s.integerArgument(operand, depth + 1, ty.lane.layout_int);
-            lane.* = if (value == .spill) .{ .spill = value.spill.number } else .{ .small = value.wide_int.number };
-            continue;
-        }
-        const start = s.values.items.len;
-        lane.* = s.constantLaneBits(ty, operand, depth + 1) catch |err| return if (err == error.OutOfRange and !ty.lane.child().extendedFloat()) error.ArgumentOutOfRange else err;
-        try s.discardComptimeArgument(start);
+    if (std.mem.findScalar(Inst.Ref, array.operands, .undef) != null) {
+        const lanes = try s.symbols.alloc(?Number, ty.len);
+        for (lanes, array.operands) |*lane, operand| lane.* = if (operand == .undef) null else try s.argumentLane(ty, operand, depth);
+        return .{ .partial_vector = .{ .ty = ty, .lanes = lanes } };
     }
-    return .{ .ty = ty, .lanes = lanes };
+    const lanes = try s.symbols.alloc(Number, ty.len);
+    for (lanes, array.operands) |*lane, operand| lane.* = try s.argumentLane(ty, operand, depth);
+    return .{ .vector_arg = .{ .ty = ty, .lanes = lanes } };
+}
+
+fn argumentLane(s: *Sema, ty: Program.Vector, operand: Inst.Ref, depth: u32) !Number {
+    if (ty.lane == .layout_int) {
+        const value = try s.integerArgument(operand, depth + 1, ty.lane.layout_int);
+        return if (value == .spill) .{ .spill = value.spill.number } else .{ .small = value.wide_int.number };
+    }
+    const start = s.values.items.len;
+    const lane = s.constantLaneBits(ty, operand, depth + 1) catch |err| return if (err == error.OutOfRange and !ty.lane.child().extendedFloat()) error.ArgumentOutOfRange else err;
+    try s.discardComptimeArgument(start);
+    return lane;
 }
 
 // Tuple fields can be comptime-only. Pack the evaluated values in array
@@ -73548,8 +73629,11 @@ const ArgumentBinding = struct {
                 if (p.tag(idx) == .str) return .{ .string = .whole(try s.symbols.dupe(u8, p.data(idx).str.get(p.zir))) };
                 if (p.tag(idx) == .array_init and !s.locals.contains(arg)) {
                     const array = try p.arrayInit(idx);
-                    if (try s.literalVector(array.ty)) |v| if (v.lane == .layout_int)
-                        return named.inlineLocal(index, .{ .vector_arg = try s.vectorNumbers(array, depth + 1, v) });
+                    if (try s.literalVector(array.ty)) |v| if (v.lane == .layout_int) {
+                        const arg_vector = try s.vectorNumbers(array, depth + 1, v);
+                        if (arg_vector == .partial_vector) return arg_vector;
+                        return named.inlineLocal(index, .{ .vector_arg = arg_vector.vector_arg });
+                    };
                     if ((try p.typeOperand(array.ty)).toIndex()) |ty| if (p.tag(ty) == .array_type or p.tag(ty) == .array_type_sentinel) {
                         const query: LayoutQuery = .{ .sema = s, .file = s.file };
                         const array_type = try p.arrayType(ty.toRef());
@@ -74924,6 +75008,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (!sig.runtime(index)) {
                 if (instance[index] != .value_arg or param.ty == .any_type) continue;
+                if (named.computed_vector) |v| {
+                    named.computed_vector = null;
+                    instance[index] = try s.vectorArgument(i, arg, depth + 1, v) orelse return error.RuntimeArgument;
+                    continue;
+                }
                 if (named.enums[index]) |e| {
                     instance[index] = named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e)) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                     inline_only = true;
@@ -76021,10 +76110,16 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
     if (value == .enum_value) {
         const ty = value.enum_value.ty;
         const n = s.knownEnumTag(value) orelse return .fixed;
-        if (ty.key.file != s.file or ty.key.capture != null) return .fixed;
-        const owner = ty.name orelse return .fixed;
+        if (ty.key.capture != null) return .fixed;
+        const name = ty.name orelse return .fixed;
+        const owner = if (ty.key.file == s.file)
+            try s.symbols.dupe(u8, name)
+        else if (std.mem.eql(u8, ty.key.file.path, "std:lang.zig"))
+            try s.symbols.print("std:lang:{s}", .{name})
+        else
+            return .fixed;
         const field = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return .fixed;
-        return .{ .captured_enum = .{ .owner = try s.symbols.dupe(u8, owner), .member = ty.fields.keys()[field] } };
+        return .{ .captured_enum = .{ .owner = owner, .member = ty.fields.keys()[field] } };
     }
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
@@ -82777,13 +82872,78 @@ fn undefinedElement(s: *const Sema, ref: Inst.Ref) bool {
     return value == .undef or value == .undef_integer;
 }
 
+fn siblingOperand(s: *Sema, ref: Inst.Ref) !?Program.Decl {
+    const p = &s.file.program;
+    if (s.caller.enclosing == null or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const found = try s.caller.lookup(try p.declName(ref));
+    return if (found == .sibling) p.zir.getDeclaration(found.sibling) else null;
+}
+
+// Inspect captures without materializing defined scalars during an undefined
+// check. A var never inherits the compile-time state of its initializer.
+fn capturedNumber(s: *Sema, ref: Inst.Ref, materialize: bool) !?Local {
+    const scope = s.caller.enclosing orelse return null;
+    const factory = scope.factory orelse return null;
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    const capture = if (p.tag(i) == .decl_val) blk: {
+        const decl = try s.siblingOperand(ref) orelse return null;
+        if (decl.kind != .@"const") return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+        break :blk body[0];
+    } else i;
+    const slot = Program.generic.captureSlot(p.zir, capture) orelse return null;
+    const binding = factory.captureBinding(p, slot) catch return null;
+    switch (binding.arg) {
+        .partial_vector, .undef_arg => {},
+        .value_arg => |v| if (!materialize and v.value != .undef) return null,
+        .vector_arg, .wide_int, .spill, .extended_float => if (!materialize) return null,
+        else => return null,
+    }
+    return try s.capturedScalar(scope.owner, capture);
+}
+
 // Inspect the initializer, never the Debug fill pattern: 0xaa is also
 // a legitimate integer. Zig visits lanes first, then left before right.
+const UndefinedLanes = struct {
+    child: Program.TypeValue,
+    holes: undefined_math.Lanes,
+
+    fn read(s: *Sema, ref: Inst.Ref, local: ?Local) !?UndefinedLanes {
+        var holes: undefined_math.Lanes = .{};
+        if (local) |value| if (value == .partial_vector) {
+            const v = value.partial_vector;
+            for (v.lanes, 0..) |lane, n| holes.observe(n, lane == null);
+            return .{ .child = v.ty.lane.child(), .holes = holes };
+        };
+        const p = &s.file.program;
+        const i = ref.toIndex() orelse return null;
+        const literal = switch (p.tag(i)) {
+            .array_init => try aggregate.arrayInit(&p.zir, i),
+            .load => blk: {
+                const ptr = p.data(i).un_node.operand.toIndex() orelse return null;
+                if (p.tag(ptr) != .make_ptr_const) return null;
+                const dest = p.data(ptr).un_node.operand;
+                const refs = s.const_arrays.get(dest) orelse return null;
+                break :blk aggregate.ArrayInit{ .ty = p.data(dest.toIndex().?).un_node.operand, .operands = refs };
+            },
+            else => return null,
+        };
+        for (literal.operands, 0..) |operand, n| holes.observe(n, s.undefinedElement(operand));
+        if (holes.first == null) return null;
+        const v = try s.literalVector(literal.ty) orelse return null;
+        if (v.len != literal.operands.len) return null;
+        return .{ .child = v.lane.child(), .holes = holes };
+    }
+};
+
 fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst.Ref, rhs: Inst.Ref) !void {
     const p = &s.file.program;
     var first: ?struct { lane: usize, side: usize } = null;
     for ([_]Inst.Ref{ lhs, rhs }, 0..) |ref, side| {
-        if (s.locals.get(ref)) |value| if (value == .undef) {
+        const local = s.locals.get(ref) orelse try s.capturedNumber(ref, false);
+        if (local) |value| if (value == .undef) {
             const ty = value.undef;
             if (concreteFloat(ty)) {
                 if (s.floatPropagatesUndefined(tag)) continue;
@@ -82791,25 +82951,10 @@ fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst
             const args = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
             return s.undefinedUse(s.file, p.tree.nodeToSpan(args[side]));
         };
-        const i = ref.toIndex() orelse continue;
-        const literal = switch (p.tag(i)) {
-            .array_init => try aggregate.arrayInit(&p.zir, i),
-            .load => blk: {
-                const ptr = p.data(i).un_node.operand.toIndex() orelse continue;
-                if (p.tag(ptr) != .make_ptr_const) continue;
-                const dest = p.data(ptr).un_node.operand;
-                const refs = s.const_arrays.get(dest) orelse continue;
-                break :blk aggregate.ArrayInit{ .ty = p.data(dest.toIndex().?).un_node.operand, .operands = refs };
-            },
-            else => continue,
-        };
-        const lane = for (literal.operands, 0..) |operand, n| {
-            if (s.undefinedElement(operand)) break n;
-        } else continue;
+        const lanes = try UndefinedLanes.read(s, ref, local) orelse continue;
+        const lane = lanes.holes.first.?;
         if (first != null and first.?.lane <= lane) continue;
-        const v = try s.literalVector(literal.ty) orelse continue;
-        if (v.len != literal.operands.len) continue;
-        const child = v.lane.child();
+        const child = lanes.child;
         if (concreteFloat(child)) {
             if (s.floatPropagatesUndefined(tag)) continue;
         } else if ((concreteInt(child) catch continue).bits() == 0) continue;
@@ -82817,13 +82962,9 @@ fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst
         // before it starts evaluating individual lanes.
         const peer = if (side == 0) rhs else lhs;
         const source = if (peer.toIndex()) |idx| if (p.tag(idx) == .truncate) p.storeOperands(idx).rhs else peer else peer;
-        if (lane == 0 and mutableGlobal(p, source)) {
-            for (literal.operands) |operand| {
-                if (!s.undefinedElement(operand)) break;
-            } else {
-                const args = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
-                return s.undefinedUse(s.file, p.tree.nodeToSpan(args[side]));
-            }
+        if (lanes.holes.whole and (if (try s.siblingOperand(source)) |decl| decl.kind == .@"var" else mutableGlobal(p, source))) {
+            const args = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
+            return s.undefinedUse(s.file, p.tree.nodeToSpan(args[side]));
         }
         first = .{ .lane = lane, .side = side };
     }
