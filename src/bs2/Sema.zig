@@ -13021,7 +13021,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
     const types: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
     if (try types.pointerOrOptionalType(ref, depth)) |ty| return .{ .type_value = ty };
-    if (try pointerAlias(p, ref)) |info| return .{ .type_value = .{ .pointer = info } };
+    if (try sequencePointer(p, ref)) |ptr| {
+        const child = try types.resolveType(ptr.elem, depth + 1);
+        return .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(try child.integer(), ptr.passing, null) } };
+    }
     if (ref.toIndex()) |i| if (p.tag(i) == .backing_int) {
         const ty = walk.tag_owner orelse return error.UnsupportedExpression;
         if (file != ty.key.file or walk.owner() != ty.key.index) return error.UnsupportedExpression;
@@ -20732,11 +20735,10 @@ const PackedType = struct {
 };
 pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, vector_array: Program.TypeValue.VectorArray, array: Program.FixedArray, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
 
-fn pointerAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
+fn sequencePointer(p: *const Program, ref: Inst.Ref) !?pointer.Type {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
     if (!ty.passing.isSlice() and !ty.passing.isMany()) return null;
-    const info = try pointer.Info.fromPassing(try Program.intType(ty.elem), ty.passing, null);
-    return info;
+    return ty;
 }
 
 fn namedType(s: *Sema, owner: *const Files.File, target: Inst.Ref, call: ?*std.ArrayList(Files.Namespace)) !NamedType {
@@ -20915,9 +20917,9 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         const a = sequence.array.ty;
         if (a.elem != .integer) return error.UnsupportedSignature;
         break :blk .{ .array = try .init(a.elem.integer, a.len) };
-    } else if (try pointerAlias(p, def.ref)) |info| blk: {
-        if (info.size != .slice) return error.UnsupportedSignature;
-        break :blk .{ .slice = info };
+    } else if (try sequencePointer(p, def.ref)) |ptr| blk: {
+        if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+        break :blk .{ .slice = try pointer.Info.fromPassing(try Program.intType(ptr.elem), ptr.passing, null) };
     } else if (def.ref == .void_type)
         .{ .parameter_scalar = .void_value }
     else if (Program.intType(def.ref)) |int|
@@ -64479,8 +64481,7 @@ fn pointerType(s: *Sema, ref: Inst.Ref) anyerror!?pointer.Info {
         const info = try s.alignedPointerType(p.data(i).ptr_type);
         return info;
     };
-    const ty = try pointer.decode(&p.zir, ref) orelse return null;
-    if (!ty.passing.isMany() and !ty.passing.isSlice()) return null;
+    const ty = try sequencePointer(p, ref) orelse return null;
     const child = try s.findLocal(ty.elem) orelse Local{ .type_value = s.file.program.typeValue(ty.elem) };
     if (child != .type_value or child.type_value != .ref) return null;
     const int = Program.intType(child.type_value.ref) catch return null;

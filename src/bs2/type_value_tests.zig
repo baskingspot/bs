@@ -2816,6 +2816,22 @@ test "tuple field queries follow logical indices in declarations and values" {
     try tests.checkSource(&s, "const Pair = struct { u64 };" ++ body, "start", 2);
 }
 
+test "iterator field types preserve captured elements and pointer qualifiers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime K: type, comptime V: type) type {
+        \\    return struct { const Iterator = struct { keys: [*]const K, values: []V }; };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Table(u16, i32);
+        \\    const Keys = @FieldType(A.Iterator, "keys");
+        \\    if (Keys != [*]const u16 or Keys == [*]u16) return 1;
+        \\    return if (@FieldType(A.Iterator, "values") == []i32) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "nested entry pointer fields follow the parent specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
