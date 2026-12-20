@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array elements follow an imported factory alias in each specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\fn Table(comptime n: u7) type {
+        \\    return struct {
+        \\        const Entry = data.Row(n);
+        \\        const Self = @This();
+        \\        rows: [6]Entry,
+        \\        fn init() Self { return undefined; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const a = Table(3).init();
+        \\    const b = Table(2).init();
+        \\    return @sizeOf(@TypeOf(a)) * 10 + @sizeOf(@TypeOf(b));
+        \\}
+    };
+    const data: Session.Source = .{ .path = "data.zig", .bytes =
+        \\pub fn Row(comptime count: comptime_int) type {
+        \\    return struct { const width = count; bytes: [width]u8 };
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 192);
+}
+
 test "a dependent return type follows a field type parameter across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

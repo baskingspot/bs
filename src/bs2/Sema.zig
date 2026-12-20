@@ -22296,9 +22296,16 @@ pub const NamedParams = struct {
                 const record = try PointerLayout.valueRecord(params.sema, ns, &walk.reached) orelse return error.UnsupportedSignature;
                 break :blk .{ .record = record };
             }
-            if (i != null and p.tag(i.?) == .decl_val and try names.lookup(&p.zir, &p.decls, walk.container, try p.declName(array.elem_type)) == .file) {
-                if (try params.packedElement(array.elem_type)) |packed_elem| break :blk packed_elem;
-                if (try params.fileRecord(array.elem_type, .value)) |record| break :blk .{ .record = record };
+            if (i != null and p.tag(i.?) == .decl_val) {
+                const name = try p.declName(array.elem_type);
+                switch (try names.lookup(&p.zir, &p.decls, walk.container, name)) {
+                    .file => {
+                        if (try params.packedElement(array.elem_type)) |packed_elem| break :blk packed_elem;
+                        if (try params.fileRecord(array.elem_type, .value)) |record| break :blk .{ .record = record };
+                    },
+                    .sibling => if (try params.siblingFieldRecord(f, name)) |record| break :blk .{ .record = record },
+                    .missing => {},
+                }
             }
             if (i != null and p.tag(i.?) == .call and f.origin == .file) {
                 const decl = p.decls.values()[f.origin.file];
