@@ -62,7 +62,7 @@ pub fn lookup(modules: *const Modules, importer: []const u8, literal: []const u8
     return modules.get(target).?.root;
 }
 
-fn packageRelative(name: []const u8) []const u8 {
+pub fn packageRelative(name: []const u8) []const u8 {
     if (named(name)) |n| return n.relative;
     if (library(name)) |lib| return lib.relative;
     return name;

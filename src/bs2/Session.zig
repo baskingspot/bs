@@ -1906,6 +1906,29 @@ pub fn wantsBytes(s: *const Session) bool {
     return need.kind == .bytes;
 }
 
+/// End discovery at the failed read. Only the observed prefix has source sites.
+pub fn failRead(s: *Session, path: []const u8, err: anyerror) !void {
+    defer s.rollback();
+    const snapshot = &s.state.discovering.snapshot;
+    const arena = snapshot.arena.allocator();
+    const files = &snapshot.files;
+    if (files.missing) |need| if (need.embed_site) |site| {
+        const message = try arena.print("failed opening {q}: {t}", .{ site.literal, err });
+        return s.saveDiagnostic(Sema.sourceDiagnostic(site.file, site.span, .{ .lowering = message }));
+    };
+    const message = try arena.print("unable to load {q}: {t}", .{ Io.Dir.path.basenamePosix(import_path.packageRelative(path)), err });
+    var d = Diagnostic.forFile(path, .{ .lowering = message });
+    for (files.by_path.values()[0..files.observed]) |file| {
+        for (file.program.imports) |literal| {
+            const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
+            if (!std.mem.eql(u8, target, path)) continue;
+            d.notes = &.{Sema.sourceNote(&d, file, file.program.importSite(literal), "file imported here")};
+            return s.saveDiagnostic(d);
+        }
+    }
+    try s.saveDiagnostic(d);
+}
+
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
     return s.supplyInput(.{ .bytes = bytes }, .scheduled);

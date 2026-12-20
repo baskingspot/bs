@@ -137,6 +137,18 @@ fn zigMessage(tree: Ast, lines: LineIndex, zir: Zir, item: Inst.CompileErrors.It
     return frontendMessage(lines, span, zir.nullTerminatedString(item.msg));
 }
 
+/// Recover the operand token only on failure. AstGen already keeps one per name.
+pub fn importSite(p: *const Program, literal: []const u8) Ast.Span {
+    const header = p.zir.extraData(Inst.Imports, p.zir.extra[@backingInt(Zir.ExtraIndex.imports)]);
+    var cursor = header.end;
+    for (p.imports) |name| {
+        const item = p.zir.extraData(Inst.Imports.Item, cursor);
+        if (std.mem.eql(u8, name, literal)) return p.tree.tokenToSpan(item.data.token);
+        cursor = item.end;
+    }
+    unreachable;
+}
+
 fn tokenSpan(tree: Ast, token: Ast.TokenIndex, offset: u32) Ast.Span {
     var span = tree.tokenToSpan(token);
     span.start += offset;
@@ -3310,7 +3322,12 @@ fn fileType(p: *const Program, ty: Inst.Ref) !bool {
     return p.thisAliasDecl(p.decls.get(try p.declName(ty)) orelse return false);
 }
 
-pub const StringInit = union(enum) { literal: []const u8, array: []const u8, slice: []const u8, embed: []const u8 };
+pub const StringInit = union(enum) {
+    literal: []const u8,
+    array: []const u8,
+    slice: []const u8,
+    embed: struct { path: []const u8, node: Ast.Node.Index },
+};
 
 pub const StringTable = struct {
     namespace: @FieldType(names.Path, "start"),
@@ -3417,7 +3434,10 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     if (decl.type_body == null and body.len == 3 and p.tag(body[1]) == .deref and p.data(body[1]).un_node.operand == body[0].toRef() and
         try p.result(body) == body[1].toRef()) return .{ .array = bytes };
     if (body.len == 3 and p.tag(body[1]) == .embed_file and p.data(body[1]).un_node.operand == body[0].toRef() and
-        try p.result(body) == body[1].toRef()) return .{ .embed = bytes };
+        try p.result(body) == body[1].toRef()) return .{ .embed = .{
+        .path = bytes,
+        .node = p.data(body[1]).un_node.src_node.toAbsolute(decl.src_node),
+    } };
     return null;
 }
 

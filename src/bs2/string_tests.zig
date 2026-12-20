@@ -464,6 +464,25 @@ test "queued specialization keeps computed bytes while another function requests
     try tests.checkFiles(&s, &.{ root, .{ .path = "binary", .bytes = "\x09" } }, "main", 42);
 }
 
+test "invalid embedFile paths blame the selected literal without requesting bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "", "file path name cannot be empty" },
+        .{ "../data", "embed of file outside package path: '../data'" },
+        .{ "a\\x00b", "failed opening \"a\\x00b\": BadPathName" },
+    }) |case| {
+        const src = try testing.allocator.printSentinel("export fn main() u8 {{ return @embedFile(\n    \"{s}\")[0]; }}", .{case[0]}, 0);
+        defer testing.allocator.free(src);
+        _ = try s.request("root.zig", "main");
+        try testing.expectError(error.UnsupportedImport, s.supply(src));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings(case[1], d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(5, d.location.column);
+    }
+}
+
 test "local embedFile rebinds the path when its source moves and checks specialized bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -360,10 +360,11 @@ const Revision = struct {
             }
             const input = try r.path(name);
             if (listen) try r.watch(input);
-            r.reading = input;
-            const bytes = try host.readSource(session.gpa, input);
+            const bytes = host.readSource(session.gpa, input) catch |err| {
+                if (err != error.OutOfMemory) try session.failRead(name, err);
+                return err;
+            };
             defer session.gpa.free(bytes);
-            r.reading = null;
             if (r.check_hash) |*hash| {
                 hash.addBytes(input);
                 hash.addBytes(bytes);
@@ -639,7 +640,9 @@ test "listener retries publication after an edit, independent of earlier diagnos
             .{ .message = "struct declared here", .line = 0, .column = 0, .offset = 0 },
         } },
         .{ .leaf = "pub fn leaf() u8 { return (; }", .message = "expected expression, found ';'", .column = 27 },
-        .{ .leaf = null, .message = "cannot read src/lib.zig: FileNotFound" },
+        .{ .leaf = null, .message = "unable to load \"lib.zig\": FileNotFound", .column = 0, .notes = &.{
+            .{ .message = "file imported here", .line = 0, .column = 34, .offset = 34 },
+        } },
         .{ .leaf = "pub fn leaf() ?u256 { return 1; }", .message = "UnsupportedSignature while analyzing expression", .column = 14 },
         .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\"); }", .message = "stop", .column = 19 },
         .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\\n\\n\"); }", .message = "stop\n\n", .column = 19 },
@@ -668,7 +671,7 @@ test "listener retries publication after an edit, independent of earlier diagnos
                 const note = errors.getErrorMessage(index);
                 try testing.expectEqualStrings(expected.message, errors.nullTerminatedString(note.msg));
                 const loc = errors.getSourceLocation(note.src_loc);
-                try testing.expectEqualStrings("src/lib.zig", errors.nullTerminatedString(loc.src_path));
+                try testing.expectEqualStrings(if (step.leaf == null) "src/app.zig" else "src/lib.zig", errors.nullTerminatedString(loc.src_path));
                 try testing.expectEqual(expected.line, loc.line);
                 try testing.expectEqual(expected.column, loc.column);
                 try testing.expectEqual(expected.offset, loc.span_main);
@@ -805,11 +808,11 @@ test "check-only replies replace watches across failed updates and hash bytes af
             else => sources,
         };
         const failure: ?[]const u8 = switch (host.lib) {
-            .missing => "cannot read vendor/lib.zig: FileNotFound",
+            .missing => "unable to load \"lib.zig\": FileNotFound",
             .broken => "stop",
             .plain => null,
-            .named => if (host.blob == null) "cannot read generated/data.bin: FileNotFound" else null,
-            .embeds => if (host.blob == null) "cannot read vendor/assets/data.bin: FileNotFound" else null,
+            .named => if (host.blob == null) "failed opening \"payload\": FileNotFound" else null,
+            .embeds => if (host.blob == null) "failed opening \"assets/data.bin\": FileNotFound" else null,
         };
         try testing.expectEqual(protocol.Request.update, try wire.next(&input));
         var scratch = std.heap.ArenaAllocator.init(testing.allocator);
@@ -845,6 +848,10 @@ test "check-only replies replace watches across failed updates and hash bytes af
             try testing.expectEqual(1, errors.errorMessageCount());
             const err = errors.getErrorMessage(errors.getMessages()[0]);
             try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
+            const loc = errors.getSourceLocation(err.src_loc);
+            try testing.expectEqualStrings("vendor/lib.zig", errors.nullTerminatedString(loc.src_path));
+            if (host.lib == .named) try testing.expectEqual(38, loc.column);
+            if (host.lib == .embeds) try testing.expectEqual(24, loc.column);
         } else try testing.expectEqual(0, errors.errorMessageCount());
         try testing.expectEqual(0, reader.bufferedLen());
     }

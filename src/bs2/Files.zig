@@ -103,7 +103,11 @@ pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
     return codes;
 }
 
-pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
+pub const Need = struct {
+    path: []const u8,
+    kind: enum { source, bytes },
+    embed_site: ?struct { file: *const File, span: Ast.Span, literal: []const u8 } = null,
+};
 
 pub fn sameTarget(files: *const Files, other: *const Files) bool {
     return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and
@@ -149,7 +153,7 @@ pub const File = struct {
     }
 
     pub fn typePrefix(file: *const File, arena: Allocator) ![]const u8 {
-        const path = if (import_path.named(file.path)) |n| n.relative else if (import_path.library(file.path)) |lib| lib.relative else file.path;
+        const path = import_path.packageRelative(file.path);
         const prefix = path[0 .. path.len - Io.Dir.path.extension(path).len];
         if (std.mem.findScalar(u8, prefix, '/') == null) return prefix;
         const dotted = try arena.dupe(u8, prefix);
@@ -182,7 +186,8 @@ pub const File = struct {
         return true;
     }
 
-    fn parse(gpa: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, failure: *?Diagnostic) !*File {
+    fn parse(gpa: Allocator, path: []const u8, input: Input, files: *const Files, failure: *?Diagnostic) !*File {
+        const modules = &files.modules;
         var arena = std.heap.ArenaAllocator.init(gpa);
         const file = arena.allocator().create(File) catch |err| {
             arena.deinit();
@@ -208,10 +213,20 @@ pub const File = struct {
                 try file.named.put(a, literal, try a.dupe(u8, target));
                 continue;
             }
-            const resolved = import_path.resolve(a, path, literal) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NamedModule => if (std_file != null) continue else return error.UnsupportedImport,
-                else => return error.UnsupportedImport,
+            const resolved = import_path.resolve(a, path, literal) catch |err| {
+                const message = switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.NamedModule => if (std_file != null) continue else try a.print("no module named '{s}' available within module '{s}'", .{
+                        literal, if (import_path.named(path)) |n| n.module else files.root_module,
+                    }),
+                    error.OutsidePackage => "import of file outside module path",
+                    error.ForbiddenSeparator => return error.UnsupportedImport,
+                };
+                const span = file.program.importSite(literal);
+                var d = Diagnostic.at(path, file.program.lines.location(span.main).?, .{ .lowering = message });
+                d.span = .{ .start = span.start, .main = span.main, .end = span.end };
+                failure.* = try d.clone(gpa);
+                return error.UnsupportedImport;
             };
             file.imports.putAssumeCapacity(literal, resolved);
         }
@@ -1347,10 +1362,7 @@ pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []c
     // A module name denotes its root file, never a same-named sibling.
     if (specialModule(literal)) return error.UnsupportedImport;
     const named = import_path.lookup(&files.modules, importer, literal);
-    const path = named orelse import_path.embed(arena, importer, literal) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.UnsupportedImport,
-    };
+    const path = named orelse try import_path.embed(arena, importer, literal);
     if (files.embeds.get(path)) |bytes| return bytes;
     if (files.by_path.get(path)) |file| {
         try files.embeds.put(arena, file.path, file.program.tree.source);
@@ -1434,7 +1446,7 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
             file.destroy();
         };
         files.parsed += 1;
-        break :reuse try File.parse(gpa, path, input, modules, failure);
+        break :reuse try File.parse(gpa, path, input, files, failure);
     };
     files.by_path.keys()[files.observed] = file.path;
     files.by_path.values()[files.observed] = file;

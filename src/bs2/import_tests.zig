@@ -1519,6 +1519,14 @@ test "canonical requests collapse aliases and cycles without admitting package e
         const src = try gpa.printSentinel("const bad = @import(\"{s}\");", .{bad}, 0);
         defer gpa.free(src);
         try testing.expectError(error.UnsupportedImport, s.supply(src));
+        if (std.mem.findScalar(u8, bad, ':') != null) continue;
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("sub/lib.zig", d.file);
+        try testing.expectEqualStrings(bad, src[d.span.start + 1 .. d.span.end - 1]);
+        try testing.expectEqualStrings(if (std.mem.eql(u8, bad, "unknown"))
+            "no module named 'unknown' available within module 'root'"
+        else
+            "import of file outside module path", d.reason.lowering);
     }
     _ = try s.request("app.zig", "answer");
     try testing.expectEqualStrings("sub/lib.zig", (try s.supply(root)).?);

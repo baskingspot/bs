@@ -4637,9 +4637,25 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     return s.bindMethod(function.file, .{ .source = null, .prefix = prefix, .owner = member.owner, .parent = member.parent, .factory = null }, member.index);
 }
 
-fn embed(s: *Sema, file: *const Files.File, path: []const u8) !String {
+fn embed(s: *Sema, file: *const Files.File, path: []const u8, node: ?Ast.Node.Index) !String {
     // A demand can escape the temporary graph of an explicit comptime call.
-    const data = try s.files.embed(s.evaluation.symbols, file.path, path);
+    const data = s.files.embed(s.evaluation.symbols, file.path, path) catch |err| {
+        const tree = file.program.tree;
+        var buf: [2]Ast.Node.Index = undefined;
+        const args = tree.builtinCallParams(&buf, node orelse return err) orelse return err;
+        const span = tree.nodeToSpan(args[0]);
+        const message = switch (err) {
+            error.MissingFile => {
+                s.files.missing.?.embed_site = .{ .file = file, .span = span, .literal = path };
+                return err;
+            },
+            error.OutsidePackage => if (path.len == 0) "file path name cannot be empty" else try s.evaluation.scratch.print("embed of file outside package path: '{s}'", .{path}),
+            error.ForbiddenSeparator => if (std.mem.findScalar(u8, path, 0) != null) try s.evaluation.scratch.print("failed opening {q}: BadPathName", .{path}) else return error.UnsupportedImport,
+            else => return err,
+        };
+        s.report(file, span, .{ .lowering = message });
+        return error.UnsupportedImport;
+    };
     return .{ .embedded = .{ .path = path, .data = data } };
 }
 
@@ -5630,7 +5646,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             else
                 .{ .string = switch (str.?) {
                     .literal, .array, .slice => |bytes| .{ .literal = bytes },
-                    .embed => |path| try s.embed(bound.file, path),
+                    .embed => |site| try s.embed(bound.file, site.path, site.node),
                 } },
         },
         .reached = walk.reached.items,
@@ -6010,7 +6026,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                     var dep = old;
                     if (old.kind.string == .embedded) {
                         const path = try s.symbols.dupe(u8, old.kind.string.embedded.path);
-                        dep.kind.string = s.embed(s.file, path) catch break;
+                        dep.kind.string = s.embed(s.file, path, null) catch break;
                     }
                     break :inline_data Binding{ .dependency = dep, .decl = s.caller, .reached = &.{} };
                 };
@@ -25453,9 +25469,10 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
 fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(i) == .str) return s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
-    const path = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+    const call = p.data(i).un_node;
+    const path = call.operand.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(path) != .str) return error.UnsupportedExpression;
-    return s.inlineString(try s.embed(s.file, p.data(path).str.get(p.zir)));
+    return s.inlineString(try s.embed(s.file, p.data(path).str.get(p.zir), call.src_node.toAbsolute(s.baseline)));
 }
 
 fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {
