@@ -47144,10 +47144,12 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
             if (tagged.variants[index].resolved == null and r.publishesBorrow()) direct: {
                 if (!tagged.has_slice) return error.UnsupportedUnionType;
                 const i = item.operand.toIndex() orelse return error.UnsupportedUnionType;
-                // A local array owns the snapshot, not the slice it contains.
+                // A local aggregate owns the snapshot, not the slice it contains.
                 // initRecordElement copies the record and reports the borrow.
                 if (owner != null and owner.? == .local_array and
                     (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(item.operand)))) break :direct;
+                if (owner != null and owner.? == .record and ptr != s.return_ptr and s.values.items[ptr].kind == .alloc and
+                    s.locals.contains(item.operand)) break :direct;
                 // As for a record return, prove that every descriptor copied
                 // from a mutable payload outlives the frame, including loop writes.
                 if (ptr == s.return_ptr and p.tag(i) == .load and s.locals.contains(s.recordSource(item.operand))) {
