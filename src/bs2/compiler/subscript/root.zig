@@ -7,6 +7,24 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+pub const SingleFailure = enum { runtime_start, runtime_end, start, end, empty };
+
+pub fn singleBounds(start: ?i130, end: ?i130) ?SingleFailure {
+    const a = start orelse return .runtime_start;
+    const b = end orelse return .runtime_end;
+    if (a == b) return if (b > 1) .empty else null;
+    if (a != 0) return .start;
+    return if (b != 1) .end else null;
+}
+
+test "single-item slices permit exactly three unsigned ranges" {
+    for (0..4) |a| for (0..4) |b| {
+        try testing.expectEqual(a <= b and b <= 1, singleBounds(a, b) == null);
+    };
+    try testing.expectEqual(SingleFailure.runtime_start, singleBounds(null, 2).?);
+    try testing.expectEqual(SingleFailure.runtime_end, singleBounds(1, null).?);
+}
+
 pub fn knownIndex(value: ?i130, len: usize) error{ RuntimeArgument, IndexOutOfBounds }!usize {
     const index = value orelse return error.RuntimeArgument;
     if (index < 0 or index >= len) return error.IndexOutOfBounds;

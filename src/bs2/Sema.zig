@@ -25458,6 +25458,11 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
         try s.checkPointerChild(s.file, s.baseline, i);
         if (try p.callbackType(i, null)) |sig| return .{ .function_pointer_type = .{ .callback = sig } };
         const ptr = p.data(i).ptr_type;
+        if (ptr.flags.has_sentinel) {
+            const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index).data;
+            if (p.tree.fullPtrType(extra.src_node.toAbsolute(s.baseline))) |ty|
+                try s.checkSentinelType(try p.typeOperand(extra.elem_type), ty.ast.sentinel.unwrap(), null);
+        }
         if (ptr.flags.has_bit_range or ptr.size != .one or ptr.flags.is_allowzero or (ptr.flags.is_volatile and ptr.flags.has_align))
             return pointerTypeValue(try s.pointerReflection(ptr));
         if (try s.nominalLocal(ref)) |ty| return ty;
@@ -25736,6 +25741,10 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .array_type, .array_type_sentinel => {
             const ty = try p.arrayType(ref);
             const child = try p.typeOperand(ty.elem_type);
+            if (ty.sentinel != .none) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (p.tree.fullArrayType(node)) |array| try s.checkSentinelType(child, array.ast.sentinel.unwrap(), null);
+            }
             if (child == .anyopaque_type or child == .noreturn_type) {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                 const array = p.tree.fullArrayType(node) orelse return error.TypeMismatch;
@@ -27028,10 +27037,11 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (opcode == .select) return s.selectLanes(p.zir.extraData(Inst.Select, p.data(i).extended.operand).data, depth);
             if (opcode == .reify_pointer) {
                 const args = p.zir.extraData(Inst.ReifyPointer, p.data(i).extended.operand).data;
+                const elem = try p.typeOperand(args.elem_ty);
+                try s.checkSentinelType(elem, s.builtinArgNode(args.node.toAbsolute(s.baseline), 3), args.sentinel);
                 const size = try s.infer(try Program.generic.castTarget(p.zir, args.size), depth + 1, null);
                 const attrs = try s.infer(try p.typeOperand(args.attrs), depth + 1, null);
                 if (size != .pointer_size or attrs != .pointer_attrs) return error.TypeMismatch;
-                const elem = try p.typeOperand(args.elem_ty);
                 if (s.locals.get(elem)) |local| if (local == .struct_type and local.struct_type == .declared) {
                     const decl = local.struct_type.declared;
                     const a = attrs.pointer_attrs;
@@ -31130,9 +31140,15 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
     const p = &s.file.program;
     const node = expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return err;
     const indexing = p.tree.nodeTag(node) == .array_access;
-    // AstGen borrows the left operand for indexing, even for a value read.
-    const source = if (indexing) referenceBase(p, ref) else ref;
+    const slicing = p.tree.fullSlice(node) != null;
+    // AstGen borrows the left operand even for a value read.
+    const source = if (indexing or slicing) referenceBase(p, ref) else ref;
     const operand = s.locals.get(source) orelse value;
+    if (slicing) {
+        const ty = try s.projectionOperand(source, operand) orelse return err;
+        if (ty == .single_pointer) return err;
+        return s.typeDiagnostic(node, "slice of non-array type '{s}'", .{try s.typeSpelling(ty)}, &.{});
+    }
     if (!indexing) {
         if (p.tree.nodeTag(node) != .deref) return err;
         // A store can reject an address before loading its aggregate. Recover
@@ -45186,6 +45202,24 @@ fn sentinelBounds(s: *Sema, i: Inst.Index, seq: Sequence, end: ir.Ref, err: anye
     return err;
 }
 
+fn manySentinelMismatch(s: *Sema, node: Ast.Node.Index, ptr: Many, found: u64) anyerror {
+    const tree = &s.file.program.tree;
+    const slice = tree.fullSlice(node) orelse return error.TypeMismatch;
+    const site = slice.ast.sentinel.unwrap() orelse return error.TypeMismatch;
+    const info = ptr.info() catch return error.TypeMismatch;
+    const err = s.typeDiagnostic(site, "sentinel-terminated slicing of many-item pointer must match existing sentinel", .{}, &.{});
+    if (s.diagnostic == null) return err;
+    const d = &s.diagnostic.?;
+    const scratch = s.evaluation.scratch;
+    if (ptr.sentinel) |bits| {
+        try s.addNote(d, s.file, tree.nodeToSpan(site), try scratch.print("expected sentinel '{d}', found '{d}'", .{ decode(info.child, bits), decode(info.child, found) }));
+    } else {
+        try s.addNote(d, s.file, tree.nodeToSpan(slice.ast.sliced), try scratch.print("type '{s}' does not have a sentinel", .{try s.typeSpelling(.{ .pointer = info })}));
+    }
+    try s.addNote(d, s.file, tree.nodeToSpan(node), "use @ptrCast to cast pointer sentinel");
+    return err;
+}
+
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
@@ -45232,6 +45266,22 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }) orelse blk: {
         const p = &s.file.program;
         const ref = lhs.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(ref) == .decl_ref and (op == .slice_start or op == .slice_end)) {
+            const found = try s.caller.lookup(try p.declName(lhs));
+            if (found != .file) return error.UnsupportedExpression;
+            const decl = p.decls.values()[found.file];
+            if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedExpression;
+            const body = decl.value_body orelse return error.UnsupportedExpression;
+            for (body) |step| switch (p.tag(step)) {
+                .decl_ref, .validate_ref_ty, .break_inline => {},
+                else => return error.UnsupportedExpression,
+            };
+            const addr = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(addr) != .decl_ref) return error.UnsupportedExpression;
+            try p.checkDecl(decl);
+            try s.reads.append(s.arena, .declSource(p, found.file));
+            break :blk try s.inferAddress(addr, depth + 1);
+        }
         if (p.tag(ref) == .ref_deref) return s.invalidProjection(ref, p.data(ref).un_node.operand, null, error.UnsupportedExpression);
         if (p.tag(ref) != .ref) return s.invalidProjection(i, lhs, null, error.UnsupportedExpression);
         const operand = p.data(ref).un_tok.operand;
@@ -45254,6 +45304,9 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         break :blk try s.infer(operand, depth + 1, null);
     };
+    const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const single = storage == .pointer or storage == .incomplete_pointer or (storage == .record and storage.record.borrow != .none);
+    if (single and op == .slice_start) return s.typeDiagnostic(node, "slice of single-item pointer must be bounded", .{}, &.{});
     const base = switch (storage) {
         .comptime_vector => |v| Local{ .vector_arg = .{ .ty = v.ty, .lanes = v.lanes } },
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
@@ -45587,8 +45640,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (many and open) {
         var ptr = base.slice_ptr;
         if (requested != .none) {
-            const bits = ptr.sentinel orelse return error.TypeMismatch;
-            if (try s.sentinelValue(ptr.elem, requested, depth + 1) != bits) return error.TypeMismatch;
+            const bits = try s.sentinelValue(ptr.elem, requested, depth + 1);
+            if (ptr.sentinel != bits) return s.manySentinelMismatch(node, ptr, bits);
         }
         if (ptr.extent) |limit| {
             try s.checkBound(start, .lte, limit);
@@ -45608,7 +45661,24 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         },
         else => unreachable,
     };
-    if ((storage == .pointer or storage == .incomplete_pointer or storage == .record) and (s.knownInt(.typed(usize_type, start)) == null or s.knownInt(.typed(usize_type, end)) == null)) return error.RuntimeArgument;
+    if (single or storage == .record) {
+        const a = s.knownInt(.typed(usize_type, start));
+        const b = s.knownInt(.typed(usize_type, end));
+        if (subscript.singleBounds(a, b)) |failure| {
+            const slice = s.file.program.tree.fullSlice(node) orelse return error.TypeMismatch;
+            const site = if (failure == .runtime_start or failure == .start) slice.ast.start else slice.ast.end.unwrap() orelse node;
+            const err = switch (failure) {
+                .runtime_start, .runtime_end => s.typeDiagnostic(site, "unable to resolve comptime value", .{}, &.{"slice of single-item pointer must have comptime-known bounds"}),
+                .empty => s.typeDiagnostic(site, "end index {d} out of bounds for slice of single-item pointer", .{b.?}, &.{}),
+                .start, .end => blk: {
+                    const note = try s.evaluation.scratch.print("expected '{d}', found '{d}'", .{ @intFromBool(failure == .end), if (failure == .start) a.? else b.? });
+                    break :blk s.typeDiagnostic(site, "slice of single-item pointer must have bounds [0..0], [0..1], or [1..1]", .{}, &.{note});
+                },
+            };
+            if (err != error.TypeMismatch) return err;
+            return if (a == null or b == null) error.RuntimeArgument else error.IndexOutOfBounds;
+        }
+    }
     const seq = if (many) base.slice_ptr.view(lhs, end) else base.sequence;
     var sentinel = seq.sentinel;
     if (many) {
@@ -45621,12 +45691,18 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         // slice including the terminator counts it as an ordinary element.
         const logical: Operand = .typed(usize_type, seq.len);
         const limit = if (sentinel != null) (try s.binary(.add, usize_type, logical, .{ .literal = 1 })).value.ref else seq.len;
-        try s.checkBound(end, .lte, limit);
+        s.checkBound(end, .lte, limit) catch |err| return s.sentinelBounds(i, seq, end, err);
         const bound = s.knownInt(Operand.typed(usize_type, end));
         if (bound == null or bound != s.knownInt(logical) or !try seq.knownExtent(s)) sentinel = null;
     }
     const len = count orelse blk: {
-        try s.checkBound(start, .lte, end);
+        s.checkBound(start, .lte, end) catch |err| {
+            if (err == error.IndexOutOfBounds and !open) if (s.file.program.tree.fullSlice(node)) |slice| {
+                const bounds = s.reason.?.bounds;
+                s.report(s.file, s.file.program.tree.nodeToSpan(slice.ast.start), .{ .lowering = try s.evaluation.scratch.print("start index {d} is larger than end index {d}", .{ bounds.left, bounds.right }) });
+            };
+            return err;
+        };
         break :blk try s.binary(.sub, usize_type, .typed(usize_type, end), .typed(usize_type, start));
     };
     var view = seq;
@@ -45651,7 +45727,6 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         view.sentinel_binding = null;
         if (s.query_depth == 0) {
             const p = &s.file.program;
-            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             const diagnose = !address and p.tree.fullSlice(node) != null;
             if (diagnose and s.evaluation.depth == 0 and s.knownInt(.typed(usize_type, start)) != null)
                 try SentinelAccess.checkConstant(s, node, lhs, seq, end, int, sentinel.?);
@@ -78242,6 +78317,30 @@ fn parameterSpan(p: *const Program, baseline: Ast.Node.Index, param: Inst.Index)
 
 pub fn reportNoalias(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, param: Inst.Index) void {
     s.report(file, parameterSpan(&file.program, baseline, param), .{ .lowering = "non-pointer parameter declared noalias" });
+}
+
+fn checkSentinelType(s: *Sema, child: Inst.Ref, site: ?Ast.Node.Index, optional: ?Inst.Ref) !void {
+    const p = &s.file.program;
+    if (p.tag(child.toIndex() orelse return) != .decl_val) return;
+    const scope = if (s.caller.enclosing) |e| e.container() else null;
+    const owner = try declaredContainer(p, scope, child) orelse return;
+    switch (p.data(owner).extended.opcode) {
+        .struct_decl, .union_decl => if (isPacked(p, owner.toRef())) return,
+        else => return,
+    }
+    // @Pointer takes an optional sentinel. A constant declared with the
+    // child type itself is present, unlike a possibly null optional.
+    if (optional) |ref| {
+        const sentinel = try p.typeOperand(ref);
+        if (p.tag(sentinel.toIndex() orelse return) != .decl_val) return;
+        const found = try s.caller.lookup(try p.declName(sentinel));
+        if (found != .file) return;
+        const ty = try p.result(p.decls.values()[found.file].type_body orelse return);
+        if (p.tag(ty.toIndex() orelse return) != .decl_val or try declaredContainer(p, null, ty) != owner) return;
+    }
+    const err = s.typeDiagnostic(site orelse return, "non-scalar sentinel type '{s}'", .{try s.containerName(s.file, owner)}, &.{});
+    if (err == error.TypeMismatch) try s.containerNote(s.file, owner);
+    return err;
 }
 
 fn checkPointerChild(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index) !void {

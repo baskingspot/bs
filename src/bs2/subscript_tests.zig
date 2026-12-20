@@ -3259,6 +3259,33 @@ test "single pointer ranges borrow at most one element" {
     const prefix = "export fn start() u8 { var n: u8 = 5; var ptr = &n; ";
     try tests.checkSource(&s, prefix ++ "const a = ptr[0..1]; a[0] += 4; if (ptr[1..1].len != 0) return 1; return n; }", "start", 9);
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "return ptr[0..2][0]; }", "start"));
+    try testing.expectEqualStrings("expected '1', found '2'", s.diagnostic.?.notes[0].message);
+    const alias = "const n: u8 = 42; const p = &n; export fn start() u8 { ";
+    try testing.expectError(error.IndexOutOfBounds, s.begin(alias ++ "_ = p[1..2]; return 0; }", "start"));
+    try testing.expectEqualStrings("expected '0', found '1'", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, alias ++ "_ = p[0..0]; _ = p[1..1]; return p[0..1][0]; }", "start", 42);
+}
+
+test "invalid slices blame the operation, requested sentinel or child sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { ";
+    const tail = "; return 0; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = 123[0..]" ++ tail, "start"));
+    try testing.expectEqualStrings("slice of non-array type 'comptime_int'", s.diagnostic.?.reason.lowering);
+    const many = prefix ++ "const p: [*:0]const u8 = \"ab\"; _ = p[1.. :";
+    try testing.expectError(error.TypeMismatch, s.begin(many ++ "2]" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(many.len, d.span.main);
+    try testing.expectEqualStrings("expected sentinel '0', found '2'", d.notes[0].message);
+    try testing.expectEqualStrings("use @ptrCast to cast pointer sentinel", d.notes[1].message);
+    try tests.checkSource(&s, many ++ "0]" ++ tail, "start", 0);
+    const record = "const S = struct {}; const stop: S = .{}; " ++ prefix ++ "_ = ";
+    inline for (.{ "[0:stop]S", "[:stop]S", "[*:stop]S", "@Pointer(.many, .{}, S, stop)" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(record ++ ty ++ tail, "start"));
+        try testing.expectEqual(record.len + std.mem.find(u8, ty, "stop").?, s.diagnostic.?.span.main);
+        try testing.expectEqualStrings("struct declared here", s.diagnostic.?.notes[0].message);
+    }
 }
 
 test "a single pointer to a record with a qualified field lends the caller's element" {
@@ -6491,10 +6518,14 @@ test "constant subscripts diagnose impossible bounds, including a known empty ar
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "export fn main() usize { const a = [_]u8{7, 11, 23}; return ";
-    inline for (.{ "a[3]", "a[4..].len", "a[1..4].len", "a[2..1].len", "a[1..2][1]" }) |expr| {
+    inline for (.{ "a[3]", "a[4..].len", "a[1..2][1]" }) |expr| {
         try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ expr ++ "; }", "main"));
         try testing.expect(s.diagnostic.?.reason == .bounds);
     }
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "a[1..4].len; }", "main"));
+    try testing.expectEqualStrings("end index 4 out of bounds for array of length 3", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "a[2..1].len; }", "main"));
+    try testing.expectEqualStrings("start index 2 is larger than end index 1", s.diagnostic.?.reason.lowering);
     const empty = "fn at(i: usize) u8 { const a = [_]u8{}; return a[i]; } export fn main() u8 { return at(0); }";
     try testing.expectError(error.IndexOutOfBounds, s.compile(empty, "main"));
     try testing.expectEqual(.empty_index, s.diagnostic.?.reason);
