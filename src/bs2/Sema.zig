@@ -7052,13 +7052,17 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var result = info.signature.result;
     // A recursive iterator can cross a real frame even inside an error
     // capture. Give that frame the same ranked statuses as its callers.
-    if (known == null and s.evaluation.depth == 0 and s.evaluation.frame_errors != null and
-        s.caller.instance.len == 0 and result == .error_record and result.error_record.wrapper == .optional and result.errors() == null)
+    if (known == null and s.evaluation.depth == 0 and s.evaluation.frame_parent == null and
+        s.caller.instance.len == 0 and rankedOptional(result) and result.errors() == null)
     {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         if (p.zir.getFnInfo(func).inferred_error_set) {
             const set = try s.frameErrors(s.caller, true);
-            if (set.members.len > 1) result.error_record.errors = set;
+            if (set.members.len > 1) switch (result) {
+                .error_record => |*r| r.errors = set,
+                .error_scalar => |*r| r.errors = set,
+                else => unreachable,
+            };
         }
     }
     if (result.recordPayload()) |ty| _ = try s.observeRecord(ty);
@@ -54976,7 +54980,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
 
 // A break or expanded return skips the poll. Join the entire optional with
 // null so every word used by the payload dominates the body.
-fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.Ref) !Edge {
+fn guardedOptional(s: *Sema, active: ?ir.Ref, source: Inst.Ref, failure: *?[2]ir.Ref) !Edge {
     const cached = s.locals.contains(source);
     const pending = s.early_returns.items.len;
     const loop = s.loop_return;
@@ -54992,29 +54996,41 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.R
     const absent_tag = if (capture) try s.coerce(.{ .literal = 1 }, usize_type) else undefined;
     var value = try s.infer(source, 1, null);
     if (pending != s.early_returns.items.len) {
-        if (!capture or value != .optional_union or value.optional_union.ty != .error_record or value.optional_union.ty.error_record.wrapper != .optional) return error.UnsupportedBody;
-        const u = &value.optional_union;
-        const width = s.body_result.?.storage().integer();
-        const live = try s.joinReturnArms(pending, 4, .{ taken, undefined, empty, absent_tag }, .{
-            try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width), u.result_ptr.?, u.value,
-        }, s.variables);
-        const yes = try s.endArm(live[0]);
-        try s.beginElse(split);
-        const skipped = [4]ir.Ref{
-            try s.coerce(.{ .literal = 0 }, byte),
-            try s.coerce(.{ .literal = 0 }, width),
-            try s.coerce(.{ .literal = 0 }, usize_type),
-            try s.coerce(.{ .literal = 1 }, usize_type),
+        if (!capture) return error.UnsupportedBody;
+        const tag = switch (value) {
+            .optional_enum => &value.optional_enum.ref,
+            .optional => if (value.optional.status == null) &value.optional.ref else return error.UnsupportedBody,
+            .optional_union => |*u| if (u.ty == .error_record and u.ty.error_record.wrapper == .optional) &u.value else return error.UnsupportedBody,
+            else => return error.UnsupportedBody,
         };
-        const joined = try s.mergeWords(split, yes, try s.endArm(skipped[0]), 4, live, skipped);
+        const width = s.body_result.?.storage().integer();
+        var joined = try s.joinReturnArms(pending, 4, .{ taken, undefined, empty, absent_tag }, .{
+            try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width), if (value == .optional_union) value.optional_union.result_ptr.? else empty, tag.*,
+        }, s.variables);
+        if (active) |split| {
+            const yes = try s.endArm(joined[0]);
+            try s.beginElse(split);
+            const skipped = [4]ir.Ref{
+                try s.coerce(.{ .literal = 0 }, byte),
+                try s.coerce(.{ .literal = 0 }, width),
+                try s.coerce(.{ .literal = 0 }, usize_type),
+                try s.coerce(.{ .literal = 1 }, usize_type),
+            };
+            joined = try s.mergeWords(split, yes, try s.endArm(skipped[0]), 4, joined, skipped);
+        }
         failure.* = .{ joined[0], joined[1] };
-        u.result_ptr = joined[2];
-        u.value = joined[3];
+        if (value == .optional_union) value.optional_union.result_ptr = joined[2];
+        tag.* = joined[3];
         try s.locals.put(s.arena, source, value);
         return s.optionalCompare(.neq, value);
     }
+    const split = active orelse {
+        if (!cached) try s.locals.put(s.arena, source, value);
+        return s.optionalCompare(.neq, value);
+    };
     const first = switch (value) {
         .optional => &value.optional.ref,
+        .optional_enum => &value.optional_enum.ref,
         .optional_slice => &value.optional_slice.ptr,
         .optional_single => &value.optional_single.ptr,
         .optional_record => &value.optional_record.ptr,
@@ -55032,7 +55048,7 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.R
     };
     const yes = try s.endArm(first.*);
     try s.beginElse(split);
-    const scalar = value == .optional;
+    const scalar = value == .optional or value == .optional_enum;
     const absent = try s.coerce(.{ .literal = @intFromBool(scalar and second == null) }, usize_type);
     if (value == .optional_slice and value.optional_slice.present != null) {
         const seq = &value.optional_slice;
@@ -55945,7 +55961,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         // Both paths yield false, even when the live arm has effects.
         if (s.knownInt(.typed(byte, condition)) == 0) break :guard Edge{ .known = false };
         break :guard try s.compare(.neq, guarded, zero, byte);
-    } else try s.conditionBranch(block, condition_ref, 0);
+    } else poll: {
+        if (s.inline_depth != 0) if (condition_ref.toIndex()) |i| if (p.tag(i) == .is_non_null) {
+            const source = p.data(i).un_node.operand;
+            if (source.toIndex()) |j| if (p.tag(j) == .@"try") break :poll try s.guardedOptional(null, source, &poll_failure);
+        };
+        break :poll try s.conditionBranch(block, condition_ref, 0);
+    };
     // The header already owns loop parameters and any condition effects.
     // Keep its guard, but never analyze the body or step of a dead loop.
     const infinite = edge == .known and edge.known;
@@ -72896,13 +72918,18 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // A direct `try` of our own inferred set contributes no new names.
     // Keep the runtime call and status test. Only the outer capture needs
     // the completed frame's names to translate that status.
-    const ranked = spec == null and sig.result == .error_record and sig.result.error_record.wrapper == .optional;
+    const ranked = spec == null and rankedOptional(sig.result);
     if (ordinary and !inline_only and spec == null and call_context.propagate and (codes != null or (ranked and narrow)) and
-        (sig.result == .error_void or sig.result == .error_record) and (infer_frame or (expansion != null and expansion.?.inferred_error_set)) and
+        (sig.result == .error_void or sig.result == .error_record or ranked) and (infer_frame or (expansion != null and expansion.?.inferred_error_set)) and
         std.mem.eql(u8, decl.symbol, s.caller.symbol))
     {
         expansion = null;
         infer_frame = s.inline_depth != 0 or narrow;
+    } else if (ordinary and !inline_only and ranked and sig.result == .error_scalar and expansion != null and expansion.?.inferred_error_set) {
+        // Shared fallible helpers need their error names, not another copy
+        // of their entire call graph at each propagation site.
+        expansion = null;
+        infer_frame = true;
     }
     // Expand only this discard. An independently emitted body must still
     // reject local borrows for every caller that can observe its result.
@@ -73356,6 +73383,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (infer_frame) switch (sig.result) {
         .error_void => sig.result.error_void = try s.frameErrors(decl, false),
         .error_record => |*r| r.errors = try s.frameErrors(decl, ranked),
+        .error_scalar => |*r| r.errors = try s.frameErrors(decl, ranked),
         else => return error.UnsupportedSignature,
     };
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
@@ -73405,8 +73433,22 @@ fn copyOutput(s: *Sema, p: *const Program, f: Program.Function, refs: []const In
     return if (defined) out else null;
 }
 
+fn rankedOptional(result: Program.Result) bool {
+    return switch (result) {
+        .error_record => |r| r.wrapper == .optional,
+        .error_scalar => |r| r.payload == .optional,
+        else => false,
+    };
+}
+
 fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorSet {
-    const cache = if (s.evaluation.frame_errors) |*map| map else return error.UnsupportedSignature;
+    var root = s.evaluation;
+    var depth: usize = 0;
+    while (root.frame_parent) |parent| : (root = parent) {
+        depth += 1;
+        if (depth >= 16) return error.DepthExceeded;
+    }
+    const cache = &root.frame_errors;
     // The call binding observes only the signature. Recheck callers after
     // edits because even a helper can change which exits are reachable.
     try s.visit(&.{});
@@ -73420,11 +73462,14 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
     const scratch = s.evaluation.scratch;
     var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
     if (decl.instance.len != 0) ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, s.evaluation.quota);
-    evaluation.frame_errors = null;
+    evaluation.frame_parent = s.evaluation;
     var child = init(scratch, s.symbols, s.files, decl, &evaluation);
     var inferred: ErrorNames = .empty;
     child.error_names = &inferred;
-    _ = try child.analyze(null);
+    _ = child.analyze(null) catch |err| {
+        s.childFailure(&child);
+        return err;
+    };
     // returnStatus collapses ordinary inferred failures to one. Never
     // attribute that status to one of several possible names.
     if ((inferred.count() orelse return error.UnsupportedSignature) > 1 and !ranked) return error.UnsupportedSignature;
@@ -73867,6 +73912,16 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
     return layout;
 }
 
+fn childFailure(s: *Sema, child: *const Sema) void {
+    s.diagnostic = child.diagnostic;
+    s.failed_decl = child.failedDeclaration();
+    s.failed_expr = child.failed_expr;
+    s.failed_stmt = child.failed_stmt;
+    s.reason = child.reason;
+    s.location = child.location;
+    s.error_file = child.error_file orelse child.caller.file;
+}
+
 fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_result: bool) !CallResult {
     const kind = result_kind;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
@@ -73882,15 +73937,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     const node = decl.decl.src_node;
     child.baseline = p.tree.nodeData(node).node_and_node[0];
     child.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
-    errdefer {
-        s.diagnostic = child.diagnostic;
-        s.failed_decl = child.failedDeclaration();
-        s.failed_expr = child.failed_expr;
-        s.failed_stmt = child.failed_stmt;
-        s.reason = child.reason;
-        s.location = child.location;
-        s.error_file = child.error_file orelse decl.file;
-    }
+    errdefer s.childFailure(&child);
     const params = info.param_body[0..sig.count];
     try child.bindInstance(params, sig);
     const body_start = child.values.items.len;
@@ -83479,7 +83526,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             },
             else => return error.UnsupportedExpression,
         };
-        if (guarded and value == .integer and value.integer == .value) {
+        if (guarded and ((value == .integer and value.integer == .value) or value == .optional_enum)) {
             // Join the expanded return inside its own prong. Reserve a
             // widening instruction until the fallback fixes the peer type.
             const width = s.values.items[ref].width;
@@ -83490,7 +83537,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
                 words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, words, s.variables);
             }
             const slot = if (width == .qword) words[2] else try s.add(.{ .width = width, .kind = .{ .copy = words[2] } });
-            arm.* = .{ .split = split, .yes = try s.endArm(slot), .integer = value.integer, .exits = words[0..2].* };
+            arm.* = .{ .split = split, .yes = try s.endArm(slot), .integer = if (value == .integer) value.integer else null, .exits = words[0..2].* };
         } else arm.* = .{ .split = split, .yes = try s.endArm(ref), .integer = if (value == .integer) value.integer else null };
         try s.beginElse(split);
     }
@@ -83630,7 +83677,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (nulls != 0 and result != .optional) return error.TypeMismatch;
     if (word) |ty| if (!std.meta.eql(ty, result)) return error.TypeMismatch;
     var words: ?[3]ir.Ref = null;
-    if (guarded and (exits or s.early_returns.items.len > pending) and result == .integer and plain_enum == null and record == null) {
+    if (guarded and (exits or s.early_returns.items.len > pending) and (result == .integer or enumeration != null) and plain_enum == null and record == null) {
         s.values.items[unused_tail].width = result.storage();
         words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused_tail }, .{ active, empty, ref }, s.variables);
     }
@@ -83662,7 +83709,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     }
     if (words) |joined| {
         try s.resumeGuardedReturn(joined[0], joined[1]);
-        return .typed(result, joined[2]);
+        ref = joined[2];
     }
     if (record) |ty| return .{ .packed_value = .{ .ty = ty, .ref = ref } };
     if (plain_enum) |ty| return .{ .enum_value = .{ .ty = ty, .ref = ref } };
@@ -84602,13 +84649,13 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
     const incoming = s.variables;
     const scoped = incoming.count() != 0 and (first_arm.hasStatements(s) or second.hasStatements(s));
     if (scoped) s.variables = try incoming.clone(s.arena);
-    try first_arm.bind(s);
     const pending = s.early_returns.items.len;
-    // A try can be nested under arithmetic, a cast or a call. Its failure
-    // edge needs definitions from before the operand's first split.
+    // A try can occur in a binding before the break operand. Its failure
+    // edge needs definitions from before the arm's first split.
     const attempt = s.inline_depth != 0 and s.body_result != null;
     const taken = if (attempt) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (attempt) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
+    try first_arm.bind(s);
     var first = try s.conditionalOperand(first_arm.ref, depth + 1, arg_type, slice);
     // A block can change an outer binding as well as supply the condition's
     // value. Its definitions do not dominate the other arm or the join.

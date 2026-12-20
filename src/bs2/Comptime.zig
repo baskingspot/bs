@@ -110,9 +110,9 @@ checked_namespaces: std.StringHashMapUnmanaged(void),
 reified_enums: Enum.Reification.Map,
 active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
-// One declaration's scratch cache, keyed by the specialized symbol. Null
-// inside an inference query so a recursive call cannot start another one.
-frame_errors: ?std.StringHashMapUnmanaged(Program.ErrorSet),
+// Nested error-set queries share the root declaration's scratch cache.
+frame_errors: std.StringHashMapUnmanaged(Program.ErrorSet),
+frame_parent: ?*Comptime = null,
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
 receiver_wrappers: usize = 0,

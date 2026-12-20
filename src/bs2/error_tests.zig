@@ -95,19 +95,111 @@ test "anytype preserves the status and payload of fallible extended floats" {
     , "run", 42);
 }
 
-test "inferred switch joins optional enum breaks and excludes returns" {
+test "inferred optional frame reports the error at its producer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\fn bad(n: u8) !?u32 {
+        \\    if (n == 1) return error.Bad;
+        \\    @compileError("bad optional producer");
+        \\}
+        \\fn read(n: u8) error{A,Bad}!?u32 { return try bad(n); }
+        \\export fn start() u32 { return (read(2) catch return 1) orelse 0; }
+    , "start"));
+    try testing.expectEqual(3, s.diagnostic.?.location.line);
+    try testing.expectEqualStrings("bad optional producer", s.diagnostic.?.reason.lowering);
+}
+
+test "shared inferred optional calls keep distinct failures without expanding every path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Index = enum(u32) { first = 0, last = 12 };
+        \\fn leaf(n: u8) !?Index {
+        \\    if (n == 0) return error.Z;
+        \\    if (n == 1) return error.A;
+        \\    if (n == 2) return null;
+        \\    return .last;
+        \\}
+        \\fn a(n: u8) !?Index { return try leaf(n) orelse try leaf(n); }
+        \\fn b(n: u8) !?Index { return try a(n) orelse try a(n); }
+        \\fn c(n: u8) !?Index { return try b(n) orelse try b(n); }
+        \\fn d(n: u8) !?Index { return try c(n) orelse try c(n); }
+        \\fn e(n: u8) !?Index { return try d(n) orelse try d(n); }
+        \\fn f(n: u8) !?Index { return try e(n) orelse try e(n); }
+        \\fn g(n: u8) !?Index { return try f(n) orelse try f(n); }
+        \\fn h(n: u8) !?Index { return try g(n) orelse try g(n); }
+        \\fn i(n: u8) !?Index { return try h(n) orelse try h(n); }
+        \\fn j(n: u8) !?Index { return try i(n) orelse try i(n); }
+    ;
+    const check =
+        \\fn check(n: u8) u32 {
+        \\    const v = read(n) catch |err| switch (err) {
+        \\        error.A => return 7,
+        \\        error.Z => return 3,
+        \\    };
+        \\    return @backingInt(v orelse return 17);
+        \\}
+        \\export fn start() u32 { return check(0) * 2 + check(1) + check(2) + check(3); }
+    ;
+    // The execution harness holds eight frames. Exercise the same ranks
+    // on a shallow path after compiling the full diamond.
+    gpa.free(try s.compile(source ++ "fn read(n: u8) error{A,Z}!?Index { return try j(n); }" ++ check, "start"));
+    try tests.checkSource(&s, source ++ "fn read(n: u8) error{A,Z}!?Index { return try a(n); }" ++ check, "start", 42);
+}
+
+test "expanded optional enum poll distinguishes exhaustion from failure" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\const Index = enum(u32) { first = 0, last = 42 };
+        \\const Reader = struct {
+        \\    fail: bool,
+        \\    fn next(r: *Reader, i: Index) error{Bad}!?Index {
+        \\        if (r.fail) return error.Bad;
+        \\        if (i == .first) return .last;
+        \\        return null;
+        \\    }
+        \\    fn begin(_: *Reader) error{Bad}!?Index { return .first; }
+        \\    inline fn walk(r: *Reader) error{Bad}!?Index {
+        \\        var res = try r.begin() orelse return null;
+        \\        while (try r.next(res)) |suffix| {
+        \\            res = suffix;
+        \\        }
+        \\        return res;
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var r = Reader{ .fail = false };
+        \\    const a = r.walk() catch return 1;
+        \\    r.fail = true;
+        \\    _ = r.walk() catch return @backingInt(a orelse .first);
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "inferred switch joins optional enum breaks and excludes returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
         \\const Index = enum(u32) { first = 0, last = 14 };
         \\fn take(n: u8) ?u8 { return if (n == 0) null else n; }
         \\fn get(n: u8) error{Bad}!Index {
         \\    if (n == 3) return error.Bad;
         \\    return .first;
         \\}
-        \\fn read(key: u8, n: u8) error{Bad}!u32 {
+        \\inline fn inner(key: u8, n: u8) error{Bad}!u32 {
         \\    const item = switch (key) {
         \\        0 => null,
+        \\        4 => blk: {
+        \\            if (take(n)) |_| {
+        \\                const value = try get(n);
+        \\                break :blk value;
+        \\            } else {
+        \\                break :blk null;
+        \\            }
+        \\        },
         \\        1, 2 => blk: {
         \\            if (take(n)) |_| {
         \\                if (take(n / 4)) |_| {
@@ -125,17 +217,32 @@ test "inferred switch joins optional enum breaks and excludes returns" {
         \\    };
         \\    return @backingInt(item orelse Index.last);
         \\}
+        \\fn read(key: u8, n: u8) error{Bad}!u32 { return inner(key, n); }
+    ;
+    try tests.checkSource(&s, source ++
         \\export fn start() u32 {
         \\    const a = read(0, 1) catch return 1;
         \\    const b = read(1, 0) catch return 2;
         \\    const c = read(2, 1) catch return 3;
         \\    const d = read(3, 3) catch return 4;
+        \\    return a + b + c + d;
+        \\}
+    , "start", 35);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u32 {
         \\    const e = read(1, 4) catch return 5;
         \\    const f = read(2, 5) catch return 6;
-        \\    _ = read(2, 2) catch return a + b + c + d + e + f;
-        \\    return 5;
+        \\    _ = read(2, 2) catch return e + f;
+        \\    return 0;
         \\}
-    , "start", 42);
+    , "start", 7);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u32 {
+        \\    const g = read(4, 1) catch return 7;
+        \\    _ = read(4, 3) catch return g + 8;
+        \\    return 0;
+        \\}
+    , "start", 8);
 }
 
 test "conditional tuple fields call enum methods with optional enum arguments" {
