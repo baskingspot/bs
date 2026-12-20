@@ -5,6 +5,41 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a by-value imported union preserves its factory payload through a record copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const data: Session.Source = .{ .path = "data.zig", .bytes =
+        \\fn Packet(comptime n: comptime_int) type {
+        \\    return union {
+        \\        a: A,
+        \\        b: B,
+        \\        const A = struct { bytes: [n]u8 };
+        \\        const B = struct { word: u32 };
+        \\    };
+        \\}
+        \\pub const Value = union(enum) { small: u8, large: Packet(11) };
+    };
+    const head =
+        \\const Value = @import("data.zig").Value;
+        \\const Box = struct { value: Value };
+        \\fn read(v: Value) u8 {
+        \\    const box = Box{ .value = v };
+        \\    return switch (box.value) {
+        \\        .small => |n| n + @sizeOf(Value),
+        \\        .large => |packet| @intCast(packet.b.word),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .small = 7 }) + read(.{ .large = .{ .b = .{
+    ;
+    const tail = " = 42 } } }); }";
+    var root: Session.Source = .{ .path = "root.zig", .bytes = head ++ ".word" ++ tail };
+    // The inner safety tag fits beside 11 bytes. The outer tag rounds 13 up to 16.
+    try tests.checkFiles(&s, &.{ root, data }, "start", 7 + 16 + 42);
+    root.bytes = head ++ ".wrong" ++ tail;
+    try testing.expectError(error.MissingMember, s.beginFiles(&.{ root, data }, "start"));
+}
+
 test "method layout queries follow sibling and outer record aliases across imports and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

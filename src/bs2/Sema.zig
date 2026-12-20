@@ -871,6 +871,7 @@ const UnionType = struct {
     fields: switch_cases.UnionFields = .empty,
     computed: []?Int = &.{},
     factory_layouts: []?Layout = &.{},
+    factory_unions: std.AutoHashMapUnmanaged(Inst.Ref, *const Program.Record.Tagged) = .empty,
     alignments: []?std.mem.Alignment = &.{},
     payload_scopes: []const ?names.Container = &.{},
     payload_context: ?*Sema = null,
@@ -1057,6 +1058,7 @@ const UnionType = struct {
 
     fn qualifiedType(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         const tag = ty.file.program.tag(ref.toIndex() orelse return null);
+        if (tag == .call) if (ty.factory_unions.get(ref)) |nested| return .{ .tagged = nested };
         if (tag != .field_ptr_load and tag != .import) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -1264,6 +1266,7 @@ const UnionValue = struct {
         return switch (v.payload.*) {
             .void_value, .integer, .boolean, .float => true,
             .record => |r| !r.borrows_local,
+            .tagged_field => |field| !field.borrows_local and !field.ty.has_slice and !field.ty.mayBorrowPointer(),
             .sequence => |seq| !seq.array and !seq.local_storage and seq.elem == .scalar,
             else => false,
         };
@@ -12696,6 +12699,10 @@ const LayoutQuery = struct {
                     var buf: [Program.max_parameters]Program.generic.Callback.Parameter = undefined;
                     _ = try Program.generic.Callback.decode(p.zir, body, &buf) orelse return error.UnsupportedUnionType;
                     break :blk body[1].toRef();
+                }
+                if (decl.kind == .tagged_enum and variants == null and body.len >= 2 and p.tag(body[body.len - 2]) == .call) {
+                    const ty = try q.sema.namedUnion(q.file, owner);
+                    if (ty.factory_unions.count() != 0) return .{ .storage = try q.reifiedStorage(ty, depth, shapes) };
                 }
                 const ref = try p.scalarBody(body);
                 // A qualified payload in another file needs the union's scope,
@@ -24991,6 +24998,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
             if (def.file != s.file or def.file != owner) {
                 for (ty.fields.values(), 0..) |field, index| if (field.toIndex()) |inst| {
                     if (ty.factory_layouts.len != 0 and ty.factory_layouts[index] != null) continue;
+                    if (ty.factory_unions.contains(field)) continue;
                     if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (ty.kind == .@"extern" and try ty.optionalRecord(s, field) != null) continue;
                     if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;
@@ -26116,6 +26124,15 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
                     ty.factory_layouts[ty.fields.count()] = storage;
                 }
                 break :payload resolved;
+            }
+            if (decl.tag == .inferred) {
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                if (try PointerLayout.unionFactory(s, file, i, field.type_body.?, field.payload, &reached, true)) |nested| {
+                    try ty.factory_unions.put(s.arena, field.payload, nested);
+                    try s.visit(reached.items);
+                    ty.qualified_payload = true;
+                    break :payload field.payload;
+                }
             }
             if (file != s.file or ty.kind != .tagged) return error.UnsupportedUnionType;
             const saved = s.locals.count();
@@ -58012,9 +58029,7 @@ const PointerLayout = struct {
             var record: ?Files.Namespace = null;
             var factory_layout: ?Layout = null;
             if (ref.toIndex()) |i| if (p.tag(i) == .call) {
-                const body = variant.type_body.?;
-                const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{});
-                factory_layout = try unionFactoryLayout(s, file, owner, call, reached);
+                factory_layout = try unionFactory(s, file, owner, variant.type_body.?, ref, reached, false) orelse return error.UnsupportedSignature;
             };
             if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
                 if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref))) |member| {
@@ -58240,30 +58255,54 @@ const PointerLayout = struct {
         return .{ .shape = shape, .read_only_bytes = read_only_bytes };
     }
 
-    fn unionFactoryLayout(s: *Sema, file: *const Files.File, owner: Inst.Index, call: Program.generic.Call, reached: *std.ArrayList(Files.Namespace)) !Layout {
+    // A by-value use needs each arm's specialized record after the layout walk.
+    // A storage query can keep the captures on the stack.
+    fn unionFactory(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace), comptime by_value: bool) !if (by_value) ?*const Program.Record.Tagged else ?Layout {
         const p = &file.program;
+        const call = Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null;
         const scope: names.Container = .{ .owner = owner, .scope = .file };
         const binding = try names.lookup(&p.zir, &p.decls, scope, call.name);
-        if (binding != .file) return error.UnsupportedSignature;
+        if (binding != .file) return null;
         const target = file.declaration(binding.file);
+        if (target.decl.linkage != .normal or p.tree.nodeTag(target.decl.src_node) != .fn_decl) return null;
+        const info = p.zir.getFnInfo((try p.result(target.decl.value_body.?)).toIndex().?);
+        const index = p.returnedContainer(info, .union_decl) orelse return null;
         try p.checkDecl(target.decl);
         if (file == s.file) try s.reads.append(s.arena, .declSource(p, binding.file));
         const args = try mixedArguments(s, file, scope, p.zir.getUnionDecl(owner).fields_baseline_src_node, call, target, null, null, reached);
-        const info = p.zir.getFnInfo((try p.result(target.decl.value_body.?)).toIndex().?);
-        const index = p.returnedContainer(info, .union_decl) orelse return error.UnsupportedSignature;
         try checkFactory(&p.zir, index);
-        const factory: Program.Factory = .init(.{ .file = binding.file }, index, info.param_body[0..args.len], args);
+        var scratch: Program.Factory = undefined;
+        const factory = if (by_value) try s.symbols.create(Program.Factory) else &scratch;
+        factory.* = .init(.{ .file = binding.file }, index, info.param_body[0..args.len], args);
         var decl = try union_decl.read(&p.zir, index);
         if (decl.tag != .ordinary and decl.tag != .inferred) return error.UnsupportedUnionTag;
+        const count = p.zir.getUnionDecl(index).field_names.len;
+        if (by_value and count > 256) return error.UnsupportedSignature;
+        const variants = if (by_value) try s.symbols.alloc(Program.Record.Tagged.Variant, count) else {};
         var payload: Layout.UnionPayload = .{};
         while (try decl.next()) |variant| {
             if (variant.value != null) return error.UnsupportedUnionTag;
             const child = try factory.memberStruct(p, try p.declName(variant.payload)) orelse return error.UnsupportedSignature;
             try checkFactory(&p.zir, child);
-            var nested: Program.Factory = .init(factory.origin, child, &.{}, &.{});
-            nested.parent = &factory;
+            var arm: Program.Factory = undefined;
+            const nested = if (by_value) try s.symbols.create(Program.Factory) else &arm;
+            nested.* = .init(factory.origin, child, &.{}, &.{});
+            nested.parent = factory;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, child, null);
-            payload.add((try factoryFields(s, ns, &nested, reached)).layout, null);
+            const fields = try factoryFields(s, ns, nested, reached);
+            if (by_value) {
+                const item = &variants[payload.inhabited];
+                item.* = .{ .name = variant.name, .ty = child.toRef() };
+                try item.resolve(s.symbols, .{ .record = try fields.materialize(s, ns, .value) });
+            }
+            payload.add(fields.layout, null);
+        }
+        if (by_value) {
+            const tagged = try p.unionVariants(s.symbols, call.name, index, variants, if (count > 1) Program.byte_tag else null);
+            tagged.factory = factory;
+            tagged.implicit_tag = Program.Record.Tagged.soleVariant(variants);
+            tagged.safety_only = decl.tag == .ordinary;
+            return tagged;
         }
         const abi = backend.target(s.files.abi, s.files.cpu);
         return (try payload.finish(&abi, true, payload.inhabited, null)).layout;
@@ -94456,10 +94495,13 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
         if (!qualified and !named and namespace.structIndex(&file.program.zir, v.ty) == null) return tagged.payload(index);
         const owner = try s.namedUnion(file, tagged.inst);
         const ty: Program.Record.FieldType = if (try owner.factoryPayload(s, index)) |r| .{ .record = r } else try s.unionMemberType(owner, v.name);
-        if (ty != .record) return error.UnsupportedUnionType;
-        const record = ty.record;
-        if (v.layout_only) |layout| if (!std.meta.eql(layout, record.layout)) return error.UnsupportedUnionLayout;
-        return .{ .record = record };
+        const storage = switch (ty) {
+            .record => |r| r.layout,
+            .tagged => |t| t.layout,
+            else => return error.UnsupportedUnionType,
+        };
+        if (v.layout_only) |layout| if (!std.meta.eql(layout, storage)) return error.UnsupportedUnionLayout;
+        return ty;
     };
     return tagged.payload(index);
 }
