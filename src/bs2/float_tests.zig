@@ -11,6 +11,27 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "static float arrays evaluate generic calls in element order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Values = struct {
+        \\    inline fn first(comptime T: type) T { return 1.25; }
+        \\};
+        \\const table = [_]f64{ Values.first(f64), 18446744073709551616, last() };
+        \\fn read(x: f32) f32 {
+        \\    if (x < table.len) return @floatCast(table[@as(u8, @intFromFloat(x))]);
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0) != 1.25 or read(1) != 0x1p64 or read(3) != 0) return 0;
+        \\    return @intFromFloat(read(2));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nfn last() f64 { return 42; }", "start", 42);
+    try tests.checkSource(&s, source ++ "\nfn last() f64 { return 17; }", "start", 17);
+}
+
 test "floating compound assignment loads the selected record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -6784,7 +6784,13 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
                 @memset(lane, 0xaa);
                 continue;
             }
-            const value = try s.scalarExpr(bound.file, operand, &walk, 0, decl.src_node);
+            const value = scalar: {
+                if (operand.toIndex()) |i| if (error_flow.isCall(p.tag(i))) {
+                    if (s.replaying) return error.UnsupportedExpression;
+                    break :scalar try evaluatedScalar(try s.evaluate(bound, i, decl.src_node));
+                };
+                break :scalar try s.scalarExpr(bound.file, operand, &walk, 0, decl.src_node);
+            };
             constant_data.writeBits(lane, try s.scalarBits(value, array.elem.scalar));
         }
         if (array.sentinel) |bits| constant_data.writeBits(bytes[bytes.len - stride ..], bits);
@@ -14301,7 +14307,9 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         .zero_usize, .one_usize => usize_type,
         else => null,
     };
-    return .{ .integer = .{ .number = try p.integer(ref), .ty = ty } };
+    const n = try p.integerLiteral(s.arena, ref);
+    if (n != .small) return error.UnsupportedExpression;
+    return .{ .integer = .{ .number = n.small, .ty = ty } };
 }
 
 fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
