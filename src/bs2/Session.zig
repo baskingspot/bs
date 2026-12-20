@@ -1392,18 +1392,40 @@ const Snapshot = struct {
         return error.UnsupportedBody;
     }
 
+    // Check the current bodies, even when a caller reused its lowering.
+    // Bound the walk on recursive helpers and shared subgraphs.
+    fn arithmeticOnly(s: *const Snapshot, edge: TextReloc, remaining: *u8) bool {
+        if (remaining.* == 0 or edge.kind != .call) return false;
+        remaining.* -= 1;
+        const unit = s.units.getPtr(edge.target) orelse return false;
+        if (!unit.retention.arithmetic_only) return false;
+        for (unit.relocations) |child| if (!s.arithmeticOnly(child, remaining)) return false;
+        return true;
+    }
+
     // A private output is a promise by every direct caller. An exported
     // alias or an address-taken function has callers we cannot check.
     fn checkOutputs(s: *const Snapshot, session: *Session) !void {
         for (s.units.values()) |*u| {
             if (u.retention.privateOutput() != null and u.aliases.items.len != 0) return rejectOutput(session, u);
             for (u.bindings(), u.relocations) |*dep, r| {
+                if (dep.require_arithmetic) {
+                    var remaining: u8 = 64;
+                    if (!s.arithmeticOnly(r, &remaining)) return rejectOutput(session, u);
+                }
                 if (!r.targetsCode()) continue;
                 const callee = s.units.getPtr(r.target) orelse continue;
                 if (callee.retention.packed_link) |link| {
                     if (r.kind != .call or dep.packed_receiver_shift != link.shift) return rejectOutput(session, callee);
                 }
-                if (callee.retention.aligned_output != null and (r.kind != .call or !dep.slice_address)) return rejectOutput(session, callee);
+                if (callee.retention.aligned_output != null) {
+                    if (r.kind != .call or dep.displacement == .unknown) return rejectOutput(session, callee);
+                    if (dep.displacement == .table) {
+                        const input = dep.displacement.table;
+                        const table = s.data.getPtr(u.relocations[input.binding].target) orelse return rejectOutput(session, callee);
+                        if (table.kind != .rodata or table.pointers.len != 0 or table.bytes.len < input.bytes) return rejectOutput(session, callee);
+                    }
+                }
                 const output = callee.retention.scratch_output orelse continue;
                 if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
             }

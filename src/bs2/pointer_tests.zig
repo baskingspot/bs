@@ -14964,6 +14964,34 @@ test "aligned integer results require a slice borrow at every direct call" {
     try tests.checkSource(&s, head ++ tail, "start", 42);
 }
 
+test "aligned offsets recheck table storage and transitive arithmetic on edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const table = " sizes = [_]u16{ 2, 1 };";
+    const arithmetic = "fn displacement(n: usize) usize { return n * 8; }";
+    const body =
+        \\const Header = struct { n: usize };
+        \\fn skip(n: usize) usize { return displacement(n); }
+        \\fn at(base: usize, n: usize) *Header {
+        \\    const addr = base +% 24 -% skip(n);
+        \\    return @ptrFromInt(addr & ~@as(usize, 7));
+        \\}
+        \\fn read(bytes: []usize, index: usize) usize {
+        \\    return at(@intFromPtr(bytes.ptr), sizes[index]).n;
+        \\}
+        \\export fn start() usize {
+        \\    var buf = [_]usize{ 11, 30, 12 };
+        \\    return read(&buf, 0) + read(&buf, 1);
+        \\}
+    ;
+    const good = "const" ++ table ++ arithmetic ++ body;
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("var" ++ table ++ arithmetic ++ body, "start"));
+    const escape = "fn displacement(n: usize) usize { var x = n; return @intFromPtr(&x); }";
+    try testing.expectError(error.UnsupportedBody, s.begin("const" ++ table ++ escape ++ body, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "returning an integer address checks the named record alignment and lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

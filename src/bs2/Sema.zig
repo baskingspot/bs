@@ -1978,6 +1978,7 @@ pub const Retention = struct {
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
     aligned_output: ?Location = null,
+    arithmetic_only: bool = false,
     gather: ?call_borrow.Gather = null,
     dispatch_table: ?u8 = null,
     unused_inputs: call_borrow.Inputs,
@@ -2114,7 +2115,8 @@ pub const Dependency = struct {
     scratch_input: ?u8 = null,
     // Zero passes the intact word; a positive count passes its high lane.
     packed_receiver_shift: ?u8 = null,
-    slice_address: bool = false,
+    displacement: call_borrow.Displacement = .unknown,
+    require_arithmetic: bool = false,
     kind: Kind,
 
     pub const Kind = union(enum) {
@@ -57739,6 +57741,7 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
+    s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
         s.retention.require_wait = read.prove(f, s.bindings.items) orelse {
             s.diagnostic = .at(s.file.path, .{ .line = s.caller.decl.src_line + 1 + read.site.line, .column = read.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" });
@@ -60709,7 +60712,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         try s.requirePackedLink(shift);
                     } else {
                         if (s.caller.decl.linkage != .normal or s.in_loop or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
-                        if (!call_borrow.alignedResult(s.values.items, ptr)) return error.UnsupportedBody;
+                        if (!call_borrow.alignedResult(s.values.items, s.arguments.items, s.bindings.items, ptr)) return error.UnsupportedBody;
                         s.retention.aligned_output = .{ .line = s.debugLine().?, .column = s.location.column };
                     }
                 }
@@ -73949,7 +73952,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .sources = sources,
             .scratch_input = frame.scratch_input,
             .packed_receiver_shift = packed_receiver_shift,
-            .slice_address = !sig.c_abi and !sig.variadic and sig.result == .single and s.sliceAddressInput(frame.words()),
+            .displacement = if (!sig.c_abi and !sig.variadic and sig.result == .single) s.sliceAddressInput(frame.words()) else .unknown,
             .kind = .{ .call = sig },
         },
         .scratch = if (frame.scratch_input) |slot| @fromBackingInt(@intCast(frame.inputs[slot])) else null,
@@ -75477,19 +75480,13 @@ fn addressShift(p: *const Program, ref: Inst.Ref) Inst.Ref {
 }
 
 // An integer pair alone does not identify a borrow. Recover the original
-// slice parameter and its length before passing the two words separately.
-fn sliceAddressInput(s: *const Sema, args: []const ir.Ref) bool {
-    if (args.len != 2) return false;
+// slice parameter and check the displacement separately.
+fn sliceAddressInput(s: *const Sema, args: []const ir.Ref) call_borrow.Displacement {
+    if (args.len != 2) return .unknown;
     const values = s.values.items;
     const base = call_borrow.alignedBase(values, args[0]) orelse args[0];
-    if (values[base].kind != .parameter) return false;
-    var count = args[1];
-    if (values[count].kind == .binary) {
-        const op = values[count].kind.binary;
-        if (op.op != .mul or values[op.rhs].kind != .constant) return false;
-        count = op.lhs;
-    }
-    return s.sliceInputLength(base) == count;
+    if (values[base].kind != .parameter) return .unknown;
+    return call_borrow.displacement(values, s.blocks.items, args[1], s.sliceInputLength(base) orelse return .unknown);
 }
 
 fn sliceInputLength(s: *const Sema, base: ir.Ref) ?ir.Ref {

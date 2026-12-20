@@ -281,16 +281,79 @@ pub fn alignedBase(values: []const ir.Value, address: ir.Ref) ?ir.Ref {
     return value.binary.lhs;
 }
 
-pub fn alignedResult(values: []const ir.Value, address: ir.Ref) bool {
+pub fn alignedResult(values: []const ir.Value, args: []const ir.Ref, bindings: anytype, address: ir.Ref) bool {
     var base = alignedBase(values, address) orelse return false;
     while (values[base].kind == .binary) {
         const op = values[base].kind.binary;
         if (op.op != .add_wrap and op.op != .sub_wrap) return false;
-        const offset = values[op.rhs].kind;
+        var offset = values[op.rhs].kind;
+        if (offset == .call) {
+            const call = offset.call;
+            if (call.target != null or call.len != 1) return false;
+            const binding = bindingIndex(bindings, op.rhs) orelse return false;
+            bindings[binding].dependency.require_arithmetic = true;
+            offset = values[args[call.start]].kind;
+        }
         if (offset != .constant and !(offset == .parameter and offset.parameter == 1)) return false;
         base = op.lhs;
     }
     return values[base].kind == .parameter and values[base].kind.parameter == 0;
+}
+
+// A displacement helper must not introduce an address from a different
+// frame or a memory read. Session checks its direct callees on each edit.
+pub fn arithmeticOnly(f: ir.Function) bool {
+    if (f.naked != null) return false;
+    for (f.values) |v| switch (v.kind) {
+        .parameter, .constant, .binary, .unary, .shift, .bit_count, .merge, .loop_param, .overflow, .check_overflow, .widen, .widen_signed, .narrow, .narrow_signed, .nonnegative, .copy => {},
+        .call => |c| if (c.target != null or c.variadic) return false,
+        else => return false,
+    };
+    return true;
+}
+
+pub const Displacement = union(enum) { unknown, length, table: struct { binding: u32, bytes: u32 } };
+
+// The index picks a value, not an address. Only accept a typed indexed
+// load and integer widening or masking of its value. The final image must
+// still place the table in read-only storage without relocations.
+pub fn displacement(values: []const ir.Value, blocks: []const ir.Block, word: ir.Ref, len: ir.Ref) Displacement {
+    if (word == len) return .length;
+    var ref = word;
+    while (true) switch (values[ref].kind) {
+        .binary => |op| return if (op.op == .mul and op.lhs == len and values[op.rhs].kind == .constant) .length else .unknown,
+        .widen => |src| ref = src,
+        .shift => |shift| {
+            if (values[shift.count].kind != .constant) return .unknown;
+            ref = shift.operand;
+        },
+        .load => |load| {
+            if (!load.numeric_field or load.is_volatile or load.offset != 0) return .unknown;
+            const ptr = values[load.ptr].kind;
+            if (ptr != .binary or ptr.binary.op != .add or ptr.binary.pointer_check != .offset) return .unknown;
+            const base = values[ptr.binary.lhs].kind;
+            if (base != .data) return .unknown;
+            const scaled = values[ptr.binary.rhs].kind;
+            if (scaled != .binary or scaled.binary.op != .mul) return .unknown;
+            const stride = values[scaled.binary.rhs].kind;
+            if (stride != .constant or stride.constant != @backingInt(values[ref].width) / 8) return .unknown;
+            // A raw many-pointer offset also has .offset. Require a dominating
+            // bounds check and compare its extent with the current data atom.
+            var start: ir.Ref = 0;
+            for (blocks) |block| {
+                if (block.end > load.ptr) break;
+                start = block.end;
+            }
+            for (values[start..load.ptr]) |v| {
+                if (v.kind != .bounds or v.kind.bounds.inclusive or v.kind.bounds.index != scaled.binary.lhs) continue;
+                const limit = values[v.kind.bounds.len].kind;
+                if (limit != .constant or limit.constant > std.math.maxInt(u32) / stride.constant) continue;
+                return .{ .table = .{ .binding = base.data, .bytes = @intCast(limit.constant * stride.constant) } };
+            }
+            return .unknown;
+        },
+        else => return .unknown,
+    };
 }
 
 // A static address alone is insufficient: a mutable global can contain
