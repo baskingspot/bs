@@ -1,4 +1,5 @@
 const std = @import("std");
+
 const Tag = @import("frontend").Zir.Inst.Tag;
 
 // Diagnostics need only the first hole and whether every lane is a hole.

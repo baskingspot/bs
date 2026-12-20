@@ -1352,11 +1352,10 @@ const Reader = struct {
         const tags = r.zir.instructions.items(.tag);
         if (body.len >= 5 and tags[@backingInt(body[1])] == .store_node and tags[@backingInt(body[end - 2])] == .for_len and
             body[end - 1].toRef() == value and switch (tags[@backingInt(body[0])]) {
-                .alloc_comptime_mut => tags[@backingInt(body[end - 1])] == .block_inline,
-                .alloc => tags[@backingInt(body[end - 1])] == .loop,
-                else => false,
-            })
-        {
+            .alloc_comptime_mut => tags[@backingInt(body[end - 1])] == .block_inline,
+            .alloc => tags[@backingInt(body[end - 1])] == .loop,
+            else => false,
+        }) {
             const data = r.zir.instructions.items(.data);
             const store = r.zir.extraData(Inst.Bin, data[@backingInt(body[1])].pl_node.payload_index).data;
             if (data[@backingInt(body[0])].un_node.operand != .usize_type or store.lhs != body[0].toRef() or store.rhs != .zero_usize) return error.UnsupportedExpression;

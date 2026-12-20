@@ -9,6 +9,7 @@ const ir = @import("ir");
 
 const Frame = @import("Frame.zig");
 const Callbacks = @import("root.zig").Callbacks;
+const Inputs = @import("root.zig").Inputs;
 
 const Place = enum { caller, global, local };
 const Edit = struct { field: u1, use: enum { discard, store, return_pointer } };
@@ -53,7 +54,7 @@ test "copying input bytes and saving the input address have different loan effec
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var bytes: @import("root.zig").Inputs = .empty;
+    var bytes: Inputs = .empty;
     bytes.set(0);
     for ([_]ir.Ref{ 2, 0 }) |saved| {
         const body = try analyze(a, &.{

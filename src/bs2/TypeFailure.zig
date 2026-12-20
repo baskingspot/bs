@@ -1,13 +1,16 @@
 //! Recover a failed type requirement without evaluating another declaration.
 //! Only direct ZIR values and file bindings with known types are evidence.
+
 const std = @import("std");
+
 const aggregate = @import("aggregate");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
-const names = @import("names");
 const namespace = @import("local_namespace");
+const names = @import("names");
+
 const File = @import("Files.zig").File;
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
@@ -66,7 +69,8 @@ fn function(t: TypeFailure, decl: Program.Decl) !?[]const u8 {
         .inferred_from = if (info.inferred_error_set) try t.arena.print("{s}.{s}", .{ try t.file.typePrefix(t.arena), p.zir.nullTerminatedString(decl.name) }) else null,
         .result = if (info.ret_ty_is_generic) "anytype" else primitive(info.ret_ty_ref) orelse return null,
     };
-    return try f.spell(t.arena);
+    const name = try f.spell(t.arena);
+    return name;
 }
 
 fn mismatch(t: TypeFailure, node: Ast.Node.Index, expected: []const u8, found: []const u8) !Diagnostic {
@@ -94,7 +98,8 @@ fn expression(t: TypeFailure, node: Ast.Node.Index, operand: Inst.Ref, scope: ?n
                     var buf: [2]Ast.Node.Index = undefined;
                     const args = p.tree.builtinCallParams(&buf, node) orelse return null;
                     if (args.len != 2) return null;
-                    return try t.mismatch(args[1], primitive(cast.dest_type) orelse return null, "type");
+                    const d = try t.mismatch(args[1], primitive(cast.dest_type) orelse return null, "type");
+                    return d;
                 },
                 .decl_val => {
                     const binding = names.lookup(&p.zir, &p.decls, scope, p.data(i).str_tok.get(p.zir)) catch return null;
@@ -109,7 +114,8 @@ fn expression(t: TypeFailure, node: Ast.Node.Index, operand: Inst.Ref, scope: ?n
             }
         },
     };
-    return try t.mismatch(node, "type", found);
+    const diagnostic = try t.mismatch(node, "type", found);
+    return diagnostic;
 }
 
 pub fn fields(t: TypeFailure, owner: Inst.Index) !?Diagnostic {

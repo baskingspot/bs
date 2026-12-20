@@ -18,7 +18,6 @@ const bit_cast = @import("bit_cast");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const LogValue = @import("compile_log").Value;
-const undefined_math = @import("undefined_math");
 const comptime_call = @import("comptime_call");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -66,6 +65,7 @@ const Literal = Int.Literal;
 const Layout = @import("types").Layout;
 const NumericCast = @import("types").NumericCast;
 const Unary = @import("types").Unary;
+const undefined_math = @import("undefined_math");
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
@@ -80,15 +80,16 @@ const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
 const LayoutLoop = @import("LayoutLoop.zig");
-const TypeFailure = @import("TypeFailure.zig");
 const linux_calls = @import("linux_calls.zig");
 const LoopWrites = @import("LoopWrites.zig");
 const MemoryOp = @import("MemoryOp.zig");
 const pointer = @import("pointer.zig");
 const PointerMethod = @import("PointerMethod.zig");
+const PointerMismatch = @import("PointerMismatch.zig");
 const Program = @import("Program.zig");
 const TupleField = Program.TupleField;
 const TupleShape = @import("TupleShape.zig");
+const TypeFailure = @import("TypeFailure.zig");
 
 pub const decode = integer_ir.decode;
 
@@ -5984,7 +5985,10 @@ fn anonymousVariable(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
     const target = ty.type_value;
     if (value == .float_literal or (value == .integer and value.integer == .literal)) {
-        if (target.extendedFloat() or target.wordPair() != null) return try s.runtimeWidePayload(target, value);
+        if (target.extendedFloat() or target.wordPair() != null) {
+            const payload = try s.runtimeWidePayload(target, value);
+            return payload;
+        }
         if (target.indirectInt()) |int| {
             const ptr = try s.wordPointer(.{ .integer = int }, value);
             return indirectLocal(target, try s.add(.{ .width = .qword, .kind = .{ .copy = ptr } }));
@@ -8095,7 +8099,8 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         s.variables.shrinkRetainingCapacity(count);
         for (s.variables.keys(), s.variables.values()) |key, *v| v.* = last.vars.get(key) orelse return error.UnsupportedBody;
         try dest.finish(s);
-        return try value.loadResult(s, inst);
+        const joined = try value.loadResult(s, inst);
+        return joined;
     }
     if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
@@ -15184,7 +15189,8 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             if (p.hasComptimeField(owner)) return null;
             _ = try p.scalarBody(body);
             try s.visit(walk.reached.items);
-            return try s.constructedRecord(bound.file.declaration(index), initializer);
+            const constructed = try s.constructedRecord(bound.file.declaration(index), initializer);
+            return constructed;
         };
         if (bound.index) |index| if (p.tag(initializer) == .block or p.tag(initializer) == .field_call) {
             var selection: ScalarWalk = .{};
@@ -16566,7 +16572,7 @@ fn partialVectorLog(s: *Sema, inst: Inst.Index) !?LogValue {
         const y = r orelse continue;
         if (concreteFloat(child)) {
             const n = if (child.extendedFloat()) blk: {
-                const left = Program.ExtendedFloat.fromBits(child.ref, x.small);
+                const left: Program.ExtendedFloat = .fromBits(child.ref, x.small);
                 if (tag == .negate) break :blk -left.widen();
                 break :blk (try foldExtended(try floatArithmetic(tag), left, .fromBits(child.ref, y.small))).widen();
             } else blk: {
@@ -31995,7 +32001,10 @@ fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
 fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.localAt(ref, depth)) |local| return local;
     const p = &s.file.program;
-    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .typeof_builtin) return try s.typeQuery(i, &.{}, &.{});
+    if (referenceBase(p, ref).toIndex()) |i| if (p.tag(i) == .typeof_builtin) {
+        const ty = try s.typeQuery(i, &.{}, &.{});
+        return ty;
+    };
     return null;
 }
 
@@ -35154,7 +35163,6 @@ fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u3
 }
 
 const Conversion = pointer_type.Conversion;
-const PointerMismatch = @import("PointerMismatch.zig");
 
 // Nested and segmented pointers can fail signature lowering before the
 // conversion using that parameter is reached.
@@ -38577,7 +38585,8 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         const member = try aggregate.member(&source.zir, parent.index, name) orelse return error.MissingMember;
         const body = member.payload.body orelse return null;
         const child = namespace.structIndex(&source.zir, try source.result(body)) orelse return null;
-        return try s.unionRecord(parent.file, parent.index, child);
+        const nested = try s.unionRecord(parent.file, parent.index, child);
+        return nested;
     }
     if (s.locals.get(owner.toRef())) |local| if (local == .record_type) {
         const record = local.record_type.record;
@@ -46143,50 +46152,51 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const source_ref = referenceBase(&s.file.program, lhs);
     const storage = if (op == .slice_end and source_ref != lhs and source_ref.toIndex() != null and s.file.program.tag(source_ref.toIndex().?) == .field_ptr)
         try s.infer(source_ref, depth + 1, null)
-    else (s.localAt(lhs, depth + 1) catch |err| {
-        if (err == error.Uninitialized) return s.invalidProjection(i, lhs, null, err);
-        return err;
-    }) orelse blk: {
-        const p = &s.file.program;
-        const ref = lhs.toIndex() orelse return error.UnsupportedExpression;
-        if (p.tag(ref) == .decl_ref and (op == .slice_start or op == .slice_end)) {
-            const found = try s.caller.lookup(try p.declName(lhs));
-            if (found != .file) return error.UnsupportedExpression;
-            const decl = p.decls.values()[found.file];
-            if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedExpression;
-            const body = decl.value_body orelse return error.UnsupportedExpression;
-            for (body) |step| switch (p.tag(step)) {
-                .decl_ref, .validate_ref_ty, .break_inline => {},
+    else
+        (s.localAt(lhs, depth + 1) catch |err| {
+            if (err == error.Uninitialized) return s.invalidProjection(i, lhs, null, err);
+            return err;
+        }) orelse blk: {
+            const p = &s.file.program;
+            const ref = lhs.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(ref) == .decl_ref and (op == .slice_start or op == .slice_end)) {
+                const found = try s.caller.lookup(try p.declName(lhs));
+                if (found != .file) return error.UnsupportedExpression;
+                const decl = p.decls.values()[found.file];
+                if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedExpression;
+                const body = decl.value_body orelse return error.UnsupportedExpression;
+                for (body) |step| switch (p.tag(step)) {
+                    .decl_ref, .validate_ref_ty, .break_inline => {},
+                    else => return error.UnsupportedExpression,
+                };
+                const addr = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
+                if (p.tag(addr) != .decl_ref) return error.UnsupportedExpression;
+                try p.checkDecl(decl);
+                try s.reads.append(s.arena, .declSource(p, found.file));
+                break :blk try s.inferAddress(addr, depth + 1);
+            }
+            if (p.tag(ref) == .ref_deref) return s.invalidProjection(ref, p.data(ref).un_node.operand, null, error.UnsupportedExpression);
+            if (p.tag(ref) != .ref) return s.invalidProjection(i, lhs, null, error.UnsupportedExpression);
+            const operand = p.data(ref).un_tok.operand;
+            const inst = operand.toIndex() orelse return s.invalidProjection(i, operand, null, error.UnsupportedExpression);
+            // In (&value)[lo..hi] AstGen wraps the explicit address in a
+            // second ref. A by-value record already has addressable storage.
+            if (op == .slice_end and p.tag(inst) == .ref) {
+                const value = try s.findLocal(p.data(inst).un_tok.operand) orelse return error.UnsupportedExpression;
+                if (value != .record or value.record.borrow != .none) return error.UnsupportedExpression;
+                break :blk value;
+            }
+            // AstGen requests a reference even for a read of a temporary. Keep
+            // the computed lanes as values, never as addressable vector storage.
+            if (op != .elem_ptr_load) return error.UnsupportedExpression;
+            switch (p.tag(inst)) {
+                .extended => if (p.data(inst).extended.opcode != .select) return error.UnsupportedExpression,
+                .int_from_ptr, .ptr_from_int => {},
+                .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .shl_sat, .negate, .bit_and, .bit_or, .xor => {},
                 else => return error.UnsupportedExpression,
-            };
-            const addr = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(addr) != .decl_ref) return error.UnsupportedExpression;
-            try p.checkDecl(decl);
-            try s.reads.append(s.arena, .declSource(p, found.file));
-            break :blk try s.inferAddress(addr, depth + 1);
-        }
-        if (p.tag(ref) == .ref_deref) return s.invalidProjection(ref, p.data(ref).un_node.operand, null, error.UnsupportedExpression);
-        if (p.tag(ref) != .ref) return s.invalidProjection(i, lhs, null, error.UnsupportedExpression);
-        const operand = p.data(ref).un_tok.operand;
-        const inst = operand.toIndex() orelse return s.invalidProjection(i, operand, null, error.UnsupportedExpression);
-        // In (&value)[lo..hi] AstGen wraps the explicit address in a
-        // second ref. A by-value record already has addressable storage.
-        if (op == .slice_end and p.tag(inst) == .ref) {
-            const value = try s.findLocal(p.data(inst).un_tok.operand) orelse return error.UnsupportedExpression;
-            if (value != .record or value.record.borrow != .none) return error.UnsupportedExpression;
-            break :blk value;
-        }
-        // AstGen requests a reference even for a read of a temporary. Keep
-        // the computed lanes as values, never as addressable vector storage.
-        if (op != .elem_ptr_load) return error.UnsupportedExpression;
-        switch (p.tag(inst)) {
-            .extended => if (p.data(inst).extended.opcode != .select) return error.UnsupportedExpression,
-            .int_from_ptr, .ptr_from_int => {},
-            .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .shl_sat, .negate, .bit_and, .bit_or, .xor => {},
-            else => return error.UnsupportedExpression,
-        }
-        break :blk try s.infer(operand, depth + 1, null);
-    };
+            }
+            break :blk try s.infer(operand, depth + 1, null);
+        };
     const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const single = storage == .pointer or storage == .incomplete_pointer or (storage == .record and storage.record.borrow != .none);
     if (single and op == .slice_start) return s.typeDiagnostic(node, "slice of single-item pointer must be bounded", .{}, &.{});
@@ -65448,7 +65458,8 @@ const PointerPeer = struct {
     }
 
     fn volatileView(ptr: ir.Ref, elem: Program.Element, array_len: ?u32, slice_len: ?ir.Ref, attrs: pointer.Attributes, local: bool) Local {
-        assert(attrs.is_volatile and (array_len == null) != (slice_len == null));
+        assert(attrs.is_volatile);
+        assert((array_len == null) != (slice_len == null));
         const peer: PointerPeer = .{ .elem = elem, .facts = .{
             .kind = if (array_len != null) .array else .slice,
             .len = array_len,
@@ -66603,7 +66614,10 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
             // Outside the parent there is no member symbol. A by-value
             // argument can still carry the exact record into an expansion.
             const scope = s.caller.enclosing orelse return null;
-            if (scope.factory == f.parent) return try scope.factoryMember(s.symbols, record);
+            if (scope.factory == f.parent) {
+                const ty = try scope.factoryMember(s.symbols, record);
+                return ty;
+            }
             // A method may have rebound the enclosing factory. Recover the
             // member only if its declaration and all captures still match.
             const factory = scope.factory orelse return null;
@@ -66611,7 +66625,8 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope };
             const member = try factory.memberRecord(s.symbols, &file.program, record.name, &params) orelse return null;
             if (!member.sameType(record)) return null;
-            return try scope.factoryMember(s.symbols, member);
+            const rebound = try scope.factoryMember(s.symbols, member);
+            return rebound;
         }
         break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
     } else if (record.fileOwned()) identity: {
@@ -68945,7 +68960,8 @@ fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Pro
     if (p.tag(i) != .array_init and p.tag(i) != .array_init_anon) return null;
     const array = try aggregate.arrayInit(&p.zir, i);
     if (array.ty != call.toRef() and array.ty != .none) return error.UnsupportedExpression;
-    return try s.vectorNumbers(array, depth, ty);
+    const numbers = try s.vectorNumbers(array, depth, ty);
+    return numbers;
 }
 
 fn vectorNumbers(s: *Sema, array: aggregate.ArrayInit, depth: u32, ty: Program.Vector) !Program.Argument {
@@ -83681,7 +83697,8 @@ fn capturedNumber(s: *Sema, ref: Inst.Ref, materialize: bool) !?Local {
         .vector_arg, .wide_int, .spill, .extended_float => if (!materialize) return null,
         else => return null,
     }
-    return try s.capturedScalar(scope.owner, capture);
+    const scalar = try s.capturedScalar(scope.owner, capture);
+    return scalar;
 }
 
 // Inspect the initializer, never the Debug fill pattern: 0xaa is also

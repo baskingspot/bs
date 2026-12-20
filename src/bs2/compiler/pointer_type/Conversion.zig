@@ -3,6 +3,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const Kind = @import("Peers.zig").Kind;
 const Peer = @import("Peers.zig").Peer;
 
 const Conversion = @This();
@@ -154,9 +155,9 @@ fn sentinelNote(c: Conversion, arena: Allocator, kind: []const u8) ![]const u8 {
     return arena.print("destination {s} requires '{d}' sentinel", .{ kind, c.to.ptr.sentinel.? });
 }
 
-const Erasure = enum { double, slice, optional };
+pub const Erasure = enum { double, slice, optional };
 
-pub fn implicitErasure(kind: @import("Peers.zig").Kind, pointer_element: bool) ?Erasure {
+pub fn implicitErasure(kind: Kind, pointer_element: bool) ?Erasure {
     if (kind != .array and pointer_element) return .double;
     return if (kind == .slice) .slice else null;
 }
@@ -181,7 +182,7 @@ pub fn explainErasure(c: Conversion, arena: Allocator) !?Message {
     };
 }
 
-const Stored = enum { representation, nullable, sentinel, child };
+pub const Stored = enum { representation, nullable, sentinel, child };
 
 // A pointer read through a mutable slot must also be safe to write back.
 pub fn stored(c: Conversion, writable: bool) ?Stored {
@@ -250,7 +251,7 @@ test "implicit and explicit pointer conversions blame different qualifiers first
 
 test "only slices and pointers to arrays supply an implicit slice bound" {
     const dst: Type = .{ .elem = "u16", .natural = 2, .ptr = .{ .kind = .slice, .writable = false } };
-    for (std.enums.values(@import("Peers.zig").Kind)) |kind| {
+    for (std.enums.values(Kind)) |kind| {
         var c: Conversion = .{ .from = dst, .to = dst };
         c.from.ptr.kind = kind;
         if (kind == .array) c.from.ptr.len = 3;

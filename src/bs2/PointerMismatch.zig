@@ -1,14 +1,21 @@
 //! Recover a rejected pointer conversion from ZIR when a slot or parameter
 //! has no runtime representation. Never evaluate the initializer a second time.
+
 const std = @import("std");
+
+const aggregate = @import("aggregate");
+const backend = @import("backend");
+const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
+const namespace = @import("local_namespace");
 const Conversion = @import("pointer_type").Conversion;
 const Peer = @import("pointer_type").Peers.Peer;
+
+const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
-const pointer = @import("pointer.zig");
 
 const Shape = struct {
     outer: ?Conversion.Type = null,
@@ -19,7 +26,7 @@ const Shape = struct {
     fn wrap(child: Shape, s: *Sema, facts: Peer) !Shape {
         const inner = child.outer orelse {
             const elem = if (child.owner) |owner| try s.containerName(s.file, owner) else try s.typeSpelling(.{ .ref = child.leaf });
-            const natural = if (child.owner != null or child.leaf == .anyopaque_type) 1 else (try Program.intType(child.leaf)).abiAlignment(&@import("backend").target(s.files.abi, s.files.cpu));
+            const natural = if (child.owner != null or child.leaf == .anyopaque_type) 1 else (try Program.intType(child.leaf)).abiAlignment(&backend.target(s.files.abi, s.files.cpu));
             return .{ .outer = .{ .ptr = facts, .elem = elem, .natural = natural }, .leaf = child.leaf, .owner = child.owner };
         };
         if (child.inner != null or child.owner != null) return error.UnsupportedSignature;
@@ -51,7 +58,7 @@ fn describe(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
         },
         .decl_val => {
             const decl = p.decls.get(try p.declName(ty)) orelse return error.UnsupportedSignature;
-            const owner = @import("local_namespace").container(&p.zir, decl) orelse return error.UnsupportedSignature;
+            const owner = namespace.container(&p.zir, decl) orelse return error.UnsupportedSignature;
             if (p.data(owner).extended.opcode != .opaque_decl) return error.UnsupportedSignature;
             return .{ .leaf = ty, .owner = owner };
         },
@@ -98,7 +105,7 @@ fn source(s: *Sema, ref: Inst.Ref, depth: u8) anyerror!Shape {
         },
         .ref, .alloc_mut => {
             const child = if (p.tag(i) == .ref)
-                try source(s, @import("aggregate").pointerInitializer(&p.zir, p.data(i).un_tok.operand), depth + 1)
+                try source(s, aggregate.pointerInitializer(&p.zir, p.data(i).un_tok.operand), depth + 1)
             else
                 try describe(s, p.data(i).un_node.operand, 0);
             const facts: Peer = .{ .kind = .single, .writable = p.tag(i) == .alloc_mut };
@@ -224,7 +231,7 @@ pub fn check(s: *Sema, baseline: Ast.Node.Index, body: []const Inst.Index, faile
             const operand = pair.rhs.toIndex() orelse continue;
             if (p.tag(operand) != .as_node and p.tag(operand) != .load) continue;
             const origin = if (p.tag(operand) == .load) p.data(operand).un_node.operand.toIndex() orelse continue else operand;
-            if (@import("expression_site").instruction(p.zir, baseline, origin.toRef()) != site) continue;
+            if (expression_site.instruction(p.zir, baseline, origin.toRef()) != site) continue;
         };
         if (try mismatch(s, node, dest, pair.rhs)) return true;
     }

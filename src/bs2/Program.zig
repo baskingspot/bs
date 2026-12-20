@@ -1234,8 +1234,10 @@ fn tupleParameter(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const 
         if (@TypeOf(resolver) != @TypeOf(null)) for (body[0 .. body.len - 2]) |inst| {
             if (p.tag(inst) != .ptr_type) continue;
             const ptr = try pointer.decode(&p.zir, inst.toRef()) orelse continue;
-            if (ptr.passing == .slice and p.tag(ptr.elem.toIndex() orelse continue) == .decl_val)
-                return try resolver.tupleResult(i, &.{}, &.{});
+            if (ptr.passing == .slice and p.tag(ptr.elem.toIndex() orelse continue) == .decl_val) {
+                const tuple = try resolver.tupleResult(i, &.{}, &.{});
+                return tuple;
+            }
         };
     }
     if (!p.isTupleDecl(i)) return null;
@@ -5862,7 +5864,7 @@ pub const Factory = struct {
     }
 
     // Only Sema's sibling lookup can demand checks in the child's scope.
-    const Use = enum { demand, probe, layout_only };
+    pub const Use = enum { demand, probe, layout_only };
 
     pub fn structDecl(p: *const Program, decl: Decl, use: Use) !?Inst.Index {
         try p.checkDecl(decl);
