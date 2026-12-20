@@ -14208,6 +14208,29 @@ test "allocator byte ranges cast to slices of tagged unions" {
     try tests.checkSource(&s, head ++ "8, 95" ++ tail, "start", error.UnexpectedRemainder);
 }
 
+test "byte array pointers borrow auto records including empty ones without dropping const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Empty = struct {};
+        \\const Word = struct { n: u32 };
+        \\fn empty(p: *const Empty) *const [0]u8 { return @ptrCast(p); }
+        \\fn bytes(p:
+    ;
+    const tail =
+        \\) *align(4) [4]u8 { return @ptrCast(@alignCast(p)); }
+        \\export fn start() u32 {
+        \\    const zero = Empty{};
+        \\    if (empty(&zero).len != 0) return 1;
+        \\    var word = Word{ .n = 0x12345678 };
+        \\    bytes(&word)[1] = 0xab;
+        \\    return word.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " *Word" ++ tail, "start", 0x1234ab78);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " *const Word" ++ tail, "start"));
+}
+
 test "zero-sized casts distinguish identity from an unknown destination count" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

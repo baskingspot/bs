@@ -36528,7 +36528,7 @@ const PointerCast = struct {
                 break :blk .{ v.ptr, elem.layout().size, v.writable, !v.borrowed };
             } else if (source == .record) blk: {
                 const r = source.record;
-                if (r.ty.kind != .@"extern" or r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
+                if (r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
                 if (dst.alignment != null) try checkAlignment(.{ .record = r.ty }, r.field_alignment, dst.alignment);
                 break :blk .{ r.ptr, r.ty.layout.size, r.borrow == .writable, r.local_projection };
             } else blk: {
