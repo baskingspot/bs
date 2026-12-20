@@ -1151,6 +1151,18 @@ pub fn builtinDecl(files: *const Files, name: []const u8) bool {
 /// Follow a reflected type without demanding its layout. An alias starts
 /// in its declaring scope. A qualified name cannot fall back to the file.
 pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !MemberType {
+    return switch (try files.memberTypeOrCall(scratch, caller, enclosing, target, reached, origin)) {
+        .ty => |ty| ty,
+        .call => error.ExpectedNamespace,
+    };
+}
+
+pub const MemberTypeOrCall = union(enum) {
+    ty: MemberType,
+    call: struct { file: *const File, index: usize },
+};
+
+pub fn memberTypeOrCall(files: *Files, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !MemberTypeOrCall {
     var file = caller;
     var scope = enclosing;
     var prefix: ?[]const u8 = null;
@@ -1201,6 +1213,11 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 const value = try files.aliasValue(scratch, p, decl, decl.type_body != null, reached);
                 const ty = value.ref;
                 if (!(ty == .void_type and value.steps.len == 0) and !try p.membershipType(value.body, ty)) {
+                    // Only Sema can specialize a call. Keep its declaring file after re-exports.
+                    if (binding == .file and rest == fields.len and decl.type_body == null) {
+                        if (ty.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call)
+                            return .{ .call = .{ .file = file, .index = binding.file } };
+                    }
                     try checkAlias(p, value.steps, ty);
                     const alias = try names.read(&p.zir, ty, null, fields[0..rest]);
                     start = alias.start;
@@ -1220,7 +1237,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 break :blk ty;
             },
         };
-        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix, .parent = parent, .baseline = baseline };
+        if (rest == fields.len) return .{ .ty = .{ .file = file, .ref = ref, .prefix = prefix, .parent = parent, .baseline = baseline } };
         start = .{ .decl = fields[rest] };
         origin.* = origins[rest];
         rest += 1;

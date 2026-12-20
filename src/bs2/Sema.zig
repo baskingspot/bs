@@ -57233,6 +57233,13 @@ const PointerLayout = struct {
         }
 
         fn elementType(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Files.MemberType {
+            return switch (try elementTypeOrCall(body, s, file, scope, i, reached)) {
+                .ty => |ty| ty,
+                .call => error.ExpectedNamespace,
+            };
+        }
+
+        fn elementTypeOrCall(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Files.MemberTypeOrCall {
             const p = &file.program;
             const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
             var ty: Files.MemberType = .direct(file, arg);
@@ -57243,13 +57250,15 @@ const PointerLayout = struct {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try SetWalk.path(p, body[0 .. body.len - 1], arg, &fields);
                 var origin: Files.Origin = .empty;
-                ty = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+                const result = try s.files.memberTypeOrCall(s.arena, file, scope, path, reached, &origin);
+                if (result == .call) return result;
+                ty = result.ty;
             }
             if (ty.ref != .void_type and namespace.containerIndex(&ty.file.program.zir, ty.ref) == null) {
                 if (ty.ref.toIndex() != null) return error.UnsupportedSignature;
                 _ = try ty.file.program.typeValue(ty.ref).scalar();
             }
-            return ty;
+            return .{ .ty = ty };
         }
     };
 
@@ -57634,7 +57643,7 @@ const PointerLayout = struct {
 
     const ForwardedType = struct { param: Inst.Ref, value: Program.Argument };
 
-    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
+    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) anyerror![]const Program.Argument {
         const p = &file.program;
         const callee = &target.file.program;
         var site: Program.generic.Site = .declaration;
@@ -57681,7 +57690,13 @@ const PointerLayout = struct {
                 arg.* = slice;
                 continue;
             }
-            const ty = try BoundFactory.elementType(argument, s, file, scope, call.inst, reached);
+            const result = try BoundFactory.elementTypeOrCall(argument, s, file, scope, call.inst, reached);
+            if (result == .call) {
+                const record = try s.factoryRecordAt(result.call.file, result.call.index, reached) orelse return error.ExpectedNamespace;
+                arg.* = .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
+                continue;
+            }
+            const ty = result.ty;
             if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |inst| {
                 try checkFactory(&ty.file.program.zir, inst);
                 if (ty.file.program.zir.getStructDecl(inst).captures.len != 0) return error.UnsupportedCapture;

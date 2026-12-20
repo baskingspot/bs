@@ -5,6 +5,46 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fieldParentPtr follows a re-exported factory argument across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const make = "fn Make(comptime n: usize) type { return struct { pub const width = n; }; }";
+    const alias = "const Item = Make(9);";
+    const api = "const Item = @import(\"impl.zig\").Item;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn Storage(comptime T: type, comptime skip: comptime_int) type {
+        \\    return union {
+        \\        data: Data,
+        \\        const Data = struct { bytes: [T.width - skip]u8 };
+        \\    };
+        \\}
+        \\const Choice = union(enum) { a: Storage(api.Item, 2), b: u8 };
+        \\const Leaf = struct { n: u8 };
+        \\const Parent = struct { choice: Choice, child: Leaf };
+        \\fn offset(child: *Leaf) usize {
+        \\    const parent: *Parent = @alignCast(@fieldParentPtr("child", child));
+        \\    return @intFromPtr(child) - @intFromPtr(parent);
+        \\}
+        \\export fn start() usize {
+        \\    var storage: [64]u8 = undefined;
+        \\    return offset(@ptrCast(&storage[32]));
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub " ++ api },
+        .{ .path = "impl.zig", .bytes = make ++ "pub " ++ alias },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[2].bytes = make ++ "pub const Item = Make(14);";
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[2].bytes = make ++ alias;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[2].bytes = make ++ "pub " ++ alias;
+    files[1].bytes = api;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "fieldParentPtr accounts for nested union factory captures and checks the child identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
