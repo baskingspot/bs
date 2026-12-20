@@ -8272,7 +8272,7 @@ pub const Signature = struct {
                 }
                 if (arg != .fixed) return error.UnsupportedSignature;
                 sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                return sig.setElement(index, elem);
+                return sig.sliceElement(index, p, elem);
             }
             if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
             if (param.ty.slice.aligned) |inst| {
@@ -8321,11 +8321,11 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .array and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.rowSlice(index, p, ty.type_arg.array.asRow());
+                    return sig.sliceElement(index, p, ty.type_arg.array.asRow());
                 }
                 if (ty == .type_arg and ty.type_arg == .vector and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.rowSlice(index, p, .{ .vector = ty.type_arg.vector });
+                    return sig.sliceElement(index, p, .{ .vector = ty.type_arg.vector });
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -9222,7 +9222,8 @@ pub const Signature = struct {
         }
     }
 
-    fn rowSlice(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
+    fn sliceElement(sig: *Signature, index: usize, p: *const Program, elem: Element) !void {
+        if (elem != .row and elem != .packed_record and elem != .vector) return sig.setElement(index, elem);
         const shape: NestedArray = .{ .len = 0, .elem = elem };
         sig.nested_arrays.set(index);
         sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -11619,7 +11620,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         } else if (decl.linkage == .@"export" and elem == .record and !passing.isMany()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
-        if (passing.isSlice() and elem == .row) try sig.rowSlice(index, p, elem) else sig.setElement(index, elem);
+        if (passing.isSlice()) try sig.sliceElement(index, p, elem) else sig.setElement(index, elem);
         _ = try sig.place(&layout, index);
     }
     if (sig.result.indirectLayout() != null) {

@@ -11393,7 +11393,11 @@ const LayoutQuery = struct {
                         const binding = try q.sema.caller.lookup(name);
                         if (binding != .file) {
                             var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
-                            if (try params.siblingResult(ref)) |member| if (member == .record) break :blk .{ .record = member.record };
+                            if (try params.siblingResult(ref)) |member| switch (member) {
+                                .record => |record| break :blk .{ .record = record },
+                                .packed_type => |ty| break :blk try params.packedStorage(ty),
+                                else => {},
+                            };
                         }
                         if (binding == .file) if (try q.sema.enumTarget(ref)) |e| {
                             _ = try e.runtimeTag();
@@ -15843,6 +15847,12 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
             const decl = p.zir.getDeclaration(index);
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :literal;
             const body = decl.value_body orelse break :literal;
+            if (try NamedParams.integerAlias(p, decl)) |ty| {
+                try p.checkDecl(p.zir.getDeclaration(member));
+                try p.checkDecl(decl);
+                try s.visit(&.{});
+                return .{ .type_value = ty };
+            }
             const root = (try p.result(body)).toIndex() orelse break :literal;
             if (p.tag(root) == .call or p.tag(root) == .field_call) {
                 try p.checkDecl(p.zir.getDeclaration(member));
@@ -22624,12 +22634,17 @@ pub const NamedParams = struct {
 
     pub fn mutableSliceElement(params: *NamedParams, ref: Inst.Ref) !Program.Element {
         const s = params.sema;
+        const p = &params.file.program;
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&params.file.program.zir, ref, null, &fields);
+        const path = try names.read(&p.zir, ref, null, &fields);
+        if (params.enclosing) |scope| if (scope.source == null and scope.factory == null and p.tag(scope.owner) == .extended) {
+            if (try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) != null) return params.manyElement(ref);
+        };
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const def = try s.typeDefinition(params.file, path, &reached);
         if (def.union_name == null) {
             const ty = try s.resolvedType(params.file, path, params.call, def, reached);
+            if (ty == .packed_type) return params.packedStorage(ty.packed_type);
             if (ty != .integer or ty.integer.bits() > 64) return error.UnsupportedSignature;
             return .{ .scalar = .{ .integer = ty.integer } };
         }
@@ -22670,6 +22685,7 @@ pub const NamedParams = struct {
         };
         const ty = try params.signatureType(ref);
         if (ty == .integer and ty.integer.bits() <= 64) return .{ .scalar = .{ .integer = ty.integer } };
+        if (ty == .packed_type) return params.packedStorage(ty.packed_type);
         if (ty == .enum_type) {
             _ = try ty.enum_type.runtimeTag();
             return .{ .enumeration = ty.enum_type };

@@ -341,6 +341,38 @@ test "an inline packed error return joins a folded trap without losing either ex
     try tests.checkSource(&s, source, "trap", error.ReachedUnreachable);
 }
 
+test "packed sibling arrays retain their element and index types through slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Table = struct {
+        \\    const count = 3 * 2;
+        \\    const Item = packed struct(u32) {
+        \\        low: u16, high: u16,
+        \\        pub const Index = u16;
+        \\    };
+        \\    fn edit(items: []Item, ids: []Item.Index) void {
+        \\        items[ids[0]].low += 2;
+        \\    }
+        \\    fn read(items: []const Item, i: u16) u16 {
+        \\        return items[i].high + items[i].low;
+        \\    }
+        \\    fn run(n: u16) u8 {
+        \\        var items: [count]Item = undefined;
+        \\        var ids: [count]Item.Index = undefined;
+        \\        items[count - 1] = .{ .low = 35, .high = 5 };
+        \\        ids[0] = n;
+        \\        edit(&items, &ids);
+        \\        return @intCast(read(&items, n));
+        \\    }
+        \\};
+        \\export fn start() u8 { return Table.run(5); }
+        \\export fn trap() u8 { return Table.run(6); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "trap", error.OutOfBounds);
+}
+
 test "packed array rows preserve the element type and row stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
