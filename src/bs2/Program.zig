@@ -6836,6 +6836,7 @@ pub const Factory = struct {
             const arg = try f.capture(p, slot);
             if (arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout != .@"packed") return arg;
             if (arg == .tuple_layout and arg.tuple_layout.record != null) return arg;
+            if (arg == .explicit_error_record) return arg;
             if (arg != .type_arg and arg != .record_type and arg != .inline_union and arg != .inline_enum) return error.UnsupportedSignature;
             return arg;
         }
@@ -11211,7 +11212,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 continue;
             }
             sig.aggregate_info[index] = .{ .record = null };
-            if (arg == .inline_union or arg == .inline_enum or arg == .inline_struct) {
+            if (arg == .explicit_error_record) {
+                if (@TypeOf(resolver) == @TypeOf(null) or decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
+                const elem = arg.explicit_error_record.elem;
+                if (elem.payload.hasBorrow(.any)) return error.UnsupportedSignature;
+                const saved = try resolver.sema.symbols.create(Result);
+                saved.* = .{ .error_record = .{ .payload = elem.payload, .errors = elem.errors } };
+                sig.passing[index] = .value;
+                sig.scalars[index] = sig.errorParameter(index);
+                sig.aggregate_info[index] = .{ .error_type = saved };
+            } else if (arg == .inline_union or arg == .inline_enum or arg == .inline_struct) {
                 if (@TypeOf(resolver) == @TypeOf(null) or decl.linkage != .normal or c_abi) return error.UnsupportedSignature;
                 sig.passing[index] = .value;
                 sig.setElement(index, switch (arg) {

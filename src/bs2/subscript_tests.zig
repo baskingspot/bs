@@ -188,6 +188,48 @@ test "factory pointer parameters distinguish error union payloads" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "a factory forwards a captured error record parameter in an array literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Entry = struct { word: u64 };
+        \\const Other = struct { word: u64 };
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        mode: u8,
+        \\        fn put(q: *@This(), items: []const Elem) u8 {
+        \\            const saved = items[0];
+        \\            if (saved) |v| return if (v.word == 0x100000007) q.mode else 0 else |e| return if (e == error.Busy) 7 else 8;
+        \\        }
+        \\        fn putOne(q: *@This(), item: Elem) u8 { return q.put(&.{item}); }
+        \\    };
+        \\}
+        \\fn make(mode: u8) error{Absent, Busy}!Entry {
+        \\    if (mode == 1) return error.Busy;
+        \\    if (mode == 2) return error.Absent;
+        \\    return .{ .word = 0x100000007 };
+        \\}
+        \\fn run(mode: u8) u8 {
+        \\    var q = Queue(error{Busy, Blocked, Absent}!Entry){ .mode = 42 };
+        \\    const saved = make(mode);
+        \\    return q.putOne(saved);
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != 7 or run(2) != 8) return 1;
+        \\    return run(0);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    for ([_][2][]const u8{
+        .{ "Busy}!Entry", "Busy}!Other" },
+        .{ "Absent, Busy", "Absent, Busy, Extra" },
+    }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, gpa, source ++ "\x00", edit[0], edit[1]);
+        defer gpa.free(bad);
+        try testing.expectError(error.TypeMismatch, s.begin(bad[0 .. bad.len - 1 :0], "start"));
+    }
+}
+
 test "a factory returns a captured error union through a second error set" {
     var s = Session.init(gpa);
     defer s.deinit();

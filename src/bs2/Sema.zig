@@ -43952,6 +43952,24 @@ fn storeNamedAddress(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Element, 
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = addr.ptr } } });
 }
 
+fn storeErrorRecord(s: *Sema, ptr: ir.Ref, ty: Program.Result, storage: Layout.ErrorUnion, operand: Inst.Ref) !void {
+    var slot: ErrorLocal = .{ .ty = ty, .payload_ptr = try s.fieldPtr(ptr, storage.payload_offset) };
+    const dest: Variable = .{ .ty = .{ .integer = byte }, .error_type = &slot, .ref = null };
+    const code = try dest.operand(s, operand);
+    const bits = try s.coerce(.typed(byte, code), error_int);
+    _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = storage.error_offset, .value = bits } } });
+}
+
+fn loadErrorRecordValue(s: *Sema, ptr: ir.Ref, ty: Program.Result, storage: Layout.ErrorUnion, local: bool) !Local {
+    const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = storage.error_offset } } });
+    return .{ .fallible = .{
+        .ty = ty,
+        .value = try s.intCast(.typed(error_int, bits), byte, false),
+        .result_ptr = try s.fieldPtr(ptr, storage.payload_offset),
+        .borrows_local = local,
+    } };
+}
+
 fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const elem = array.elem;
     if (elem == .type_value and s.evaluation.depth == 0) return s.typeList(array.storage.operands, depth);
@@ -43971,7 +43989,11 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
                 if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
             },
-            .record_address, .const_indirect, .packed_record, .optional_vector, .error_vector, .error_record => return error.UnsupportedBody,
+            .error_record => |r| {
+                if (r.payload.hasBorrow(.any)) return error.UnsupportedBody;
+                try s.storeErrorRecord(try s.fieldPtr(ptr, offset), .{ .error_record = .{ .payload = r.payload, .errors = r.errors } }, r.storage, operand);
+            },
+            .record_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
             .named_address => try s.storeNamedAddress(ptr, offset, elem, operand, depth + 1),
             .optional_address, .optional_record_address => {
                 const value = if (elem == .optional_record_address)
@@ -47226,17 +47248,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
             break :blk s.runtimeOptionalVector(v, ptr, present);
         },
-        .error_record => |r| blk: {
-            // Slices can cross declarations that list the same errors in a
-            // different order. Store the ABI rank, not a field-local index.
-            const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = r.storage.error_offset } } });
-            break :blk .{ .fallible = .{
-                .ty = .{ .error_record = .{ .payload = r.payload, .errors = r.errors } },
-                .value = try s.intCast(.typed(error_int, bits), byte, false),
-                .result_ptr = try s.fieldPtr(ptr, r.storage.payload_offset),
-                .borrows_local = seq.local_storage,
-            } };
-        },
+        .error_record => |r| s.loadErrorRecordValue(ptr, .{ .error_record = .{ .payload = r.payload, .errors = r.errors } }, r.storage, seq.local_storage),
         .error_vector => |v| .{ .fallible = .{
             .ty = .{ .error_vector = .{ .payload = v.payload, .errors = v.errors } },
             .value = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = v.storage.error_offset } } }),
@@ -65646,9 +65658,8 @@ fn errorPointerArgument(s: *Sema, param: Program.Parameter, dest: Program.Result
 }
 
 fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
-    // Record arguments only enter this ABI by success coercion. The word
-    // addresses the caller's snapshot, so no status crosses the call.
     if (ty == .error_record) {
+        if (ty.errors() != null) return s.loadErrorRecordValue(word, ty, try Layout.errorUnion(ty.error_record.payload.layout, Program.ErrorSet.layout), false);
         const payload = try s.arena.create(Local);
         payload.* = .{ .record = .{ .ty = ty.error_record.payload, .ptr = word } };
         return .{ .union_success = payload };
@@ -76738,7 +76749,13 @@ const CallArguments = struct {
                     a.local.data = true;
                     break :blk try s.errorPointerArgument(ty, dest.*, arg, codes);
                 }
-                if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
+                if (dest.* == .error_record) {
+                    if (dest.errors() == null) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
+                    const storage = try Layout.errorUnion(dest.error_record.payload.layout, Program.ErrorSet.layout);
+                    const ptr = try s.stackSpace(storage.layout);
+                    try s.storeErrorRecord(ptr, dest.*, storage, arg);
+                    break :blk ptr;
+                }
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
                 if (dest.* == .error_void) {
                     const status = (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, null)).fallible.value;
