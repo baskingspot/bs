@@ -7,6 +7,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum switch returns null, empty and nonempty string literals as optional slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { missing, other, empty, arrow };
+        \\fn text(tag: Tag) ?[]const u8 {
+        \\    return switch (tag) {
+        \\        .missing, .other => null,
+        \\        .empty => "",
+        \\        .arrow => "=>",
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (text(.other) != null) return 1;
+        \\    if (text(.empty).?.len != 0) return 2;
+        \\    const arrow = text(.arrow).?;
+        \\    if (arrow.len != 2) return 3;
+        \\    return arrow[1];
+        \\}
+    , "start", '>');
+}
+
 test "a terminal conditional fallback joins only the live switch arms" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
