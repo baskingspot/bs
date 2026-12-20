@@ -5080,13 +5080,18 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
     try tests.checkSource(&s,
         \\fn Table(comptime T: type) type {
         \\    return struct {
-        \\        const Entry = packed struct { const Bits = u7; key: Bits, used: u1 };
+        \\        const Entry = packed struct {
+        \\            const Bits = u7;
+        \\            key: Bits, used: u1,
+        \\            pub fn isFree(self: Entry) bool { return @as(u8, @bitCast(self)) == 0; }
+        \\        };
         \\        items: ?[*]Entry = null,
         \\        size: T = 42,
         \\        fn read(self: @This()) T {
         \\            if (self.items == null) return self.size;
         \\            var it = self.items.? + 2;
         \\            it += 1;
+        \\            if (it[0].isFree()) return 0;
         \\            return @intCast(@intFromPtr(it) - @intFromPtr(self.items.?));
         \\        }
         \\    };

@@ -17767,8 +17767,11 @@ const NamedParams = struct {
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
                 if (scope.factory) |f| if (f.nominal) |n| return s.factoryNominal(n);
-                if (scope.parent) |parent| if (p.data(scope.owner).extended.opcode == .enum_decl and namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, p.data(i).extended.small))
-                    return .{ .enum_type = try params.selfEnum(scope) };
+                if (scope.parent) |parent| if (namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, p.data(i).extended.small)) {
+                    if (p.data(scope.owner).extended.opcode == .enum_decl) return .{ .enum_type = try params.selfEnum(scope) };
+                    if (scope.factory == null and p.data(scope.owner).extended.opcode == .struct_decl and isPacked(p, scope.owner.toRef()))
+                        return params.signatureType(scope.owner.toRef());
+                };
                 const capture = namespace.captures(&p.zir, scope.owner)[p.data(i).extended.small].unwrap();
                 if (capture == .decl_val and isPacked(p, scope.owner.toRef())) {
                     if (try params.capturedInteger(p.data(i).extended.small)) |ty| return .{ .integer = try ty.integer() };
