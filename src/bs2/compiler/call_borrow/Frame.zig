@@ -665,13 +665,13 @@ const Address = struct {
     }
 
     inline fn eql(p: Address, q: Address) bool {
-        return p.sameSource(q) and p.via == q.via and p.offset == q.offset and p.first == q.first;
+        return p.sameSource(q) and p.via == q.via and p.offset == q.offset and p.relative == q.relative and p.first == q.first;
     }
 
     inline fn sameSource(p: Address, q: Address) bool {
         return p.base == q.base and p.links == q.links and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
-            p.fragment_only == q.fragment_only and p.allocator == q.allocator and p.relative == q.relative and
+            p.fragment_only == q.fragment_only and p.allocator == q.allocator and
             p.owner == q.owner and p.arena_context == q.arena_context;
     }
 
@@ -821,14 +821,18 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
             if (before.first != from.first) old.from.first = .any;
             if (before.via != from.via) old.from.via = if (from.first == .direct) .any else .deep;
             if (before.offset != from.offset) old.from.offset = .any;
+            if (before.relative != from.relative) old.from.relative = .any;
             return !old.from.eql(before);
         }
         if (old.from.offset != from.offset or !old.from.first.covers(from.first) or !old.from.via.covers(from.via)) continue;
-        if (old.block == .any) return false;
+        if (old.block == .any or (old.block == entry.block and old.words & entry.words != 0)) {
+            if (old.from.relative == .any or old.from.relative == from.relative) return false;
+            old.from.relative = .any;
+            return true;
+        }
         if (old.block != entry.block) continue;
-        if (old.words & entry.words != 0) return false;
         // A new destination word needs its own, possibly narrower, source.
-        if (old.from.first != from.first or old.from.via != from.via) continue;
+        if (old.from.first != from.first or old.from.via != from.via or old.from.relative != from.relative) continue;
         old.words |= entry.words;
         return true;
     }
@@ -844,9 +848,14 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var siblings: usize = 0;
     for (list.items) |*old| {
         if (!old.sameSource(item) or old.via != item.via or old.first != item.first) continue;
-        if (old.offset == .any or old.offset == item.offset) return false;
+        if ((old.offset == .any or old.offset == item.offset) and (old.relative == .any or old.relative == item.relative)) return false;
         siblings += 1;
-        if (siblings >= 4) item.offset = .any;
+        // Advancing a cursor in a loop can change its position within the
+        // extent even when its absolute offset is already unknown.
+        if (siblings >= 4) {
+            item.offset = .any;
+            item.relative = .any;
+        }
     }
     if (list.items.len >= max_paths) return error.TooComplex;
     try list.append(a, item);

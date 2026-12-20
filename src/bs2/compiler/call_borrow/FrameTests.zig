@@ -1484,6 +1484,36 @@ test "Allocator.alloc can return a pointer into the buffer supplied by its calle
     }
 }
 
+test "advancing an allocated cursor in place converges without losing a late local" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |publish| {
+        const body = try allocatorCall(a, .alloc, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 64 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 3, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 6, .offset = 0, .value = 5 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 6, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 8, .rhs = 9, .pointer_check = .offset } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 6, .offset = 0, .value = 10 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 6, .offset = if (publish) 0 else 8, .value = 6 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 6, .offset = 0 } } },
+        }, &.{ 1, 4, 4, 4 }, 13);
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .init(body, &.{&.{0}}),
+        });
+        try testing.expect(!actual[1].unknown);
+        try testing.expectEqual(!publish, actual[1].closed());
+    }
+}
+
 test "a header points into its own extent on both stack and fallback paths" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
