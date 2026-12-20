@@ -11091,6 +11091,28 @@ test "a fallible record returns integer views after a setter reads local storage
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "r.plain = local; }", "start"));
 }
 
+test "a fallible record can copy a local element but cannot return it as a nested view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { nested: struct { text: []const u8 }, nums: [2]u8, flag: ?bool };
+        \\fn make(text: []const u8) !R {
+        \\    var r: R = .{ .nested = .{ .text = text }, .nums = .{ 3, 7 }, .flag = null };
+        \\    var local = [_]u8{9};
+        \\    set(&r, &local);
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = make("X") catch return 0;
+        \\    if (r.flag != null) return 1;
+        \\    return r.nested.text[0] + r.nums[0];
+        \\}
+        \\fn set(r: *R, local: *const [1]u8) void {
+    ;
+    try tests.checkSource(&s, source ++ "r.nums[0] = local[0]; }", "start", 97);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "r.nested.text = local; }", "start"));
+}
+
 test "fallible records borrow caller bytes across try, forwarding and edits" {
     var s = Session.init(gpa);
     defer s.deinit();

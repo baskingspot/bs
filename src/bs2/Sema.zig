@@ -71610,15 +71610,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             // the writes reaching the caller's result slot on every revision.
             if (link) {
                 if (record.initial_borrow or record.writer == null) return error.UnsupportedBody;
+            } else if (owned) {
+                if (!frameCheckedRecord(ty)) return error.UnsupportedBody;
             } else {
-                if (!owned and source != .elem_ptr_load) return error.UnsupportedBody;
+                if (source != .elem_ptr_load) return error.UnsupportedBody;
                 for (ty.fields) |field| switch (field.ty) {
                     .scalar, .tag => {},
-                    .slice => |slice| {
-                        if (slice.elem != .scalar and slice.elem != .enumeration) return error.UnsupportedBody;
-                        if (!owned and (slice.writable or !slice.elem.same(.byte))) return error.UnsupportedBody;
-                    },
-                    .sentinel_slice => |slice| if (!owned or slice.end == .null_pointer) return error.UnsupportedBody,
+                    .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedBody,
                     else => return error.UnsupportedBody,
                 };
             }
@@ -71674,6 +71672,25 @@ fn invalidVoidReturn(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, depth: u32, 
     if (s.file.program.tree.nodeTag(s.baseline) != .test_decl) return error.TypeMismatch;
     const value = known orelse try s.infer(ref, depth + 1, null);
     return s.typeDiagnostic(node, "expected type 'anyerror!void', found '{s}'", .{try s.argumentTypeName(value)}, &.{});
+}
+
+// Owned returns copy the whole slot. The frame proof follows descriptor
+// writes through nested fields and checks the copy for escaping locals.
+fn frameCheckedRecord(ty: *const Program.Record) bool {
+    for (ty.fields) |field| switch (field.ty) {
+        .scalar, .tag, .optional => {},
+        .array => |array| if (array.elem != .scalar) return false,
+        .record => |child| if (!frameCheckedRecord(child)) return false,
+        .tagged => |tagged| if (tagged.mayBorrowPointer()) return false,
+        .slice => |slice| switch (slice.elem) {
+            .scalar, .enumeration => {},
+            .record => |child| if (!frameCheckedRecord(child)) return false,
+            else => return false,
+        },
+        .sentinel_slice => |slice| if (slice.end == .null_pointer) return false,
+        else => return false,
+    };
+    return true;
 }
 
 fn recordReturnMismatch(s: *Sema, node: Ast.Node.Index, ty: *const Program.Record, value: RecordValue) anyerror {
