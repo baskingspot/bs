@@ -6417,6 +6417,27 @@ test "a file alias used inside its row type diagnoses a missing comptime field a
     try testing.expectEqualStrings("enum declared here", d.notes[0].message);
 }
 
+test "a qualified factory enum tag follows the imported row's field order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "pub const Rows = @import(\"lib.zig\").Table(struct { ";
+    const tail = " });";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Rows = @import("rows.zig").Rows;
+        \\export fn start() u8 { return @backingInt(Rows.Field.cost); }
+        },
+        .{ .path = "rows.zig", .bytes = head ++ "id: u64, cost: u32" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Fields(comptime T: type) type { return @Enum(u8, .exhaustive, @typeInfo(T).@"struct".field_names, &.{3, 7}); }
+        \\pub fn Table(comptime T: type) type { return struct { pub const Field = Fields(T); }; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = head ++ "cost: u32, id: u64" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 3);
+}
+
 test "a factory method's comptime enum follows the captured struct's field order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
