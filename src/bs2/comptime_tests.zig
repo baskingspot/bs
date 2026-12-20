@@ -1676,6 +1676,51 @@ test "for reads signed comptime integers through a shared slice" {
     try tests.checkSource(&s, source, "start", 4);
 }
 
+test "comptime enum arrays preserve sparse signed tags and element identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const E = enum(i16) { none, left = -513, right = ";
+    const other = " }; const Other = enum(i16) { none, left = -513, right = 1025 }; fn read(x: ";
+    const body =
+        \\) i16 { return @backingInt(x); }
+        \\export fn start() i16 {
+        \\    const a = comptime blk: {
+        \\        const names = @typeInfo(E).@"enum".field_names[1..];
+        \\        var values: [names.len]E = undefined;
+        \\        for (names, 0..) |name, i| values[i] = @field(E, name);
+        \\        break :blk values;
+        \\    };
+        \\    return read(a[0]) + 2 * read(a[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "1025" ++ other ++ "E" ++ body, "start", 1537);
+    try tests.checkSource(&s, head ++ "1501" ++ other ++ "E" ++ body, "start", 2489);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "1025" ++ other ++ "Other" ++ body, "start"));
+    try testing.expectEqualStrings("incompatible enum types from distinct declarations", s.diagnostic.?.reason.lowering);
+}
+
+test "comptime enum arrays keep the element count without storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum { only };
+        \\export fn start() usize {
+        \\    const a = comptime blk: {
+        \\        const names = @typeInfo(E).@"enum".field_names[
+    ;
+    const tail =
+        \\..];
+        \\        var values: [names.len]E = undefined;
+        \\        for (names, 0..) |name, i| values[i] = @field(E, name);
+        \\        break :blk values;
+        \\    };
+        \\    return a.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "0" ++ tail, "start", 1);
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 0);
+}
+
 test "a returned comptime enum slice keeps its signed tags after the helper exits" {
     var s = Session.init(gpa);
     defer s.deinit();

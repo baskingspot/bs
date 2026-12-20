@@ -22577,7 +22577,7 @@ fn resolvedEnum(s: *const Sema, key: Enum.Key) ?*const Enum {
 
 // Resolve the declaration in the parent so its identity survives the
 // temporary graph. The interpreter carries only the bits.
-fn resultEnum(parent: *Sema, ty: *const Enum) !*const Enum {
+pub fn resultEnum(parent: *Sema, ty: *const Enum) !*const Enum {
     if (ty.key.file.program.data(ty.key.index).extended.opcode == .reify_enum) return ty;
     const name = if (ty.name) |name| try parent.arena.dupe(u8, name) else null;
     return parent.fileEnum(ty.key.file, ty.key.index, name);

@@ -516,12 +516,13 @@ pub const Outputs = struct {
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize) !void {
         switch (elem) {
             .vector => {},
+            .enumeration => |ty| _ = try ty.runtimeTag(),
             .scalar => if (elem.scalar != .integer and elem.scalar != .boolean) return error.UnsupportedExpression,
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
         const size = (try elem.layout().array(len)).size;
-        if (size == 0 or size > max_values) return error.NoSpaceLeft;
+        if ((size == 0 and elem != .enumeration) or size > max_values) return error.NoSpaceLeft;
         out.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .size = @intCast(size) } };
     }
 };
@@ -957,8 +958,12 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         },
         .array => |arr| blk: {
             const bytes = try parent.symbols.alloc(?u8, arr.size);
-            try graph.mem.snapshot(bits, bytes);
-            break :blk .{ .array = .{ .elem = arr.elem, .len = arr.len, .bytes = bytes } };
+            if (bytes.len != 0) try graph.mem.snapshot(bits, bytes);
+            const elem: Program.Element = switch (arr.elem) {
+                .enumeration => |ty| .{ .enumeration = try parent.resultEnum(ty) },
+                else => arr.elem,
+            };
+            break :blk .{ .array = .{ .elem = elem, .len = arr.len, .bytes = bytes } };
         },
         .records => |arr| blk: {
             const count = @divExact(arr.size, arr.ty.layout.size);
