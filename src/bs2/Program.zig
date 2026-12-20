@@ -7434,14 +7434,15 @@ pub const Signature = struct {
                     !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
-            if (sig.boundArrayType(ty)) |expected| {
-                if (expected.mode == .value) {
-                    if (actual.passing[i] != .array_value) return error.TypeMismatch;
-                    const got = actual.parameter(i);
-                    if (got.array_len != expected.ty.len or got.sentinel_bits != expected.sentinel or
-                        !got.elem.same(.{ .scalar = expected.ty.elem })) return error.TypeMismatch;
-                    continue;
-                }
+            if (try resolver.callbackArray(sig, ty)) |expected| {
+                // The callback may read a mutable context through a const pointer.
+                const passing = actual.passing[i];
+                if (passing != expected.passing and !(expected.passing == .mutable_array and passing == .const_array)) return error.TypeMismatch;
+                const got = actual.parameter(i);
+                if (actual.optional_pointers.isSet(i) or got.alignment != expected.alignment or
+                    got.array_len != expected.array_len or got.sentinel_bits != expected.sentinel_bits or
+                    !got.elem.same(expected.elem)) return error.TypeMismatch;
+                continue;
             }
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_record) {
                 const expected = sig.instance[ty.type_of].inferred_record;
@@ -7878,7 +7879,7 @@ pub const Signature = struct {
         return sig.boundArrayType(param.ty);
     }
 
-    fn boundArrayType(sig: *const Signature, ty: generic.Type) ?ArrayInfo {
+    pub fn boundArrayType(sig: *const Signature, ty: generic.Type) ?ArrayInfo {
         if (ty == .type_of) {
             const source = sig.instance[ty.type_of];
             return if (source == .inferred_array) source.inferred_array else null;

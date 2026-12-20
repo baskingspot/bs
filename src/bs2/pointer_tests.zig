@@ -13529,6 +13529,41 @@ test "callback packed parameters retain their declaration and carrier" {
     }
 }
 
+test "callback binding accepts read-only views of mutable array contexts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn apply(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) u8) u8 { return cb(ctx); }
+        \\export fn start() u8 { var a = [3]u8{ 1, 4, 7 }; return apply(&a, read); }
+        \\fn read(a:
+    ;
+    const suffix = ") u8 { return a[2]; }";
+    try tests.checkSource(&s, prefix ++ "*const [3]u8" ++ suffix, "start", 7);
+    inline for (.{ "*const [4]u8", "*const [3]u16", "[3]u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn bind(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) void) void { _ = cb; }
+        \\fn write(_: *[3]u8) void {}
+        \\export fn start() u8 { const a = [3]u8{ 1, 4, 7 }; bind(&a, write); return 0; }
+    , "start"));
+}
+
+test "callback binding checks nested array contexts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn apply(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) u8) u8 { return cb(ctx); }
+        \\export fn start() u8 { var a: [2][3]u8 = undefined; a[1][2] = 17; return apply(&a, read); }
+        \\fn read(a:
+    ;
+    const suffix = ") u8 { return a[1][2]; }";
+    try tests.checkSource(&s, prefix ++ "*const [2][3]u8" ++ suffix, "start", 17);
+    inline for (.{ "*const [3][3]u8", "*const [2][4]u8", "*const [2][3]u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+}
+
 test "callback binding checks inferred array contexts by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

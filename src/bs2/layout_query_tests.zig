@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "layout of a reflected nested array distinguishes the pointer and child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ptr: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(ptr)).pointer;
+        \\    const T = info.child;
+        \\    if (@sizeOf(T) != 12 or @bitSizeOf(T) != 78) return 1;
+        \\    if (@sizeOf(@TypeOf(ptr)) != 8) return 2;
+        \\    if ((info.attrs.@"align" orelse @alignOf(T)) != 2) return 3;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { var a: [2][3]u13 = undefined; return check(&a); }
+    , "start", 0);
+}
+
 test "generic size excludes comptime fields but retains runtime defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

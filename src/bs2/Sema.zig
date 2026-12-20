@@ -2017,6 +2017,7 @@ const Local = union(enum) {
     fn pointerAttrs(info: Local) !Local {
         return .{ .pointer_attrs = switch (info) {
             .pointer_info => |ptr| ptr.attrs,
+            .inline_array_type => |a| a.attrs orelse return error.TypeMismatch,
             .function_pointer_type => |ptr| ptr.attrs(),
             .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
             .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false },
@@ -12457,6 +12458,17 @@ const LayoutQuery = struct {
                         return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
                     }
                 }
+                if (local == .inline_array_type) {
+                    const a = local.inline_array_type;
+                    if (a.attrs) |attrs| return pointerShape(false, attrs.allow_zero);
+                    const layout = try a.elem.layout().array(a.len);
+                    const bits = switch (a.elem) {
+                        .row => |row| try scalarBitSize(row.leaf.elem) * row.count() * a.len,
+                        .slice, .optional_record_address => @as(u64, layout.size) * 8,
+                        else => null,
+                    };
+                    return .{ .layout = layout, .bits = bits };
+                }
                 if (local == .function_pointer_type) return pointerShape(false, false);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
                 if (local == .error_union_type and local.error_union_type.payload.* == .type_value) {
@@ -12647,7 +12659,14 @@ const LayoutQuery = struct {
             return .{ .layout = try layout.withPresence(true), .bits = null };
         }
         const t = if (ty == .array) ty.array.ty.elem else try ty.scalar();
-        const bits: u64 = switch (t) {
+        const bits = try scalarBitSize(t);
+        if (ty != .array) return .{ .layout = t.layout(), .bits = bits };
+        const len = try Program.Array.storageCount(ty.array.ty.len, ty.array.sentinel);
+        return .{ .layout = try t.layout().array(len), .bits = bits * len };
+    }
+
+    fn scalarBitSize(t: Program.Scalar) !u64 {
+        return switch (t) {
             .void_value => 0,
             .boolean => 1,
             .integer => |int| int.bits(),
@@ -12655,9 +12674,6 @@ const LayoutQuery = struct {
             .optional_context => 64,
             .optional => return error.UnsupportedSignature,
         };
-        if (ty != .array) return .{ .layout = t.layout(), .bits = bits };
-        const len = try Program.Array.storageCount(ty.array.ty.len, ty.array.sentinel);
-        return .{ .layout = try t.layout().array(len), .bits = bits * len };
     }
 
     // Layout is independent of the 64-bit limit on materialized packed values.
@@ -19532,6 +19548,36 @@ const NamedParams = struct {
         const got = actual orelse return if (expected == null) false else error.TypeMismatch;
         if (passing != .value or got.optional or got.fields != expected) return error.TypeMismatch;
         return true;
+    }
+
+    pub fn callbackArray(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Parameter {
+        if (sig.boundArrayType(ty)) |a| {
+            if (a.allow_zero) return error.UnsupportedSignature;
+            return .{
+                .elem = .{ .scalar = a.ty.elem },
+                .array_len = a.ty.len,
+                .passing = switch (a.mode) {
+                    .value => .array_value,
+                    .writable => .mutable_array,
+                    .read_only => .const_array,
+                },
+                .alignment = a.alignment,
+                .sentinel_bits = a.sentinel,
+                .tagged_optional = false,
+            };
+        }
+        if (ty != .type_of or sig.instance[ty.type_of] != .inline_local) return null;
+        const value = params.inline_locals[ty.type_of].*;
+        if (!InlineArrayType.accepts(value)) return null;
+        const seq = value.sequence;
+        if (seq.allow_zero) return error.UnsupportedSignature;
+        return .{
+            .elem = seq.elem,
+            .array_len = try seq.fixedLen(params.sema),
+            .passing = if (seq.array) .array_value else if (seq.writer == .none) .const_array else .mutable_array,
+            .alignment = seq.alignment,
+            .tagged_optional = false,
+        };
     }
 
     pub fn checkCallbackPointer(params: *NamedParams, actual: *const Program.Signature, index: usize, expected: Program.Element, writable: bool) !void {
@@ -84486,10 +84532,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (info == .inline_array_type) {
             const a = info.inline_array_type;
-            if (a.attrs) |attrs| {
+            if (a.attrs != null) {
                 if (std.mem.eql(u8, name, "child")) return .{ .inline_array_type = .{ .elem = a.elem, .len = a.len } };
                 if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
-                if (std.mem.eql(u8, name, "attrs")) return .{ .pointer_attrs = attrs };
+                if (std.mem.eql(u8, name, "attrs")) return info.pointerAttrs();
                 if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
                 return error.UnsupportedExpression;
             }
