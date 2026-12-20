@@ -4282,6 +4282,38 @@ test "generic fallible results distinguish optional slice storage from failure" 
     , "start", 42);
 }
 
+test "fallible named tuple results specialize the captured element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return struct { T, u16 }; }
+        \\const Reader = struct {
+        \\    count: u16,
+        \\    fn make(comptime T: type, value: anytype, n: u16) Pair(T) {
+        \\        return .{ @as(T, @intCast(value)), n };
+        \\    }
+        \\    fn read(self: *Reader, comptime T: type, n: u16) !Pair(T) {
+        \\        if (n == 0) return error.Empty;
+        \\        return make(T, n, self.count);
+        \\    }
+        \\};
+        \\fn check(r: *Reader) !u8 {
+        \\    const a, const b = try r.read(u5, 19);
+        \\    const c, const d = try r.read(u32, 513);
+        \\    if (a != 19 or b != 301 or c != 513 or d != 301) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = Reader{ .count = 301 };
+        \\    _ = r.read(u5, 0) catch |err| {
+        \\        if (err != error.Empty) return 2;
+        \\        return check(&r) catch return 3;
+        \\    };
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results use the bound tuple layout" {
     var s = Session.init(gpa);
     defer s.deinit();

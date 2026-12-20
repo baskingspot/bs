@@ -21683,7 +21683,16 @@ const NamedParams = struct {
     }
 
     pub fn computedResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!Program.Result {
-        return params.runtimeResult(try params.computedType(decl, call, instance));
+        const result = try params.computedType(decl, call, instance);
+        return params.typeCallResult(decl, call, result);
+    }
+
+    fn typeCallResult(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, result: CallResult) !Program.Result {
+        if (result == .struct_type and result.struct_type == .tuple) {
+            const fields = result.struct_type.tuple.fields orelse return error.UnsupportedSignature;
+            return .{ .record = try params.parameterTuple(call.inst, decl.src_node, fields) };
+        }
+        return params.runtimeResult(result);
     }
 
     pub fn unionPointee(params: *NamedParams, index: usize, slot: usize) !?Program.Element {
@@ -78326,7 +78335,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else if (ty == .enum_type) {
                 sig.result = try named.enumResult(ty.enum_type, false);
             } else {
-                sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
+                sig.result = named.typeCallResult(decl.decl, g.result.type_call, ty) catch |err| return s.signatureFailure(decl, .result, err);
                 if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;
             }
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
