@@ -24,7 +24,7 @@ pub const Cursor = struct {
         return .{ .src = src, .bits = bits };
     }
 
-    const Word = struct {
+    pub const Word = struct {
         src: *Cursor,
         bits: u16,
         filled: u16 = 0,
@@ -50,7 +50,7 @@ pub const Cursor = struct {
         }
     };
 
-    const Part = struct {
+    pub const Part = struct {
         lane: usize,
         right: u16,
         left: u16,

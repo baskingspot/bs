@@ -1,15 +1,17 @@
 //! Check memory operations without loading either operand. In particular, a
 //! many pointer's backing allocation is a bound, not a transfer length.
+
 const std = @import("std");
+
 const frontend = @import("frontend");
-const Inst = frontend.Zir.Inst;
 const Node = frontend.Ast.Node.Index;
+const Inst = frontend.Zir.Inst;
 const subscript = @import("subscript");
 
 const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
 
-const Operand = @This();
+const Self = @This();
 kind: enum { single, array_value, array, slice, many, c },
 elem: Program.Element,
 writable: bool,
@@ -20,15 +22,15 @@ start: u64 = 0,
 
 pub const Issue = enum { invalid_dest, invalid_src, immutable, no_length, element, length, alias };
 
-fn indexable(op: Operand) bool {
+fn indexable(op: Self) bool {
     return op.kind != .single and op.kind != .array_value;
 }
 
-fn unbounded(op: Operand) bool {
+fn unbounded(op: Self) bool {
     return op.kind == .many or op.kind == .c;
 }
 
-pub fn check(dest: Operand, tag: Inst.Tag, source: ?Operand) ?Issue {
+pub fn check(dest: Self, tag: Inst.Tag, source: ?Self) ?Issue {
     if (!dest.indexable()) return .invalid_dest;
     if (tag != .memset) if (source) |src| {
         if (!src.indexable()) return .invalid_src;
@@ -61,12 +63,12 @@ fn count(p: *const Program, ref: Inst.Ref) ?u64 {
     return std.math.cast(u64, p.integer(p.typeOperand(ref) catch return null) catch return null);
 }
 
-fn array(p: *const Program, ty: Inst.Ref, writable: bool, base: ?Node) ?Operand {
+fn array(p: *const Program, ty: Inst.Ref, writable: bool, base: ?Node) ?Self {
     const a = p.arrayType(ty) catch return null;
     return .{ .kind = .array, .elem = element(p, a.elem_type) orelse return null, .writable = writable, .len = count(p, a.len), .base = base };
 }
 
-fn declared(p: *const Program, ref: Inst.Ref) ?Operand {
+fn declared(p: *const Program, ref: Inst.Ref) ?Self {
     const ty = p.typeOperand(ref) catch return null;
     if (array(p, ty, false, null)) |a| {
         var value = a;
@@ -91,7 +93,7 @@ fn declared(p: *const Program, ref: Inst.Ref) ?Operand {
 
 /// Read explicit ZIR types even if the backend cannot represent a binding.
 /// Unknown types and dynamic bounds stay with ordinary expression lowering.
-pub fn read(p: *const Program, ref: Inst.Ref, baseline: Node, in_comptime: bool, depth: u32) ?Operand {
+pub fn read(p: *const Program, ref: Inst.Ref, baseline: Node, in_comptime: bool, depth: u32) ?Self {
     if (depth >= 16) return null;
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {

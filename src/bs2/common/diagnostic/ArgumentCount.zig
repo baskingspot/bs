@@ -1,5 +1,7 @@
 //! Counts in source, before ABI expansion and excluding an implicit receiver.
+
 const std = @import("std");
+
 const ArgumentCount = @This();
 
 expected: u8,

@@ -1,10 +1,14 @@
 //! A cast whose type depends on a missing result location. Offsets use
 //! the enclosing declaration's baseline, just like the borrowed ZIR.
-const Cast = @This();
-const testing = @import("std").testing;
+
+const std = @import("std");
+const testing = std.testing;
+
 const aggregate = @import("aggregate");
 const frontend = @import("frontend");
 const ungroup = @import("iteration").ungroup;
+
+const Cast = @This();
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
@@ -149,7 +153,7 @@ test "only the owning call lacks a result type, and bound fields stop the search
     try testing.expect(!zir.hasCompileErrors());
     var buf: [1]Ast.Node.Index = undefined;
     const baseline = tree.fullFnProto(&buf, tree.rootDecls()[1]).?.ast.proto_node;
-    var locals: @import("std").array_hash_map.Auto(Inst.Ref, void) = .empty;
+    var locals: std.array_hash_map.Auto(Inst.Ref, void) = .empty;
     defer locals.deinit(testing.allocator);
     var owner: ?Inst.Index = null;
     var int_cast: Inst.Ref = .none;

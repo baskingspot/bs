@@ -249,7 +249,7 @@ test "comptime parent recovery keeps nominal field identity through a pointer bi
     try tests.checkSource(&s, head ++ "\"b\"" ++ tail, "start", 7);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "\"a\"" ++ tail, "start"));
     const d = s.diagnostic.?;
-    try testing.expect(std.mem.startsWith(u8, d.reason.lowering, "field 'a' has index '0' but pointer value is index '1'"));
+    try testing.expectStringStartsWith(d.reason.lowering, "field 'a' has index '0' but pointer value is index '1'");
     try testing.expectEqualStrings("struct declared here", d.notes[0].message);
 }
 

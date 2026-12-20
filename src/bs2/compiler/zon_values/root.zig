@@ -1,10 +1,12 @@
 //! ZON decisions on one borrowed node. Values own their bits; list ranges
 //! and type refs only identify entries in the caller's current revision.
+
 const std = @import("std");
 const testing = std.testing;
+
 const frontend = @import("frontend");
-const Node = frontend.Zoir.Node;
 const Ref = frontend.Zir.Inst.Ref;
+const Node = frontend.Zoir.Node;
 
 pub const Scalar = enum { inferred, boolean, integer, float };
 pub const Value = union(enum) { null_value, boolean: bool, integer: i130, float: f128 };

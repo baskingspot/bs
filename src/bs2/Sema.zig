@@ -13,6 +13,7 @@ const AtomData = @import("atom").Data;
 const SymbolOptions = AtomData.Export;
 const atomic_rules = @import("atomic_rules");
 const backend = @import("backend");
+const bit_cast = @import("bit_cast");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const comptime_call = @import("comptime_call");
@@ -32,12 +33,12 @@ const widerFloat = float_coercion.wider;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
+const Zoir = frontend.Zoir;
 const function_coercion = @import("function_coercion");
 const import_path = @import("import_path");
 const integer_ir = @import("integer_ir");
 const Operand = integer_ir.Operand;
 const Typed = integer_ir.Typed;
-pub const decode = integer_ir.decode;
 const ir = @import("ir");
 const iteration = @import("iteration");
 const namespace = @import("local_namespace");
@@ -62,8 +63,8 @@ const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
 const Number = @import("wide_literal").Number;
+const zon = @import("zon_values");
 
-const bit_cast = @import("bit_cast");
 const BitCastType = @import("BitCast.zig").BitCastType;
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
@@ -76,8 +77,10 @@ const MemoryOp = @import("MemoryOp.zig");
 const pointer = @import("pointer.zig");
 const PointerMethod = @import("PointerMethod.zig");
 const Program = @import("Program.zig");
-const TupleShape = @import("TupleShape.zig");
 const TupleField = Program.TupleField;
+const TupleShape = @import("TupleShape.zig");
+
+pub const decode = integer_ir.decode;
 
 const Sema = @This();
 const RecordValue = struct {
@@ -12126,9 +12129,6 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
 }
 
-const zon = @import("zon_values");
-const Zoir = frontend.Zoir;
-
 const ZonSite = struct {
     inst: Inst.Index,
     baseline: Ast.Node.Index,
@@ -20308,7 +20308,8 @@ fn forwardedFactoryRecord(s: *Sema, file: *const Files.File, call: Inst.Index, r
     const target = try PointerLayout.bindFactory(s, file, null, call, reached);
     if (target.params.len != 2) return null;
     const factory = try target.forwardedInstance(s, file, null, call, reached);
-    return try s.factoryLayout(&try s.factoryScope(target.file, factory));
+    const layout = try s.factoryLayout(&try s.factoryScope(target.file, factory));
+    return layout;
 }
 
 fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
@@ -26214,7 +26215,10 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         try s.reads.append(s.arena, .declSource(p, found.file));
         s.caller.enclosing = null;
     } else try s.visit(&.{});
-    if (concat) return try s.arrayCat(root, depth + 1);
+    if (concat) {
+        const result = try s.arrayCat(root, depth + 1);
+        return result;
+    }
     if (slice) {
         const result = try s.infer(ref, depth + 1, null);
         if (result == .qualified_address and result.qualified_address.peer.facts.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
@@ -36173,7 +36177,10 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     const ty = try s.contextRecordType(target) orelse return null;
     if (ty.kind == .tuple) return null;
     const source = local orelse try s.infer(rhs, depth + 1, null);
-    if (source == .record and source.record.borrow == .none and ty.sameType(source.record.ty)) return try s.recordCopy(source.record);
+    if (source == .record and source.record.borrow == .none and ty.sameType(source.record.ty)) {
+        const copy = try s.recordCopy(source.record);
+        return copy;
+    }
     try s.recordMismatch(p.tree.nodeToSpan(expression_site.Cast.operandNode(p.tree, site)), ty, source);
     return error.TypeMismatch;
 }

@@ -1,5 +1,6 @@
 //! Auto layout has no stable byte offset at comptime. A field pointer
 //! identifies its parent and declaration index, even for overlapping fields.
+
 const std = @import("std");
 
 pub const Origin = union(enum) {

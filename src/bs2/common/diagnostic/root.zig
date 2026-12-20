@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Location = @import("source").Location;
+
 pub const ArgumentCount = @import("ArgumentCount.zig");
 
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };

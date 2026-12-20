@@ -131,10 +131,10 @@ test "folded and runtime conversions agree with mathematical intervals and modul
     var slots: [buf.len]u64 = undefined;
     for (0..129) |i| {
         const from = try Int.init(if (i <= 64) .unsigned else .signed, @intCast(if (i <= 64) i else i - 64));
-        const src = Range.init(from);
+        const src: Range = .init(from);
         for (0..129) |j| {
             const to = try Int.init(if (j <= 64) .unsigned else .signed, @intCast(if (j <= 64) j else j - 64));
-            const dst = Range.init(to);
+            const dst: Range = .init(to);
             for ([_]Conversion{ .coerce, .checked, .truncate }) |mode| {
                 errdefer std.debug.print("{s} {d} -> {d}\n", .{ @tagName(mode), @backingInt(from), @backingInt(to) });
                 values.clearRetainingCapacity();

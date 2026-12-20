@@ -1,13 +1,16 @@
 //! A failed layout can hide an earlier initializer error. Follow only
 //! contextual literals and direct declarations in the same file. Never
 //! evaluate fields or request another layout while explaining a failure.
+
 const std = @import("std");
+
 const aggregate = @import("aggregate");
 const Inst = @import("frontend").Zir.Inst;
 const names = @import("names");
+
 const Program = @import("Program.zig");
 
-const Omission = struct { site: Inst.Index, assignment: aggregate.Assignment };
+pub const Omission = struct { site: Inst.Index, assignment: aggregate.Assignment };
 
 pub fn omissions(arena: std.mem.Allocator, p: *const Program, elem: Inst.Ref, operand: Inst.Ref) !?Omission {
     const items = try aggregate.referenceOperands(&p.zir, operand.toIndex() orelse return null) orelse return null;
