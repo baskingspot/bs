@@ -8815,6 +8815,22 @@ test "anytype preserves singleton error identity across calls and edits" {
     try tests.checkSource(&s, known ++ prefix ++ "error.Blue" ++ suffix, "start", 72);
 }
 
+test "a boolean coerces to its error union peer in a typed call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn pair(a: anytype, b: anytype) bool { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) bool {
+        \\    return (a catch return false) == (b catch return false);
+        \\}
+        \\fn check(actual: error{Missing}!bool) bool { return pair(true, actual); }
+        \\export fn start() u8 {
+        \\    if (!check(true) or check(false) or check(error.Missing)) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "anytype forwards an error union peer type and both values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -10871,6 +10887,31 @@ test "a generic tuple snapshots a scalar array row" {
         \\    const args = .{ @as(u8, 7), a[1] };
         \\    a[1][0] = 0;
         \\    return read(args);
+        \\}
+    , "start", 42);
+}
+
+test "nested slice peers pass through typed calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn pair(a: anytype, b: anytype) bool { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) bool {
+        \\    if (a.len != b.len) return false;
+        \\    for (a, b) |x, y| {
+        \\        if (x.len != y.len) return false;
+        \\        for (x, y) |m, n| if (m != n) return false;
+        \\    }
+        \\    return true;
+        \\}
+        \\fn check(rows: [][]const u8) u8 {
+        \\    if (!pair(&[_][]const u8{ "AB", "" }, rows)) return 1;
+        \\    if (pair(&[_][]const u8{ "AC", "" }, rows)) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [_][]const u8{ "AB", "" };
+        \\    return check(&rows);
         \\}
     , "start", 42);
 }

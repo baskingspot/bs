@@ -67296,7 +67296,9 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, cas
         break :blk try s.coerce(.typed(byte, mapped), ty.storage().integer());
     } else blk: {
         if (mode == .implicit and ty == .error_void and local == .void_value) break :blk try s.coerce(.{ .literal = 0 }, byte);
-        if (mode == .explicit or ty != .error_scalar or ty.error_scalar.payload != .integer) return error.TypeMismatch;
+        if (mode == .explicit or ty != .error_scalar) return error.TypeMismatch;
+        if (ty.error_scalar.payload == .boolean) break :blk try s.packPayload(try s.payloadBits(.boolean, local));
+        if (ty.error_scalar.payload != .integer) return error.TypeMismatch;
         if (dest_type.payload_enum) |e| break :blk try s.packPayload((try s.enumValue(s.baseline, e, local)).enum_value.ref);
         if (local == .spill and local.spill.ty == null) return s.spillRange(local, ty.error_scalar.payload.integer, .forUnion(ty));
         const operand = try s.integerOperand(ref, local);
@@ -70940,7 +70942,7 @@ const InlineArrayType = struct {
             .record, .vector => value.arrayValue(),
             .union_storage => |u| if (u.tagged) |t| value.sequence.writer == .none and !t.captured and t.factory == null else false,
             .row => |row| row.rows == null,
-            .slice => |slice| value.arrayValue() and !slice.optional and slice.child == .integer,
+            .slice => |slice| !slice.optional and slice.child == .integer,
             else => false,
         };
     }
