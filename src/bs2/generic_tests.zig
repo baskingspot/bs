@@ -13230,6 +13230,27 @@ test "edited enum methods determine fallible slice and many pointer alignments" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "4" ++ suffix, "start"));
 }
 
+test "fallible single pointer alignment follows the optional comptime argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = enum(u6) {
+        \\    small = 1, _,
+        \\    pub fn units(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\const Error = error{Empty};
+        \\fn get(comptime T: type, comptime opt: ?A) Error!*align(if (opt) |a| a.units() else @alignOf(T)) T {
+        \\    return @ptrFromInt(64);
+        \\}
+        \\export fn start() usize {
+        \\    const V = struct { x: f32, y: f32, z: f32 };
+        \\    const x = get(@typeInfo(*V).pointer.child, null) catch return 1;
+        \\    const y = get(@typeInfo(*V).pointer.child, .small) catch return 2;
+        \\    return 10 * @typeInfo(@TypeOf(x)).pointer.attrs.@"align".? + @typeInfo(@TypeOf(y)).pointer.attrs.@"align".?;
+        \\}
+    , "start", 42);
+}
+
 test "generic methods distinguish null from an optional enum with tag zero" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

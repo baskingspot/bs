@@ -57140,7 +57140,7 @@ const PointerLayout = struct {
                 if (field) |f| f.value = .{ .optional = payload };
                 return payload.optionalLayout();
             };
-            const scalar = if (ty == .small) try ty.scalar() else try Program.Scalar.fromRef(child);
+            const scalar = if (ty == .small) try ty.scalar() else try Program.Scalar.fromElementRef(child);
             if (field != null and child == ref) field.?.value = .{ .scalar = scalar };
             return scalar.layout().withPresence(child != ref);
         }
