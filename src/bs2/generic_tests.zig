@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime argument identifies the comptime parameter after anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.RuntimeArgument, s.supply(
+        \\fn take(_: anytype, comptime _: u8) void {}
+        \\export fn start(x: u8) void {
+        \\    take(1, x);
+        \\}
+    ));
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try s.diagnostic.?.write(&writer);
+    try testing.expectEqualStrings(
+        \\root.zig:3:13: error: unable to resolve comptime value
+        \\root.zig:3:13: note: argument to comptime parameter must be comptime-known
+        \\root.zig:1:21: note: parameter declared comptime here
+        \\
+    , writer.buffered());
+}
+
 test "anytype pointers distinguish imported file structs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

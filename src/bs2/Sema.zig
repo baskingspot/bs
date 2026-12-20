@@ -62568,6 +62568,17 @@ const ArgumentBinding = struct {
     }
 };
 
+fn argumentFailure(s: *Sema, i: Inst.Index, decl: Files.Decl, index: usize, skip: u8, err: anyerror) anyerror {
+    if (err != error.RuntimeArgument or s.diagnostic != null or s.reason != null) return err;
+    const p = &s.file.program;
+    const call = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const site = expression_site.ComptimeArgument.resolve(p.tree, call, decl.file.program.tree, decl.decl.src_node, index, skip) orelse return err;
+    s.report(s.file, site.argument, .{ .lowering = "unable to resolve comptime value" });
+    try s.addNote(&s.diagnostic.?, s.file, site.argument, "argument to comptime parameter must be comptime-known");
+    try s.addNote(&s.diagnostic.?, decl.file, site.parameter, "parameter declared comptime here");
+    return err;
+}
+
 // A null result leaves a fully prepared inline body in storage.pending.
 fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, args: *CallOperands, storage: *CallStorage, resolved: *const ResolvedCall) anyerror!?CallResult {
     const p = &s.file.program;
@@ -62791,7 +62802,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const param = spec.?.params[0];
             const expected = try s.namedType(decl.file, param.ty.ref, null);
             if (expected != .enum_type) return error.TypeMismatch;
-            instance[0] = try s.comptimeEnum(i, expected.enum_type, obj);
+            instance[0] = s.comptimeEnum(i, expected.enum_type, obj) catch |err| return s.argumentFailure(i, decl, 0, skip, err);
             try sig.specialize(callee, decl.decl, param, 0, &named);
         } else {
             if (spec) |g| {
@@ -62826,7 +62837,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         const obj = receiver.?;
         const param = spec.?.params[0];
         if (param.ty != .ref or param.optional or try named.selfType(param.ty.ref, true) != obj.ty) return error.TypeMismatch;
-        instance[0] = try named.comptimeRecord(0, obj);
+        instance[0] = named.comptimeRecord(0, obj) catch |err| return s.argumentFailure(i, decl, 0, skip, err);
         inline_only = true;
     } else if (receiver) |obj| {
         if (spec) |g| if (namespace_receiver == null or scope == .factory) {
@@ -62919,8 +62930,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .generic = &g,
                 .ordinary = ordinary,
             };
-            instance[index] = try binding_args.typed(&op, param, depth, call_context, returns_names) orelse if (param.ty == .any_type or (param.ty == .type_of and instance[param.ty.type_of] == .tuple))
-                try binding_args.inferred(&op, param, depth, view, declared_inline, expansion != null)
+            const typed = binding_args.typed(&op, param, depth, call_context, returns_names) catch |err| return s.argumentFailure(i, decl, index, skip, err);
+            instance[index] = typed orelse if (param.ty == .any_type or (param.ty == .type_of and instance[param.ty.type_of] == .tuple))
+                binding_args.inferred(&op, param, depth, view, declared_inline, expansion != null) catch |err| return s.argumentFailure(i, decl, index, skip, err)
             else if (try named.functionRecordArgument(param, arg)) |local| blk: {
                 named.inline_locals[index] = local;
                 break :blk .inline_local;
@@ -63142,7 +63154,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (!sig.runtime(index)) {
                 if (instance[index] != .value_arg or param.ty == .any_type) continue;
                 if (named.enums[index]) |e| {
-                    instance[index] = try named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e));
+                    instance[index] = named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e)) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                     inline_only = true;
                     continue;
                 }
@@ -63159,14 +63171,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!builtin_call and (scalar == .boolean or scalar == .integer or scalar == .float)) s.comptime_argument = true;
                 if (scalar == .optional) {
                     if (op.value != null) return error.UnsupportedSignature;
-                    const bits = try s.optionalBits(try s.optionalValue(scalar.optional, arg, depth + 1));
+                    const bits = s.optionalBits(try s.optionalValue(scalar.optional, arg, depth + 1)) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                     try s.discardComptimeArgument(start);
                     instance[index].value_arg = .{ .ty = scalar, .value = if (bits) |b| .{ .bits = b } else .null_value };
                     continue;
                 }
                 const input = try op.scalar(s, scalar, depth);
                 const kind = s.values.items[input].kind;
-                if (kind != .constant) return error.RuntimeArgument;
+                if (kind != .constant) return s.argumentFailure(i, decl, index, skip, error.RuntimeArgument);
                 try s.discardComptimeArgument(start);
                 instance[index].value_arg = .{ .ty = scalar, .value = .{ .bits = kind.constant } };
                 continue;
