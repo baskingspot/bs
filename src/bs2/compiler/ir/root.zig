@@ -1131,6 +1131,11 @@ pub const Function = struct {
                 .enter => |e| {
                     if (e.target != index + 1 or e.target >= f.blocks.len) return error.InvalidRef;
                     try f.validateTransfer(chain, index, e);
+                    // An inlined condition can start with a loop. It must
+                    // finish before the enclosing guard tests the result.
+                    const first = f.start(index);
+                    if (first < block.end and f.values[first].kind == .loop_param and
+                        f.values[block.end].kind.loop_param.back >= f.values[first].kind.loop_param.guard) return error.InvalidRef;
                     edges += 1;
                 },
                 .repeat => |r| {
@@ -1431,7 +1436,7 @@ pub const Function = struct {
                     if (idx != .qword or len != .qword or v.width != .qword) return error.WidthMismatch;
                 },
                 .loop_param => |p| {
-                    if (index == 0 or f.blocks[index].exit != .branch) return error.InvalidRef;
+                    if (index == 0 or (f.blocks[index].exit != .branch and f.blocks[index].exit != .enter)) return error.InvalidRef;
                     const entry = f.blocks[index - 1].exit;
                     if (entry != .enter or i - f.start(index) >= entry.enter.len) return error.InvalidRef;
                     if (p.back <= index or p.back >= f.blocks.len) return error.InvalidRef;
@@ -3410,6 +3415,37 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
     blocks[7].exit.branch.yes = 9;
     blocks[7].exit.branch.no = 8;
     try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "a loop guard can start by running another loop to completion" {
+    // Count down from three. Each guard first reduces a copy of the
+    // counter to at most one and uses that copy as its predicate.
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 3 } },
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .byte, .kind = .{ .constant = 0 } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 4, .back = 5 } } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 1, .guard = 2, .back = 3 } } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 4, .rhs = 1 } } },
+        .{ .width = .byte, .kind = .{ .binary = .{ .op = .sub, .lhs = 3, .rhs = 1 } } },
+    };
+    const blocks = [_]Block{
+        .{ .end = 3, .exit = .{ .enter = .carry(1, 0, 1) } },
+        .{ .end = 4, .exit = .{ .enter = .carry(2, 1, 1) } },
+        branches(5, 4, .gt, 1, 3, 4),
+        .{ .end = 6, .exit = .{ .repeat = .carry(2, 2, 1) } },
+        branches(6, 4, .gt, 2, 5, 6),
+        .{ .end = 7, .exit = .{ .repeat = .carry(1, 3, 1) } },
+        returns(7, 3),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{ 0, 3, 5, 6 }, .blocks = &blocks, .result = .byte };
+    var scratch: [values.len]u64 = undefined;
+    try testing.expectEqual(0, try f.execute(&.{}, &.{}, &scratch, 23));
+    try testing.expectError(error.BudgetExceeded, f.execute(&.{}, &.{}, &scratch, 22));
+    for ([_]Ref{ 1, 2, 3 }) |bad| {
+        values[3].kind.loop_param.guard = bad;
+        try testing.expectError(error.InvalidRef, f.validate());
+    }
 }
 
 test "an early repeat must supply the full header from inside the body" {
