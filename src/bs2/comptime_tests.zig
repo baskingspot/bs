@@ -1729,9 +1729,7 @@ test "a comptime switch lends records to a comparator and swaps whole rows acros
         \\}
         \\export fn start() u8 { return pick(u8)[0]; }
     ;
-    var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = root ++ "Item" ++ tail },
-        .{ .path = "helper.zig", .bytes =
+    const helper =
         \\pub fn edit(comptime T: type, a: []T, ctx: anytype, comptime cmp: fn (@TypeOf(ctx), T, T) bool) void {
         \\    write(T, a, ctx, cmp);
         \\}
@@ -1746,18 +1744,24 @@ test "a comptime switch lends records to a comparator and swaps whole rows acros
         \\    if (a[1].n != 8) @compileError("wrong middle");
         \\    a[1] = .{ .name = "mid", .n = 1 << 87 };
         \\}
-        \\fn use(c: anytype) void {
-        \\    var i: usize = 1;
-        \\    while (i < 3) : (i += 1) c.step(i);
-        \\}
         \\fn swap(comptime T: type, a: *T, b: *T) void {
         \\    const tmp = a.*;
         \\    a.* = b.*;
         \\    b.* = tmp;
         \\}
-        },
+        \\fn use(c: anytype) void {
+        \\    var i: usize = 1;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "Item" ++ tail },
+        .{ .path = "helper.zig", .bytes = helper ++ " while (i < 3) : (i += 1) c.step(i); }" },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = helper ++ " for (0..2) |_| { c.step(i); i += 1; } }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = helper ++ " for (0..3) |_| { c.step(i); i += 1; } }";
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
+    files[1].bytes = helper ++ " while (i < 3) : (i += 1) c.step(i); }";
     files[0].bytes = root ++ "Other" ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }

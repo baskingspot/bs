@@ -62783,7 +62783,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     };
     if (each) |e| {
         if ((s.folded_return != null or s.evaluation.depth != 0) and s.writesComptimeLocal(e.body)) captures.unroll = true;
-        if (s.evaluation.depth != 0 and ForInputs.shiftsLiteral(p, inputs, e.body)) captures.unroll = true;
+        if (s.evaluation.depth != 0 and (s.borrows_comptime_record or ForInputs.shiftsLiteral(p, inputs, e.body))) captures.unroll = true;
         limit = try captures.prepare(s, inputs, syntax.?);
         if (captures.unroll) {
             if (field != null) return error.UnsupportedBody;
