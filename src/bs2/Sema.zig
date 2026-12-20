@@ -67229,6 +67229,36 @@ fn incompleteArgument(s: *Sema, obj: Local, ty: Program.Parameter) !ir.Ref {
     return obj.incomplete_pointer.ptr;
 }
 
+const RecordPointerPeers = struct {
+    address: ?FieldAddress = null,
+    immutable: bool = true,
+
+    fn arm(peers: *RecordPointerPeers, s: *Sema, value: Local) !ir.Ref {
+        const b = try FieldAddress.fromLocal(value);
+        if (b.elem != .record and b.elem != .incomplete) return error.TypeMismatch;
+        peers.immutable = peers.immutable and value == .record and value.record.borrow == .immutable_data;
+        if (peers.address) |*a| {
+            try s.checkPointee(a.*, b.elem, false);
+            if (b.elem == .record) a.elem = b.elem;
+            a.writable = a.writable and b.writable;
+            a.local = a.local or b.local;
+            a.borrows_local = a.borrows_local or b.borrows_local;
+            if (a.writer != b.writer) a.writer = null;
+            if (a.alignment != b.alignment) a.alignment = .fromByteUnits(@min(alignmentBytes(a.elem, a.alignment), alignmentBytes(b.elem, b.alignment)));
+        } else peers.address = b;
+        return b.ptr;
+    }
+
+    fn finish(peers: RecordPointerPeers, ptr: ir.Ref) !Local {
+        var address = peers.address.?;
+        if (address.elem != .record) return error.UnsupportedExpression;
+        address.ptr = ptr;
+        var joined = address.value();
+        if (peers.immutable) joined.record.borrow = .immutable_data;
+        return joined;
+    }
+};
+
 const FieldAddress = struct {
     allow_zero: bool = false,
     elem: Program.Element,
@@ -83553,6 +83583,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var nulls: usize = 0;
     var aggregate_join: ?AggregateJoin = null;
     var sequences: PointerPeers = .{};
+    var pointers: RecordPointerPeers = .{};
     var writer: Inst.Ref = .none;
     var local_pointer = false;
     var address_join = if (context == .scalar and arg_type == null)
@@ -83580,7 +83611,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         // Reserve the definition on its own edge until the peers are known.
         const undef = s.armOperand(case.arm.result) == .undef;
         if (optional == null and (undef or case.arm.result == .null_value)) {
-            if (error_codes != null or identities != null) return error.TypeMismatch;
+            if (error_codes != null or identities != null or pointers.address != null) return error.TypeMismatch;
             if (undef and sequences.elem != null) return error.TypeMismatch;
             nulls += @intFromBool(!undef);
             const ref = if (undef) try s.add(undefined) else try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
@@ -83590,6 +83621,11 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
+        if (pointers.address != null or (index == 0 and value == .record and value.record.borrow != .none)) {
+            arm.* = .{ .split = split, .yes = try s.endArm(try pointers.arm(s, value)) };
+            try s.beginElse(split);
+            continue;
+        }
         // A full-width payload leaves no room for the null tag in the word.
         if (index == 0 and value == .optional and value.optional.status != null) optional = value.optional.ty;
         if (optional) |payload| {
@@ -83704,6 +83740,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (plain_enum != null and word != null) return error.TypeMismatch;
     if (captured) |u| try u.bind(s, sw, sw.fallback) else try s.bindSwitchCapture(key, sw, sw.fallback);
     if (arms.len == 0) return context.value(s, sw.fallback.result, depth + 1);
+    if (pointers.address != null) {
+        var ptr = try pointers.arm(s, try context.value(s, sw.fallback.result, depth + 1));
+        var it = std.mem.reverseIterator(arms);
+        while (it.next()) |arm| ptr = try s.merge(arm.split, arm.yes, try s.endArm(ptr), .qword);
+        return pointers.finish(ptr);
+    }
     if (context == .optional_pointer) {
         var tail = (try context.value(s, sw.fallback.result, depth + 1)).optional_single;
         tail.local_storage = local_pointer or tail.local_storage;
@@ -85122,24 +85164,12 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         return .{ .sequence = seq };
     }
     if ((arm_value == .record and arm_value.record.borrow != .none) or arm_value == .incomplete_pointer) {
-        var a = try FieldAddress.fromLocal(arm_value);
-        const yes = try s.endArm(a.ptr);
+        var peers: RecordPointerPeers = .{};
+        const yes = try s.endArm(try peers.arm(s, arm_value));
         try second.beginElse(s, split);
         const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
-        const b = try FieldAddress.fromLocal(other);
-        try s.checkPointee(a, b.elem, false);
-        if (b.elem == .record) a.elem = b.elem;
-        if (a.elem != .record) return error.UnsupportedExpression;
-        a.ptr = try s.merge(split, yes, try s.endArm(b.ptr), .qword);
-        a.writable = a.writable and b.writable;
-        a.local = a.local or b.local;
-        a.borrows_local = a.borrows_local or b.borrows_local;
-        if (a.writer != b.writer) a.writer = null;
-        if (a.alignment != b.alignment) a.alignment = .fromByteUnits(@min(alignmentBytes(a.elem, a.alignment), alignmentBytes(b.elem, b.alignment)));
-        var joined = a.value();
-        if (arm_value == .record and arm_value.record.borrow == .immutable_data and other == .record and other.record.borrow == .immutable_data)
-            joined.record.borrow = .immutable_data;
-        return joined;
+        const no = try s.endArm(try peers.arm(s, other));
+        return peers.finish(try s.merge(split, yes, no, .qword));
     }
     if (arm_value == .record or arm_value == .optional_record) {
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;

@@ -145,6 +145,29 @@ test "returned catch switch retries or forwards the remaining error" {
     , "start", 9);
 }
 
+test "switch joins record pointers without copying or dropping const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Set = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Pair = struct { a: Set, b: Set };
+        \\fn run(op: u8) u8 {
+        \\    var pair: Pair = .{ .a = .{ .n = 1 }, .b = .{ .n = 2 } };
+        \\    const a = &pair.a;
+    ;
+    const tail =
+        \\    const set = switch (op) { '+' => a, '-' => b, else => a };
+        \\    set.n = 13;
+        \\    return pair.a.n * 2 + pair.b.n;
+        \\}
+        \\export fn start() u8 { return run('+') + run('-') + run('='); }
+    ;
+    try tests.checkSource(&s, head ++ "const b = &pair.b;" ++ tail, "start", 71);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const alt: Set = .{ .n = 2 }; const b = &alt;" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var alt: Other = .{ .n = 2 }; const b = &alt;" ++ tail, "start"));
+}
+
 test "terminal switch breaks snapshot records before block cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
