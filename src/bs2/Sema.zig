@@ -6048,13 +6048,31 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             try s.checkFailedDecl(origin.*);
             return err;
         },
-        error.UnsupportedExpression, error.ExpectedNamespace => {
+        error.UnsupportedExpression, error.ExpectedNamespace => retry: {
             if (target.fields.len == 1) if (try namespace.siblingDecl(&p.zir, walk.container, target)) |index| {
                 if (try s.siblingFactoryScope(s.file, walk.container.?, walk.factory(s.file), p.zir.getDeclaration(index), reached)) |e| {
                     origin.* = .empty;
                     return s.resolve(.decl(target.fields[0]), .{ .factory = &e }, reached, origin, null);
                 }
             };
+            // A value predicate needs scalar evaluation. Bind the selected name
+            // at file scope so the callee keeps its own namespace and symbol.
+            if (target.start == .decl and target.fields.len != 0 and !target.explicit_container) select: {
+                const binding = try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl);
+                if (binding != .file) break :select;
+                const decl = p.decls.values()[binding.file];
+                if (decl.kind != .@"const" or decl.type_body != null) break :select;
+                const i = (try p.result(decl.value_body orelse break :select)).toIndex() orelse break :select;
+                if (p.tag(i) != .block) break :select;
+                const body = TypeDefinition.selectedBody(s, s.file, decl, reached) catch |failure| switch (failure) {
+                    error.UnsupportedExpression => break :select,
+                    else => return failure,
+                };
+                if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) break :select;
+                var path = target;
+                path.start = .{ .decl = try p.declName(body[0].toRef()) };
+                break :retry try s.files.bind(.call, s.arena, s.file, path, reached, origin);
+            }
             if (s.replaying) return err;
             if (origin.failed_decl) |alias| {
                 if (try s.projectedFactoryMethod(alias.file, alias.index, reached)) |method| return method;

@@ -5,6 +5,40 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory method calls a namespace selected by an enum option across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const config = @import("config.zig");
+        \\const impl = if (config.options.mode == .small) Small else Large;
+        \\const Small = struct { fn size(x: anytype) usize { return x + 1; } };
+        \\const Large = struct { fn size(x: anytype) usize { return x + 10; } };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        fn read(self: @This()) usize { return impl.size(self.value); }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const b: Box(usize) = .{ .value = 32 };
+        \\    return b.read();
+        \\}
+    ;
+    const config =
+        \\const Mode = enum { small, large };
+        \\const Options = struct { mode: Mode = default };
+        \\pub const options: Options = .{};
+        \\const default =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "config.zig", .bytes = config ++ ".small;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[1].bytes = config ++ ".large;";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a nested field alias selects a namespace by switch then if" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
