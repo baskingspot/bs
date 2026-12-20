@@ -10108,6 +10108,19 @@ const LayoutQuery = struct {
             .outer_union => |owner| (try q.containerShape(owner, depth, shapes)).?,
         };
         if (q.scalar == null) if (ref.toIndex()) |i| {
+            // Layout only needs the address, even when a nominal parameter
+            // prevents inference of a callable signature. Still demand the body.
+            if (q.file == q.sema.file and p.tag(i) == .typeof_builtin) {
+                const body = p.blockBody(i);
+                if (body.len == 2 and p.tag(body[0]) == .decl_ref and try p.result(body) == body[0].toRef()) {
+                    const name = try p.declName(body[0].toRef());
+                    const found = try q.sema.caller.lookup(name);
+                    if (found == .file and p.isFunctionDecl(p.decls.values()[found.file])) {
+                        _ = try q.sema.functionQuery(try q.sema.bindFunctionAddress(.decl(name), .lexical, .address));
+                        return pointerShape(false, false);
+                    }
+                }
+            }
             if (try q.sema.tupleType(ref)) |fields| return .{ .layout = (try q.sema.fieldLayout(fields, .tuple)).layout, .bits = null };
             if (try q.sema.anonymousType(ref)) |a| return .{ .layout = (try q.sema.fieldLayout(a.fields.?, .auto)).layout, .bits = null };
             if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
@@ -17313,18 +17326,44 @@ const NamedParams = struct {
         return ty;
     }
 
-    pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !*const Inst.Data {
+    const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref };
+
+    pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
+        if (@backingInt(ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ref };
         const ty = try params.switchType(ref);
+        if (@backingInt(ty.ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ty.ref };
         const zir = &ty.file.program.zir;
         const owner = namespace.containerIndex(zir, ty.ref) orelse return error.UnsupportedSignature;
-        return &zir.instructions.items(.data)[@backingInt(owner)];
+        return .{ .file = ty.file, .ref = owner.toRef() };
+    }
+
+    pub fn duplicateType(params: *NamedParams, node: Ast.Node.Index, key: TypeKey, pair: switch_cases.Duplicate) !void {
+        const s = params.sema;
+        const tree = s.file.program.tree;
+        const current = switch_cases.itemNode(tree, node, pair.current) orelse return;
+        const previous = switch_cases.itemNode(tree, node, pair.previous) orelse return;
+        const name = if (key.file) |file| try s.containerName(file, key.ref.toIndex().?) else try s.typeSpelling(s.file.program.typeValue(key.ref));
+        try s.enumDiagnostic(current, "duplicate switch value '{s}'", .{name});
+        try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(previous), "previous value here");
+        if (key.file) |file| {
+            const p = &file.program;
+            const i = key.ref.toIndex().?;
+            const decl, const message = switch (p.data(i).extended.opcode) {
+                .struct_decl => .{ p.zir.getStructDecl(i).src_node, "struct declared here" },
+                .enum_decl => .{ p.zir.getEnumDecl(i).src_node, "enum declared here" },
+                .union_decl => .{ p.zir.getUnionDecl(i).src_node, "union declared here" },
+                .opaque_decl => .{ p.zir.getOpaqueDecl(i).src_node, "opaque declared here" },
+                else => return,
+            };
+            try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(decl), message);
+        }
     }
 
     pub fn switchResult(params: *NamedParams, decl: Program.Decl, i: Inst.Index) !Program.Result {
         const p = &params.file.program;
         if (params.enclosing) |e| if (e.factory != null or e.source != null) return error.UnsupportedSignature;
         const key = try params.typeIdentity(p.zir.getSwitchBlock(i).main_operand);
-        const sel = try switch_cases.selectTypeLabels(p.zir, i, key, params, params.sema.arena);
+        const sel = try switch_cases.selectTypeLabels(p.zir, i, key, params, params.sema.arena, null);
         if (sel.capture != .none) return error.UnsupportedSignature;
         const end = sel.body[sel.body.len - 1];
         if (p.tag(end) == .compile_error) {
@@ -46772,11 +46811,15 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // transfer to the loop, including from inside another catch.
         const loop_discard = use == .discard and s.loop_continue != null;
         const statement = is_statement or loop_discard or (use == .returned and (result == .error_void or result == .plain_void));
-        if (use != .discard and (call.ty == .error_void) != statement) return error.TypeMismatch;
+        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
+        if (use != .discard and (call.ty == .error_void) != statement) {
+            // Validate the handler before rejecting the unused success value.
+            if (is_statement) _ = try decodeLabels(labels, depth, .error_statement);
+            return error.TypeMismatch;
+        }
         // A known success never enters the handler, even to resolve case labels.
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (use == .discard and known_success) return false;
-        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
         const record_arg = call.ty == .error_record and body.len == 1 and payload == ref and s.recordCatchOperand(try p.result(success.body)) == ref;
         const record_value = record_arg and call.ty.error_record.wrapper == .plain and !success.operand_is_ref;
         const value_binding = binds and (call.ty == .error_scalar or (call.ty == .error_slice and !call.ty.error_slice.optional) or record_value);
@@ -70099,11 +70142,15 @@ fn bindSwitchElement(s: *Sema, block: Inst.Index) !void {
 }
 
 fn selectNominal(s: *Sema, i: Inst.Index, ty: NominalType) !?switch_cases.Selection {
-    const key: *const Inst.Data = &ty.file.program.zir.instructions.items(.data)[@backingInt(ty.index)];
-    var labels: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-    const selected = try switch_cases.selectTypeLabels(s.file.program.zir, i, key, &labels, s.arena);
+    const selected = try s.resolvedTypeArm(i, .{ .file = ty.file, .ref = ty.index.toRef() });
     if (selected.capture != .none) return error.UnsupportedExpression;
     return selected;
+}
+
+fn resolvedTypeArm(s: *Sema, i: Inst.Index, key: NamedParams.TypeKey) !switch_cases.Selection {
+    const p = &s.file.program;
+    var labels: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+    return switch_cases.selectTypeLabels(p.zir, i, key, &labels, s.arena, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
 }
 
 fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
@@ -70145,6 +70192,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         break :blk Local{ .union_value = ptr.union_pointer };
     } else try s.findLocal(source);
     if (subject) |local| if (local == .union_value or local == .tagged_field or local == .union_slot) {
+        if (block.has_under) try s.invalidSwitchUnderscore(p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         // An allocation without the load is a pointer, not its contents.
         if (!by_ref and (p.tag(operand) == .alloc_mut or p.tag(operand) == .resolve_inferred_alloc or p.tag(operand) == .make_ptr_const)) return error.UnsupportedExpression;
         var variants: switch_cases.UnionFields = .empty;
@@ -70298,20 +70346,25 @@ fn typeId(local: Local) !std.lang.TypeId {
     return .int;
 }
 
-fn typeArm(p: *const Program, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
+fn primitiveKey(p: *const Program, ty: Program.TypeValue) Inst.Ref {
     // These primitive labels have structural type values instead of refs.
-    const key: Inst.Ref = if (ty == .ref) ty.ref else key: {
-        for ([_]Inst.Ref{ .u0_type, .u1_type, .u29_type, .u80_type, .u128_type, .i128_type, .u256_type }) |label| {
-            if (std.meta.eql(ty, p.typeValue(label))) break :key label;
-        }
-        break :key .none;
-    };
-    return switch_cases.selectType(p.zir, i, key);
+    if (ty == .ref) return ty.ref;
+    for ([_]Inst.Ref{ .u0_type, .u1_type, .u29_type, .u80_type, .u128_type, .i128_type, .u256_type }) |label| {
+        if (std.meta.eql(ty, p.typeValue(label))) return label;
+    }
+    return .none;
+}
+
+fn typeArm(p: *const Program, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
+    return switch_cases.selectType(p.zir, i, primitiveKey(p, ty));
 }
 
 fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
     const zir = s.file.program.zir;
-    const selected = try typeArm(&s.file.program, i, ty);
+    const selected = typeArm(&s.file.program, i, ty) catch |err| switch (err) {
+        error.DuplicateSwitchValue, error.UnsupportedExpression => try s.resolvedTypeArm(i, .{ .ref = primitiveKey(&s.file.program, ty) }),
+        else => return err,
+    };
     if (selected.capture != .none) {
         const capture = zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
         try s.locals.put(s.arena, capture.toRef(), .{ .type_value = ty });
@@ -70604,6 +70657,21 @@ fn duplicateSwitchLabel(labels: anytype, node: Ast.Node.Index, coverage: switch_
     s.diagnostic.?.notes = notes.items;
 }
 
+fn invalidSwitchUnderscore(s: *Sema, node: Ast.Node.Index) !void {
+    const tree = s.file.program.tree;
+    const sw = tree.fullSwitch(node) orelse return error.InvalidSwitchUnderscore;
+    for (sw.ast.cases) |case| {
+        for (tree.fullSwitchCase(case).?.ast.values) |value| {
+            if (tree.nodeTag(value) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "_")) continue;
+            try s.enumDiagnostic(node, "'_' prong only allowed when switching on non-exhaustive enums", .{});
+            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(value), "'_' prong here");
+            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(node), "consider using 'else'");
+            return error.InvalidSwitchUnderscore;
+        }
+    }
+    return error.InvalidSwitchUnderscore;
+}
+
 fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_cases.Switch {
     const s = labels.sema;
     const i = labels.owner;
@@ -70612,18 +70680,7 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     return switch_cases.decodeChecked(s.arena, p.zir, i, labelLimit(&p.zir, i, depth), labels, mode, &coverage) catch |err| {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         switch (err) {
-            error.InvalidSwitchUnderscore => {
-                const sw = p.tree.fullSwitch(node) orelse return err;
-                for (sw.ast.cases) |case| {
-                    for (p.tree.fullSwitchCase(case).?.ast.values) |value| {
-                        if (p.tree.nodeTag(value) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(value)), "_")) continue;
-                        try s.enumDiagnostic(node, "'_' prong only allowed when switching on non-exhaustive enums", .{});
-                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(value), "'_' prong here");
-                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "consider using 'else'");
-                        return err;
-                    }
-                }
-            },
+            error.InvalidSwitchUnderscore => try s.invalidSwitchUnderscore(node),
             error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
             error.MissingSwitchCase => {
                 try s.enumDiagnostic(node, "switch must handle all possibilities", .{});

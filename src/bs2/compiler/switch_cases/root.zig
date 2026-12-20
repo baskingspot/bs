@@ -82,10 +82,12 @@ pub const Case = struct {
 /// Inclusive. A single item has equal endpoints.
 pub const Range = struct { first: i128, last: i128 };
 
+pub const Duplicate = struct { previous: usize, current: usize };
+
 /// Borrows the arena's explicit labels in ZIR order, even on failure.
 pub const Coverage = struct {
     ranges: []const Range,
-    duplicate: ?struct { previous: usize, current: usize },
+    duplicate: ?Duplicate,
     missing_default: bool = false,
 
     pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
@@ -426,18 +428,19 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
 }
 
 pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
-    return selectTypeLabels(zir, i, key, null, null);
+    return selectTypeLabels(zir, i, key, null, null, null);
 }
 
 /// Check every label, even after finding the selected prong. Primitive
 /// labels need no lookup; named types compare by declaration, not spelling.
-pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, arena: ?Allocator) !Selection {
+pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, arena: ?Allocator, node: ?frontend.Ast.Node.Index) !Selection {
     const block = zir.getSwitchBlock(i);
     if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
     const other = block.else_case orelse return error.MissingSwitchCase;
     const primitive_count = @backingInt(Inst.Ref.enum_literal_type) + 1;
     const primitive = @TypeOf(labels) == @TypeOf(null);
-    var seen: if (primitive) std.bit_set.Static(primitive_count) else std.AutoHashMapUnmanaged(@TypeOf(key), void) = .empty;
+    var seen: if (primitive) std.bit_set.Static(primitive_count) else std.AutoHashMapUnmanaged(@TypeOf(key), usize) = .empty;
+    var ordinal: usize = 0;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end };
     var selected: ?Selection = null;
     var it = block.iterateCases();
@@ -453,10 +456,18 @@ pub fn selectTypeLabels(zir: Zir, i: Inst.Index, key: anytype, labels: anytype, 
                 seen.set(@backingInt(label));
                 if (label != key) continue;
             } else {
-                if (steps.len != 2 or steps[0].toRef() != label or zir.instructions.items(.tag)[@backingInt(steps[0])] != .decl_val) return error.UnsupportedExpression;
+                if (steps.len == 1) {
+                    if (@backingInt(label) >= primitive_count) return error.UnsupportedExpression;
+                } else if (steps.len != 2 or steps[0].toRef() != label or zir.instructions.items(.tag)[@backingInt(steps[0])] != .decl_val) return error.UnsupportedExpression;
                 const identity = try labels.typeIdentity(label);
-                if ((try seen.getOrPut(arena.?, identity)).found_existing) return error.DuplicateSwitchValue;
-                if (identity != key) continue;
+                const slot = try seen.getOrPut(arena.?, identity);
+                if (slot.found_existing) {
+                    if (node) |site| try labels.duplicateType(site, identity, .{ .previous = slot.value_ptr.*, .current = ordinal });
+                    return error.DuplicateSwitchValue;
+                }
+                slot.value_ptr.* = ordinal;
+                ordinal += 1;
+                if (!std.meta.eql(identity, key)) continue;
             }
             if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
             selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos, .tag_capture = false, .whole_union = false };

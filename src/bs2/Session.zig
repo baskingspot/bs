@@ -68,7 +68,7 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
-/// Object drivers may request up to 16 distinct sites in export order.
+/// Object drivers may request up to 16 distinct sites in analysis order.
 collect_export_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Optional caller storage for the declaration under analysis when no
@@ -551,15 +551,14 @@ const Snapshot = struct {
         return file.declaration(file.program.decls.getIndex("start").?);
     }
 
-    // The object has already failed. Check only pending exports against the
+    // The object has already failed. Check pending functions against the
     // files in hand, without following demands or publishing any more units.
-    fn remainingExports(s: *Snapshot, session: *Session, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
+    fn remainingFunctions(s: *Snapshot, session: *Session, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
         errdefer session.clearDiagnostic();
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
         for (pending) |work| {
             const f = work.function;
-            if (f.decl.decl.linkage != .@"export") continue;
             _ = temporary.reset(.retain_capacity);
             s.files.reads_output_mode = false;
             var evaluation = Comptime.init(session.gpa, scratch, a);
@@ -610,7 +609,9 @@ const Snapshot = struct {
             defer _ = temporary.reset(.retain_capacity);
             // A file check may reach more files, but never emits a unit.
             // Advance only after success so a missing file retries this check.
+            var failed_check: ?anyerror = null;
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
+                errdefer if (failed_check != null) session.clearDiagnostic();
                 const check = queue.checks.items[queue.checked];
                 // Local method ordinals restart at zero in every comptime block.
                 const symbol = try scratch.print(":check:{d}:{s}:{d}", .{ check.file.path.len, check.file.path, @backingInt(check.index) });
@@ -620,10 +621,21 @@ const Snapshot = struct {
                 evaluation.function_exports = .empty;
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    if (failed_check != null) {
+                        if (err == error.MissingFile) s.files.missing = null;
+                        if (sema.failureDiagnostic(err)) |d| try session.appendDiagnostic(d);
+                        if (1 + session.extra_diagnostics.items.len == 16) break;
+                        continue;
+                    }
                     if (err == error.MissingFile) return s.files.missing.?;
                     try session.saveFailure(&sema, err);
-                    return err;
+                    if (!session.collect_export_errors or s.output != .object or queue.selection != null or session.diagnostic == null) return err;
+                    failed_check = err;
+                    continue;
                 };
+                // After failure only diagnose the remaining independent blocks.
+                if (failed_check != null) continue;
                 for (evaluation.templates.items) |template| {
                     try module_asm.parse(queue.scratch, &queue.assembly, try queue.scratch.dupe(u8, template));
                 }
@@ -639,6 +651,7 @@ const Snapshot = struct {
                 }
                 try queue.follow(s, &sema, &targets);
             }
+            if (failed_check) |err| return err;
             // Global initializers own their callback queries, independently
             // of whichever function first reached the data this revision.
             if (queue.tables.items.len != 0) {
@@ -755,9 +768,8 @@ const Snapshot = struct {
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
                     if (err == error.OutOfMemory) return err;
                     try session.saveFailure(&sema, err);
-                    if (session.collect_export_errors and s.output == .object and queue.selection == null and
-                        decl.linkage == .@"export" and session.diagnostic != null)
-                        try s.remainingExports(session, queue.work.values()[i + 1 ..], temporary);
+                    if (session.collect_export_errors and s.output == .object and queue.selection == null and session.diagnostic != null)
+                        try s.remainingFunctions(session, queue.work.values()[i + 1 ..], temporary);
                     return err;
                 };
             }

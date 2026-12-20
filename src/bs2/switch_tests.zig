@@ -5476,6 +5476,55 @@ test "unnamed enum items match their bits without covering missing named tags" {
     try testing.expectError(error.TypeMismatch, s.begin("const F = enum(u8) { a = 3, _ };" ++ head ++ "F.a => 1, else => 4" ++ tail, "start"));
 }
 
+test "type switches partition aliases by identity even after selecting a primitive" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = struct { field: u8 };
+        \\const B = struct { field: u8 };
+        \\const Alias =
+    ;
+    const tail =
+        \\;
+        \\fn pick(comptime T: type) u8 {
+        \\    return switch (T) { u32 => 42, A => 1, u64, Alias => 2, else => 3 };
+        \\}
+        \\export fn start() u8 { return pick(u32); }
+    ;
+    try tests.checkSource(&s, head ++ " B" ++ tail, "start", 42);
+    const duplicate = head ++ " A" ++ tail;
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(duplicate, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("Alias", duplicate[d.span.start..d.span.end]);
+    try testing.expectEqual(2, d.notes.len);
+    const previous = d.notes[0].span;
+    try testing.expectEqualStrings("A", duplicate[previous.start..previous.end]);
+    try testing.expectEqualStrings("struct declared here", d.notes[1].message);
+}
+
+test "object diagnostics retain independent switch failures in demand order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_export_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.MissingSwitchCase, s.supply(
+        \\comptime { const x = switch (true) { true => false }; _ = x; }
+        \\comptime { const y = switch (true) { true => false, true => true, else => false }; _ = y; }
+    ));
+    try testing.expectEqualStrings("switch must handle all possibilities", s.diagnosticAt(0).?.reason.lowering);
+    try testing.expectEqualStrings("duplicate switch value 'true'", s.diagnosticAt(1).?.reason.lowering);
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.DuplicateSwitchValue, s.supply(
+        \\const E = enum { first, second };
+        \\fn a(x: E) void { switch (x) { .first => {} } }
+        \\fn b(x: E) void { switch (x) { .second => {}, .second => {}, else => {} } }
+        \\export fn start() usize { return @sizeOf(@TypeOf(&b)) + @sizeOf(@TypeOf(&a)); }
+    ));
+    try testing.expectEqualStrings("duplicate switch value '.second'", s.diagnosticAt(0).?.reason.lowering);
+    try testing.expectEqualStrings("unhandled enumeration value: 'second'", s.diagnosticAt(1).?.notes[0].message);
+    try testing.expect(s.diagnosticAt(2) == null);
+}
+
 test "switch coverage precedes statement arm validation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
