@@ -10957,6 +10957,37 @@ test "a fallible slice follows an expanded union loan in a loop" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = input.data; return \"ok\"; }", "start"));
 }
 
+test "a reflected field can return a fallible slice from a loop unless it borrows the frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { text: []const u8 };
+        \\const Input = union(enum) { data: []const u8, done };
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Options = struct { count: usize };
+        \\export fn start() u8 {
+        \\    var x: u8 = 3;
+        \\    const row = make(.{ .ptr = &x }, .{ .count = 2 }) catch return 0;
+        \\    return row.text[1];
+        \\}
+        \\fn make(h: Handle, opts: Options) !Row {
+        \\    var buf = [_]u8{ 3, 7 };
+        \\    var row: Row = undefined;
+        \\    for (0..opts.count) |_| {
+        \\        inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        \\            @field(row, name) = try read(h, .{ .data = &buf }, opts);
+        \\        }
+        \\    }
+        \\    return row;
+        \\}
+        \\fn read(h: Handle, input: Input, opts: Options) ![]const u8 {
+        \\    const p: *u8 = @ptrCast(h.ptr);
+        \\    if (input.data.len != opts.count or input.data[0] != p.*) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "return \"ok\"; }", "start", 'k');
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return input.data; }", "start"));
+}
+
 test "forwarding a fallible record checks which slice reaches the caller" {
     var s = Session.init(gpa);
     defer s.deinit();
