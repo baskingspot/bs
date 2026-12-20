@@ -169,6 +169,27 @@ test "factory slice parameters preserve the error set and record payload" {
     }
 }
 
+test "pointer captures of tagged union slices preserve element writability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = union(enum) { a: u32, b: u32 };
+        \\fn view(comptime T: type, data: []T)
+    ;
+    const tail =
+        \\ { return data; }
+        \\export fn start() usize {
+        \\    var buf: [2]Op = undefined;
+        \\    const items = view(Op, &buf);
+        \\    for (items, 0..) |*op, i| { op.* = .{ .b = @intCast(i + 20) }; }
+        \\    return items[0].b + items[1].b;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[]T" ++ tail, "start", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[]const T" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "[]T" ++ tail, "start", 41);
+}
+
 test "a mutable slice of a captured tagged union retains its byte extent and identity" {
     var s = Session.init(gpa);
     defer s.deinit();

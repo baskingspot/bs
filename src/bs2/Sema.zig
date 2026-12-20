@@ -26365,15 +26365,20 @@ fn taggedSlot(s: *Sema, ty: *const UnionType, src: @FieldType(Local, "tagged_fie
     return slot;
 }
 
-fn unionCopy(s: *Sema, src: UnionSlot) !Local {
-    const ptr = try s.stackSpace(src.storage.layout);
+fn snapshotUnion(s: *Sema, src: ir.Ref, layout: Layout, tagged: bool) !ir.Ref {
+    const ptr = try s.stackSpace(layout);
     // Inactive payload bytes and record padding may be undefined.
-    if (src.storage.layout.size != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{
+    if (layout.size != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{
         .dst = ptr,
-        .src = src.ptr,
-        .bytes = src.storage.layout.size,
-        .union_copy = src.storage.tag_offset != null,
+        .src = src,
+        .bytes = layout.size,
+        .union_copy = tagged,
     } } });
+    return ptr;
+}
+
+fn unionCopy(s: *Sema, src: UnionSlot) !Local {
+    const ptr = try s.snapshotUnion(src.ptr, src.storage.layout, src.storage.tag_offset != null);
     return .{ .union_slot = .{ .ty = src.ty, .storage = src.storage, .ptr = ptr, .tagged = src.tagged, .borrows_local = src.borrows_local, .address_only = src.address_only } };
 }
 
@@ -64239,6 +64244,7 @@ const ForInputs = struct {
                     item.len = seq.len;
                     if (elem.by_ref and seq.elem == .union_storage) {
                         item.value = .{ .union_view = try s.sequenceUnionSlot(seq) };
+                        item.value.union_view.writable = writableElement(seq, base);
                         continue;
                     }
                     item.value = .{ .sequence = seq };
@@ -91603,8 +91609,7 @@ fn fieldPtr(s: *Sema, ptr: ir.Ref, offset: u32) !ir.Ref {
 }
 
 fn snapshotVariant(s: *Sema, base: ir.Ref, offset: u32, ty: *const Program.Record.Tagged, local: bool) !Local {
-    const ptr = try s.stackSpace(ty.layout);
-    try s.copyVariant(ptr, try s.fieldPtr(base, offset), ty.layout);
+    const ptr = try s.snapshotUnion(try s.fieldPtr(base, offset), ty.layout, ty.tag_offset != null);
     return .{ .tagged_field = .{ .ptr = ptr, .ty = ty, .borrows_local = ty.has_slice and local, .input_snapshot = !local and s.inputStorage(base) } };
 }
 
