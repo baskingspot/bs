@@ -27,6 +27,24 @@ test "return a void field by comptime name" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "n" ++ tail, "run"));
 }
 
+test "a pointer to a file struct forwards its void field as an argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("Row.zig");
+        \\fn take(n: u8, _: void) u8 { return n; }
+        \\fn read(row: *const Row) u8 { return take(row.n, row.options); }
+        \\export fn start() u8 { const row: Row = .{ .n = 42, .options = {} }; return read(&row); }
+        },
+        .{ .path = "Row.zig", .bytes =
+        \\n: u8, options: Options,
+        \\const native_os = @import("builtin").os.tag;
+        \\const Options = switch (native_os) { .windows => u32, else => void };
+        },
+    }, "start", 42);
+}
+
 test "omitted else only contributes void on reachable paths" {
     var s = Session.init(gpa);
     defer s.deinit();
