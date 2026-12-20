@@ -144,13 +144,18 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const prefix: usize = if (tls) tls_start.len else 0;
     const first = text + prefix + start.len;
     const table_names: []const u8 = if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
+    // Only the image escapes this call. Keep small symbol and file indexes
+    // on the stack and return larger tables to the caller's allocator.
+    var buffer: [2048]u8 = undefined;
+    var backing = std.heap.BufferFirstAllocator.init(&buffer, gpa);
+    const scratch = backing.allocator();
     // Bound the whole loaded range so every difference fits a signed rel32.
     const Location = struct { start: i32, size: u32, is_tls: bool = false };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
-    defer offsets.deinit(gpa);
-    try offsets.ensureTotalCapacity(gpa, @intCast(atoms.len + data.len));
+    defer offsets.deinit(scratch);
+    try offsets.ensureTotalCapacity(scratch, @intCast(atoms.len + data.len));
     var dwarf: Dwarf = .empty;
-    defer dwarf.deinit(gpa);
+    defer dwarf.deinit(scratch);
     var entry_file: ?[]const u8 = null;
     var end: usize = first;
     var strings: usize = table_names.len;
@@ -162,13 +167,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         for (0..aliases.len + 1) |i| {
             const name = if (i == 0) atom.name else aliases[i - 1].name;
             if (name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
-            const slot = try offsets.getOrPut(gpa, name);
+            const slot = try offsets.getOrPut(scratch, name);
             if (slot.found_existing or std.mem.eql(u8, name, "_start")) return error.DuplicateSymbol;
             slot.value_ptr.* = .{ .start = @intCast(end), .size = @intCast(atom.code.len) };
             if (std.mem.eql(u8, name, entry)) entry_file = atom.file;
             if (atom.weak != .shadowed) strings += name.len + 1;
         }
-        try dwarf.addFiles(gpa, atom);
+        try dwarf.addFiles(scratch, atom);
         end += atom.code.len;
         if (atom.weak == .shadowed) shadowed += 1;
     }
@@ -201,7 +206,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
                 const key = if (i == 0) d.name else d.aliases[i - 1];
                 const symbol = if (i == 0) d.symbol() else key;
                 if (symbol.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
-                const slot = try offsets.getOrPut(gpa, key);
+                const slot = try offsets.getOrPut(scratch, key);
                 if (slot.found_existing or std.mem.eql(u8, key, "_start")) return error.DuplicateSymbol;
                 slot.value_ptr.* = .{ .start = @intCast(at), .size = @intCast(d.size()), .is_tls = d.is_tls };
                 strings += symbol.len + 1;

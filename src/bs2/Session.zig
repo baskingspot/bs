@@ -1831,11 +1831,12 @@ pub fn begin(s: *Session, source: [:0]const u8, entry: []const u8) !void {
 pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void {
     var requested: ?[]const u8 = try s.request(Files.root, entry);
     errdefer s.rollback();
-    var scratch = std.heap.ArenaAllocator.init(s.gpa);
-    defer scratch.deinit();
+    var buffer: [512]u8 = undefined;
+    var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
     var inputs: Files.Inputs = .empty;
+    defer inputs.deinit(backing.allocator());
     for (sources) |src| {
-        const slot = try inputs.getOrPut(scratch.allocator(), src.path);
+        const slot = try inputs.getOrPut(backing.allocator(), src.path);
         if (slot.found_existing) return error.DuplicateFile;
         slot.value_ptr.* = src.bytes;
     }
@@ -2028,7 +2029,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, &s.diagnostic);
     // Start short-lived arenas on the stack. Larger bodies spill to the
     // session allocator and reuse that capacity across the remaining units.
-    var buffer: [16384]u8 = undefined;
+    var buffer: [65536]u8 = undefined;
     var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
     var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
@@ -2238,7 +2239,9 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     }
     errdefer s.cancel();
     const count = attempt.units.count();
-    var scratch = std.heap.ArenaAllocator.init(s.gpa);
+    var buffer: [2048]u8 = undefined;
+    var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
+    var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
     const relocatable = attempt.output == .object or attempt.output == .library;
     const object_start = relocatable and attempt.entry != null;
