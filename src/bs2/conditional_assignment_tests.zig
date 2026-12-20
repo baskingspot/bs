@@ -30,6 +30,34 @@ test "an inline return can skip the first store without defining the continuing 
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "if (x == 1)" ++ tail, "start"));
 }
 
+test "a local orelse break runs the tail that a labeled loop exit skips" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(i: u8, stop: u8) ?u8 { return if (i == stop) null else i; }
+        \\fn run(n: u8, stop: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    finish: {
+        \\        if (n == 0) break :finish;
+        \\        while (i < n) {
+        \\            i += 1;
+        \\            const v = next(i, stop) orelse break;
+        \\            if (v == 4) break :finish;
+        \\        }
+        \\        i += 10;
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(7, 3) != 13) return 1;
+        \\    if (run(7, 6) != 4) return 2;
+        \\    if (run(2, 6) != 12) return 3;
+        \\    if (run(0, 6) != 0) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a merged integer guards a partial float definition" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

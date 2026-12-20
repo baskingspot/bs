@@ -22,6 +22,7 @@ pub const Flow = struct {
         advance,
         stop,
         clear,
+        leave_label,
         save,
 
         pub fn clearsActive(e: Edge) bool {

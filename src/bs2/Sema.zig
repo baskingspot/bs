@@ -7443,6 +7443,12 @@ const LabelTail = struct {
         const pending = s.early_returns.items.len;
         if (try s.statementsBeforeReturn(t.statements, t.body, result, depth + 1, t.scope)) return error.UnsupportedBody;
         if (pending != s.early_returns.items.len or s.deferred.items.len != 0) return error.UnsupportedBody;
+        // Breaks within this tail must rejoin before the guard that skips it.
+        if (s.catch_label) |label| while (label.crosses(split)) {
+            if (label.target != t.scope.target or returned != null) return error.UnsupportedBody;
+            s.runtime_depth -= 1;
+            try label.joinLast(s);
+        };
         if (returned) |a| {
             const right = s.variables;
             s.variables = incoming;
@@ -55146,9 +55152,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const seq = &captures.items[0].value.sequence;
         seq.* = (try s.arrayCopy(seq.*)).sequence;
     }
+    const mixed = writes.outer_break and writes.local_break;
     if (writes.outer_break) {
-        // A plain break would need a distinct edge to the fallback.
-        if (writes.local_break or handler != null or transfer != null) return error.UnsupportedBody;
+        if (handler != null or transfer != null) return error.UnsupportedBody;
+        if (mixed and (branch_label == null or updates.poll != null)) return error.UnsupportedBody;
         if (outer_block) |target| {
             value = candidate;
             flow.form = .value;
@@ -55241,10 +55248,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const end = try s.enterLoop(header, carried[0..len]);
     var poll_failure: ?[2]ir.Ref = null;
     var edge = if (updates.poll) |poll| try s.pollErrorUnion(stmt, poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
-        if (labeled) break :guard try s.compare(.eq, active, try s.coerce(.{ .literal = 1 }, byte), byte);
+        // Mixed exits use 1 for live, 0 for a local break and 2 for a label break.
         const zero = try s.coerce(.{ .literal = 0 }, byte);
-        const live = try s.compare(.neq, active, zero, byte);
-        if (always) break :guard live;
+        const live = if (labeled or mixed) try s.compare(.eq, active, try s.coerce(.{ .literal = 1 }, byte), byte) else try s.compare(.neq, active, zero, byte);
+        if (labeled or always) break :guard live;
         if (condition_ref.toIndex()) |i| {
             if (p.tag(i) == .is_non_null) break :guard try s.guardedOptional(live.runtime, p.data(i).un_node.operand, &poll_failure);
         }
@@ -55312,7 +55319,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .step = parts[1],
         .targets = .{
             .step = updates.continue_block,
-            .exit = if (writes.outer_break) outer_block orelse outer_label else if (writes.local_break) updates.block else null,
+            .exit = if (writes.local_break) updates.block else if (writes.outer_break) outer_block orelse outer_label else null,
             .parent = if (enclosing) |loop| &loop.targets else null,
         },
         .value = value,
@@ -55607,7 +55614,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const target = try p.breakTarget(cond.action);
                 const test_edge = try s.conditionBranch(inst, cond.condition, 0);
                 if (test_edge == .known and !test_edge.known) continue;
-                if (target != updates.continue_block and target != current_loop.targets.exit) {
+                const leaves_label = mixed and target == outer_label;
+                if (!leaves_label and target != updates.continue_block and target != current_loop.targets.exit) {
                     const dest = current_loop.find(target) orelse return error.UnsupportedBody;
                     if (dest.value != null or dest.field != null) return error.UnsupportedBody;
                     _ = try p.voidTarget(cond.action);
@@ -55622,7 +55630,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     continue;
                 }
                 const exits = target != updates.continue_block;
-                const taken = flow.edge(if (exits) .@"break" else .@"continue");
+                const taken: iteration.Flow.Edge = if (leaves_label) .leave_label else flow.edge(if (exits) .@"break" else .@"continue");
                 if (exits and writes.outer_break and slice_exit != null) {
                     try slice_exit.?.save(s, p.data(cond.action).@"break".operand, 0);
                 } else if (exits and value == null) {
@@ -55631,7 +55639,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     try s.voidBreakOperand(cond.action);
                 }
                 var actions = if (base == s.deferred.items.len) &.{} else cleanups.firstRun(p.zir, cond.yes);
-                if (exits and writes.outer_break and actions.len != 0) {
+                if (exits and writes.outer_break and target != updates.block and actions.len != 0) {
                     // The enclosing block runs its cleanup once after the join.
                     if (actions.len < base) return error.UnsupportedBody;
                     actions = actions[0 .. actions.len - base];
@@ -55743,7 +55751,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         try s.afterGuard(taken.runtime);
     }
     if (writes.outer_break) if (branch_label) |label| {
-        const taken = try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const taken = try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = if (mixed) 2 else 0 }, byte), byte);
         try label.exit(s, taken.runtime, null, label.trace);
     };
     if (handler) |node| {
@@ -56317,8 +56325,8 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
         const index: Operand = .typed(usize_type, carried[0].*);
         s.arguments.items[next] = if (exits) n else (try s.binary(.add, usize_type, index, .{ .literal = 1 })).value.ref;
     }
-    if (edge.clearsActive()) {
-        s.arguments.items[s.arguments.items.len - 1] = try s.coerce(.{ .literal = 0 }, byte);
+    if (edge.clearsActive() or edge == .leave_label) {
+        s.arguments.items[s.arguments.items.len - 1] = try s.coerce(.{ .literal = if (edge == .leave_label) 2 else 0 }, byte);
     }
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len), .exits = exits } } });
@@ -82811,9 +82819,11 @@ fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body
     }
     if (!on_true and (p.tree.nodeTag(node) == .@"orelse" or p.tree.nodeTag(node) == .@"catch") and fallbackTag(p.tree, node) == .@"break") {
         if (s.catch_label) |label| {
-            if (try p.voidTarget(body[body.len - 1]) != label.target or s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
-            s.invertBranch(edge.runtime);
-            return label.exit(s, edge.runtime, body, null);
+            if (try p.voidTarget(body[body.len - 1]) == label.target) {
+                if (s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
+                s.invertBranch(edge.runtime);
+                return label.exit(s, edge.runtime, body, null);
+            }
         }
     }
     const target = if (p.tree.fullIf(node)) |stmt|
