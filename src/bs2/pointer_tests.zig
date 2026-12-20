@@ -15926,6 +15926,8 @@ test "aligned slice parameters check callers and narrow subslices after edits" {
     try tests.checkSource(&s, head ++ "2" ++ tail, "main", 42);
     try tests.checkSource(&s, head ++ "1" ++ tail, "main", 41);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail, "main"));
+    const config = "const Layout = struct { const block = struct { const alignment = 2; }; };";
+    try tests.checkSource(&s, config ++ head ++ "Layout.block.alignment" ++ tail, "main", 42);
 }
 
 test "aligned casts use the captured tuple layout of each expansion" {

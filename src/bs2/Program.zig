@@ -7384,8 +7384,12 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
         if (tail.len != 0 and (tail.len != 1 or tail[0].toRef() != ptr.alignment)) return error.UnsupportedSignature;
         return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
     };
-    if (body.len > 4) return null;
-    for (body[0 .. body.len - 2]) |i| {
+    var prefix = body[0 .. body.len - 2];
+    if (ptr.alignment.toIndex()) |a| {
+        if (p.tag(a) == .field_ptr_load) prefix = try names.setPrefix(&p.zir, prefix, ptr.alignment);
+    }
+    if (prefix.len > 2) return null;
+    for (prefix) |i| {
         if (ptr.alignment == i.toRef()) continue;
         if (p.tag(i) == .decl_val) if (ptr.alignment.toIndex()) |a| {
             if (p.tag(a) == .align_of and p.data(a).un_node.operand == i.toRef()) continue;
