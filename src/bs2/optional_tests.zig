@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "orelse return guards borrowed record pointers in initializer order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const Pair = struct { second: *Item, first: *Item };
+        \\fn pair(a: ?*Item, b: ?*Item) error{First, Second}!Pair {
+        \\    return .{
+        \\        .first = a orelse return error.First,
+        \\        .second = b orelse return error.Second,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Item{ .n = 6 };
+        \\    var b = Item{ .n = 30 };
+        \\    if (pair(null, null)) |_| return 1 else |err| if (err != error.First) return 2;
+        \\    if (pair(null, &b)) |_| return 3 else |err| if (err != error.First) return 4;
+        \\    if (pair(&a, null)) |_| return 5 else |err| if (err != error.Second) return 6;
+        \\    const p = pair(&a, &b) catch return 7;
+        \\    return p.first.n * 2 + p.second.n;
+        \\}
+    , "start", 42);
+}
+
 test "orelse return initializes sentinel and qualified many pointer fields" {
     var s = Session.init(gpa);
     defer s.deinit();

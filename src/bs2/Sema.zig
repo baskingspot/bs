@@ -47659,7 +47659,8 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
             const projected = tag == .field_ptr and s.localProjection(operand) != null;
             const call = tag == .call or tag == .field_call;
-            if (union_addr or captured != null or projected or call or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node or tag == .elem_ptr) {
+            const conditional = tag == .block and obj == null and p.tree.nodeTag(p.data(operand.toIndex().?).pl_node.src_node.toAbsolute(s.baseline)) == .@"orelse";
+            if (union_addr or captured != null or projected or call or conditional or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node or tag == .elem_ptr) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
