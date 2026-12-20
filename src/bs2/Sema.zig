@@ -67296,6 +67296,17 @@ const ArgumentBinding = struct {
             if (inner != .many_constant) return error.UnsupportedSignature;
             try pointer.checkOptionalMany(inner.many_constant.ty, ptr);
             break :blk .{ .many_payload = inner.many_constant.value };
+        } else if (param.is_comptime and param.optional and param.ty == .parameter and op.value == null and instance[param.ty.parameter] == .type_arg) blk: {
+            const ty = instance[param.ty.parameter].type_arg;
+            if (ty == .pointer and ty.pointer.size == .slice and ty.pointer.attrs.is_const and !ty.pointer.attrs.allow_zero) {
+                const seq = try s.optionalSliceValue(Program.Result.fromSlice(ty.pointer).slice, arg, depth + 1);
+                if (s.knownInt(.typed(usize_type, seq.ptr)) != 0) _ = try s.knownStorage(seq);
+                break :blk try named.inlineLocal(index, .{ .optional_slice = seq });
+            }
+            const payload = try Program.Payload.fromScalar(try ty.scalar());
+            const value = try s.optionalValue(payload, arg, depth + 1);
+            _ = try s.optionalBits(value);
+            break :blk try named.inlineLocal(index, .{ .optional = value });
         } else if (sig.boundArray(param)) |array| .{ .inferred_array = array } else if (sig.boundTuple(param)) |tuple_fields| blk: {
             // The type argument already requires expansion. Keep its field types and fixed values.
             const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);

@@ -4080,6 +4080,38 @@ test "comptime alignment takes a file or nested record's own type" {
     try tests.checkSource(&s, source, "start", 32);
 }
 
+test "dependent comptime defaults distinguish false and zero from absence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime T: type, comptime default: ?T, fallback: T) T {
+        \\    return default orelse fallback;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(bool, false, true)) return 1;
+        \\    return choose(u8, 0, 7) + choose(u8, null, 19) + choose(u8, 23, 9);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(
+        \\fn read(comptime T: type, comptime x: ?T) T { return x orelse 7; }
+        \\export fn start() u8 { var x: u8 = 1; _ = &x; return read(u8, x); }
+    , "start"));
+}
+
+test "dependent comptime slice defaults preserve empty strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, comptime x: ?T) usize {
+        \\    if (x) |v| return v.len;
+        \\    return 39;
+        \\}
+        \\export fn start() usize {
+        \\    return read([]const u8, "abc") + read([]const u8, "") + read([]const u8, null);
+        \\}
+    , "start", 42);
+}
+
 test "optional dependent sentinel distinguishes absence from a null pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
