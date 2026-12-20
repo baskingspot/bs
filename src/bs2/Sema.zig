@@ -10537,16 +10537,21 @@ const LayoutQuery = struct {
         return p.resolvedTuple(q.sema.symbols, i, p.zir.getUnionDecl(ty.owner).fields_baseline_src_node, fields, offsets, layout);
     }
 
-    fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
-        if (ty.fields.count() == 0) return error.EmptyUnion;
+    fn unionQuery(q: LayoutQuery, ty: *const UnionType, walk: *ScalarWalk) LayoutQuery {
         // Imported payload refs belong to the declaring ZIR, never to the
         // caller's locals. Reuse an enclosing scalar walk when present.
-        var walk: ScalarWalk = .{};
         var query = q;
         if (q.scalar == null and q.file != q.sema.file) query.scalar = .{
-            .walk = &walk,
+            .walk = walk,
             .baseline = if (ty.reified()) ty.info().origin.reified.node else q.file.program.zir.getUnionDecl(ty.owner).fields_baseline_src_node,
         };
+        return query;
+    }
+
+    fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
+        if (ty.fields.count() == 0) return error.EmptyUnion;
+        var walk: ScalarWalk = .{};
+        const query = q.unionQuery(ty, &walk);
         var payload: Layout.UnionPayload = .{};
         for (ty.fields.values(), 0..) |ref, index| {
             if (ref == .noreturn_type) continue;
@@ -20152,7 +20157,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
             if (ty.kind != .tagged and ty.kind != .@"extern") return error.UnsupportedSignature;
             if (def.file != s.file or def.file != owner) {
                 for (ty.fields.values()) |field| if (field.toIndex()) |inst| {
-                    if (def.file.program.tag(inst) == .ptr_type) continue;
+                    if (def.file.program.tag(inst) == .ptr_type or ty.arrayPayload(field)) continue;
                     if (ty.kind == .@"extern" and try ty.optionalRecord(s, field) != null) continue;
                     if (def.file.program.tag(inst) != .field_ptr_load and namespace.structIndex(&def.file.program.zir, field) == null) return error.UnsupportedUnionType;
                 };
@@ -21902,7 +21907,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         if (factory != null and payload.record.borrows_local) return error.UnsupportedUnionType;
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
-    const value_type = p.typeValue(ty);
+    const value_type = owner.file.program.typeValue(ty);
     if (ty == .void_type) {
         try s.checkVoidPayload(operand, depth);
         payload.* = .void_value;
@@ -21919,7 +21924,11 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = init: {
             if (operand == .undef) break :init .{ .undef = value_type };
             const rhs = operand.toIndex() orelse return error.TypeMismatch;
-            if (!s.locals.contains(operand) and p.tag(rhs) == .splat) break :init try s.arraySplat(ty, rhs, depth + 1) orelse return error.TypeMismatch;
+            if (!s.locals.contains(operand) and p.tag(rhs) == .splat) {
+                const seq = try s.arrayStorage(array.elem, array.len, null);
+                try s.initSplat(seq, rhs, depth + 1);
+                break :init .{ .sequence = seq };
+            }
             if (!s.locals.contains(operand) and p.tag(rhs) == .array_init) {
                 const literal = try aggregate.arrayInit(&p.zir, rhs);
                 if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type) {
@@ -21927,7 +21936,8 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
                     break :init try s.initArray(.literal(array.elem, literal.operands, null), stores, depth + 1);
                 };
             }
-            break :init try s.arrayInitializer(ty, operand);
+            // The array type belongs to the union's file, the operand to the caller.
+            break :init try s.arrayInitializer(LayoutQuery.ArraySpec{ .elem = array.elem, .len = array.len, .sentinel = null }, operand);
         };
     } else if (ty.toIndex() != null and isTupleDecl(p, ty.toIndex().?)) {
         const record = (try s.unionMemberType(owner, items[0].name)).record;
@@ -34892,13 +34902,13 @@ fn nameDescriptors(s: *Sema, fields: Program.StructFields, start: usize, end: us
     return seq;
 }
 
-fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
+fn arrayInitializer(s: *Sema, ty: anytype, rhs: Inst.Ref) !Local {
     const p = &s.file.program;
     const i = rhs.toIndex().?;
     const bound = s.locals.get(rhs);
     // Copy the descriptors straight into the destination. The reflected
     // names themselves remain immutable, with no temporary array address.
-    if (bound == null and p.tag(i) == .deref) names_copy: {
+    if (@TypeOf(ty) == Inst.Ref and bound == null and p.tag(i) == .deref) names_copy: {
         const slice = p.data(i).un_node.operand.toIndex() orelse break :names_copy;
         if (p.tag(slice) != .slice_end or s.locals.contains(slice.toRef())) break :names_copy;
         const op = subscript.read(&p.zir, slice).?;
@@ -34914,7 +34924,7 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
         Local{ .sequence = try borrowArray(try s.infer(p.data(i).un_node.operand, 2, null)) }
     else
         try s.infer(rhs, 0, null);
-    const array = try s.checkArrayValue(ty, value);
+    const array = if (@TypeOf(ty) == Inst.Ref) try s.checkArrayValue(ty, value) else try s.checkArraySpec(ty, value);
     if (array == .union_array or array == .optional_union_array) return array;
     if (bound == null and p.tag(i) != .deref and p.tag(i) != .as_node and array.sequence.local_storage) return array;
     return s.arrayCopy(array.sequence);
@@ -34953,7 +34963,10 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
         for (input.tuple.values, 0..) |item, index| try s.storeUnionElement(result, index, item);
         return result;
     };
-    const spec = try query.arraySpec(ty);
+    return s.checkArraySpec(try query.arraySpec(ty), input);
+}
+
+fn checkArraySpec(s: *Sema, spec: LayoutQuery.ArraySpec, input: Local) !Local {
     const value = try s.loadBooleanLanes(input);
     if (value == .indirect_vector or value == .empty_vector) {
         const vector = if (value == .empty_vector) value.empty_vector else value.indirect_vector.ty;
@@ -76719,7 +76732,9 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     const p = &owner.file.program;
     if (owner.arrayPayload(ty)) {
         const query: LayoutQuery = .{ .sema = s, .file = owner.file };
-        const spec = try query.arraySpec(ty);
+        var walk: ScalarWalk = .{};
+        const spec = try query.unionQuery(owner, &walk).arraySpec(ty);
+        try s.visit(walk.reached.items);
         if (spec.elem != .scalar) return error.UnsupportedUnionType;
         return .{ .array = .{ .elem = spec.elem, .len = std.math.cast(u32, spec.len) orelse return error.Overflow } };
     }

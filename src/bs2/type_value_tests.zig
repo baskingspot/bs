@@ -6095,6 +6095,21 @@ test "a captured union parameter and a slice of that union share the same declar
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "imported union parameters carry fixed byte arrays" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig").Item;
+        \\fn read(item: Item) u8 {
+        \\    return switch (item) { .pair => |p| p[1], else => 0 };
+        \\}
+        \\export fn start() u8 { return read(Item{ .pair = "A*".* }); }
+        },
+        .{ .path = "item.zig", .bytes = "pub const Item = union(enum) { empty, pair: [2]u8, text: []const u8 };" },
+    }, "start", 42);
+}
+
 test "qualified tagged union parameters follow the defining file across redirects" {
     var session = Session.init(gpa);
     defer session.deinit();
