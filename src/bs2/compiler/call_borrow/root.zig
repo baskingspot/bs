@@ -271,6 +271,28 @@ pub const LocalArguments = struct {
 
 pub const Inputs = std.bit_set.Static(ir.max_arguments);
 
+// A private integer-to-pointer conversion can preserve a caller's slice
+// borrow. The base must survive each offset and the final alignment mask.
+pub fn alignedBase(values: []const ir.Value, address: ir.Ref) ?ir.Ref {
+    const value = values[address].kind;
+    if (value != .binary or value.binary.op != .bit_and) return null;
+    const mask = values[value.binary.rhs].kind;
+    if (mask != .constant or mask.constant == 0 or !std.math.isPowerOfTwo(0 -% mask.constant)) return null;
+    return value.binary.lhs;
+}
+
+pub fn alignedResult(values: []const ir.Value, address: ir.Ref) bool {
+    var base = alignedBase(values, address) orelse return false;
+    while (values[base].kind == .binary) {
+        const op = values[base].kind.binary;
+        if (op.op != .add_wrap and op.op != .sub_wrap) return false;
+        const offset = values[op.rhs].kind;
+        if (offset != .constant and !(offset == .parameter and offset.parameter == 1)) return false;
+        base = op.lhs;
+    }
+    return values[base].kind == .parameter and values[base].kind.parameter == 0;
+}
+
 // A static address alone is insufficient: a mutable global can contain
 // caller-owned pointers. String storage has no such outgoing references.
 pub fn staticInputs(values: []const ir.Value, args: []const ir.Ref, bindings: anytype) Inputs {

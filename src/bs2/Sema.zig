@@ -1977,6 +1977,7 @@ pub const Retention = struct {
     require_wait: ?linux_calls.Requirement,
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
+    aligned_output: ?Location = null,
     gather: ?call_borrow.Gather = null,
     dispatch_table: ?u8 = null,
     unused_inputs: call_borrow.Inputs,
@@ -2058,7 +2059,7 @@ pub const Retention = struct {
 
     pub fn privateOutput(r: *const Retention) ?Location {
         if (r.scratch_output) |output| return output.site;
-        return if (r.packed_link) |link| link.site else null;
+        return if (r.packed_link) |link| link.site else r.aligned_output;
     }
 };
 
@@ -2113,6 +2114,7 @@ pub const Dependency = struct {
     scratch_input: ?u8 = null,
     // Zero passes the intact word; a positive count passes its high lane.
     packed_receiver_shift: ?u8 = null,
+    slice_address: bool = false,
     kind: Kind,
 
     pub const Kind = union(enum) {
@@ -60703,7 +60705,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const ptr = try s.addressFromInt(op, required, depth, single.allow_zero);
                 if (s.mayBorrowLocal(ptr) and !s.parameterAddress(op) and !s.sliceParameterAddress(ptr)) {
                     if (result != .single) return error.UnsupportedBody;
-                    try s.requirePackedLink(s.packedLink(ptr) orelse return error.UnsupportedBody);
+                    if (s.packedLink(ptr)) |shift| {
+                        try s.requirePackedLink(shift);
+                    } else {
+                        if (s.caller.decl.linkage != .normal or s.in_loop or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
+                        if (!call_borrow.alignedResult(s.values.items, ptr)) return error.UnsupportedBody;
+                        s.retention.aligned_output = .{ .line = s.debugLine().?, .column = s.location.column };
+                    }
                 }
                 break :blk ptr;
             };
@@ -73941,6 +73949,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .sources = sources,
             .scratch_input = frame.scratch_input,
             .packed_receiver_shift = packed_receiver_shift,
+            .slice_address = !sig.c_abi and !sig.variadic and sig.result == .single and s.sliceAddressInput(frame.words()),
             .kind = .{ .call = sig },
         },
         .scratch = if (frame.scratch_input) |slot| @fromBackingInt(@intCast(frame.inputs[slot])) else null,
@@ -75467,6 +75476,31 @@ fn addressShift(p: *const Program, ref: Inst.Ref) Inst.Ref {
     return amount;
 }
 
+// An integer pair alone does not identify a borrow. Recover the original
+// slice parameter and its length before passing the two words separately.
+fn sliceAddressInput(s: *const Sema, args: []const ir.Ref) bool {
+    if (args.len != 2) return false;
+    const values = s.values.items;
+    const base = call_borrow.alignedBase(values, args[0]) orelse args[0];
+    if (values[base].kind != .parameter) return false;
+    var count = args[1];
+    if (values[count].kind == .binary) {
+        const op = values[count].kind.binary;
+        if (op.op != .mul or values[op.rhs].kind != .constant) return false;
+        count = op.lhs;
+    }
+    return s.sliceInputLength(base) == count;
+}
+
+fn sliceInputLength(s: *const Sema, base: ir.Ref) ?ir.Ref {
+    for (s.locals.keys(), s.locals.values()) |ref, local| {
+        if (local != .sequence or local.sequence.array or local.sequence.array_ptr) continue;
+        if (local.sequence.ptr != base) continue;
+        if (s.file.program.tag(ref.toIndex() orelse continue) == .param) return local.sequence.len;
+    }
+    return null;
+}
+
 // Rounding a slice base and its length in separate helpers preserves the
 // caller's borrow only when neither helper receives storage from this frame.
 fn sliceParameterAddress(s: *const Sema, address: ir.Ref) bool {
@@ -75490,12 +75524,7 @@ fn sliceParameterAddress(s: *const Sema, address: ir.Ref) bool {
         if (values[input.*].kind != .parameter) return false;
     }
     for (values) |v| if (v.kind == .alloc) return false;
-    for (s.locals.keys(), s.locals.values()) |ref, local| {
-        if (local != .sequence or local.sequence.array or local.sequence.array_ptr) continue;
-        if (local.sequence.ptr != inputs[0] or local.sequence.len != inputs[1]) continue;
-        if (s.file.program.tag(ref.toIndex() orelse continue) == .param) return true;
-    }
-    return false;
+    return s.sliceInputLength(inputs[0]) == inputs[1];
 }
 
 // A direct, argument-free call cannot receive this frame's address. Allow

@@ -14940,6 +14940,30 @@ test "a container check sees the alignment of its own sibling-dependent layout" 
     try tests.checkSource(&s, head ++ " 8" ++ body, "start", 11);
 }
 
+test "aligned integer results require a slice borrow at every direct call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Header = struct { n: usize };
+        \\fn at(base: usize, len: usize) *Header {
+        \\    const addr = base +% len -% @sizeOf(Header);
+        \\    return @ptrFromInt(addr & ~(@as(usize, @alignOf(Header)) - 1));
+        \\}
+        \\fn read(bytes: []usize) usize {
+        \\    const last = at(@intFromPtr(bytes.ptr), bytes.len * @sizeOf(usize));
+    ;
+    const tail =
+        \\    return last.n;
+        \\}
+        \\export fn start() usize { var buf = [_]usize{ 11, 42 }; return read(&buf); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    const local = head ++ "var x: usize = 7; _ = at(";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "@intFromPtr(&x), bytes.len);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "@intFromPtr(bytes.ptr), @intFromPtr(&x));" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
 test "returning an integer address checks the named record alignment and lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

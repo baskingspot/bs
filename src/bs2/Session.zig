@@ -1403,6 +1403,7 @@ const Snapshot = struct {
                 if (callee.retention.packed_link) |link| {
                     if (r.kind != .call or dep.packed_receiver_shift != link.shift) return rejectOutput(session, callee);
                 }
+                if (callee.retention.aligned_output != null and (r.kind != .call or !dep.slice_address)) return rejectOutput(session, callee);
                 const output = callee.retention.scratch_output orelse continue;
                 if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
             }
