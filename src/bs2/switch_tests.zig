@@ -33,6 +33,26 @@ test "terminal switch breaks snapshot records before block cleanup" {
     try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
 }
 
+test "a type switch selects imported function aliases with different signatures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+            \\const a = @import("ops.zig").add;
+            \\const b = @import("ops.zig").sub;
+            \\fn apply(comptime T: type, x: T) T {
+            \\    const op = switch (T) { u8 => a, u16 => b, else => @compileError("other") };
+            \\    return op(x);
+            \\}
+            \\export fn start() u16 { return @as(u16, apply(u8, 7)) + apply(u16, 40); }
+        },
+        .{ .path = "ops.zig", .bytes =
+            \\pub fn add(x: u8) u8 { return x + 2; }
+            \\pub fn sub(x: u16) u16 { return x - 3; }
+        },
+    }, "start", 46);
+}
+
 test "break to a switch label joins both slice words and outer writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

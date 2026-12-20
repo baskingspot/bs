@@ -24934,6 +24934,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     };
                 }
                 const arm = try sel.expression(p.zir, i);
+                if (expected == null) if (try s.selectedImport(arm)) |value| return value;
                 return s.infer(if (s.folded_return != null) returnOperand(p, arm) else arm, depth + 1, expected);
             }
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
