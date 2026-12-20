@@ -54571,7 +54571,9 @@ const PointerLayout = struct {
                     };
                 } else named: {
                     var origin: Files.Origin = .empty;
-                    const def = s.files.memberType(s.arena, file, null, .decl(try p.declName(ref)), reached, &origin) catch |err| {
+                    const path: names.Path = .decl(try p.declName(ref));
+                    const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, path);
+                    const def = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| {
                         if (err != error.ExpectedNamespace) return err;
                         ref = try s.resolveUnionPayload(file, owner, ref, &factory_layout);
                         if (factory_layout == null) return err;
@@ -54604,7 +54606,7 @@ const PointerLayout = struct {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;
-                record = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| {
+                record = s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| enum_member: {
                     const scope = switch (err) {
                         error.UnknownNamespace => try namespace.lexicalScope(&p.zir, &p.decls, owner, path) orelse return err,
                         error.ExpectedNamespace => if (variants == null) walk.container.? else return err,
@@ -54613,21 +54615,7 @@ const PointerLayout = struct {
                     const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
                     const inst = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return err;
                     if (member.file.program.data(inst).extended.opcode != .enum_decl) return err;
-                    const e = try s.fileEnum(member.file, inst, null);
-                    if (variants) |items| {
-                        // The signature outlives this analysis. Keep the declaring
-                        // path, not the caller's spelling or a borrowed Enum.
-                        var parts: [64][]const u8 = undefined;
-                        const declaring = try namespace.containerPath(&member.file.program.zir, inst, &parts);
-                        try items[seen.count() - 1].resolve(arena, .{ .tag = .{
-                            .file = member.file.path,
-                            .inst = inst,
-                            .name = try std.mem.join(arena, ":", declaring.names),
-                            .ty = try e.runtimeTag(),
-                        } });
-                    }
-                    payload.add(integerLayout(s, e.tag), null);
-                    continue;
+                    break :enum_member member.container(s.files, inst);
                 } orelse return error.UnsupportedUnionType;
             }
             const layout = if (factory_layout) |storage_layout| blk: {
@@ -54686,12 +54674,18 @@ const PointerLayout = struct {
                 }
                 if (source_file.program.data(ns.container).extended.opcode == .enum_decl) {
                     const e = try s.fileEnum(source_file, ns.container, null);
-                    if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .tag = .{
-                        .file = source_file.path,
-                        .inst = ns.container,
-                        .name = try fileContainerName(source_file, ns.container),
-                        .ty = try e.runtimeTag(),
-                    } });
+                    if (variants) |items| {
+                        // The signature outlives this analysis. Keep the declaring
+                        // path, not the caller's spelling or a borrowed Enum.
+                        var parts: [64][]const u8 = undefined;
+                        const declaring = try namespace.containerPath(&source_file.program.zir, ns.container, &parts);
+                        try items[seen.count() - 1].resolve(arena, .{ .tag = .{
+                            .file = source_file.path,
+                            .inst = ns.container,
+                            .name = try std.mem.join(arena, ":", declaring.names),
+                            .ty = try e.runtimeTag(),
+                        } });
+                    }
                     break :blk integerLayout(s, e.tag);
                 }
                 // Copy the whole union without exposing the record as a scalar payload.

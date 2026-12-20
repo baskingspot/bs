@@ -1042,6 +1042,29 @@ test "nested union payload follows a parent declaration across edits" {
     try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 16);
 }
 
+test "a nested tagged union field follows its sibling enum's backing type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct {
+        \\    state: State,
+        \\    const Count = enum(
+    ;
+    const tail =
+        \\) { first, _ };
+        \\    const State = union(enum) { ready, remaining: Count };
+        \\};
+        \\const Server = struct { reader: Reader };
+        \\fn init() Server { return .{ .reader = .{ .state = .ready } }; }
+        \\export fn start() usize {
+        \\    const server = init();
+        \\    return @sizeOf(@TypeOf(server));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u16" ++ tail, "start", 4);
+    try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 16);
+}
+
 test "inline union layout follows a qualified enum's backing type locally and through imports" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
