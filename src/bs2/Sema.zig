@@ -2548,7 +2548,7 @@ fn inactiveMessage(scratch: Allocator, name: []const u8, active: []const u8) ![]
 }
 
 pub const DeferredError = struct {
-    const Message = union(enum) { reached, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess };
+    const Message = union(enum) { reached, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
 
     block: usize,
     diagnostic: Diagnostic,
@@ -26283,7 +26283,6 @@ fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature)
                 const name = p.zir.nullTerminatedString(field.field_name_start);
                 const ordinal = try s.localOrdinal(owner);
                 if (!p.isFunctionDecl(try s.localMember(ordinal, name))) return null;
-                if (s.evaluation.depth != 0) return error.RuntimeArgument;
                 const binding = try s.bindFunctionAddress(.decl(name), .{ .local = ordinal }, .address);
                 return binding;
             }
@@ -26298,7 +26297,6 @@ fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature)
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const found = try s.importedDecl(target, &reached) orelse return null;
         if (found.field != null or !found.file.program.isFunctionDecl(found.decl)) return null;
-        if (s.evaluation.depth != 0) return error.RuntimeArgument;
     }
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const binding = try s.bindFunctionAddress(target, .lexical, if (expected) |sig| .{ .check = sig } else .address);
@@ -27734,6 +27732,7 @@ fn erasedFunction(s: *Sema, ref: Inst.Ref, alignment: ?std.mem.Alignment) !?ir.R
         return value.function_pointer.ptr;
     };
     const binding = try s.functionBinding(ref, null) orelse return null;
+    if (s.evaluation.depth != 0) return error.RuntimeArgument;
     if (alignment) |a| if (a.toByteUnits() > binding.dependency.kind.call.codeAlignmentBytes()) return error.TypeMismatch;
     const ptr = try s.dataAddress(binding);
     return ptr;
@@ -29697,6 +29696,17 @@ fn viewFailure(s: *Sema, site: Inst.Index, arg: Inst.Ref, dst: Program.Result.Sl
 }
 
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
+    if (value == .undef and value.undef == .pointer and value.undef.pointer.size == .slice) {
+        const ptr = value.undef.pointer;
+        const from = s.conversionType(.{ .scalar = .{ .integer = ptr.child } }, .{
+            .kind = .slice,
+            .writable = !ptr.attrs.is_const,
+            .allow_zero = ptr.attrs.allow_zero,
+            .alignment = ptr.attrs.alignment,
+            .sentinel = ptr.sentinel,
+        }) catch return err;
+        return s.explainPointer(node, .{ .from = from, .to = to }, cast, err);
+    }
     const src = PointerPeer.from(s, value) catch return err;
     const from = s.conversionType(src.elem, src.facts) catch return err;
     return s.explainPointer(node, .{ .from = from, .to = to }, cast, err);
@@ -29716,6 +29726,9 @@ fn explainPointer(s: *Sema, node: Ast.Node.Index, c: Conversion, cast: ?Conversi
     }
     try s.addNote(&d, s.file, span, msg.note);
     if (msg.hint) |hint| try s.addNote(&d, s.file, span, hint);
+    if (cast == null) if (expression_site.returnType(tree.*, s.baseline, site)) |ty| {
+        try s.addNote(&d, s.file, tree.nodeToSpan(ty), "function return type declared here");
+    };
     s.diagnostic = d;
     return err;
 }
@@ -38687,6 +38700,110 @@ fn indexFailure(s: *Sema, i: Inst.Index, ref: Inst.Ref, err: anyerror) anyerror 
     return s.typeDiagnostic(index, "expected type 'usize', found '{s}'", .{name}, &.{});
 }
 
+const SentinelAccess = struct {
+    file: *const Files.File,
+    node: Ast.Node.Index,
+    ty: Int,
+    expected: u64,
+    actual: ir.Ref,
+    load: ir.Ref,
+    ptr: ir.Ref,
+    end: ir.Ref,
+    arrays: []const Backing,
+
+    const Backing = struct { ptr: ir.Ref, extent: subscript.Extent };
+
+    // A many pointer can be reassigned before the load. Keep the candidate
+    // allocation identities; only the interpreter can select the owner.
+    fn backingArrays(s: *Sema, elem: Program.Element) ![]const Backing {
+        var arrays: std.ArrayList(Backing) = .empty;
+        for (s.locals.values()) |local| {
+            if (local != .sequence) continue;
+            const array = local.sequence;
+            if (!array.array or !array.elem.same(elem) or s.values.items[array.ptr].kind != .alloc) continue;
+            const len = array.fixedLen(s) catch continue;
+            try arrays.append(s.arena, .{ .ptr = array.ptr, .extent = .{ .len = len, .sentinel = array.sentinel } });
+        }
+        return arrays.items;
+    }
+
+    fn checkConstant(s: *Sema, node: Ast.Node.Index, lhs: Inst.Ref, seq: Sequence, end: ir.Ref, ty: Int, expected: u64) !void {
+        const index: u64 = @intCast(s.knownInt(.typed(usize_type, end)) orelse return);
+        const p = &s.file.program;
+        if (seq.array and seq.writer == .none) if (referenceBase(p, lhs).toIndex()) |source| {
+            if (p.tag(source) == .as_node and p.storeOperands(source).rhs == .undef) {
+                s.diagnostic = try mismatch(s.file, node, s, ty, expected, null);
+                return error.TypeMismatch;
+            }
+        };
+        if (ty != byte) return;
+        const addr = try s.staticAddress(seq.ptr) orelse return;
+        const base = s.values.items[addr.base].kind;
+        if (base != .data) return;
+        const dep = &s.bindings.items[base.data].dependency;
+        if (dep.kind != .string) return;
+        const bytes = dep.kind.string.bytes();
+        const offset = addr.offset +| index;
+        if (offset > bytes.len) return;
+        dep.observed = .string_bytes;
+        const found = if (offset == bytes.len) 0 else bytes[offset];
+        if (found != expected) {
+            s.diagnostic = try mismatch(s.file, node, s, ty, expected, found);
+            return error.TypeMismatch;
+        }
+    }
+
+    pub fn report(a: SentinelAccess, s: *Sema, actual: ?u64) !Diagnostic {
+        return mismatch(a.file, a.node, s, a.ty, a.expected, actual);
+    }
+
+    fn mismatch(file: *const Files.File, node: Ast.Node.Index, s: *Sema, ty: Int, expected: u64, actual: ?u64) !Diagnostic {
+        const span = file.program.tree.nodeToSpan(node);
+        var d = sourceDiagnostic(file, span, .{ .lowering = "value in memory does not match slice sentinel" });
+        const scratch = s.evaluation.scratch;
+        const found = if (actual) |n| try scratch.print("{d}", .{decode(ty, n)}) else "undefined";
+        try s.addNote(&d, file, span, try scratch.print("expected '{d}', found '{s}'", .{ decode(ty, expected), found }));
+        return d;
+    }
+
+    fn bounds(file: *const Files.File, node: Ast.Node.Index, s: *Sema, ty: Int, end: u64, extent: subscript.Extent, view: ?[]const u8) !Diagnostic {
+        const tree = &file.program.tree;
+        const slice = tree.fullSlice(node).?.ast;
+        const span = tree.nodeToSpan(slice.end.unwrap() orelse node);
+        const scratch = s.evaluation.scratch;
+        const message = if (view) |kind|
+            try scratch.print("end index {d} out of bounds for {s} of length {d}{s}", .{ end, kind, extent.len, if (extent.sentinel != null) " +1 (sentinel)" else "" })
+        else blk: {
+            const suffix = if (extent.sentinel) |bits| try scratch.print(":{d}", .{decode(ty, bits)}) else "";
+            break :blk try scratch.print("slice end index {d} exceeds bounds of containing decl of type '[{d}{s}]{s}'", .{ end, extent.len, suffix, try s.typeSpelling(.{ .small = ty }) });
+        };
+        return sourceDiagnostic(file, span, .{ .lowering = message });
+    }
+
+    pub fn failedLoad(a: SentinelAccess, s: *Sema, slots: []const u64, err: anyerror) !?Diagnostic {
+        if (err == error.Uninitialized) return try a.report(s, null);
+        if (err == error.OutOfBounds) for (a.arrays) |array| {
+            if (slots[array.ptr] == slots[a.ptr]) return try bounds(a.file, a.node, s, a.ty, slots[a.end], array.extent, null);
+        };
+        return null;
+    }
+};
+
+fn sentinelBounds(s: *Sema, i: Inst.Index, seq: Sequence, end: ir.Ref, err: anyerror) anyerror {
+    if (err != error.IndexOutOfBounds or seq.elem != .scalar or seq.elem.scalar != .integer) return err;
+    const index: u64 = @intCast(s.knownInt(.typed(usize_type, end)) orelse return err);
+    const extent: subscript.Extent = .{ .len = seq.fixedLen(s) catch return err, .sentinel = seq.sentinel };
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    if (p.tree.fullSlice(node) == null) return err;
+    const kind: ?[]const u8 = switch (extent.sentinelFailure(index) orelse return err) {
+        .range => if (seq.array or seq.array_ptr) "array" else "slice",
+        .endpoint => null,
+    };
+    s.diagnostic = try SentinelAccess.bounds(s.file, node, s, seq.elem.scalar.integer, index, extent, kind);
+    return err;
+}
+
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
@@ -39086,7 +39203,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base.slice_ptr.extent) |limit| try s.checkBound(end, if (requested != .none) .lt else .lte, limit);
     } else if (requested != .none) {
         const accessible = sentinel != null or (seq.has_endpoint and try seq.knownExtent(s));
-        try s.checkBound(end, if (accessible) .lte else .lt, seq.len);
+        s.checkBound(end, if (accessible) .lte else .lt, seq.len) catch |err| return s.sentinelBounds(i, seq, end, err);
     } else if (!open) {
         // A slice ending at the logical length inherits the sentinel. A
         // slice including the terminator counts it as an ordinary element.
@@ -39121,10 +39238,34 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         };
         view.sentinel_binding = null;
         if (s.query_depth == 0) {
-            const actual = try s.loadScalar(try s.elementPtr(seq, end), .{ .integer = int });
+            const p = &s.file.program;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            const diagnose = !address and p.tree.fullSlice(node) != null;
+            if (diagnose and s.evaluation.depth == 0 and s.knownInt(.typed(usize_type, start)) != null)
+                try SentinelAccess.checkConstant(s, node, lhs, seq, end, int, sentinel.?);
+            const ptr = try s.elementPtr(seq, end);
+            const load = s.values.items.len;
+            const actual = try s.loadScalar(ptr, .{ .integer = int });
             const mismatch = try s.runtimeCompare(.neq, actual.integer.value.ref, expected, int);
             try s.endTrap();
             try s.beginElse(mismatch.runtime);
+            if (diagnose and s.evaluation.depth != 0) {
+                try s.failures.append(s.arena, .{
+                    .block = s.blocks.items.len - 1,
+                    .diagnostic = sourceDiagnostic(s.file, p.tree.nodeToSpan(node), .comptime_error),
+                    .message = .{ .sentinel = .{
+                        .file = s.file,
+                        .node = node,
+                        .ty = int,
+                        .expected = sentinel.?,
+                        .actual = actual.integer.value.ref,
+                        .load = @intCast(load),
+                        .ptr = seq.ptr,
+                        .end = end,
+                        .arrays = if (many) try SentinelAccess.backingArrays(s, seq.elem) else &.{},
+                    } },
+                });
+            }
         }
     }
     // Keep the descriptor's nominal identity for the return type. Only the
@@ -53139,7 +53280,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         const seq = if (result.hasOptionalSlice())
             try s.optionalSliceValue(slice, ref, depth + 1)
         else
-            try s.sequenceAs(ref, slice, depth + 1);
+            s.sequenceAs(ref, slice, depth + 1) catch |err| {
+                if (result != .slice or s.diagnostic != null or (err != error.TypeMismatch and err != error.Uninitialized)) return err;
+                const local = s.locals.get(ref) orelse return err;
+                const to = s.conversionType(slice.elem, viewFacts(slice, null)) catch return err;
+                return s.pointerFailure(node, local, to, null, err);
+            };
         if (s.discard_result) return s.endReturn(seq.ptr);
         if (seq.local_storage) return error.UnsupportedBody;
         if (result == .error_slice) {
@@ -64962,7 +65108,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     try child.joinReturns(0);
     if (sig.result == .never) return .terminated;
     const result = child.inline_result orelse {
-        for (child.failures.items[s.failures.items.len..]) |failure| if (failure.message != .union_access) return .terminated;
+        for (child.failures.items[s.failures.items.len..]) |failure| if (failure.message != .union_access and failure.message != .sentinel) return .terminated;
         return error.UnsupportedBody;
     };
     if (child.inline_undefined != null and child.inline_undefined != result) return error.Uninitialized;
@@ -69951,7 +70097,10 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                     .function_pointer => return s.pointerInteger(local),
                     else => {},
                 };
-                if (try s.functionBinding(operand, null)) |binding| return Operand.typed(usize_type, try s.dataAddress(binding));
+                if (try s.functionBinding(operand, null)) |binding| {
+                    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                    return Operand.typed(usize_type, try s.dataAddress(binding));
+                }
                 if (try s.functionAddress(operand)) |value| return Operand.typed(usize_type, try s.dataAddress(try s.callbackBinding(value, .address)));
                 if (try s.packedTarget(operand, 0)) |ptr| return Operand.typed(usize_type, ptr.ptr);
                 if (s.localProjection(operand)) |projection| if (projection.obj == .union_value or projection.obj == .union_slot or TupleStorage.get(projection.obj) != null) {

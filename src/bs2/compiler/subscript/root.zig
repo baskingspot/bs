@@ -7,6 +7,30 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+/// The range may consume the terminator. An explicit sentinel then needs
+/// another readable element, even when the resulting range is empty.
+pub const Extent = struct {
+    len: u64,
+    sentinel: ?u64,
+
+    pub const Failure = enum { range, endpoint };
+
+    pub fn sentinelFailure(e: Extent, end: u64) ?Failure {
+        if (end < e.len or (end == e.len and e.sentinel != null)) return null;
+        return if (end - e.len == @intFromBool(e.sentinel != null)) .endpoint else .range;
+    }
+};
+
+test "a sentinel read needs one more element than an ordinary slice" {
+    for ([_]?u64{ null, 0, 9 }) |sentinel| {
+        const e: Extent = .{ .len = 3, .sentinel = sentinel };
+        const count: u64 = if (sentinel == null) 3 else 4;
+        try testing.expectEqual(null, e.sentinelFailure(count - 1));
+        try testing.expectEqual(Extent.Failure.endpoint, e.sentinelFailure(count).?);
+        try testing.expectEqual(Extent.Failure.range, e.sentinelFailure(count + 1).?);
+    }
+}
+
 /// Borrow AstGen's operand layout: `lhs` is the base, `rhs` the index.
 /// `elem_ptr_load` reads a value; `elem_ptr_node` produces an address.
 /// `slice_length` fuses `a[start..][0..len]` into one instruction.

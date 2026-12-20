@@ -45,7 +45,7 @@ from: Type,
 to: Type,
 
 pub const Cast = struct { alignment: bool = false, constant: bool = false, volatile_: bool = false };
-pub const Issue = enum { alignment, constant, volatile_, zero, child };
+pub const Issue = enum { alignment, constant, volatile_, zero, child, sentinel };
 
 pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     const src = c.from.ptr;
@@ -63,6 +63,7 @@ pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     if (src.allow_zero and !dst.allow_zero and dst.kind != .c) return .zero;
     if (!std.mem.eql(u8, c.from.elem, c.to.elem)) return .child;
     if (dst.kind == .array and (if (src.kind == .single) dst.len != 1 else src.kind == .array and src.len != dst.len)) return .child;
+    if (dst.sentinel != null and dst.sentinel != src.sentinel) return .sentinel;
     return if (stronger) .alignment else null;
 }
 
@@ -86,7 +87,7 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
         },
         .constant => .{ .text = "@ptrCast discards const qualifier", .note = "use @constCast to discard const qualifier" },
         .volatile_ => .{ .text = "@ptrCast discards volatile qualifier", .note = "use @volatileCast to discard volatile qualifier" },
-        .zero, .child => unreachable,
+        .zero, .child, .sentinel => unreachable,
     };
     return .{
         .text = try arena.print("expected type '{s}', found '{s}'", .{ dst, src }),
@@ -96,6 +97,10 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
             .zero => try arena.print("'{s}' could have null values which are illegal in type '{s}'", .{ src, dst }),
             .alignment => try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ c.from.alignment(), c.to.alignment() }),
             .child => try arena.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ try c.from.child(arena), try c.to.child(arena) }),
+            .sentinel => if (c.from.ptr.sentinel) |n|
+                try arena.print("pointer sentinel '{d}' cannot cast into pointer sentinel '{d}'", .{ n, c.to.ptr.sentinel.? })
+            else
+                try arena.print("destination pointer requires '{d}' sentinel", .{c.to.ptr.sentinel.?}),
         },
     };
 }

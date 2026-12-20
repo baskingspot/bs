@@ -575,11 +575,24 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             const site = ctx.overflow_sites.items[frame.overflow_site - 1];
             try site.report(parent, slots[site.lhs], slots[site.rhs]);
         }
+        if (frame.failed_load) |load| {
+            const exit = frame.body.blocks[frame.block].exit;
+            if (exit == .branch) if (graph.failures.get(&frame.body.blocks[exit.branch.yes])) |failure| {
+                if (failure.message == .sentinel and failure.message.sentinel.load == load) {
+                    parent.diagnostic = try failure.message.sentinel.failedLoad(parent, slots, err);
+                    if (parent.diagnostic != null) try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], null);
+                }
+            };
+        }
         if (err == error.ReachedUnreachable) {
             if (graph.failures.get(&frame.body.blocks[frame.block])) |failure| {
                 var diagnostic = failure.diagnostic;
                 const message: ?[]const u8 = switch (failure.message) {
                     .reached, .assembly => null,
+                    .sentinel => |access| blk: {
+                        diagnostic = try access.report(parent, slots[access.actual]);
+                        break :blk null;
+                    },
                     .union_access => |access| blk: {
                         try access.report(parent, &diagnostic, slots[access.tag]);
                         break :blk null;

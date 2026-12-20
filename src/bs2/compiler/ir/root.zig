@@ -1700,6 +1700,10 @@ pub const Function = struct {
                     .alloc => |a| if (scratch[i] != 0) scratch[i] else try mem.alloc(a.size, a.alignment),
                     .data, .tls_address => |slot| if (slot < data.len) data[slot] else return error.InvalidRef,
                     .load => |l| blk: {
+                        errdefer {
+                            frame.block = index;
+                            frame.failed_load = @intCast(i);
+                        }
                         const address = std.math.add(u64, scratch[l.ptr], l.offset) catch return error.OutOfBounds;
                         break :blk try mem.load(address, @backingInt(v.width) / 8);
                     },
@@ -2047,6 +2051,7 @@ pub const Frame = struct {
     next: ?Ref,
     /// Opaque diagnostic index, set only on failure of a binary instruction.
     overflow_site: u32,
+    failed_load: ?Ref = null,
     body: Function,
     data: []const u64,
     owner: usize,

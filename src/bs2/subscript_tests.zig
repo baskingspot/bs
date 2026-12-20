@@ -6802,6 +6802,53 @@ test "slice parameters cannot regain write access after a read-only borrow" {
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { var a = [_]i8{7}; set(&a); return 0; }", "main"));
 }
 
+test "comptime sentinel checks use the last write and distinguish the bound from the load" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var a = [_:5]i16{ 3, 11, 13 };
+        \\        var p: [*]i16 = &a;
+        \\        p[1] = -8;
+        \\        _ = p
+    ;
+    const suffix = "; } return 42; }";
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ "[0..1 :7]" ++ suffix, "start"));
+    const mismatch = s.diagnostic.?;
+    try testing.expectEqualStrings("value in memory does not match slice sentinel", mismatch.reason.lowering);
+    try testing.expectEqual(prefix.len, mismatch.span.main);
+    try testing.expectEqualStrings("expected '7', found '-8'", mismatch.notes[0].message);
+    try testing.expectError(error.OutOfBounds, s.begin(prefix ++ "[0..4 :5]" ++ suffix, "start"));
+    const bounds = s.diagnostic.?;
+    try testing.expectEqualStrings("slice end index 4 exceeds bounds of containing decl of type '[3:5]i16'", bounds.reason.lowering);
+    try testing.expectEqual(prefix.len + 4, bounds.span.main);
+    try tests.checkSource(&s, prefix ++ "[0..1 :-8]" ++ suffix, "start", 42);
+}
+
+test "discarding a function address at comptime still checks the slice return type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn view() [:0]u8 {
+        \\    const x: []u8 = undefined;
+        \\    return x;
+        \\}
+        \\comptime { _ = &view; }
+    ;
+    _ = try s.request("tmp.zig", null);
+    if (s.supply(source)) |_| return error.ExpectedDiagnostic else |err| switch (err) {
+        error.TypeMismatch, error.Uninitialized => {},
+        else => return err,
+    }
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '[:0]u8', found '[]u8'", d.reason.lowering);
+    try testing.expectEqualStrings("x", source[d.span.start..d.span.end]);
+    try testing.expectEqualStrings("destination pointer requires '0' sentinel", d.notes[0].message);
+    try testing.expectEqualStrings("function return type declared here", d.notes[1].message);
+    try testing.expectEqual(1, d.notes[1].location.line);
+}
+
 test "fused sentinel slices check the endpoint before reading it" {
     var s = Session.init(gpa);
     defer s.deinit();
