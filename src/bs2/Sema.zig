@@ -11757,7 +11757,21 @@ const LayoutQuery = struct {
             const field = blk: {
                 if (ty.factory_layouts.len != 0) if (ty.factory_layouts[index]) |layout| break :blk layout;
                 if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
-                if (try ty.qualifiedPayload(q.sema, ref)) |member| break :blk switch (member) {
+                const qualified = ty.qualifiedPayload(q.sema, ref) catch |err| {
+                    if (ty.kind != .tagged or (err != error.UnsupportedSignature and err != error.UnsupportedUnionType)) return err;
+                    // A merged error set has no single type declaration. Prove
+                    // its layout without materializing codes for an inactive arm.
+                    const p = &ty.file.program;
+                    var fields: [names.max_fields][]const u8 = undefined;
+                    const path = try names.read(&p.zir, ref, null, &fields);
+                    const scope = if (ty.reified()) null else try namespace.lexicalScope(&p.zir, &p.decls, ty.owner, path);
+                    _ = PointerLayout.fieldErrors(q.sema, p, scope, path, &walk.reached) catch |failure| switch (failure) {
+                        error.UnsupportedSignature => return err,
+                        else => return failure,
+                    };
+                    break :blk Program.ErrorSet.layout;
+                };
+                if (qualified) |member| break :blk switch (member) {
                     .scalar => |scalar| scalar.layout(),
                     .tag => |tag| q.integerShape(tag.ty.bits()).layout,
                     .tagged => |tagged| tagged.layout,
@@ -24447,7 +24461,7 @@ fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionS
     const file = s.files.by_path.values()[ns.file];
     if (file.program.data(ns.container).extended.opcode != .union_decl) return null;
     if (ptr.optional) return error.TypeMismatch;
-    const ty = if (file != s.file) blk: {
+    const ty = if (file != s.file or ns.parent != .main_struct_inst) blk: {
         if (isPacked(&file.program, ns.container.toRef())) return null;
         try s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
         break :blk try s.namedUnion(file, ns.container);
@@ -34648,13 +34662,17 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             return null;
         }
         if (local == .union_type and local.union_type.kind == .tagged) {
+            const u = local.union_type;
+            if (store.rhs == .undef) {
+                try s.bindMutableAggregate(store.lhs, .{ .union_slot = try s.unionSlot(u, null) });
+                return null;
+            }
             const call = store.rhs.toIndex() orelse return error.TypeMismatch;
             if (!error_flow.isCall(p.tag(call))) return error.TypeMismatch;
             // A reference to an earlier const can reuse its call instruction.
             // Only a fresh result buffer belongs to this variable.
             const bound_call = s.locals.contains(store.rhs);
             const value = try s.infer(store.rhs, 0, null);
-            const u = local.union_type;
             if (value == .tagged_field) {
                 const slot = try s.taggedSlot(u, value.tagged_field);
                 try s.bindMutableAggregate(store.lhs, if (bound_call) try s.unionCopy(slot) else .{ .union_slot = slot });
@@ -52154,6 +52172,10 @@ const PointerLayout = struct {
         if (ref == .void_type) {
             if (field) |f| f.value = .void_value;
             return .{ .size = 0, .alignment = 1 };
+        }
+        if (ref == .anyerror_type) {
+            if (field) |f| f.value = .anyerror_value;
+            return Program.ErrorSet.layout;
         }
         if (child.toIndex() == null or ty == .small) {
             if (child != ref) if (try p.optionalPayload(ref)) |payload| {

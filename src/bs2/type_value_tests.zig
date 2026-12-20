@@ -9348,6 +9348,27 @@ test "tagged payloads borrow a non-exhaustive enum view of backing integers" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "undefined qualified tagged union local receives a payload through its address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Api = struct { const Errors = error{Bad} || error{Other}; };
+        \\const Report = struct {
+        \\    const File = struct { const Offset = enum(u32) { _ }; };
+        \\    const Result = union(enum) {
+        \\        fail: Api.Errors, detail: Detail, number: u32,
+        \\        const Detail = struct { offset: File.Offset, err: anyerror };
+        \\    };
+        \\};
+        \\fn fill(out: *Report.Result, n: u32) void { out.* = .{ .number = n }; }
+        \\export fn start() u32 {
+        \\    var result: Report.Result = undefined;
+        \\    fill(&result, 42);
+        \\    return result.number;
+        \\}
+    , "start", 42);
+}
+
 test "qualified union annotations check the producer's declaration" {
     var s = Session.init(gpa);
     defer s.deinit();
