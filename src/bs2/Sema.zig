@@ -60036,6 +60036,16 @@ const CallArguments = struct {
                     var dest = Program.Result.Single.scalar(child, ty.passing);
                     if (op.require_writable) dest.writable = true;
                     dest.alignment = ty.alignment;
+                    // Delay materializing an undefined output until its first
+                    // writable loan. Earlier reads still diagnose undefined.
+                    if (child == .boolean and dest.writable and s.query_depth == 0) {
+                        if (s.variables.get(arg)) |v| if (v.ty == .boolean and v.ref == null) {
+                            try s.borrowVariable(arg, v);
+                            _ = s.variables.orderedRemove(arg);
+                            if (s.evaluation.depth == 0 and s.retention.check_frame == null)
+                                s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+                        };
+                    }
                     const value: Local = if (op.inferred == .single) .{ .pointer = try op.inferred.single.coerceTo(dest) } else try s.coerceSingle(arg, depth, dest);
                     switch (value) {
                         inline .pointer, .scalar_ptr => |ptr| {

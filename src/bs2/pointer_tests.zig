@@ -13237,6 +13237,23 @@ test "an address taken before or after a switch aliases both arms across edits" 
     try tests.checkSource(&s, head ++ borrow ++ arms ++ "view.* += 1;" ++ tail, "start", 13133737);
 }
 
+test "a boolean output slot can take its first value through a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    var changed: bool = undefined;
+        \\    set(&changed) catch return 1;
+        \\    return if (changed) 42 else 13;
+        \\}
+        \\fn set(out: *bool) !void { out.* =
+    ;
+    try tests.checkSource(&s, body ++ " true; }", "start", 42);
+    try tests.checkSource(&s, body ++ " false; }", "start", 13);
+    try testing.expectError(error.UnsupportedBody, s.begin(body ++ " true; saved = @intFromPtr(out); } var saved: usize = 0;", "start"));
+    try testing.expectEqual(3, s.diagnostic.?.location.line);
+}
+
 test "an explicit undefined assignment invalidates a borrowed scalar until a full store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
