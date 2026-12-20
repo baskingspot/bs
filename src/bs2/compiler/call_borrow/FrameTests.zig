@@ -71,6 +71,28 @@ test "checked byte casts reject whole interior stack addresses but not masked fr
     }
 }
 
+test "only a typed union snapshot can rule out a different arm in the caller" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0, .variant = 3 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{1}, 3);
+    for ([_]bool{ false, true }) |typed| for ([_]?u8{ null, 2, 3 }) |arm| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 1, .bytes = 16, .union_copy = typed } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 0, .variant = arm } } },
+        }, &.{}, 3);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(typed and arm == 2, summaries[1].closed());
+    };
+}
+
 test "a copied argument closes a publication only for the field with static storage" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

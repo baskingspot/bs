@@ -40,7 +40,7 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install, interior } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install, interior, union_word } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
@@ -366,7 +366,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 continue;
             },
             .constant, .pause, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
-            .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
+            .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.union_word) .union_word else if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
             .atomic_load => |ptr| if (v.width == .qword) .{ .op = .load, .dst = i, .src = ptr } else continue,
             .store => |st| blk: {
                 if (v.width != .qword and f.values[st.value].kind == .load and st.offset == 0 and f.values[st.ptr].kind == .binary) {
@@ -411,9 +411,16 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 try steps.append(scratch, .{ .op = .copy, .dst = c.dst, .src = c.src, .bytes = 8, .offset = .any });
                 break :blk .{ .op = .move, .dst = i, .src = c.dst };
             },
-            inline .copy_bytes, .comptime_move, .snapshot_bytes => |c| blk: {
+            inline .copy_bytes, .comptime_move, .snapshot_bytes => |c, tag| blk: {
                 const len = if (@hasField(@TypeOf(c), "bytes")) c.bytes else @backingInt(c.mask_width);
-                if (len != 0) try steps.append(scratch, .{ .op = .copy, .dst = c.dst, .src = c.src, .bytes = len });
+                if (len != 0) try steps.append(scratch, .{
+                    .op = .copy,
+                    .dst = c.dst,
+                    .src = c.src,
+                    .bytes = len,
+                    .variant = if (tag == .copy_bytes) c.variant else null,
+                    .refinement = if (tag == .copy_bytes and c.union_copy) .union_word else .none,
+                });
                 break :blk .{ .op = .move, .dst = i, .src = c.dst };
             },
             .copy, .check_exact, .nonnegative, .widen, .widen_signed => |src| .{ .op = .move, .dst = i, .src = src },
@@ -661,6 +668,11 @@ const Address = struct {
     projected: u8 = 0,
     data: bool = false,
     numeric_field: bool = false,
+    // A snapshot carries its source tag to the paired store. A checked
+    // capture of a copied argument defers the tag test to the caller.
+    snapshot: ?u8 = null,
+    union_input: bool = false,
+    capture: ?u8 = null,
     fragment_only: bool = false,
     // A handle word describes one store into a local wrapper. A backing
     // candidate or a load from it can cross calls before we see that store.
@@ -687,6 +699,7 @@ const Address = struct {
             p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
+            p.snapshot == q.snapshot and p.capture == q.capture and p.union_input == q.union_input and
             p.owner == q.owner and p.arena_context == q.arena_context;
     }
 
@@ -742,6 +755,7 @@ const Address = struct {
 const Effect = struct {
     to: Address,
     from: Address,
+    variant: ?u8 = null,
     requires: ?Guard = null,
     address_store: bool,
     stderr_install: bool = false,
@@ -1167,14 +1181,21 @@ const Scan = struct {
     fn readLocal(s: *Scan, p: Address, request: union(enum) { load: *Set, copy: u32 }) !void {
         const checked = p.base & loan != 0 or s.allocations[p.allocation()].lent;
         for (s.memory[p.allocation()].items) |*e| {
+            if (s.current.variant != null and e.variant != null and s.current.variant != e.variant) continue;
             switch (request) {
                 .load => |set| if (e.overlaps(p.offset)) {
                     if (!e.header.overlaps(p.relative)) continue;
-                    if (s.current.variant != null and e.variant != null and s.current.variant != e.variant) continue;
-                    _ = try insert(s.scratch, set, e.loaded(p.offset).checked(checked));
+                    var value = e.loaded(p.offset).checked(checked);
+                    if (s.current.refinement == .union_word) value.snapshot = e.variant;
+                    if (value.union_input) {
+                        value.capture = s.current.variant;
+                        value.union_input = false;
+                    }
+                    _ = try insert(s.scratch, set, value);
                 },
                 .copy => |bytes| {
-                    const from = e.from.checked(checked);
+                    var from = e.from.checked(checked);
+                    from.union_input = false;
                     var bits = e.words;
                     while (bits != 0) : (bits &= bits - 1) {
                         const field: Offset = @fromBackingInt(@intCast(@backingInt(e.block) + @as(u32, @ctz(bits)) * 8));
@@ -1204,10 +1225,14 @@ const Scan = struct {
     }
 
     fn copy(s: *Scan, step: Step) !void {
+        // A capture's tag constrains the source, never the new array.
+        s.current.variant = null;
         for (s.values[step.src].items) |p| {
             if (p.base >= local) {
                 s.copied.clearRetainingCapacity();
+                s.current.variant = step.variant;
                 try s.readLocal(p, .{ .copy = step.bytes });
+                s.current.variant = null;
                 for (s.values[step.dst].items) |to| for (s.copied.items) |item| {
                     try s.store(to.shift(item.offset).shift(step.offset), item.from.shift(step.offset));
                 };
@@ -1222,7 +1247,10 @@ const Scan = struct {
                 s.inputs.clearRetainingCapacity();
                 try s.read(&s.inputs, p.shift(off), false);
                 for (s.values[step.dst].items) |to| for (s.inputs.items) |from| {
-                    try s.store(to.shift(off).shift(step.offset), from.shift(step.offset));
+                    var value = from.shift(step.offset);
+                    value.union_input = step.refinement == .union_word and !widen and to.base >= local and
+                        p.via == .direct and p.offset == .zero and p.base < outside;
+                    try s.store(to.shift(off).shift(step.offset), value);
                 };
             }
         }
@@ -1257,7 +1285,8 @@ const Scan = struct {
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
-                old.interior == e.interior and
+                old.interior == e.interior and old.variant == e.variant and
+                old.from.capture == e.from.capture and old.to.capture == e.to.capture and
                 old.to.allocator == e.to.allocator and old.from.allocator == e.from.allocator and
                 old.from.second.fieldBit() == second and old.from.third.fieldBit() == third and
                 (old.to.links == 0) == (e.to.links == 0) and (old.from.links == 0) == (e.from.links == 0) and
@@ -1294,6 +1323,7 @@ const Scan = struct {
         const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
         var e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
         e.stderr_install = s.current.refinement == .stderr_install;
+        e.variant = s.current.variant;
         e.interior = s.current.refinement == .interior;
         // Keep direct writes into different parents apart. Splitting every
         // pair of indirect paths multiplies the callback summary size.
@@ -1490,7 +1520,11 @@ const Scan = struct {
                 };
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
-            } else try s.read(into, actual.shift(p.via), p.numeric_field);
+            } else {
+                s.current.variant = p.capture;
+                defer s.current.variant = null;
+                try s.read(into, actual.shift(p.via), p.numeric_field);
+            }
         }
         // A parent recovery can end the path. Check the final loaded
         // receiver before shifting it, just as for intermediate receivers.
@@ -1558,7 +1592,12 @@ const Scan = struct {
                         const dest = to.shift(step.offset);
                         if (step.refinement == .interior) {
                             try s.store(dest, to.shift(f.interiors[step.bytes].offset(node, nodes)));
-                        } else for (s.values[step.src].items) |from| try s.store(dest, from);
+                        } else for (s.values[step.src].items) |from| {
+                            var value = from;
+                            s.current.variant = step.variant orelse value.snapshot;
+                            value.snapshot = null;
+                            try s.store(dest, value);
+                        }
                     },
                     .copy => try s.copy(step),
                     .result => for (s.values[step.src].items) |p| try s.store(.{ .base = result }, p),
@@ -1669,6 +1708,8 @@ const Scan = struct {
                                         s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
+                                    s.current.variant = e.variant;
+                                    defer s.current.variant = null;
                                     defer s.current.refinement = .none;
                                     if (e.interior) s.current.refinement = .interior;
                                     if (c.stderr == .clear and e.installsBuffer()) s.current.refinement = .stderr_install;

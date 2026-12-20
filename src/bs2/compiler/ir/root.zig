@@ -785,6 +785,8 @@ pub const Value = struct {
             numeric_field: bool = false,
             /// A checked projection of a local union. Raw accesses overlap all arms.
             variant: ?u8 = null,
+            /// This word goes straight into a snapshot of the same union.
+            union_word: bool = false,
         },
         // Only a typed pointer store can certify a field independently of
         // other addresses stored in the same allocation.
@@ -816,7 +818,15 @@ pub const Value = struct {
         /// Interpreter-only storage transfer. Check escaping slice addresses without reading padding.
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32, byte_pointers: []const u32 = &.{} },
         /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
-        copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
+        copy_bytes: struct {
+            src: Ref,
+            dst: Ref,
+            bytes: u32,
+            /// Only a whole union copy preserves the input's active field.
+            union_copy: bool = false,
+            /// A checked array payload capture reads just this field.
+            variant: ?u8 = null,
+        },
         /// Fresh byte array on each execution, owned by this evaluation.
         comptime_snapshot: struct { src: Ref, len: Ref, seal: ?struct { ty: u32, alignment: u32 } = null },
         /// Copy one unaligned vector into a private allocation and return its address.

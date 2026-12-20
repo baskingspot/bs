@@ -1235,7 +1235,7 @@ const UnionSlot = struct {
     address_only: bool = false,
 
     fn localVariant(slot: UnionSlot, s: *const Sema, index: usize) ?u8 {
-        if (slot.storage.tag_offset == null or s.values.items[slot.ptr].kind != .alloc) return null;
+        if (slot.storage.tag_offset == null or (s.values.items[slot.ptr].kind != .alloc and slot.ptr != s.return_ptr)) return null;
         return std.math.cast(u8, index);
     }
 
@@ -1378,7 +1378,7 @@ const UnionSlot = struct {
             .borrows_local = slot.borrows_local and ty.record.hasBorrow(.any),
         });
         if (ty == .tagged) return s.snapshotVariant(slot.ptr, offset, ty.tagged, false);
-        if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty, name));
+        if (ty == .array) return s.arrayCopyFrom(try slot.arrayView(s, ty, name), slot.localVariant(s, slot.ty.fields.getIndex(name).?));
         if (ty == .slice) return s.loadDescriptor(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
             .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false, .optional = false },
@@ -25821,7 +25821,12 @@ fn taggedSlot(s: *Sema, ty: *const UnionType, src: @FieldType(Local, "tagged_fie
 fn unionCopy(s: *Sema, src: UnionSlot) !Local {
     const ptr = try s.stackSpace(src.storage.layout);
     // Inactive payload bytes and record padding may be undefined.
-    try s.copyToFreshArray(ptr, src.ptr, src.storage.layout.size);
+    if (src.storage.layout.size != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{
+        .dst = ptr,
+        .src = src.ptr,
+        .bytes = src.storage.layout.size,
+        .union_copy = src.storage.tag_offset != null,
+    } } });
     return .{ .union_slot = .{ .ty = src.ty, .storage = src.storage, .ptr = ptr, .tagged = src.tagged, .borrows_local = src.borrows_local, .address_only = src.address_only } };
 }
 
@@ -25903,12 +25908,15 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
         },
         else => return error.UnsupportedUnionType,
     }
-    if (slot.localVariant(s, v.active)) |variant| {
-        for (s.values.items[first..]) |*item| if (item.kind == .store and item.kind.store.ptr == slot.ptr) {
-            item.kind.store.variant = variant;
-        };
-    }
+    s.markVariantStores(first, slot.ptr, slot.localVariant(s, v.active));
     try s.storeUnionTag(slot, v.active);
+}
+
+fn markVariantStores(s: *Sema, first: usize, ptr: ir.Ref, variant: ?u8) void {
+    const index = variant orelse return;
+    for (s.values.items[first..]) |*item| if (item.kind == .store and item.kind.store.ptr == ptr) {
+        item.kind.store.variant = index;
+    };
 }
 
 fn storeUnionTag(s: *Sema, slot: UnionSlot, index: usize) !void {
@@ -46487,7 +46495,12 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                     return s.initRecord(ptr, base, r, fields, stores, depth + 1);
                 }
             }
-            return (try s.initRecordElement(ptr, base, r, item.operand, try s.arena.alloc(aggregate.InitField, r.fields.len), stores, depth + 1)).local;
+            const array_element = owner != null and owner.? == .local_array and tagged.tag_offset != null;
+            const dst = if (array_element) try s.fieldPtr(ptr, base) else ptr;
+            const first = s.values.items.len;
+            const initialized = try s.initRecordElement(dst, if (array_element) 0 else base, r, item.operand, try s.arena.alloc(aggregate.InitField, r.fields.len), stores, depth + 1);
+            if (array_element) s.markVariantStores(first, dst, std.math.cast(u8, index));
+            return initialized.local;
         },
         .array => |a| {
             const dst = try s.fieldPtr(ptr, base);
@@ -46545,7 +46558,14 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 try dest.storeValue(s, try s.integerOperand(item.operand, value));
             }
         },
-        .slice => return s.storeSliceField(ptr, base, ty, item.operand, depth + 1),
+        .slice => {
+            const first = s.values.items.len;
+            const local = try s.storeSliceField(ptr, base, ty, item.operand, depth + 1);
+            const result = ptr == s.return_ptr and s.body_result != null and s.body_result.?.taggedPayload() == tagged;
+            if (offset == 0 and tagged.tag_offset != null and (result or s.values.items[ptr].kind == .alloc))
+                s.markVariantStores(first, ptr, std.math.cast(u8, index));
+            return local;
+        },
         .sentinel_slice => {
             if (ty.sentinel_slice.optional or ty.sentinel_slice.end != .zero_byte) return error.UnsupportedUnionType;
             const seq = try s.sequenceAs(item.operand, .{ .elem = .byte, .passing = .slice_z }, depth + 1);
@@ -53755,6 +53775,10 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 }
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
+    return s.arrayCopyFrom(seq, null);
+}
+
+fn arrayCopyFrom(s: *Sema, seq: Sequence, variant: ?u8) !Local {
     switch (seq.elem) {
         .type_value => if (s.evaluation.depth == 0) return error.RuntimeArgument,
         .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_record, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
@@ -53766,7 +53790,7 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     }
     const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
     const ptr = try s.stackSpace(layout);
-    try s.copyToFreshArray(ptr, seq.ptr, layout.size);
+    if (layout.size != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = ptr, .src = seq.ptr, .bytes = layout.size, .variant = variant } } });
     return .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .sentinel = seq.sentinel, .sentinel_binding = seq.sentinel_binding, .local_storage = true, .owns_pointer_slots = seq.elem == .address } };
 }
 
@@ -53800,14 +53824,14 @@ fn optionalRecordElement(s: *Sema, a: @FieldType(Local, "optional_records"), ind
     return value;
 }
 
-fn copyArrayField(s: *Sema, ptr: ir.Ref, offset: u32, a: @FieldType(Program.Record.FieldType, "array")) !Local {
-    return s.arrayCopy(.{
+fn copyArrayField(s: *Sema, ptr: ir.Ref, offset: u32, a: @FieldType(Program.Record.FieldType, "array"), variant: ?u8) !Local {
+    return s.arrayCopyFrom(.{
         .ptr = try s.fieldPtr(ptr, offset),
         .elem = a.elem,
         .len = try s.coerce(.{ .literal = a.len }, usize_type),
         .sentinel = a.sentinel,
         .array = true,
-    });
+    }, variant);
 }
 
 fn recordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, elem: Program.Element, depth: u32) !RecordValue {
@@ -53855,7 +53879,11 @@ fn recordCopy(s: *Sema, record: RecordValue) !Local {
 fn copyVariant(s: *Sema, dest: ir.Ref, src: ir.Ref, layout: Layout) !void {
     const stride: u32 = @min(layout.alignment, 8);
     const elem = try Int.init(.unsigned, @intCast(stride * 8));
+    const first = s.values.items.len;
     try s.snapshotArray(dest, src, .{ .integer = elem }, @divExact(layout.size, stride));
+    for (s.values.items[first..]) |*item| if (item.kind == .load) {
+        item.kind.load.union_word = true;
+    };
 }
 
 fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
@@ -89976,7 +90004,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.recordCopy(.{ .ty = view, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         };
         if (f.value == .vector) return s.loadVector(try s.vectorSlots(try s.fieldPtr(ptr.ptr, f.offset), f.value.vector));
-        if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
+        if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array, null);
         if (f.value == .optional_records) {
             const a = f.value.optional_records;
             const copy = try s.stackSpace(a.layout);
@@ -90517,7 +90545,8 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
         };
         return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = variantBorrows(obj, index, payload) });
     }
-    if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
+    const variant = if (tagged.tag_offset != null and field.offset == 0 and s.values.items[field.ptr].kind == .alloc) std.math.cast(u8, index) else null;
+    if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array, variant);
     if (payload == .optional_record) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.loadOptionalRecord(try s.fieldPtr(field.ptr, pos), payload.optional_record);
@@ -90571,8 +90600,8 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
             .sentinel = if (payload == .sentinel_slice) 0 else null,
             .writer = if (payload == .slice and payload.slice.writable) writer else .none,
             .array = false,
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos } } }),
-            .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + 8 } } }),
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos, .variant = variant } } }),
+            .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + 8, .variant = variant } } }),
             .local_storage = field.borrows_local,
         } },
         else => unreachable,
@@ -90797,7 +90826,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .array_storage => |storage| blk: {
             if (storage.copy != .plain) return error.UnsupportedBody;
             const a = try s.recordArrayField(record.ty, try record.ty.fieldIndex(f.name));
-            break :blk s.copyArrayField(record.ptr, f.offset, a);
+            break :blk s.copyArrayField(record.ptr, f.offset, a, null);
         },
         .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
         .vector => |v| blk: {

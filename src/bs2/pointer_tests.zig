@@ -197,6 +197,35 @@ test "a scalar payload address writes through the enclosing tagged field" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
 }
 
+test "a returned union lends scratch only through the matching slice capture" {
+    const head =
+        \\const Result = union(enum) { temp: []const u8, kept: []const u8 };
+        \\const State = struct { input: []const u8, scratch: [2]u8 };
+        \\fn read(s: *State) error{Empty}!Result {
+        \\    if (s.input.len == 0) return .{ .temp = &s.scratch };
+        \\    return .{ .kept =
+    ;
+    const tail =
+        \\ };
+        \\}
+        \\fn filter(s: *State) error{Empty}!Result {
+        \\    switch (try read(s)) {
+        \\        .temp => return error.Empty,
+        \\        .kept => |bytes| return .{ .kept = bytes },
+        \\    }
+        \\}
+        \\fn forward(input: []const u8) error{Empty}!Result {
+        \\    var state = State{ .input = input, .scratch = .{ 9, 7 } };
+        \\    return filter(&state);
+        \\}
+        \\export fn start() u8 { return (forward("ab") catch return 0).kept[1]; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "s.input" ++ tail, "start", 'b');
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&s.scratch" ++ tail, "start"));
+}
+
 test "forwarding a fallible tagged union checks the slice source after a helper edit" {
     const head =
         \\const Result = union(enum) { empty, bytes: []const u8 };
