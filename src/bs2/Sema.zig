@@ -28493,7 +28493,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         const array = try p.arrayType(one.child);
                         const elem = try s.recordElement(array.elem_type);
                         const len = std.math.cast(u32, try types.length(array.len, depth)) orelse return error.Overflow;
-                        return .{ .sequence = try ptr.recordArray(s, ref, source, elem, len, one.writable, one.alignment) };
+                        return .{ .sequence = try ptr.aggregateArray(s, ref, source, elem, len, one.writable, one.alignment) };
                     };
                     if (try ptr.record(types, one, source)) |view| return view;
                     const dest = try types.singleReflection(one, depth);
@@ -36512,11 +36512,17 @@ const PointerCast = struct {
         return .{ .scalar_ptr = .{ .ty = .void_value, .ptr = addr, .writable = one.writable, .local_storage = local } };
     }
 
-    fn recordArray(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, elem: Program.Element, len: u32, writable: bool, alignment: ?std.mem.Alignment) !Sequence {
-        if (source != .sequence or !source.sequence.array_ptr or source.sequence.elem != .record or elem != .record) return error.TypeMismatch;
-        const src = source.sequence.elem.record;
-        if (src.kind != .@"extern" or elem.record.kind != .@"extern" or src.hasBorrow(.any) or cast.flags.volatile_cast) return error.UnsupportedExpression;
-        if ((try elem.layout().array(len)).size > (try src.layout.array(try source.sequence.fixedLen(s))).size) return error.TypeMismatch;
+    fn aggregateArray(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, elem: Program.Element, len: u32, writable: bool, alignment: ?std.mem.Alignment) !Sequence {
+        if (source != .sequence or !source.sequence.array_ptr) return error.TypeMismatch;
+        const src = source.sequence.elem;
+        if (cast.flags.volatile_cast) return error.UnsupportedExpression;
+        if (elem == .row) {
+            if (src != .row and (src != .scalar or src.scalar != .integer)) return error.UnsupportedExpression;
+        } else {
+            if (src != .record or elem != .record) return error.TypeMismatch;
+            if (src.record.kind != .@"extern" or elem.record.kind != .@"extern" or src.record.hasBorrow(.any)) return error.UnsupportedExpression;
+        }
+        if ((try elem.layout().array(len)).size > (try src.layout().array(try source.sequence.fixedLen(s))).size) return error.TypeMismatch;
         const view = try s.pointerCast(owner, .{ .elem = elem, .passing = .forMany(!writable, false), .alignment = alignment }, source, cast.flags);
         var seq = view.slice_ptr.view(owner, try s.coerce(.{ .literal = len }, usize_type));
         seq.array_ptr = true;
@@ -64501,7 +64507,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             const dst: Program.Result.Slice = .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment, .sentinel_bits = single.array_sentinel };
             const seq = if (PointerCast.read(p, ref)) |cast| casted: {
                 const source = try cast.operand(s, depth);
-                if (single.child == .record) break :casted try cast.recordArray(s, ref, source, single.child, len, single.writable, single.alignment);
+                if (single.child == .record or single.child == .row) break :casted try cast.aggregateArray(s, ref, source, single.child, len, single.writable, single.alignment);
                 break :casted (try cast.single(s, ref, source, single.typeValue())).sequence;
             } else s.sequenceAs(ref, dst, depth + 1) catch |err| return s.viewFailureAt(node, ref, dst, len, err);
             if (s.knownInt(.typed(usize_type, seq.len)) != len) return s.viewFailureAt(node, ref, dst, len, error.TypeMismatch);

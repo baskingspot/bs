@@ -9752,18 +9752,26 @@ const ArrayPointer = struct {
     payload: Result.ArrayPayload,
     passing: pointer.Passing,
     alignment: ?std.mem.Alignment,
+
+    fn single(ptr: ArrayPointer) !Result.Single {
+        if (!ptr.passing.isSingle()) return error.UnsupportedSignature;
+        var one = Result.Single.init(ptr.payload.elem, ptr.passing);
+        one.array_len = ptr.payload.len;
+        one.alignment = ptr.alignment;
+        return one;
+    }
 };
 
 fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype, context: ?Context) !?ArrayPointer {
-    if (body.len < 3) return null;
-    const last = body[body.len - 2];
+    if (body.len < 2) return null;
+    const last = body[body.len - 1];
     if (ref != last.toRef() or p.tag(last) != .ptr_type) return null;
     const ty = p.data(last).ptr_type;
     if (ty.size != .one and ty.size != .many) return null;
     const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
     if (p.tag(child.toIndex() orelse return null) != .array_type) return null;
     if (ty.flags.is_allowzero or ty.flags.is_volatile or ty.flags.has_sentinel) return null;
-    var steps = body[0 .. body.len - 2];
+    var steps = body[0 .. body.len - 1];
     var alignment: ?std.mem.Alignment = null;
     const passing = if (ty.flags.has_align) blk: {
         const aligned = try pointer.aligned(&p.zir, ty);
@@ -9773,6 +9781,18 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
         break :blk aligned.passing();
     } else (try pointer.decode(&p.zir, ref)).?.passing;
     const array = try generic.fixedArray(p.zir, steps, child, &.{}) orelse return null;
+    if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
+        const row = try p.arrayType(array.elem);
+        const width = try Signature.dimension(&.{}, p, array.params, row.len, 0);
+        const leaf = try FixedArray.init(try intType(row.elem_type), width);
+        const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
+        _ = try leaf.layout().array(len);
+        return .{
+            .payload = .{ .elem = .{ .row = .{ .leaf = leaf, .rows = null } }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature },
+            .passing = passing,
+            .alignment = alignment,
+        };
+    };
     const record = try p.resultRecord(array.elem, resolver, context);
     if (record == null and alignment == null and ty.size == .one) return null;
     if (record) |r| if (r.hasBorrow(.any)) return error.UnsupportedSignature;
@@ -9904,12 +9924,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 }
             };
         }
-        if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.arrayPointerSignature(body, try p.result(body), resolver, context)) |ptr| {
-            if (!ptr.passing.isSingle()) return error.UnsupportedSignature;
-            var single = Result.Single.init(ptr.payload.elem, ptr.passing);
-            single.array_len = ptr.payload.len;
-            single.alignment = ptr.alignment;
-            return .{ .single = single };
+        if (decl.linkage == .normal and !info.ret_ty_is_generic) if (try p.arrayPointerSignature(body[0 .. body.len - 1], try p.result(body), resolver, context)) |ptr| {
+            return .{ .single = try ptr.single() };
         };
         if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
@@ -10164,6 +10180,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 single.alignment = try resolver.resultAlignment(decl, last, &.{});
                 break :blk .{ .error_single = .{ .payload = single, .errors = set } };
             }
+            if (!ty.optional) if (try p.arrayPointerSignature(ty.array_body, ty.payload, resolver, context)) |ptr|
+                break :blk .{ .error_single = .{ .payload = try ptr.single(), .errors = set } };
             var array = try generic.fixedArray(p.zir, ty.array_body, ty.payload, &.{}) orelse return error.UnsupportedSignature;
             if (array.mode == .value) {
                 const record = try p.resultRecord(array.elem, resolver, context);
@@ -10782,7 +10800,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         } else if (try c.factory.capturedType(p, param_body)) |captured| {
             ref = captured;
         };
-        if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal) if (try p.arrayPointerSignature(param_body, ref, resolver, context)) |ptr| {
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and param_body.len >= 3) if (try p.arrayPointerSignature(param_body[0 .. param_body.len - 1], ref, resolver, context)) |ptr| {
             const payload = ptr.payload;
             const shape = try resolver.sema.symbols.create(Signature.NestedArray);
             if (ptr.passing.isMany()) {

@@ -7830,6 +7830,41 @@ test "nested try passes an array pointer once and propagates failure before the 
     , "main"));
 }
 
+test "fallible row pointers preserve both lengths and the row stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(a: *[2][5]u8, ok: bool) !*[2][5]u8 {
+        \\    if (!ok) return error.Empty;
+        \\    return a;
+        \\}
+        \\fn run(a: *[2][5]u8, ok: bool) !u8 {
+        \\    const p = try get(a, ok);
+        \\    p[1][3] = 19;
+        \\    return p.len * 10 + p[0].len;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [2][5]u8 = undefined;
+        \\    const n = run(&a, true) catch return 1;
+        \\    const m = run(&a, false) catch 7;
+        \\    return n + m + a[1][3];
+        \\}
+    , "start", 51);
+    try tests.checkSource(&s,
+        \\fn view(a: *align(8) [12]u8) error{Absent}!*align(8) const [3][4]u8 {
+        \\    return @ptrCast(a);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [12]u8 align(8) = undefined;
+        \\    a[6] = 37;
+        \\    const p = view(&a) catch return 1;
+        \\    if (@typeInfo(@TypeOf(&p[0])).pointer.attrs.@"align" != 8) return 2;
+        \\    if (@typeInfo(@TypeOf(&p[1])).pointer.attrs.@"align" != 4) return 3;
+        \\    return p[1][2];
+        \\}
+    , "start", 37);
+}
+
 test "nested try reads a slice length into a wide result only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
