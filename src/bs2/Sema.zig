@@ -585,7 +585,15 @@ const Cursor = struct {
     }
 
     fn element(slot: ir.Ref, ty: Program.Element.Address, local: bool) Cursor {
-        return .{ .slot = slot, .elem = ty.pointee(), .passing = ty.passing, .optional = ty.optional, .local_storage = local };
+        return .{
+            .slot = slot,
+            .elem = ty.pointee(),
+            .passing = ty.passing,
+            .optional = ty.optional,
+            .array_len = ty.string_len,
+            .sentinel_bits = if (ty.passing == .const_array) 0 else null,
+            .local_storage = local,
+        };
     }
 
     fn output(slot: ir.Ref, ty: Program.TypeValue) !Cursor {
@@ -7642,6 +7650,13 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         if (array.elem == .record) if (bound.enclosing) |scope_info| {
             array.owner = scope_info.owner;
         };
+        if (array.elem == .address and array.elem.address.passing == .const_array) {
+            if (decl.kind != .@"const") return error.UnsupportedSignature;
+            const table = try s.symbols.create(constant_data.Table);
+            table.* = try constant_data.Table.strings(s.symbols, p, array) orelse return error.UnsupportedExpression;
+            array.storage = .{ .frozen = .{ .table = table, .count = @intCast(array.len()) } };
+            break :blk array;
+        }
         if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
         // A literal edited into a call needs fresh analysis in source order.
         if (array.elem == .record and s.replaying) return error.UnsupportedExpression;
@@ -12091,7 +12106,7 @@ const LayoutQuery = struct {
     }
 
     // Read-only views can use scalar pairs; writable storage needs the full stride.
-    fn storageElement(q: LayoutQuery, operand: Inst.Ref, allow_pair: bool) !Program.Element {
+    fn storageElement(q: LayoutQuery, operand: Inst.Ref, allow_pair: bool) anyerror!Program.Element {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
         if (p.typeValue(ref).wordPair()) |int| return if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
@@ -12117,9 +12132,20 @@ const LayoutQuery = struct {
         }
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
-            if (q.scalar == null and q.file == q.sema.file and ptr.passing == .read_only) {
+            if (ptr.passing == .read_only) {
                 const target = try p.typeOperand(ptr.elem);
-                if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
+                if (target.toIndex()) |child| if (p.tag(child) == .array_type_sentinel) {
+                    const a = try p.arrayType(target);
+                    if (a.elem_type != .u8_type) return error.UnsupportedSignature;
+                    if (try q.sentinel(a, 0) != 0) return error.TypeMismatch;
+                    return .{ .address = .{
+                        .child = byte,
+                        .passing = .const_array,
+                        .optional = false,
+                        .string_len = std.math.cast(u32, try q.length(a.len, 0)) orelse return error.OutOfRange,
+                    } };
+                };
+                if (q.scalar == null and q.file == q.sema.file) if (target.toIndex()) |child| if (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
                     var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
                     const elem = try params.nestedSelfPointer(target) orelse try params.pointerIdentity(target);
                     if (elem == .incomplete) if (elem.incomplete) |id|
@@ -47223,7 +47249,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         for (array.storage.operands, 0..) |op, i| try tree.stringDescriptor(s.arena, @intCast(i * 16), p.data(op.toIndex().?).str.get(p.zir));
         return .{ .sequence = .{ .elem = elem, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
-    if (s.evaluation.depth == 0 and elem == .address and elem.address.child == byte and (elem.address.passing == .many or elem.address.passing == .many_z)) {
+    if (s.evaluation.depth == 0 and elem == .address and elem.address.child == byte and (elem.address.passing == .many or elem.address.passing == .many_z or elem.address.passing == .const_array)) {
         const table = try constant_data.Table.strings(s.arena, &s.file.program, array) orelse return s.initArray(array, null, depth);
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = table }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true, .sentinel = array.sentinel } };

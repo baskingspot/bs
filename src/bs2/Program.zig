@@ -2897,6 +2897,7 @@ pub const Element = union(enum) {
         child: ?Int, // null is anyopaque, never a named incomplete type
         passing: pointer.Passing,
         optional: bool,
+        string_len: u32 = 0, // .const_array is *const [string_len:0]u8
         // Each inner single pointer contributes its own writable and optional
         // bits, nearest first. The terminal pair is 1 for T and 2 for ?T.
         layers: u16 = 1,
@@ -2940,7 +2941,7 @@ pub const Element = union(enum) {
         }
 
         pub fn peer(a: Address, b: Address) !Address {
-            if (a.optional or b.optional or a.layers != 1 or b.layers != 1) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
+            if (a.optional or b.optional or a.layers != 1 or b.layers != 1 or a.passing.isArray() or b.passing.isArray()) return if (std.meta.eql(a, b)) a else error.TypeMismatch;
             if (a.child != b.child) return error.TypeMismatch;
             return .init(a.child, try a.passing.addressPeer(b.passing));
         }
@@ -7954,7 +7955,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool, layers: u16 }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool, layers: u16, string_len: u32 }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -10049,7 +10050,7 @@ pub const Signature = struct {
             sig.address_params.set(index);
             if (elem.address.child) |int| sig.scalars[index] = .{ .integer = int } else sig.incomplete.set(index);
             // The outer passing mode describes the table, not its entries.
-            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers } };
+            sig.aggregate_info[index] = .{ .address = .{ .passing = @backingInt(elem.address.passing), .optional = elem.address.optional, .layers = elem.address.layers, .string_len = elem.address.string_len } };
             return;
         }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
@@ -10147,6 +10148,7 @@ pub const Signature = struct {
                 .passing = @fromBackingInt(@intCast(info.address.passing)),
                 .optional = info.address.optional,
                 .layers = info.address.layers,
+                .string_len = info.address.string_len,
             } },
             .passing = sig.passing[index],
             .alignment = sig.alignments[index],

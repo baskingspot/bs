@@ -361,6 +361,27 @@ test "reassigning a pointer to an aligned array preserves alignment and mutable 
     , "main", 41);
 }
 
+test "inferred string pointer tables preserve decoded length and sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(i: usize) usize {
+        \\    const names = [_]*const [3:0]u8{ "one", "t\x77o", "cat" };
+        \\    const name = names[i];
+        \\    return names.len + name.len + name[1] + name[3] + names[2][2];
+        \\}
+        \\export fn main() usize { return read(1); }
+    , "main", 6 + 'w' + 't');
+    const read = "export fn main() u8 { return a[1][0] + a[0][1]; }";
+    try tests.checkSource(&s, "const a = [_]*const [1:0]u8{ \"x\", \"y\" };" ++ read, "main", 'y');
+    try tests.checkSource(&s, "const a = [_]*const [1:0]u8{ \"x\", \"z\" };" ++ read, "main", 'z');
+    const start = "export fn main() u8 { const a = [_]*const [3:";
+    const end = " }; return a[0][0]; }";
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(start ++ "0]u8{ \"one\", \"ca\"" ++ end, "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(start ++ "0]u8{ \"one\", \"cats\"" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "1]u8{ \"one\"" ++ end, "main"));
+}
+
 test "string array copies preserve or drop the sentinel independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
