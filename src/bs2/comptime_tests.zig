@@ -4188,6 +4188,28 @@ test "a projected factory alias owns its initializer quota but calls still count
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "while (n < 999) : (n += 1) {}" ++ tail, "start"));
 }
 
+test "computed namespace types do not spend the calling function's branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Shift(comptime T: type) type { return T; }
+        \\const S = struct {
+        \\    const ShiftInt = Shift(u6);
+        \\    fn run(n: usize) u8 {
+        \\        const shift: ShiftInt = @intCast(n);
+        \\        return shift;
+        \\    }
+        \\};
+        \\fn read(n: usize) u8 {
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\    return S.run(42);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "export fn start() u8 { return comptime read(998); }", "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "export fn start() u8 { return comptime read(999); }", "start"));
+}
+
 test "a declaration shares the backwards branch quota and can only raise it" {
     const helpers =
         \\fn count(n: u16) u16 {

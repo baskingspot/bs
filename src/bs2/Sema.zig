@@ -12565,18 +12565,20 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                         .{ .owner = bound.owner orelse return error.UnsupportedExpression, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(bound.owner.?) }), .factory = null, .source = null };
                     break :member .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
                 };
-                // Each argument tuple gets its own lowered body, but the
-                // factory's constants spend quota once across those bodies.
-                const key = if (s.factory_constants != null and owner.enclosing != null and owner.enclosing.?.factory != null)
+                // Distinct call arguments can lower the same body repeatedly.
+                // A nonlocal namespace constant belongs to its declaration.
+                const key = if (s.factory_constants != null and owner.enclosing != null and (!local or owner.enclosing.?.factory != null))
                     try owner.enclosing.?.memberSymbol(s.arena, p.zir.nullTerminatedString(bound.decl.name))
                 else
                     null;
                 if (key) |name| if (s.factory_constants.?.get(name)) |cached| break :blk cached;
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
+                const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
                 const evaluated = s.evaluate(owner, root, node) catch |err| switch (err) {
                     error.UnsupportedBody => return error.UnsupportedExpression,
                     else => return err,
                 };
+                s.evaluation.restore(saved);
                 const scalar = try evaluatedScalar(evaluated);
                 if (key) |name| try s.factory_constants.?.put(s.arena, name, scalar);
                 break :blk scalar;
