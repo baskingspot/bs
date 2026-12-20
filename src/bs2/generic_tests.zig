@@ -1326,6 +1326,21 @@ test "a computed factory result reflects the callback parameter" {
     , "start", 42);
 }
 
+test "a generic result reflects each callback return type directly" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(comptime f: anytype, x: u8) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+        \\    const F = @typeInfo(@TypeOf(f)).@"fn";
+        \\    if (@typeInfo(F.param_types[0].?) == .int) return f(x);
+        \\    unreachable;
+        \\}
+        \\fn wide(x: u8) u16 { return 256 + @as(u16, x); }
+        \\fn odd(x: u8) bool { return x & 1 != 0; }
+        \\export fn start() u8 { return if (run(odd, 3) and run(wide, 7) == 263) 42 else 1; }
+    , "start", 42);
+}
+
 test "a nested extern factory copy preserves a nominal tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

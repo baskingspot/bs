@@ -8596,7 +8596,7 @@ pub const Signature = struct {
                 sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
                 return;
             };
-            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin) {
+            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin or p.tag(i) == .optional_payload_safe) {
                 if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = if (p.tag(i) == .switch_block)
                     try resolver.switchResult(decl, i)

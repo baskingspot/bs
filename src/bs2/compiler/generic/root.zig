@@ -377,6 +377,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
     const result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
         if (try computedSlice(zir, func, body, params, captures)) |slice| break :result slice;
+        // Resolve the reflected result after binding the callback in the callee.
+        if (body.len == 7 and tags[@backingInt(body[0])] == .typeof_builtin and tags[@backingInt(body[5])] == .optional_payload_safe) {
+            if (typeInfoMember(zir, body[4], "fn", "return_type") != body[0].toRef() or
+                zir.instructions.items(.data)[@backingInt(body[5])].un_node.operand != body[4].toRef() or
+                try operand(zir, func, body[6]) != body[5].toRef()) return error.UnsupportedSignature;
+            _ = try typeOfParameter(zir, body[0], params);
+            break :result .{ .ref = body[5].toRef() };
+        }
         if (body.len == 4 and tags[@backingInt(body[0])] == .type_info and tags[@backingInt(body[1])] == .dbg_stmt and tags[@backingInt(body[2])] == .switch_block) {
             const source = zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand;
             if (try direct(source, params) != .parameter or zir.getSwitchBlock(body[2]).main_operand != body[0].toRef() or
@@ -1112,6 +1120,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
         .optional_payload_safe => {
             const prefix = body[0 .. body.len - 2];
             for (prefix, 0..) |i, n| {
+                if (tags[@backingInt(i)] == .elem_ptr_load and zir.instructions.items(.data)[@backingInt(last)].un_node.operand == i.toRef()) continue;
                 if (tags[@backingInt(i)] == .field_call or tags[@backingInt(i)] == .call) {
                     if (n + 1 >= prefix.len or tags[@backingInt(prefix[n + 1])] != .type_info or
                         zir.instructions.items(.data)[@backingInt(prefix[n + 1])].un_node.operand != i.toRef()) return error.UnsupportedSignature;

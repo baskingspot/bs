@@ -21446,7 +21446,12 @@ const NamedParams = struct {
         child.inline_depth = s.inline_depth + 1;
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
-        const ty = try child.typeQuery(query, formals, instance);
+        const ty = if (params.file.program.tag(query) == .optional_payload_safe) blk: {
+            for (formals, instance) |param, arg| if (arg == .function) {
+                try child.locals.put(s.arena, param.inst.toRef(), try child.callbackLocal(param.inst, .{ .returned = arg.function }));
+            };
+            break :blk try child.infer(query.toRef(), 0, null);
+        } else try child.typeQuery(query, formals, instance);
         if (ty == .record_type) return .{ .record = ty.record_type.record };
         if (ty != .type_value) return error.UnsupportedSignature;
         return valueResult(ty.type_value);
