@@ -207,6 +207,32 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "factory method takes a pointer to a captured integer including a zero-bit payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const table =
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        fn find() ?*T { return @ptrFromInt(42); }
+        \\        fn addr(p: *const T) usize { return @intFromPtr(p); }
+        \\        fn write(p: *T) void { p.* = 17; }
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, table ++
+        \\export fn start() usize {
+        \\    const V = Table(u0);
+        \\    if (V.find()) |p| return V.addr(p);
+        \\    return 0;
+        \\}
+    , "start", 42);
+    const prefix = table ++ "export fn start() u8 { var n: u8 = 1; const p: *";
+    const suffix = " = &n; Table(u8).write(p); return n; }";
+    try tests.checkSource(&s, prefix ++ "u8" ++ suffix, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const u8" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(table ++ "export fn start() u16 { var n: u16 = 1; Table(u8).write(&n); return n; }", "start"));
+}
+
 test "factory method queries packed sibling layout without building a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

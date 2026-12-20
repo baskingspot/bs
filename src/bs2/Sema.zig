@@ -66242,7 +66242,7 @@ const FieldAddress = struct {
             .field_alignment = a.alignment,
             .borrows_local = a.borrows_local,
         } };
-        if (a.elem.scalar == .integer and a.elem.scalar.integer != Program.zero_bit) return .{ .pointer = .{
+        if (a.elem.scalar == .integer) return .{ .pointer = .{
             .ty = a.elem.scalar.integer,
             .ptr = a.ptr,
             .writable = a.writable,

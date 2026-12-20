@@ -9358,6 +9358,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         }
         const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), null);
         return switch (ptr) {
+            .single => |one| if (!one.allow_zero and !one.is_volatile)
+                .{ .optional_single = .{ .child = one.child, .passing = .forSingle(one.writable, false), .nested = false } }
+            else
+                error.UnsupportedSignature,
             .slice => |slice| if (slice.passing.isSlice()) .{ .optional_slice = slice } else error.UnsupportedSignature,
             .descriptor_ptr => |child| .optionalDescriptor(child),
             else => error.UnsupportedSignature,
@@ -10458,7 +10462,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (!child.isOpaque() and !child.isExternStruct()) return error.UnsupportedSignature;
             break :blk child;
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
-            if (context) |c| if (try c.factory.capturedArray(p, ref)) |row| break :blk row;
+            if (context) |c| if (ref.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+                const arg = try c.factory.capture(p, slot);
+                if (arg == .type_arg) switch (arg.type_arg) {
+                    .ref, .small => break :blk try Factory.capturedElement(arg),
+                    .array => |a| if (a.sentinel == null) break :blk a.asRow(),
+                    else => {},
+                };
+            };
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
                     var elem = try Element.sliceType(ptr);
