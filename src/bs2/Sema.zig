@@ -27666,7 +27666,8 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 .lane => |ptr| .{ .lane_ptr = ptr },
                 .union_slot => |slot| slot.parent(s),
                 .type_id => |ptr| .{ .type_slot = ptr },
-                .record, .incomplete_store, .tuple_slice, .tuple_field, .vector, .address, .optional_record_pointer => error.TypeMismatch,
+                .address => |slot| .{ .address_slot = slot },
+                .record, .incomplete_store, .tuple_slice, .tuple_field, .vector, .optional_record_pointer => error.TypeMismatch,
             };
         },
         .deref => blk: {
@@ -35416,7 +35417,7 @@ const ElementAddress = union(enum) {
     vector: Sequence,
     function: Callback,
     field: FieldAddress,
-    address: Cursor,
+    address: @FieldType(Local, "address_slot"),
     integer: Pointer,
     enumeration: @FieldType(Local, "enum_slot"),
     scalar: @FieldType(Local, "scalar_ptr"),
@@ -35660,8 +35661,8 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
     }
     if (seq.elem == .address) {
-        if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
-        return .{ .address = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage and seq.owns_pointer_slots) };
+        if (use != .store and (use != .borrow or underaligned(seq.elem, seq.alignment))) return error.TypeMismatch;
+        return .{ .address = try s.addressElement(seq, target.lhs, index) };
     }
     if (seq.elem == .optional_record_address) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
@@ -45576,6 +45577,14 @@ fn incompleteElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.R
     };
 }
 
+fn addressElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !@FieldType(Local, "address_slot") {
+    return .{
+        .cursor = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage),
+        .writable = writableElement(seq, base),
+        .owns_slot = seq.local_storage and seq.owns_pointer_slots,
+    };
+}
+
 fn descriptorElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Descriptor {
     // An independently addressable slot can receive unrelated data.
     const table = seq.descriptorTable();
@@ -49237,6 +49246,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     }
     const copies_views = switch (elem) {
         .scalar, .row, .vector => false,
+        .address => if (p.tag(inst) == .memcpy) true else return error.UnsupportedBody,
         .record => |ty| blk: {
             if (!ty.hasBorrow(.any)) break :blk false;
             if (p.tag(inst) != .memcpy or !ty.byteView(.relocate)) return error.UnsupportedBody;
@@ -49298,7 +49308,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         break :blk ptr.view(bin.lhs, src.len);
     } else dest.sequence;
     if (copies_views) {
-        // A local record can point into this frame. For incoming records,
+        // A local element can point into this frame. For incoming elements,
         // let the caller's retention check account for the copied views.
         if (src.local_storage) return error.UnsupportedBody;
         if (!seq.local_storage) s.retention.stores_descriptor = true;
@@ -55599,14 +55609,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         },
         .pointer_word => return error.TypeMismatch,
-        .address_slot => |slot| {
-            if (!slot.writable) return error.TypeMismatch;
-            // Loads inherit possible local borrows, but only an owned
-            // table may retain a new one without a storage proof.
-            var cursor = slot.cursor;
-            cursor.local_storage = slot.owns_slot;
-            return s.storeAddressElement(cursor, store.rhs);
-        },
+        .address_slot => |slot| return s.storeAddressElement(slot, store.rhs),
         inline .scalar_ptr, .lane_ptr => |address_ptr, tag| {
             const ptr = if (tag == .lane_ptr) address_ptr.slot else address_ptr;
             if (!ptr.writable) return error.TypeMismatch;
@@ -56101,10 +56104,24 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     try s.storeThrough(ptr, store.rhs, 0);
 }
 
-fn storeAddressElement(s: *Sema, dest: Cursor, rhs: Inst.Ref) !void {
-    var slot = dest;
+fn storeAddressElement(s: *Sema, dest: @FieldType(Local, "address_slot"), rhs: Inst.Ref) !void {
+    if (!dest.writable) return error.TypeMismatch;
+    // Loads inherit possible local borrows, but only an owned
+    // table may retain a new one without a storage proof.
+    var slot = dest.cursor;
+    slot.local_storage = dest.owns_slot;
     try s.storePointer(&slot, rhs, 0);
-    if (dest.local_storage or !slot.local_storage) return;
+    if (dest.owns_slot or !slot.local_storage) return;
+    // A pointer parameter may belong to the caller's stack. Recheck the
+    // transfer into the destination against every caller on each revision.
+    if (s.locals.get(rhs)) |value| if (value == .pointer and s.query_depth == 0 and s.evaluation.depth == 0) {
+        const source = s.values.items[value.pointer.ptr].kind;
+        if (source == .parameter) {
+            s.retention.lent_inputs.set(source.parameter);
+            if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+            return;
+        }
+    };
     const offset = s.values.items[slot.slot].kind;
     if (offset != .binary or offset.binary.op != .add or offset.binary.pointer_check != .offset) return error.UnsupportedBody;
     for (s.bindings.items) |*b| {
@@ -59805,11 +59822,7 @@ const ForInputs = struct {
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
                         }
-                        if (seq.elem == .address) break :blk .{ .address_slot = .{
-                            .cursor = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage),
-                            .writable = writableElement(seq, item.borrow),
-                            .owns_slot = seq.local_storage and seq.owns_pointer_slots,
-                        } };
+                        if (seq.elem == .address) break :blk .{ .address_slot = try s.addressElement(seq, item.borrow, index) };
                         if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
                             break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
@@ -64934,6 +64947,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.singlePayload()) |single| {
         if (s.discard_result and ref == .undef) return s.returnUndefinedPointer(null);
+        if (single.child == .address and single.array_len == null) {
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .address_slot or (single.writable and !value.address_slot.writable)) return error.TypeMismatch;
+            const slot = value.address_slot.cursor;
+            const inner = single.child.address;
+            if (slot.passing != inner.passing or slot.optional != inner.optional or !slot.elem.same(inner.pointee())) return error.TypeMismatch;
+            if (slot.local_storage) return error.UnsupportedBody;
+            if (result == .single) return s.endReturn(slot.slot);
+            return s.returnIndirectWord(slot.slot);
+        }
         const address = if (single.array_len) |len| blk: {
             if (ref.toIndex()) |op| if (p.tag(op) == .ptr_from_int) {
                 const ptr = try s.addressFromInt(op, alignmentBytes(single.child, single.alignment), depth, single.allow_zero);
@@ -69689,6 +69712,10 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
             .local_storage = call.borrows_local,
         } };
     } else call.ty.singlePayload().?;
+    if (ty.child == .address and ty.array_len == null) return .{ .address_slot = .{
+        .cursor = .element(ptr, ty.child.address, call.borrows_local),
+        .writable = ty.writable,
+    } };
     if (ty.child == .packed_record) return .{ .packed_ptr = try s.packedAddress(ty.child, ptr, ty.alignment, ty.writable, call.borrows_local) };
     if (ty.child == .record_address) return .{ .record_slot_ptr = .{
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },

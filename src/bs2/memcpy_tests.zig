@@ -7,6 +7,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "memcpy transfers pointer slots but cannot export a local pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const run =
+        \\export fn start() u8 {
+        \\    var x: u8 = 11;
+        \\    var y: u8 = 31;
+        \\    var dst = [_]*u8{ &x, &x };
+        \\    var src = [_]*u8{ &y, &x };
+        \\    copy(&dst, &src);
+        \\    dst[0].* += 11;
+        \\    return y;
+        \\}
+    ;
+    try tests.checkSource(&s, run ++
+        \\fn copy(dst: []*u8, src: []const *u8) void { @memcpy(dst, src); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(run ++
+        \\fn copy(dst: []*u8, _: []const *u8) void {
+        \\    var z: u8 = 1;
+        \\    var local = [_]*u8{ &z, &z };
+        \\    @memcpy(dst, &local);
+        \\}
+    , "start"));
+}
+
 test "factory slice parameters preserve alignment and const through a copy" {
     var s = Session.init(gpa);
     defer s.deinit();

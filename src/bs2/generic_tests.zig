@@ -14153,6 +14153,83 @@ test "factory methods return pointers to aligned slice descriptors through error
     try testing.expectError(error.UnsupportedBody, s.begin(mutable ++ " var temp: [1]T = undefined; _ = self; return &temp[0];" ++ tail, "start"));
 }
 
+test "factory methods return pointer slots through error unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []
+    ;
+    const body =
+        \\,
+        \\        fn put(self: *Self, value: T) error{Full}!void {
+        \\            const slot = try self.add();
+        \\            slot.* = value;
+        \\        }
+        \\        fn add(self: *Self) error{Full}!*T {
+        \\            if (self.items.len == 0) return error.Full;
+        \\            return self.last();
+        \\        }
+        \\        fn last(self: *Self) *T { return &self.items[self.items.len - 1]; }
+        \\    };
+        \\}
+    ;
+    const run =
+        \\export fn start() u8 {
+        \\    var x: u64 = 11;
+        \\    var y: u64 = 31;
+        \\    var slots = [_]*u64{ &x, &x };
+        \\    var list = List(*u64){ .items = &slots };
+        \\    list.put(&y) catch return 1;
+        \\    if (slots[0] != &x) return 2;
+        \\    return @intCast(slots[0].* + slots[1].*);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "T" ++ body ++ run, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const T" ++ body ++ run, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "T" ++ body ++
+        \\fn leak(slots: []*u64) void {
+        \\    var list = List(*u64){ .items = slots };
+        \\    var x: u64 = 31;
+        \\    list.put(&x) catch unreachable;
+        \\}
+        \\export fn start() u8 {
+        \\    var y: u64 = 11;
+        \\    var slots = [_]*u64{&y};
+        \\    leak(&slots);
+        \\    return @intCast(slots[0].*);
+        \\}
+    , "start"));
+}
+
+test "a factory returns an optional captured pointer from a slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn pop(self: *@This()) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const value = self.items[self.items.len - 1];
+        \\            self.items.len -= 1;
+        \\            return value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 42;
+        \\    var slots = [_]*u8{&x};
+        \\    var list = List(*u8){ .items = &slots };
+        \\    const p = list.pop() orelse return 1;
+        \\    if (list.pop() != null) return 2;
+        \\    return p.*;
+        \\}
+    , "start", 42);
+}
+
 test "factory methods return scalar slice element pointers through error unions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -6097,6 +6097,8 @@ pub const Factory = struct {
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
+        if (ty == .single_pointer and (ptr.passing == .writable or ptr.passing == .read_only))
+            return .{ .single = .init(.{ .address = try ty.single_pointer.addressElement() }, ptr.passing) };
         if (ptr.passing.isSingle()) {
             const child: Scalar = switch (ty) {
                 .ref => |r| if (r == .void_type) .void_value else try Scalar.fromElementRef(r),
@@ -9992,6 +9994,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;
             if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
+            if (elem == .single_pointer and !elem.single_pointer.optional) {
+                const ptr = try elem.single_pointer.address();
+                return .{ .optional_single = .{ .child = ptr.pointee(), .passing = ptr.passing, .nested = false } };
+            }
             if (elem.is(.type_type) and !c_abi and @TypeOf(resolver) != @TypeOf(null)) return resolver.optionalTypeResult();
             return .{ .scalar = .{ .optional = if (elem.is(.void_type)) .void_value else try Payload.fromScalar(try elem.scalar()) } };
         }
