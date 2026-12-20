@@ -16194,7 +16194,13 @@ const NamedParams = struct {
         }
         const index = sibling orelse return null;
         const container = if (try p.isThisAlias(index)) blk: {
-            if (!isPacked(p, e.owner.toRef())) return .{ .record = try p.recordType(e.owner) orelse return null };
+            if (!isPacked(p, e.owner.toRef())) {
+                if (try p.recordType(e.owner)) |r| return .{ .record = r };
+                // Resolve the alias's @This() in its own scope. Its spelling
+                // isn't a file name when the layout needs imported fields.
+                const this = try p.result(p.zir.getDeclaration(index).value_body.?);
+                return .{ .record = try params.fileRecord(this, .value) orelse return null };
+            }
             break :blk e.owner;
         } else namespace.container(&p.zir, p.zir.getDeclaration(index));
         if (container) |child| {
@@ -32172,6 +32178,12 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         }
     };
     switch (p.tag(i)) {
+        .@"try" => {
+            const record = try s.contextRecordType(type_ref) orelse try s.tryImportRecord(type_ref) orelse return null;
+            const value = try s.recordOperand(rhs, record, 0);
+            if (local_rhs != null) return try s.recordCopy(value);
+            return .{ .record = value };
+        },
         .decl_literal => return if (!s.locals.contains(rhs)) s.declLiteral(ty, i, 0) else null,
         .block_comptime => {
             const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
@@ -61937,7 +61949,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     const dest = try p.typeOperand(p.data(alloc).un_node.operand);
                     if (try s.localUnion(dest)) |u| {
                         scope = .{ .file_namespace = try u.fileNamespace(s.files) };
-                    } else if (try s.contextRecordType(dest)) |r| {
+                    } else if (try s.contextRecordType(dest) orelse try s.tryImportRecord(dest)) |r| {
                         if (!r.fileOwned() and (r.factory != null or !std.mem.eql(u8, r.file, s.file.path))) return error.UnsupportedExpression;
                         scope = if (r.fileOwned()) .{ .file_record = try s.observeRecord(r) } else .{ .local = try s.localOrdinal(r.inst) };
                     } else {

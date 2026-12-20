@@ -1303,6 +1303,34 @@ test "an inferred mutable record takes the successful try payload by value" {
     , "start", 42);
 }
 
+test "typed mutable try follows edits to the constructor's imported field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Inner = @import("dep.zig").Inner;
+        \\const Item = struct {
+        \\    const Self = @This();
+        \\    inner: Inner,
+        \\    fn init(fail: bool) error{Busy}!Self {
+        \\        if (fail) return error.Busy;
+        \\        return .{ .inner = .{ .n = 30 } };
+        \\    }
+        \\};
+        \\fn read(fail: bool) error{Busy}!u8 {
+        \\    var item: Item = try .init(fail);
+        \\    item.inner.n += @sizeOf(Inner);
+        \\    return @intCast(item.inner.n);
+        \\}
+        \\export fn start() u8 { return (read(false) catch 1) + (read(true) catch 7); }
+    ;
+    for ([_][:0]const u8{ "pub const Inner = struct { n: u8 };", "pub const Inner = struct { n: u16 };" }, 38..) |dep, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "dep.zig", .bytes = dep },
+        }, "start", @intCast(expected));
+    }
+}
+
 test "typed try resolves a record constructor and propagates failure" {
     var s = Session.init(gpa);
     defer s.deinit();
