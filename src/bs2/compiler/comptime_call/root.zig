@@ -324,8 +324,19 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
 /// wrapping it in ensure_result_used like a statement inside braces.
 pub fn ifStatement(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) !Inst.Index {
     const body = try checkedBody(tree, zir, node, block, null, null);
-    if (body.len != 2 or breakOperand(zir, body) != body[0].toRef() or zir.instructions.items(.tag)[@backingInt(body[0])] != .block) return error.UnsupportedBody;
-    return body[0];
+    const result = breakOperand(zir, body).toIndex() orelse return error.UnsupportedBody;
+    if (body.len < 2 or result != body[body.len - 2]) return error.UnsupportedBody;
+    const tags = zir.instructions.items(.tag);
+    if (body.len == 2 and tags[@backingInt(result)] == .block) return result;
+    // AstGen fuses a catch switching on its capture into the error test.
+    if (tags[@backingInt(result)] != .switch_block_err_union) return error.UnsupportedBody;
+    const operand = zir.getSwitchBlock(result).main_operand;
+    for (body[0 .. body.len - 2]) |step| switch (tags[@backingInt(step)]) {
+        .decl_val, .dbg_stmt => {},
+        .call => if (step.toRef() != operand) return error.UnsupportedBody,
+        else => return error.UnsupportedBody,
+    };
+    return result;
 }
 
 pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, returns: ?*bool) error{UnsupportedBody}![]const Inst.Index {

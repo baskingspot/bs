@@ -314,6 +314,113 @@ pub fn mutableStorage(tag: Inst.Tag) bool {
     return tag == .alloc_mut or tag == .resolve_inferred_alloc;
 }
 
+/// Return the offending primitive when the child is known before layout.
+pub fn invalidOptionalChild(zir: Zir, child: Inst.Ref) ?Inst.Ref {
+    if (child == .anyopaque_type or child == .null_type) return child;
+    const inst = zir.instructions.get(@backingInt(child.toIndex() orelse return null));
+    if (inst.tag != .typeof_builtin) return null;
+    const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+    const body = zir.bodySlice(block.end, block.data.body_len);
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag != .break_inline and last.tag != .@"break") return null;
+    return if (last.data.@"break".operand == .null_value) .null_type else null;
+}
+
+test "optional child validity depends on the queried type, not the query syntax" {
+    var f = try Fixture.init("comptime { _ = ?@TypeOf(null); _ = ?@TypeOf(true); _ = ?anyopaque; _ = ?*anyopaque; }");
+    defer f.deinit();
+    const expected = [_]?Inst.Ref{ .null_type, null, .anyopaque_type, null };
+    var n: usize = 0;
+    for (f.zir.instructions.items(.tag), f.zir.instructions.items(.data)) |tag, data| {
+        if (tag != .optional_type) continue;
+        try testing.expectEqual(expected[n], invalidOptionalChild(f.zir, data.un_node.operand));
+        n += 1;
+    }
+    try testing.expectEqual(expected.len, n);
+}
+
+/// A witness for a failed subset check, never a proof of the whole set.
+/// Follow result locations, not arbitrary error literals in argument lists,
+/// handlers or payload fields. Unknown paths contribute no witness.
+pub fn missingReturn(zir: Zir, info: Zir.FnInfo, dest: Set) ?[]const u8 {
+    if (!info.inferred_error_set or dest.members == null) return null;
+    return returned(zir, info.body, dest, null, 0);
+}
+
+fn returned(zir: Zir, body: []const Inst.Index, dest: Set, target: ?Inst.Index, depth: u32) ?[]const u8 {
+    if (depth >= 64) return null;
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    for (body) |step| {
+        const d = data[@backingInt(step)];
+        switch (tags[@backingInt(step)]) {
+            .ret_err_value => {
+                const name = d.str_tok.get(zir);
+                if (!dest.contains(name)) return name;
+            },
+            .store_node, .ret_node, .@"break" => |tag| {
+                const ref = switch (tag) {
+                    .store_node => blk: {
+                        const store = zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
+                        if (tags[@backingInt(store.lhs.toIndex() orelse continue)] != .ret_ptr) continue;
+                        break :blk store.rhs;
+                    },
+                    .@"break" => blk: {
+                        if (zir.extraData(Inst.Break, d.@"break".payload_index).data.block_inst != target) continue;
+                        break :blk d.@"break".operand;
+                    },
+                    else => d.un_node.operand,
+                };
+                var idx = ref.toIndex() orelse continue;
+                if (tags[@backingInt(idx)] == .as_node) idx = zir.extraData(Inst.As, data[@backingInt(idx)].pl_node.payload_index).data.operand.toIndex() orelse continue;
+                if (tags[@backingInt(idx)] == .error_value) {
+                    const name = data[@backingInt(idx)].str_tok.get(zir);
+                    if (!dest.contains(name)) return name;
+                } else if (tags[@backingInt(idx)] == .block) {
+                    const block = zir.extraData(Inst.Block, data[@backingInt(idx)].pl_node.payload_index);
+                    if (returned(zir, zir.bodySlice(block.end, block.data.body_len), dest, idx, depth + 1)) |name| return name;
+                }
+            },
+            .condbr => {
+                const br = zir.extraData(Inst.CondBr, d.pl_node.payload_index);
+                if (br.data.condition.toIndex() == null) continue;
+                const arms = zir.bodySlice(br.end, br.data.then_body_len + br.data.else_body_len);
+                if (returned(zir, arms, dest, target, depth + 1)) |name| return name;
+            },
+            .switch_block => {
+                const sw = zir.getSwitchBlock(step);
+                if (sw.anyRanges() or sw.has_continue or sw.main_operand.toIndex() == null) continue;
+                const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+                const exit = if (last.tag == .ret_node and last.data.un_node.operand == step.toRef()) step else target;
+                var offset = sw.end;
+                var cases = sw.iterateCases();
+                while (cases.next()) |case| {
+                    const arm = zir.bodySlice(offset, case.prong_info.body_len);
+                    if (returned(zir, arm, dest, exit, depth + 1)) |name| return name;
+                    offset += arm.len;
+                    for (case.item_infos) |item| offset += item.bodyLen() orelse 0;
+                }
+                if (sw.else_case) |other| if (returned(zir, other.body, dest, exit, depth + 1)) |name| return name;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+test "only errors reaching a return location witness a missing member" {
+    var f = try Fixture.init(
+        \\fn choose(b: bool, c: bool) !u8 {
+        \\    const other = error.Unrelated;
+        \\    _ = &other;
+        \\    return switch (b) { true => 3, false => if (c) @as(u8, 2) else error.Absent };
+        \\}
+    );
+    defer f.deinit();
+    try testing.expectEqualStrings("Absent", missingReturn(f.zir, f.function(0), .{ .members = &.{} }).?);
+    try testing.expectEqual(null, missingReturn(f.zir, f.function(0), .{ .members = &.{"Absent"} }));
+}
+
 /// The test owns the source site even when several tests share a value.
 /// A storage address alone tells us nothing about its payload type.
 pub const PayloadTest = struct {

@@ -613,6 +613,21 @@ const Variable = struct {
                 return s.successWord(slot.payload_ptr, ptr.ptr, byte);
             }
             const ty = slot.ty.error_scalar;
+            // An explicit union cast has already checked its payload. Keep
+            // the status alongside the payload when storing the whole value.
+            if (ty.errors == null) if (rhs.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .error_cast) {
+                const cast = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
+                const value = try s.infer(rhs, 0, null);
+                if (value != .fallible) return error.UnsupportedExpression;
+                const call = value.fallible;
+                try checkStoredPayload(slot.ty, v.enum_type, call);
+                const mapped = try s.forwardLocal(call, cast.rhs.toIndex() orelse return error.TypeMismatch, slot.ty, &slot.codes);
+                if (slot.payload_ptr) |ptr| {
+                    const bits = try s.unpackPayload(mapped.value, ty.payload.storage());
+                    _ = try s.add(.{ .width = ty.payload.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = bits } } });
+                }
+                return mapped.value;
+            };
             if (v.enum_type) |e| {
                 const value = try s.infer(rhs, 0, null);
                 const tag = if (ty.payload == .optional)
@@ -2589,11 +2604,18 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
 
 fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Index, result: ?Program.Result) !bool {
     const value = s.evaluate(owner, block, node) catch |err| {
-        if (err != error.TypeMismatch or s.diagnostic == null or s.failed_decl == null) return err;
+        if ((err != error.TypeMismatch and err != error.ComptimeError) or s.diagnostic == null or s.failed_decl == null) return err;
         const tree = owner.file.program.tree;
         if (tree.nodeTag(node) != .@"comptime" or s.failed_decl.?.file != owner.file or s.failed_decl.?.node == owner.decl.src_node) return err;
+        const inner = tree.nodeData(node).node;
+        if (tree.nodeTag(inner) == .@"catch") {
+            const lhs = tree.nodeData(inner).node_and_node[0];
+            if (error_flow.callSyntax(tree, lhs) and s.diagnostic.?.notes.len == 0) try s.addNote(&s.diagnostic.?, owner.file, tree.nodeToSpan(lhs), "called at comptime here");
+            return err;
+        }
+        if (err != error.TypeMismatch) return err;
         var buf: [2]Ast.Node.Index = undefined;
-        const body = tree.blockStatements(&buf, tree.nodeData(node).node) orelse return err;
+        const body = tree.blockStatements(&buf, inner) orelse return err;
         if (body.len != 1 or !error_flow.callSyntax(tree, body[0])) return err;
         try s.addNote(&s.diagnostic.?, owner.file, tree.nodeToSpan(body[0]), "called at comptime here");
         return err;
@@ -2866,7 +2888,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             if (p.tree.fullIf(inner) != null or p.tree.nodeTag(inner) == .@"catch") {
                 const conditional = try comptime_call.ifStatement(p.tree, p.zir, node, root);
                 const ended = if (isCapture(p.tree, inner))
-                    try s.capturedCatch(inner, conditional.toRef(), .plain_void, 0, .discard)
+                    try s.capturedCatch(inner, conditional.toRef(), .plain_void, 0, if (p.tag(conditional) == .switch_block_err_union) .statement else .discard)
                 else
                     try s.statementIf(conditional, inner, null, 0);
                 if (ended) return s.finish(.qword);
@@ -3590,7 +3612,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 const ref = p.data(i).un_node.operand;
                 if (tree.nodeTag(rhs) == .@"try") {
                     if (try s.lowerTry(rhs, ref.toIndex() orelse return error.UnsupportedBody, null, .discard)) return true;
-                } else try s.discardValue(ref);
+                } else if (try s.discardArm(ref, rhs)) return error.UnsupportedBody;
             },
             .ensure_result_used => {
                 if (try s.boundStatement(i)) continue;
@@ -8166,7 +8188,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (try s.checkBlock(s.caller, ref.toIndex() orelse return unsupported, rhs, result)) return true;
                 continue;
             }
-            try s.discardValue(ref);
+            if (try s.discardArm(ref, rhs)) return error.UnsupportedBody;
             continue;
         }
         if (p.tag(inst) == .ensure_result_used) {
@@ -10506,6 +10528,35 @@ const LayoutQuery = struct {
         return .{ .layout = try Layout.structure(.tuple, slots, offsets), .offsets = offsets };
     }
 
+    // A call returning !type produces an error union, even when its inferred
+    // set is empty. Resolve the annotation before requiring a runtime layout.
+    fn fieldErrorSet(q: LayoutQuery, owner: Inst.Index, step: Inst.Index) !?error_sets.Set {
+        const p = &q.file.program;
+        var idx = step;
+        if (p.tag(idx) == .decl_val) {
+            const name = try p.declName(idx.toRef());
+            if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
+            const decl = p.decls.get(name) orelse return null;
+            if (decl.kind != .@"const" or decl.type_body != null) return null;
+            idx = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+        }
+        if (p.tag(idx) != .call) return null;
+        const call = p.zir.extraData(Inst.Call, p.data(idx).pl_node.payload_index).data;
+        if (call.flags.args_len != 0) return null;
+        const name = p.declName(call.callee) catch return null;
+        const decl = p.decls.get(name) orelse return null;
+        const func = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+        if (!Program.generic.isRegular(p.zir, func)) return null;
+        const info = p.zir.getFnInfo(func);
+        const ty = (error_flow.returnType(p.zir, info) catch return null) orelse return null;
+        if (ty.payload != .type_type or ty.optional) return null;
+        if (ty.error_set != .none) return literalSet(p, ty.error_set);
+        return Program.ErrorSet.inferredNames(p, func, q.sema.arena) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+    }
+
     // A layout query doesn't need a runtime representation for every field.
     fn autoLayout(q: LayoutQuery, inst: Inst.Index, parent: ?Inst.Index, depth: u32, shapes: *Shapes) anyerror!struct { layout: Layout, offsets: []const u32 } {
         const p = &q.file.program;
@@ -10532,6 +10583,12 @@ const LayoutQuery = struct {
             // still needs the record resolver's type and dependency checks.
             for (field.type_body) |step| switch (p.tag(step)) {
                 .decl_val, .field_ptr_load, .call, .field_call, .import => {
+                    if (parent == null and try p.result(field.type_body) == step.toRef()) {
+                        if (try q.fieldErrorSet(inst, step)) |set| {
+                            const node = packedFieldNode(&p.tree, decl.src_node, field.idx);
+                            return q.sema.unionToPayload(q.file, node, "type", set);
+                        }
+                    }
                     if (parent == null) return error.UnsupportedSignature;
                     return .{ .layout = try q.payloadLayout(q.file, inst, depth), .offsets = &.{} };
                 },
@@ -13506,20 +13563,20 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     const file = s.files.by_path.get(record.file).?;
     const p = &file.program;
     // AstGen's final break has no operand location for a field default.
-    errdefer if (s.error_file == null) {
-        var buf: [2]Ast.Node.Index = undefined;
-        const container = p.tree.fullContainerDecl(&buf, p.zir.getStructDecl(record.inst).src_node).?;
-        var index: usize = 0;
-        for (container.ast.members) |node| {
-            const member = p.tree.fullContainerField(node) orelse continue;
-            if (index == read.index) {
-                s.conversionFailure(file, member.ast.value_expr.unwrap().?);
-                break;
-            }
-            index += 1;
-        }
-    };
+    errdefer if (s.error_file == null) s.conversionFailure(file, defaultNode(p, record.inst, read.index));
     const default = field.default_body.?;
+    if (field.ty == .scalar) if ((try p.result(default)).toIndex()) |idx| if (p.tag(idx) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+        if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .error_union_type) {
+            const union_type = p.storeOperands(dest);
+            const payload = p.scalarCastType(union_type.rhs) catch return error.UnsupportedExpression;
+            if (std.meta.eql(payload, field.ty.scalar)) {
+                const set = try literalSet(p, union_type.lhs) orelse return error.UnsupportedExpression;
+                const node = defaultNode(p, record.inst, read.index);
+                return s.unionToPayload(file, node, try s.typeSpelling(try scalarTypeValue(payload)), set);
+            }
+        };
+    };
     var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
         .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
     };
@@ -13656,6 +13713,14 @@ fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Loc
     const p = &bound.file.program;
     const body = decl.value_body orelse return null;
     const value = (try p.result(body)).toIndex() orelse return null;
+    if (decl.type_body == null and body.len == 2 and p.tag(value) == .error_value) {
+        try p.checkDecl(decl);
+        if (bound.file == s.file and reached.len == 0)
+            try s.reads.append(s.arena, .declSource(p, index))
+        else
+            try s.visit(reached);
+        return .{ .error_literal = .{ .name = p.data(value).str_tok.get(p.zir) } };
+    }
     const ty = if (decl.type_body) |annotation| blk: {
         if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return null;
         break :blk annotation[0];
@@ -14560,10 +14625,25 @@ fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
 }
 
 fn typeDiagnostic(s: *Sema, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
+    return s.typeDiagnosticAt(s.file, node, fmt, args, messages);
+}
+
+fn literalSet(p: *const Program, ref: Inst.Ref) !?error_sets.Set {
+    if (ref == .anyerror_type) return .all;
+    const idx = ref.toIndex() orelse return null;
+    if (p.tag(idx) != .error_set_decl) return null;
+    return (try Program.ErrorSet.literal(p, idx)).explicit();
+}
+
+fn unionToPayload(s: *Sema, file: *const Files.File, node: Ast.Node.Index, payload: []const u8, set: error_sets.Set) anyerror {
+    return s.typeDiagnosticAt(file, node, "expected type '{s}', found '{s}!{s}'", .{ payload, try s.errorSetName(set), payload }, &.{ "cannot convert error union to payload type", "consider using 'try', 'catch', or 'if'" });
+}
+
+fn typeDiagnosticAt(s: *Sema, file: *const Files.File, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
     // A comptime frame can disappear before the session clones its diagnostic.
     const scratch = s.evaluation.scratch;
     const message = try scratch.print(fmt, args);
-    var d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
+    var d = sourceDiagnostic(file, file.program.tree.nodeToSpan(node), .{ .lowering = message });
     const notes = try scratch.alloc(Diagnostic.Note, messages.len);
     for (notes, messages) |*note, text| note.* = .{ .file = null, .location = d.location, .span = d.span, .message = text };
     d.notes = notes;
@@ -14599,6 +14679,11 @@ fn callSetName(s: *Sema, call: Emitted) ![]const u8 {
 }
 
 fn errorUnionName(s: *Sema, call: Emitted) ![]const u8 {
+    if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) {
+        const record = call.ty.error_record.payload;
+        const file = s.files.by_path.get(record.file) orelse return error.TypeMismatch;
+        return s.arena.print("{s}!{s}", .{ try s.callSetName(call), try s.containerName(file, record.inst) });
+    }
     if (call.nominalPayload() or (call.ty != .error_void and call.ty != .error_scalar)) return error.TypeMismatch;
     const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
     const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
@@ -14609,13 +14694,17 @@ fn errorUnionName(s: *Sema, call: Emitted) ![]const u8 {
 // Both inferred sets and anyerror use an open status at runtime.
 fn inferredSetName(s: *Sema, call: Emitted) !?[]const u8 {
     const decl = s.bindings.items[call.binding orelse return error.TypeMismatch].decl;
+    return s.declSetName(decl);
+}
+
+fn declSetName(s: *Sema, decl: Files.Decl) !?[]const u8 {
     const p = &decl.file.program;
     const body = decl.decl.value_body orelse return error.TypeMismatch;
     const func = (p.result(body) catch return error.TypeMismatch).toIndex() orelse return error.TypeMismatch;
     if (!Program.generic.isRegular(p.zir, func) and p.tag(func) != .func_fancy) return error.TypeMismatch;
     if (!p.zir.getFnInfo(func).inferred_error_set) return null;
-    if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
-    const prefix = try decl.file.typePrefix(s.arena);
+    if (decl.instance.len != 0) return error.TypeMismatch;
+    const prefix = if (decl.enclosing) |scope| try s.containerName(decl.file, scope.owner) else try decl.file.typePrefix(s.arena);
     const name = try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
     return name;
 }
@@ -14678,10 +14767,10 @@ fn statementOperand(s: *Sema, node: Ast.Node.Index, operand: Inst.Ref) !bool {
 }
 
 fn discardValue(s: *Sema, operand: Inst.Ref) !void {
-    if (try s.discardArm(operand)) return error.UnsupportedBody;
+    if (try s.discardArm(operand, null)) return error.UnsupportedBody;
 }
 
-fn discardArm(s: *Sema, operand: Inst.Ref) !bool {
+fn discardArm(s: *Sema, operand: Inst.Ref, site: ?Ast.Node.Index) !bool {
     // &var names the binding directly. A temporary address needs
     // no storage, but computing its operand can still call or trap.
     if (operand == .none or s.variables.contains(operand)) return false;
@@ -14691,21 +14780,28 @@ fn discardArm(s: *Sema, operand: Inst.Ref) !bool {
         if (p.tag(i) == .ref) {
             ref = p.data(i).un_tok.operand;
             // The pointer is discarded, not the already evaluated error union.
-            if (s.locals.contains(ref)) return false;
+            if (s.locals.contains(ref) or s.variables.contains(ref)) return false;
+            if (ref.toIndex()) |op| if (error_flow.isCall(p.tag(op))) return try s.callResult(op, 0, .{ .discard = true }) == .terminated;
         }
     }
-    if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref)) return s.discardCall(i);
-    try s.bindDiscard(ref);
+    if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref)) return s.discardCall(i, site);
+    try s.bindDiscard(ref, site);
     return false;
 }
 
-fn discardCall(s: *Sema, inst: Inst.Index) !bool {
+fn discardedError(s: *Sema, site: ?Ast.Node.Index, bare: bool) anyerror {
+    const node = site orelse return error.TypeMismatch;
+    if (bare) return s.typeDiagnostic(node, "error set is discarded", .{}, &.{});
+    return s.typeDiagnostic(node, "error union is discarded", .{}, &.{"consider using 'try', 'catch', or 'if'"});
+}
+
+fn discardCall(s: *Sema, inst: Inst.Index, site: ?Ast.Node.Index) !bool {
     const call = try s.callResult(inst, 0, .{ .discard = true });
-    if (call == .emitted and (call.emitted.ty.fallible() or call.emitted.ty == .bare_error)) return error.TypeMismatch;
+    if (call == .emitted and (call.emitted.ty.fallible() or call.emitted.ty == .bare_error)) return s.discardedError(site, call.emitted.ty == .bare_error);
     return call == .terminated;
 }
 
-fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
+fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     const p = &s.file.program;
     const zir = &p.zir;
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr_named) {
@@ -14810,7 +14906,11 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
         return err;
     };
     if (s.locals.get(ref)) |value| {
-        if (value == .error_literal or value == .captured_error or value == .error_identity or value == .fallible or value == .identity_union or value == .slice_success or value == .undef_union) return error.TypeMismatch;
+        switch (value) {
+            .error_literal, .captured_error, .error_identity, .undef_error => return s.discardedError(site, true),
+            .fallible, .identity_union, .slice_success, .undef_union, .open_void => return s.discardedError(site, false),
+            else => {},
+        }
     }
 }
 
@@ -24805,6 +24905,8 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => |tag| {
             if (try s.backingQuery(s.file, i)) |int| return integerTypeValue(int);
             const d = p.data(i);
+            if (tag == .optional_payload_safe and s.evaluation.depth != 0 and try s.onlyNull(d.un_node.operand))
+                return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
             if (try s.stringTable(d.un_node.operand, if (tag == .optional_payload_safe_ptr) .decl_ref else .decl_val)) |table| {
                 const elements = table.elements orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
                 return s.initArray(.literal(string_element, elements, null), null, depth);
@@ -25141,11 +25243,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (opcode == .error_cast) {
                 const cast = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
                 const target = try Program.generic.castTarget(p.zir, cast.lhs);
-                if (target.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.convertUnion(.{ .ty = s.body_result orelse return error.TypeMismatch, .payload_enum = s.return_enum }, cast.rhs, depth + 1, .explicit);
-                if (try s.unionTarget(target)) |ty| {
-                    if (ty.ty.errors() == null) return error.UnsupportedExpression;
-                    return s.convertUnion(ty, cast.rhs, depth + 1, .explicit);
-                }
+                const site = cast.node.toAbsolute(s.baseline);
+                if (target.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.convertUnion(.{ .ty = s.body_result orelse return error.TypeMismatch, .payload_enum = s.return_enum }, cast.rhs, depth + 1, site);
+                if (try s.unionTarget(target)) |ty| return s.convertUnion(ty, cast.rhs, depth + 1, site);
                 const binding = try s.typeBinding(target);
                 if (binding != .error_set) return s.badErrorCast(try typeId(binding));
                 const value = try s.infer(cast.rhs, depth + 1, null);
@@ -25260,7 +25360,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return .{ .record = try s.recordOperand(cast.operand, ty, depth + 1) };
             };
             // resolveScalar coerces the selected result to the declaration type.
-            if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, .implicit);
+            if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, null);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
                 return s.infer(cast.operand, depth + 1, expected);
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .import and !s.locals.contains(cast.operand)) {
@@ -31092,6 +31192,19 @@ fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
         } else null,
     };
     return if (cursor.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
+}
+
+// An optional with an uninhabited payload is null even in mutable storage.
+fn onlyNull(s: *Sema, ref: Inst.Ref) !bool {
+    const p = &s.file.program;
+    if (p.tag(ref.toIndex() orelse return false) != .decl_val) return false;
+    const found = try s.caller.lookup(try p.declName(ref));
+    if (found != .file) return false;
+    const decl = p.decls.values()[found.file];
+    const opt = (try p.result(decl.type_body orelse return false)).toIndex() orelse return false;
+    if (p.tag(opt) != .optional_type) return false;
+    const set = try literalSet(p, p.data(opt).un_node.operand) orelse return false;
+    return (set.members orelse return false).len == 0;
 }
 
 fn unwrapNull(s: *Sema, node: Ast.Node.Index) error{ComptimeError} {
@@ -37215,12 +37328,20 @@ fn packedBacking(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scalar
     return error.TypeMismatch;
 }
 
+fn defaultNode(p: *const Program, inst: Inst.Index, index: usize) Ast.Node.Index {
+    return containerFieldAt(&p.tree, p.zir.getStructDecl(inst).src_node, index).ast.value_expr.unwrap().?;
+}
+
 fn packedFieldNode(tree: *const Ast, owner: Ast.Node.Index, index: usize) Ast.Node.Index {
+    return containerFieldAt(tree, owner, index).ast.type_expr.unwrap().?;
+}
+
+fn containerFieldAt(tree: *const Ast, owner: Ast.Node.Index, index: usize) Ast.full.ContainerField {
     var buf: [2]Ast.Node.Index = undefined;
     var n: usize = 0;
     for (tree.fullContainerDecl(&buf, owner).?.ast.members) |member| {
         const field = tree.fullContainerField(member) orelse continue;
-        if (n == index) return field.ast.type_expr.unwrap().?;
+        if (n == index) return field;
         n += 1;
     }
     unreachable;
@@ -50541,7 +50662,11 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
                 if (local.fallible.ty.errors() == null) break :blk local.fallible;
                 break :blk try s.forwardLocal(local.fallible, decoded.operand, result.?, s.error_names);
             },
-            .call => break :blk try s.tryCallResult(decoded.operand, depth, result.?),
+            .call => break :blk s.tryCallResult(decoded.operand, depth, result.?) catch |err| {
+                if ((err == error.UnsupportedDeclaration or err == error.UnsupportedSignature or err == error.TypeMismatch) and s.diagnostic == null)
+                    try s.checkReturnedErrors(decoded.operand, result.?, node);
+                return err;
+            },
         }
     };
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
@@ -51219,7 +51344,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const binding = value_binding or use == .value_tail;
         const address = success.operand_is_ref and (body.len == 1 or p.tag(body[0]) == .ref_deref);
         // An exhaustive switch on an empty error set has no fallback arm.
-        if (use == .returned and codes.count() == 0 and sw.totalItemsLen() == 0 and sw.else_case == null and !address) {
+        if ((use == .returned or is_statement) and codes.count() == 0 and sw.totalItemsLen() == 0 and sw.else_case == null and !address) {
             if (!statement) try s.bindPayload(ref, call);
             return false;
         }
@@ -53543,9 +53668,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 } else if (s.locals.contains(ref) or p.tag(operand) == .atomic_rmw or p.tag(operand) == .atomic_load or
                     (p.tag(operand) == .extended and p.data(operand).extended.opcode == .cmpxchg))
                 {
-                    try s.bindDiscard(ref);
+                    try s.bindDiscard(ref, rhs);
                 } else if (error_flow.isCall(p.tag(operand))) {
-                    if (try s.discardCall(operand)) return error.UnsupportedBody;
+                    if (try s.discardCall(operand, rhs)) return error.UnsupportedBody;
                 } else try s.checkPrototype(ref);
             },
             .store_to_inferred_ptr => {
@@ -55613,7 +55738,7 @@ fn discardProng(s: *Sema, target: Ast.Node.Index, body: []const Inst.Index, chec
         const pos = std.mem.findScalar(Inst.Index, body, check).?;
         return s.lowerStatements(stmts, body[0..pos], result orelse return error.UnsupportedBody, depth + 1);
     }
-    return s.discardArm(operand);
+    return s.discardArm(operand, target);
 }
 
 fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body: []const Inst.Index, result: ?Program.Result, depth: u32) !bool {
@@ -56100,22 +56225,25 @@ fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Nod
     if (missing) |name| return s.propagationMismatch(dest, call, node, name);
 }
 
+// A missing error can be diagnosed even if the success payload has no ABI yet.
+fn checkReturnedErrors(s: *Sema, operand: Inst.Index, dest: Program.Result, node: Ast.Node.Index) !void {
+    const set = dest.errors() orelse return;
+    const p = &s.file.program;
+    if (p.tag(operand) != .call) return;
+    const call = p.zir.extraData(Inst.Call, p.data(operand).pl_node.payload_index).data;
+    const found = try s.caller.lookup(p.declName(call.callee) catch return);
+    if (found != .file) return;
+    const decl = s.file.declaration(found.file);
+    const func = (try p.result(decl.decl.value_body orelse return)).toIndex() orelse return;
+    if (!Program.generic.isRegular(p.zir, func) or Program.generic.hasGenericParameters(p.zir, func)) return;
+    const info = p.zir.getFnInfo(func);
+    const missing = error_flow.missingReturn(p.zir, info, set.explicit()) orelse return;
+    const from = try s.declSetName(decl) orelse return;
+    return s.propagationDiagnostic(dest, node, .{ .members = &.{missing} }, from);
+}
+
 // `try` returns the error alone, not the callee's success payload.
 fn propagationMismatch(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Node.Index, missing: ?[]const u8) !void {
-    const tree = s.file.program.tree;
-    const scalar: ?Program.Scalar = switch (dest) {
-        .error_void => .void_value,
-        .error_scalar => |e| if (e.packed_decl == null and s.return_enum == null) e.payload else null,
-        else => null,
-    };
-    if (tree.nodeTag(node) != .@"try" or scalar == null) {
-        return s.missingError(tree.nodeToSpan(node), missing orelse return error.TypeMismatch);
-    }
-    const set = dest.errors().?.explicit();
-    var buf: [1]Ast.Node.Index = undefined;
-    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
-    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
-    const payload = try s.typeSpelling(try scalarTypeValue(scalar.?));
     const src: error_sets.Set = if (call.ty.errors()) |declared|
         declared.explicit()
     else if (missing) |name| .{ .members = &.{name} } else .all;
@@ -56123,6 +56251,24 @@ fn propagationMismatch(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.
         try s.inferredSetName(call) orelse return error.TypeMismatch
     else
         try s.errorSetName(src);
+    return s.propagationDiagnostic(dest, node, src, from);
+}
+
+fn propagationDiagnostic(s: *Sema, dest: Program.Result, node: Ast.Node.Index, src: error_sets.Set, from: []const u8) !void {
+    const tree = s.file.program.tree;
+    const scalar: ?Program.Scalar = switch (dest) {
+        .error_void => .void_value,
+        .error_scalar => |e| if (e.packed_decl == null and s.return_enum == null) e.payload else null,
+        else => null,
+    };
+    if (tree.nodeTag(node) != .@"try" or scalar == null) {
+        return s.missingError(tree.nodeToSpan(node), dest.errors().?.explicit().missing(src.members orelse return error.TypeMismatch) orelse return error.TypeMismatch);
+    }
+    const set = dest.errors().?.explicit();
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
+    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+    const payload = try s.typeSpelling(try scalarTypeValue(scalar.?));
     const notes = try src.mismatchNotes(set, s.evaluation.scratch);
     const err = s.typeDiagnostic(node, "expected type '{s}!{s}', found '{s}'", .{ try s.errorSetName(set), payload, from }, notes);
     if (err == error.TypeMismatch) try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "function return type declared here");
@@ -56345,6 +56491,16 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
     return out;
 }
 
+fn payloadMismatch(s: *Sema, node: Ast.Node.Index, dest: Program.Result, src: Program.Result) anyerror {
+    if ((dest != .error_scalar and dest != .error_void) or (src != .error_scalar and src != .error_void)) return error.TypeMismatch;
+    const dst_name = try s.typeSpelling(try scalarTypeValue(if (dest == .error_void) .void_value else dest.error_scalar.payload));
+    const src_name = try s.typeSpelling(try scalarTypeValue(if (src == .error_void) .void_value else src.error_scalar.payload));
+    return s.typeDiagnostic(node, "payload types of error unions must match", .{}, &.{
+        try s.evaluation.scratch.print("destination payload is '{s}'", .{dst_name}),
+        try s.evaluation.scratch.print("operand payload is '{s}'", .{src_name}),
+    });
+}
+
 fn badErrorCast(s: *Sema, tag: std.lang.TypeId) !Local {
     s.reason = .{ .lowering = try s.evaluation.scratch.print("expected error set or error union type, found '{s}'", .{@tagName(tag)}) };
     return error.TypeMismatch;
@@ -56473,7 +56629,8 @@ fn optionalUnionCast(s: *Sema, target: ErrorUnionType, ref: Inst.Ref, depth: u32
     return .{ .optional_union = call };
 }
 
-fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mode: error_sets.Conversion) anyerror!Local {
+fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, cast_site: ?Ast.Node.Index) anyerror!Local {
+    const mode: error_sets.Conversion = if (cast_site != null) .explicit else .implicit;
     const target = dest_type.ty;
     if (depth >= 64) return error.ExpressionTooDeep;
     if ((target != .error_scalar and target != .error_void) or target.indirectLayout() != null) return error.UnsupportedExpression;
@@ -56500,7 +56657,11 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mod
     var ty = target;
     const word = if (local == .fallible) blk: {
         const call = local.fallible;
-        try checkStoredPayload(ty, dest_type.payload_enum, call);
+        checkStoredPayload(ty, dest_type.payload_enum, call) catch |err| {
+            if (err == error.TypeMismatch and dest_type.payload_enum == null and !call.nominalPayload())
+                return s.payloadMismatch(cast_site orelse return err, ty, call.ty);
+            return err;
+        };
         if (!direct and call.ty.errors() == null) {
             if (ty.errors() != null) return error.UnsupportedExpression;
             return local;
@@ -57442,7 +57603,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result == .bare_error) return s.endReturn(try s.bareErrorWord(result.bare_error, try s.infer(ref, depth + 1, null)));
     if (result == .optional_union) {
         if (ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
-        const inner = try s.convertUnion(.{ .ty = .{ .error_scalar = result.optional_union } }, ref, depth + 1, .implicit);
+        const inner = try s.convertUnion(.{ .ty = .{ .error_scalar = result.optional_union } }, ref, depth + 1, null);
         return s.endReturn(try s.packPayload(inner.fallible.value));
     }
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, try s.infer(ref, depth + 1, null)));
@@ -61118,6 +61279,11 @@ fn optionalAggregateType(s: *Sema, child: Inst.Ref) !?Local {
 fn optionalType(s: *Sema, i: Inst.Index) !?Local {
     const p = &s.file.program;
     const child = try p.typeOperand(p.data(i).un_node.operand);
+    if (error_flow.invalidOptionalChild(p.zir, child)) |payload| {
+        const node = p.data(i).un_node.src_node.toAbsolute(s.baseline);
+        if (p.tree.nodeTag(node) != .optional_type) return error.TypeMismatch;
+        return s.typeDiagnostic(p.tree.nodeData(node).node, "{s}type '{s}' cannot be optional", .{ if (payload == .anyopaque_type) "opaque " else "", try s.typeSpelling(.{ .ref = payload }) }, &.{});
+    }
     if (try s.errorSetType(child)) |set| return .{ .optional_error_type = set };
     if (try s.optionalAggregateType(child)) |ty| return ty;
     if (child.toIndex()) |idx| if (p.tag(idx) == .call or p.tag(idx) == .field_call or p.tag(idx) == .decl_val or p.tag(idx) == .field_ptr_load or p.tag(idx) == .error_union_type or isTypeQuery(p, idx)) try s.bindLocal(child);
@@ -61834,7 +62000,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector) return .{ .fallible = call };
     if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
-    if (call.ty == .error_record and call.ty.error_record.wrapper == .plain and call.ty.errors() != null) return .{ .fallible = call };
+    if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
@@ -65584,11 +65750,11 @@ const CallArguments = struct {
                 if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
                 if (dest.* == .error_void) {
-                    const status = (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
+                    const status = (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, null)).fallible.value;
                     break :blk try s.coerce(.typed(byte, status), usize_type);
                 }
                 if (dest.* == .error_scalar and dest.errors() == null) break :blk try s.openUnionArgument(dest.*, arg, depth + 1);
-                if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
+                if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, null)).fallible.value;
                 break :blk try s.bareErrorWord(dest.bare_error, try s.infer(arg, depth + 1, null));
             } else try s.errorIdentity(try s.infer(arg, depth + 1, null));
         } else if (sig.va_lists.isSet(index)) {
@@ -66864,6 +67030,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             return result;
         };
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
+        if (s.locals.get(referenceBase(p, call.data.obj_ptr))) |value| if (value == .fallible) {
+            try s.missingMethod(i, member, try s.errorUnionName(value.fallible));
+            if (s.memberNode(i)) |site| if (s.diagnostic) |*diag| try s.addNote(diag, s.file, p.tree.nodeToSpan(site), "consider using 'try', 'catch', or 'if'");
+            return error.MissingMember;
+        };
         if (referenceBase(p, call.data.obj_ptr) == .empty_tuple) {
             try s.missingMethod(i, member, "@TypeOf(.{})");
             return error.MissingMember;
@@ -68765,7 +68936,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         const set = binding.error_union_type.set;
                         if (set != .explicit) return error.UnsupportedSignature;
                         const ty = try Program.Result.errorScalar(.{ .integer = try child.enum_type.runtimeTag() }, closedSet(set.explicit));
-                        var value = try s.convertUnion(.{ .ty = ty, .payload_enum = child.enum_type }, arg, depth + 1, .implicit);
+                        var value = try s.convertUnion(.{ .ty = ty, .payload_enum = child.enum_type }, arg, depth + 1, null);
                         if (ordinary) value.fallible.value = try s.runtimeValue(value.fallible.value);
                         instance[index] = try named.inlineLocal(index, value);
                         continue;

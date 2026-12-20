@@ -100,6 +100,73 @@ test "a forwarded fallible slice checks the receiver's backing storage after edi
     try tests.checkSource(&s, head ++ " \"safe\"" ++ tail, "start", 'a');
 }
 
+test "error diagnostics distinguish discarded values from their addresses" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const v: error{Bad} = undefined;\n";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_ = v; return 42; }", "start"));
+    try testing.expectEqualStrings("error set is discarded", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(5, s.diagnostic.?.location.column);
+    try testing.expectEqual(0, s.diagnostic.?.notes.len);
+    try tests.checkSource(&s, head ++ "_ = &v; return 42; }", "start", 42);
+    const call = "fn make() !u8 { return 42; } export fn start() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(call ++ "_ = make(); return 42; }", "start"));
+    try testing.expectEqualStrings("error union is discarded", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("consider using 'try', 'catch', or 'if'", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, call ++ "_ = &make(); return 42; }", "start", 42);
+    try tests.checkSource(&s, call ++ "return make() catch 0; }", "start", 42);
+}
+
+test "error diagnostics name the unhandled receiver before looking up methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const S = struct { fn make() !S { return error.No; } fn run(_: S) u8 { return 0; } }; export fn start() u8 { const v = S.make()";
+    const tail = "; return v.run(); }";
+    try testing.expectError(error.MissingMember, s.begin(head ++ tail, "start"));
+    try testing.expectEqualStrings("no field or member function named 'run' in '@typeInfo(@typeInfo(@TypeOf(root.S.make)).@\"fn\".return_type.?).error_union.error_set!root.S'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("consider using 'try', 'catch', or 'if'", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, head ++ " catch return 42" ++ tail, "start", 42);
+}
+
+test "error diagnostics distinguish a union field default from a fallible type expression" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const init = "export fn start() u8 { const v = S{}; return v.n; }";
+    try testing.expectError(error.TypeMismatch, s.begin("const S = struct { n: u8 = @as(error{}!u8, 42) };" ++ init, "start"));
+    try testing.expectEqualStrings("expected type 'u8', found 'error{}!u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("cannot convert error union to payload type", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, "const S = struct { n: u8 = 42 };" ++ init, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn make() !type { return u16; }
+        \\const T = make();
+        \\const S = struct { n: T };
+        \\export fn start() usize { return @sizeOf(S); }
+    , "start"));
+    try testing.expectEqualStrings("expected type 'type', found 'error{}!type'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(3, s.diagnostic.?.location.line);
+}
+
+test "error diagnostics distinguish invalid optional children and unwrapping the only value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "export fn start() u8 { return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin("comptime { _ = ?@TypeOf(null); }" ++ entry, "start"));
+    try testing.expectEqualStrings("type '@TypeOf(null)' cannot be optional", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin("comptime { _ = ?anyopaque; }" ++ entry, "start"));
+    try testing.expectEqualStrings("opaque type 'anyopaque' cannot be optional", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, "comptime { _ = ?u16; }" ++ entry, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\var state: ?error{} = null;
+        \\fn read() !void { return state.?; }
+        \\export fn start() u8 { comptime read() catch |e| switch (e) {}; return 42; }
+    , "start"));
+    try testing.expectEqualStrings("unable to unwrap null", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("called at comptime here", s.diagnostic.?.notes[0].message);
+    try testing.expectEqual(3, s.diagnostic.?.notes[0].location.line);
+    try tests.checkSource(&s, "fn read() !void {} export fn start() u8 { comptime read() catch |e| switch (e) {}; return 42; }", "start", 42);
+}
+
 test "target builtins are checked only in reached bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3632,8 +3699,15 @@ test "errorCast consumes a producer once and checks open error identities" {
 test "errorCast rejects mismatched payloads, disjoint bare sets and implicit narrowing" {
     var s = Session.init(gpa);
     defer s.deinit();
+    const open = "export fn start() u8 { const v: anyerror!u8 = 42; const z: anyerror!";
+    try testing.expectError(error.TypeMismatch, s.begin(open ++ "f32 = @errorCast(v); _ = &z; return 0; }", "start"));
+    try testing.expectEqualStrings("destination payload is 'f32'", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, open ++ "u8 = @errorCast(v); return z catch 0; }", "start", 42);
     const entry = "export fn start() u8 { return f(error.A) catch 1; }";
     try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A}!i8) error{A}!u8 { return @errorCast(x); }" ++ entry, "start"));
+    try testing.expectEqualStrings("payload types of error unions must match", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("destination payload is 'u8'", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("operand payload is 'i8'", s.diagnostic.?.notes[1].message);
     try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A}) error{B}!u8 { return @errorCast(x); }" ++ entry, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A,B}!u8) error{A}!u8 { const y: error{A}!u8 = x; return y; }" ++ entry, "start"));
 }

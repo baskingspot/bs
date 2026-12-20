@@ -3764,7 +3764,9 @@ pub const ErrorSet = struct {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
         const info = p.zir.getFnInfo(func);
         if (!info.inferred_error_set or info.body.len == 0) return error.TypeMismatch;
-        return dest.checkBody(p, info.body, 0);
+        return dest.checkBody(p, info.body, 0) catch |err| {
+            return error_flow.missingReturn(p.zir, info, dest.explicit()) orelse return err;
+        };
     }
 
     pub fn inferredNames(p: *const Program, func: Inst.Index, arena: Allocator) !error_sets.Set {
@@ -3801,8 +3803,10 @@ pub const ErrorSet = struct {
             },
             .ret_node => if (p.data(i).un_node.operand.toIndex()) |value| switch (p.tag(value)) {
                 .param, .int, .as_node, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+                .extended => if (p.data(value).extended.opcode != .struct_decl) return error.TypeMismatch,
                 else => return error.TypeMismatch,
             },
+            .extended => if (p.data(i).extended.opcode != .struct_decl) return error.TypeMismatch,
             .ret_type, .dbg_stmt, .ensure_result_used, .@"break", .ret_implicit => {},
             // A contextual record literal builds the success payload in place.
             .ret_ptr, .opt_eu_base_ptr_init, .struct_init_field_ptr, .store_node, .validate_ptr_struct_init, .ret_load => {},
