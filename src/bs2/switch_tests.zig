@@ -3917,6 +3917,35 @@ test "bare switch prongs lower control flow and require void on live edges" {
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "if (x == 1) return 9 else x" ++ suffix, "start"));
 }
 
+test "a terminating success arm joins live error handlers in an inline call" {
+    const head =
+        \\fn read(key: u8) error{Left, Right, Stop}!void {
+        \\    if (key == 1) return error.Left;
+        \\    if (key == 2) return error.Right;
+        \\    if (key == 3) return error.Stop;
+        \\}
+        \\inline fn decode(key: u8, stop: bool) u32 {
+        \\    var x: u32 = 1;
+    ;
+    const dispatch =
+        \\    if (read(key)) |_| {
+        \\        if (stop) return 0 else return 13;
+        \\    } else |err| switch (err) {
+        \\        error.Left => { if (stop) return 17; x += 3; },
+        \\        error.Right => x += 7,
+        \\        else => return 23,
+        \\    }
+    ;
+    const tail =
+        \\    return x * 2;
+        \\}
+        \\export fn probe(n: u8) u32 { return decode(n & 3, n >= 4) + 5; }
+        \\export fn start() u32 { return probe(4); }
+    ;
+    try checkLoop(head ++ dispatch ++ tail, &.{ 18, 13, 21, 28, 5, 22, 21, 28 });
+    try checkLoop(head ++ "for (0..2) |_| {" ++ dispatch ++ "}" ++ tail, &.{ 18, 19, 35, 28, 5, 22, 35, 28 });
+}
+
 test "conditional switch returns skip the inline tail but resume the caller" {
     try checkLoop(
         \\inline fn decode(key: u8, stop: bool) u32 {

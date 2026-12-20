@@ -74906,6 +74906,13 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     const before = s.early_returns.items.len;
     const right = try s.switchStatementArm(block, dispatch, final, result, depth, if (n == 0 or exits != null) .continuation else .isolated) orelse {
         if (n != 0) {
+            if (exits) |*e| if (s.inline_result) |value| {
+                // The final return skips the tail. Use the incoming definitions
+                // as placeholders for assignments made only on live paths.
+                s.inline_result = null;
+                e.returned = .{ e.taken, value };
+                return s.joinSwitchArms(pending[0..n], s.variables, exits);
+            };
             // A conditional can exit on both paths despite AstGen's trailing
             // break. Resume the last live arm as the sole incoming edge.
             if (exits != null or s.inline_result != null or s.inline_transfer != null) return error.UnsupportedBody;
@@ -74934,7 +74941,8 @@ const ArmExits = struct {
     returned: ?[2]ir.Ref = null,
 
     fn init(s: *Sema, result: Program.Result) !?ArmExits {
-        if (s.inline_depth == 0) return null;
+        // finishExit already carries a loop return through the loop header.
+        if (s.inline_depth == 0 or s.loop_return != null) return null;
         return .{
             .taken = try s.coerce(.{ .literal = 1 }, byte),
             .continuing = .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, result.storage().integer()) },
