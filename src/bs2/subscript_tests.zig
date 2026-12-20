@@ -4099,6 +4099,27 @@ test "local extern array preserves many pointer fields and ABI stride" {
     , "start"));
 }
 
+test "specialized headers lay out many pointers and slices of a captured struct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\start_index: u32,
+        \\end: u32,
+        \\fn Map(comptime K: type) type {
+        \\    return struct {
+        \\        const Header = struct { keys: [*]K, values: []const K, capacity: u32 };
+        \\        fn layout(_: *@This()) usize {
+        \\            return @alignOf(Header) + @sizeOf(Header);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var m: Map(@This()) = .{};
+        \\    return @intCast(m.layout());
+        \\}
+    , "start", 40);
+}
+
 test "extern headers keep named many pointers one word wide and preserve their borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
