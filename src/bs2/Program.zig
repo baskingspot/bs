@@ -11990,8 +11990,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (context) |c| if ((passing == .read_only or passing == .writable) and param_body.len == 5 and param_body[3].toRef() == try p.result(param_body) and try c.factory.forwardsCall(c.factory, p, param_body[0..3], ref)) {
                 nested = .{ .record = try c.factory.resolveLayout(c.arena, p, resolver) };
             };
-            if (passing == .read_only and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
-                if (inner.passing == .read_only or inner.passing == .writable) nested = .{ .address = try .decode(inner) };
+            if ((passing == .read_only or passing == .writable) and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
+                if (passing == .read_only and (inner.passing == .read_only or inner.passing == .writable)) nested = .{ .address = try .decode(inner) };
                 if (inner.passing.isSlice()) nested = try Element.sliceType(inner);
             };
             if (decl.linkage == .normal) {
