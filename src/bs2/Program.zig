@@ -5547,7 +5547,9 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         .missing => return error.UnsupportedSignature,
     };
     if (helper.linkage != .normal) return error.UnsupportedSignature;
-    if (p.tree.nodeTag(helper.src_node) != .fn_decl) return if (scope == null) null else error.UnsupportedSignature;
+    // Sema can follow a file alias once the method's anytype arguments are known.
+    if (p.tree.nodeTag(helper.src_node) != .fn_decl) return if (scope == null or
+        (binding == .file and call.inst == signature.result.type_call.inst and helper.kind == .@"const")) null else error.UnsupportedSignature;
     try p.checkDecl(helper);
     const index = (try p.result(helper.value_body.?)).toIndex() orelse return error.UnsupportedSignature;
     const output = generic.typeFunction(p.zir, index, buf[0..call.count]) catch |err| {

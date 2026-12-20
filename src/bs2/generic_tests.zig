@@ -207,6 +207,33 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "a factory method computes its fallible result through a file alias after anytype inference" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Table = Custom;
+        \\fn Custom(comptime T: type, comptime C: type, comptime n: u8) type {
+        \\    return struct {
+        \\        value: T, ctx: C,
+    ;
+    const suffix =
+        \\        fn clone(self: @This(), ctx: anytype) error{Bad}!Table(T, @TypeOf(ctx), n) {
+        \\            const other: Table(T, @TypeOf(ctx), n) = .{ .value = self.value + n, .ctx = ctx };
+        \\            return other;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const t: Table(u32, u8, 4) = .{ .value = 29, .ctx = 3 };
+        \\    const r = t.clone(@as(u16, 9)) catch return 0;
+        \\    return r.value + r.ctx;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    const reject = "comptime { if (C == u16) @compileError(\"bad context\"); }";
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ reject ++ suffix, "start"));
+}
+
 test "TypeOf a factory value exposes its specialized child namespace but a pointer does not" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
