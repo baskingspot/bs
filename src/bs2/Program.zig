@@ -4395,6 +4395,16 @@ pub const Result = union(enum) {
         };
     }
 
+    // Forwarding a stored payload cannot perform the lane conversions
+    // allowed for a standalone value. Error sets are checked separately.
+    pub fn sameSequencePayload(a: Result, b: Result) bool {
+        return switch (a) {
+            .error_vector => |v| b == .error_vector and v.optional == b.error_vector.optional and std.meta.eql(v.payload, b.error_vector.payload),
+            .error_array => |v| b == .error_array and v.wrapper == b.error_array.wrapper and v.payload.same(b.error_array.payload),
+            else => false,
+        };
+    }
+
     pub fn same(a: Result, b: Result) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
@@ -4402,9 +4412,8 @@ pub const Result = union(enum) {
         if (a == .extended) return a.extended == b.extended;
         if (a == .optional_wide) return std.meta.eql(a.optional_wide, b.optional_wide);
         if (a == .error_wide and !std.meta.eql(a.error_wide.payload, b.error_wide.payload)) return false;
-        if (a == .error_vector and (a.error_vector.optional != b.error_vector.optional or !std.meta.eql(a.error_vector.payload, b.error_vector.payload))) return false;
+        if ((a == .error_vector or a == .error_array) and !a.sameSequencePayload(b)) return false;
         if (a == .array) return a.array.same(b.array);
-        if (a == .error_array and (a.error_array.wrapper != b.error_array.wrapper or !a.error_array.payload.same(b.error_array.payload))) return false;
         if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
         if (a == .error_tagged and a.error_tagged.optional != b.error_tagged.optional) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;

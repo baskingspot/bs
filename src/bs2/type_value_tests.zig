@@ -199,6 +199,48 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
     return error.ExpectedDiagnostic;
 }
 
+test "type query reports only the conflicting runtime peers" {
+    try expectUnionDiagnostic(
+        \\export fn a(x: f32, y: u32, z:u8) void { _ = @TypeOf(z, x, y); }
+    , "root.zig:1:46: error: incompatible types: 'f32' and 'u32'\n" ++
+        "root.zig:1:57: note: type 'f32' here\n" ++
+        "root.zig:1:60: note: type 'u32' here\n");
+}
+
+test "array and vector error payloads retain their type despite identical storage" {
+    const vector = try Program.Result.errorVector(.{ .len = 3, .lane = .{ .ref = .u16_type } }, null);
+    const array: Program.Result = .{ .error_array = .{ .payload = vector.arrayPayload().?, .wrapper = .plain, .errors = null } };
+    try testing.expect(vector.sameSequencePayload(vector));
+    try testing.expect(array.sameSequencePayload(array));
+    try testing.expect(!vector.sameSequencePayload(array));
+    try testing.expect(!array.sameSequencePayload(vector));
+    try expectUnionDiagnostic(
+        \\export fn entry() void { _ = foo() catch {}; }
+        \\fn foo() anyerror!@Vector(3, u16) { return bar(); }
+        \\fn bar() anyerror![3]u16 { return .{ 1, 2, 3 }; }
+    , "root.zig:2:47: error: expected type 'anyerror!@Vector(3, u16)', found 'anyerror![3]u16'\n" ++
+        "root.zig:2:47: note: error union payload '[3]u16' cannot cast into error union payload '@Vector(3, u16)'\n" ++
+        "root.zig:2:18: note: function return type declared here\n");
+}
+
+test "type query accepts a late wider float and standalone array vector conversions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var n: u32 = 42;
+        \\    _ = &n;
+        \\    if (@TypeOf(@as(f32, 1), n, @as(f64, 2)) != f64) return 1;
+        \\    if (@TypeOf(@as(u32, 42), @as(f32, 1)) != f32) return 2;
+        \\    const a: [3]u32 = .{ 13, n, 7 };
+        \\    const v: @Vector(3, u32) = a;
+        \\    const b: [3]u32 = v;
+        \\    if (b[0] != 13 or b[2] != 7) return 3;
+        \\    return @intCast(b[1]);
+        \\}
+    , "start", 42);
+}
+
 test "non-type initializer names retain the declared scalar type" {
     try expectUnionDiagnostic(
         \\const n: u16 = 1;

@@ -78,6 +78,42 @@ pub const Peers = struct {
     }
 };
 
+/// Keep witnesses for a failed float range check without re-evaluating
+/// operands. A later, wider float can still make the entire list valid.
+pub const FloatSites = struct {
+    float: ?usize = null,
+    integer: ?struct { index: usize, ty: Int } = null,
+
+    pub fn add(sites: *FloatSites, peers: *Peers, index: usize, peer: Peer, known: bool) !void {
+        const width = peers.float_width;
+        try peers.add(peer, known);
+        if (peers.float_width != width) sites.float = index;
+        if (peer == .integer and !known) {
+            if (sites.integer) |prev| if (precision(prev.ty) >= precision(peer.integer)) return;
+            sites.integer = .{ .index = index, .ty = peer.integer };
+        }
+    }
+
+    fn precision(ty: Int) u16 {
+        return ty.bits() -| @as(u16, @intFromBool(ty.signedness() == .signed));
+    }
+};
+
+test "float conflict sites exclude known integers and follow widening" {
+    var peers: Peers = .empty;
+    var sites: FloatSites = .{};
+    try sites.add(&peers, 0, .{ .integer = .c_int }, false);
+    try sites.add(&peers, 1, .{ .float = .word }, false);
+    try sites.add(&peers, 2, .{ .integer = .c_uint }, false);
+    try sites.add(&peers, 3, .{ .float = .dword }, false);
+    try sites.add(&peers, 4, .{ .integer = .usize }, true);
+    try testing.expectError(error.TypeMismatch, peers.result());
+    try testing.expectEqual(2, sites.integer.?.index);
+    try testing.expectEqual(3, sites.float.?);
+    try sites.add(&peers, 5, .{ .float = .qword }, false);
+    try testing.expectEqual(ir.Width.qword, (try peers.result()).float);
+}
+
 /// Vector lanes peer by type, even when every lane is known.
 pub const VectorPeers = struct {
     len: ?u32 = null,

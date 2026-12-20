@@ -62438,13 +62438,31 @@ fn translateErrors(s: *Sema, ty: Program.Result, value: ir.Ref, width: ir.Width,
     return mapped;
 }
 
+fn sequencePayloadName(s: *Sema, result: Program.Result) ![]const u8 {
+    if (result == .error_vector and !result.error_vector.optional) return s.typeSpelling(.{ .vector = result.error_vector.payload });
+    if (result != .error_array or result.error_array.wrapper != .plain) return error.TypeMismatch;
+    const array = result.error_array.payload;
+    if (array.elem != .scalar) return error.TypeMismatch;
+    return s.arena.print("[{d}]{s}", .{ array.len, try s.typeSpelling(try scalarTypeValue(array.elem.scalar)) });
+}
+
+fn sequenceReturnMismatch(s: *Sema, result: Program.Result, call: Emitted, node: Ast.Node.Index) anyerror {
+    const expected = try s.sequencePayloadName(result);
+    const found = try s.sequencePayloadName(call.ty);
+    const set = if (result.errors()) |errors| try s.errorSetName(errors.explicit()) else try s.declSetName(s.caller) orelse "anyerror";
+    const note = try s.evaluation.scratch.print("error union payload '{s}' cannot cast into error union payload '{s}'", .{ found, expected });
+    const err = s.typeDiagnostic(node, "expected type '{s}!{s}', found '{s}!{s}'", .{ set, expected, try s.callSetName(call), found }, &.{note});
+    if (err == error.TypeMismatch) try s.returnNote("function return type declared here");
+    return err;
+}
+
 fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: Emitted) !void {
     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty) or enumeration != call.payload_enum) return error.TypeMismatch;
     if (result == .error_record) {
         if (result.error_record.wrapper != call.ty.error_record.wrapper or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
         if (call.recordValue().borrows_local) return error.UnsupportedBody;
     } else if (result == .error_vector) {
-        if (result.error_vector.optional != call.ty.error_vector.optional or !std.meta.eql(result.error_vector.payload, call.ty.error_vector.payload)) return error.TypeMismatch;
+        if (!result.sameSequencePayload(call.ty)) return error.TypeMismatch;
     } else if (result == .error_wide) {
         if (!std.meta.eql(call.ty.error_wide.payload, result.error_wide.payload)) return error.TypeMismatch;
     } else if (result == .error_scalar) {
@@ -63073,11 +63091,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const call = returned.emitted;
                 if (call.ty == .bare_status or call.ty == .bare_error) return s.returnBareCall(call, result, node);
                 if (call.ty.fallible()) {
-                    if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
-                    if (result == .error_record or result == .error_vector or result == .error_scalar or result == .error_wide) {
+                    if (result == .error_array or result == .error_vector) {
+                        if (!result.sameSequencePayload(call.ty)) return s.sequenceReturnMismatch(result, call, node);
+                    } else if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) {
+                        return error.TypeMismatch;
+                    } else if (result == .error_record or result == .error_scalar or result == .error_wide) {
                         try checkStoredPayload(result, s.return_enum, call);
-                    } else if (result == .error_array) {
-                        if (result.error_array.wrapper != call.ty.error_array.wrapper or !result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
                     } else if (result == .error_tagged) {
                         if (call.ty.error_tagged.optional != result.error_tagged.optional) return error.TypeMismatch;
                         if (!call.ty.error_tagged.payload.sameType(result.error_tagged.payload)) return error.TypeMismatch;
@@ -66288,6 +66307,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: ScalarPeers = .empty;
+    var float_sites: @import("scalar_peers").FloatSites = .{};
     var extended: ?Inst.Ref = null;
     var error_peers: ErrorPeers = .{};
     var address_payload: ?Program.Result.OptionalSingle = null;
@@ -66336,7 +66356,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                     continue;
                 },
                 inline .integer_slot, .comptime_pair => |slot| {
-                    try peers.add(.{ .integer = slot.ty }, false);
+                    try float_sites.add(&peers, index, .{ .integer = slot.ty }, false);
                     continue;
                 },
                 else => {},
@@ -66353,7 +66373,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 } else {
                     if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
                     if (type_peer or optional_peer) return error.TypeMismatch;
-                    try peers.add(v.ty.peer(), false);
+                    try float_sites.add(&peers, index, v.ty.peer(), false);
                     continue;
                 }
             };
@@ -66690,13 +66710,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
         switch (local) {
             .void_value => error_peers.has_void = true,
-            .undef => |ty| try peers.add((try ty.scalar()).peer(), true),
+            .undef => |ty| try float_sites.add(&peers, index, (try ty.scalar()).peer(), true),
             .boolean => try peers.add(.boolean, false),
-            .wide => |x| try peers.add(.{ .integer = x.ty }, s.knownWide(x) != null),
-            .float => |ref| try peers.add(.{ .float = s.values.items[ref].width }, false),
+            .wide => |x| try float_sites.add(&peers, index, .{ .integer = x.ty }, s.knownWide(x) != null),
+            .float => |ref| try float_sites.add(&peers, index, .{ .float = s.values.items[ref].width }, false),
             .float_literal => try peers.add(.float_literal, true),
-            .integer => |n| try peers.add(if (n == .literal) .int_literal else .{ .integer = n.value.ty }, s.knownInt(n) != null),
-            .packed_words => try peers.add(.{ .integer = multiwordType(local) orelse return error.UnsupportedSignature }, false),
+            .integer => |n| try float_sites.add(&peers, index, if (n == .literal) .int_literal else .{ .integer = n.value.ty }, s.knownInt(n) != null),
+            .packed_words => try float_sites.add(&peers, index, .{ .integer = multiwordType(local) orelse return error.UnsupportedSignature }, false),
             .wide_int => |v| try peers.add(.{ .integer = v.ty }, true),
             .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else .int_literal, true),
             else => return error.UnsupportedSignature,
@@ -66745,7 +66765,23 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
-    const scalar = try Program.Scalar.fromPeers(peers) orelse return .{ .type_value = .{ .ref = if (peers.float_literal) .comptime_float_type else .comptime_int_type } };
+    const resolved = Program.Scalar.fromPeers(peers) catch |err| {
+        if (err != error.TypeMismatch) return err;
+        const int = float_sites.integer orelse return err;
+        const float = float_sites.float orelse return err;
+        const node = p.zir.extraData(Inst.TypeOfPeer, p.data(i).extended.operand).data.src_node.toAbsolute(s.baseline);
+        var buf: [2]Ast.Node.Index = undefined;
+        const operands = p.tree.builtinCallParams(&buf, node) orelse return err;
+        const int_name = try s.typeSpelling(try scalarTypeValue(.{ .integer = int.ty }));
+        const float_name = try s.typeSpelling(.{ .ref = floatRef(peers.float_width.?) });
+        if (int.index < float) {
+            try s.incompatiblePeers(node, .{ operands[int.index], operands[float] }, .{ int_name, float_name });
+        } else {
+            try s.incompatiblePeers(node, .{ operands[float], operands[int.index] }, .{ float_name, int_name });
+        }
+        return err;
+    };
+    const scalar = resolved orelse return .{ .type_value = .{ .ref = if (peers.float_literal) .comptime_float_type else .comptime_int_type } };
     if (scalar == .integer and scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
     return .{ .type_value = try scalarTypeValue(scalar) };
 }
