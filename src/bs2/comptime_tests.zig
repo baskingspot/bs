@@ -4498,6 +4498,35 @@ test "imported tuple block projections retain array backing and bounds" {
     try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
 }
 
+test "array initializer loops carry inferred indices and guarded writes after a pointer call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn move(row: *[5]u32) void {
+        \\    row[4] = 7 + row[1];
+        \\    row[1] = 0;
+        \\}
+        \\const totals: [5]u32 = init: {
+        \\    var counts: [5]u32 = @splat(0);
+        \\    for (0..4) |i| {
+        \\        var row: [5]u32 = @splat(0);
+        \\        row[i] = @intCast(i + 1);
+        \\        move(&row);
+        \\        var pos = i;
+        \\        while (row[pos] == 0) pos += 1;
+        \\        for (0..5) |j| {
+        \\            if (j != i and row[j] != 0) {
+        \\                counts[j] += row[j];
+        \\                counts[i] += @intCast(pos);
+        \\            }
+        \\        }
+        \\    }
+        \\    break :init counts;
+        \\};
+        \\export fn start() u32 { return totals[1] * 100 + totals[4]; }
+    , "start", 430);
+}
+
 test "typed array block checks its declared shape before indexing" {
     var s = Session.init(gpa);
     defer s.deinit();

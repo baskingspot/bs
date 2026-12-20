@@ -69761,13 +69761,14 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
 fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond: iteration.Branch, split: ValueBranch, arm_result: ?Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     const then_last = cond.yes[cond.yes.len - 1];
-    // An initializer has no function result, but a guard leaving a loop
-    // needs the loop's normal void transfer, including its carried writes.
+    // An initializer has no function result. Use the loop's void transfer
+    // for exits and for dynamic guards that join writes with a skipped path.
     var result = arm_result;
     if (result == null and s.evaluation.depth != 0 and branch_ast.ast.else_expr.unwrap() == null and p.tag(then_last) == .@"break") {
-        if (s.loop_continue) |loop| if (loop.find(try p.breakTarget(then_last)) != null) {
-            result = .plain_void;
-        };
+        if (s.loop_continue) |loop| {
+            const target = try p.breakTarget(then_last);
+            if (loop.find(target) != null or (split.edge == .runtime and target == block)) result = .plain_void;
+        }
     }
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const edge = split.edge;

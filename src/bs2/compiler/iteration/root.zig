@@ -782,13 +782,23 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         var block_buf: [2]Node = undefined;
         if (tag == .store_node and scope == .runtime_body and assignmentCounter(tree, zir, scope.runtime_body, stmt, inst)) continue;
         if (tag == .store_to_inferred_ptr) {
-            if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
+            if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 1 >= body.len) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
             const resolved = body[pos + 1];
+            if (z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef()) return error.UnsupportedBody;
+            const local = tree.simpleVarDecl(stmt);
+            // Implicit comptime declarations end at resolution, without dbg_var_ptr.
+            if (scope == .runtime_body and local.comptime_token == null and z.tag(ptr) == .alloc_inferred_comptime_mut and
+                z.data(resolved).un_node.src_node.toAbsolute(scope.runtime_body) == stmt)
+            {
+                pos += 1;
+                n += 1;
+                continue;
+            }
+            if (pos + 2 >= body.len) return error.UnsupportedBody;
             const binding = body[pos + 2];
-            const expected: Inst.Tag = if (tree.simpleVarDecl(stmt).comptime_token != null) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
-            if (z.tag(ptr) != expected or z.tag(resolved) != .resolve_inferred_alloc or z.data(resolved).un_node.operand != ptr.toRef() or
-                z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
+            const expected: Inst.Tag = if (local.comptime_token != null) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
+            if (z.tag(ptr) != expected or z.tag(binding) != .dbg_var_ptr or z.data(binding).str_op.operand != resolved.toRef()) return error.UnsupportedBody;
             pos += 2;
         } else if (tag == .store_node and scope == .runtime_body and tree.nodeTag(stmt) == .local_var_decl) {
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
