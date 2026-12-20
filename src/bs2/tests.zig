@@ -4792,6 +4792,38 @@ test "for returns through the shortened buffer before restoring the slice" {
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "a terminating inner while unwinds only the scopes each transfer leaves" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var log: u32 = 0;
+        \\fn note(n: u32) void { log = log * 10 + n; }
+        \\fn run(mode: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    outer: while (i < 2) : (i += 1) {
+        \\        defer note(2);
+        \\        var j: u8 = 0;
+        \\        while (true) {
+        \\            defer note(1);
+        \\            j += 1;
+        \\            if (j == 1) continue;
+        \\            if (i == 1 and mode == 1) break :outer;
+        \\            if (i == 1 and mode == 2) return @intCast(log % 100);
+        \\            if (j == 2) continue :outer;
+        \\        }
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() u8 { const result =
+    ;
+    // Each outer iteration leaves the inner scope twice. Return reads 1121
+    // before the last two deferred calls append 12.
+    const tail = "; if (log != 112112) return 0; return result; }";
+    try checkSource(&s, source ++ "run(0)" ++ tail, "start", 2);
+    try checkSource(&s, source ++ "run(1)" ++ tail, "start", 1);
+    try checkSource(&s, source ++ "run(2)" ++ tail, "start", 21);
+}
+
 test "the last inner arm continues the outer loop without stepping its exhaustion path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

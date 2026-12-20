@@ -62372,6 +62372,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         // Only an expanded return can clear the flag in an infinite loop.
         if (returns) {
             try s.finishExit(saved_result);
+        } else if (destination == null and enclosing != null) {
+            // Exhaustion is unreachable, but the enclosing body still needs a
+            // final repeat. Real transfers already ran their cleanups and step.
+            _ = try s.repeatLoop(enclosing.?.header, enclosing.?.carried, &.{}, null, .advance, result);
         } else if (destination != null and destination.? == .switch_prong) {
             // The unreachable exhaustion edge still closes the outer header
             // when this prong is the last one emitted.
