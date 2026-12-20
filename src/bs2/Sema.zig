@@ -2274,6 +2274,7 @@ pub const Binding = struct {
     receiver_arg: ?ir.Ref = null,
     call_ref: ?ir.Ref = null,
     try_split: ?ir.Ref = null,
+    stderr_loan: ?call_borrow.Frame.StderrLoan = null,
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
@@ -57222,6 +57223,10 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         try s.afterGuard(edge.runtime);
         if (s.inline_depth == 0 and s.query_depth == 0 and s.evaluation.depth == 0) {
             if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
+            if (call.stderr_lock) |lock| s.bindings.items[lock.clear].stderr_loan = .{
+                .receiver = lock.receiver,
+                .success = s.blocks.items[edge.runtime].exit.branch.no,
+            };
         }
     }
     if (use == .statement and call.ty.hasErrorPayload()) return s.ignoredPayload(node, call);
@@ -61858,6 +61863,14 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
+    // A paired Io lock has a scoped contract, not an arbitrary erased
+    // callback. Keep the resolved frame check for every actual transfer.
+    if (s.retention.check_frame != null) for (s.bindings.items) |*binding| {
+        const scope = binding.stderr_loan orelse continue;
+        if (try scope.released(s.arena, f, s.bindings.items)) {
+            binding.dependency.expanded_borrow = null;
+        } else binding.stderr_loan = null;
+    };
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
     s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
@@ -71558,6 +71571,7 @@ const Emitted = struct {
     owns_table: bool = false,
     context_owner: ?Inst.Ref = null,
     binding: ?usize = null,
+    stderr_lock: ?struct { receiver: ir.Ref, clear: usize } = null,
     expanded_set: ?*const SetOrigin = null,
     address_only: bool = false,
 
@@ -75888,6 +75902,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (named.result) |ty| {
             if (!sig.result.fallible()) return CallResult.enumResult(s, ty, sig.result, expanded.emitted.value, expanded.emitted.result_ptr);
             expanded.emitted.payload_enum = ty;
+        }
+        // The optional terminal mode expands the lock into the caller. Only
+        // clear installs the buffer, and only a successful lock lends it.
+        if (call_context.propagate and !s.in_loop and s.retention.check_frame != null and pending.has_receiver and frame.local_bytes.isSet(1) and
+            std.mem.eql(u8, pending.decl.symbol, import_path.std_prefix ++ "Io.zig:lockStderr") and
+            s.values.items[frame.inputs[0]].kind == .parameter and s.values.items[frame.inputs[1]].kind == .alloc)
+        {
+            for (s.bindings.items[binding_start..], binding_start..) |*b, index| {
+                const ref = b.call_ref orelse continue;
+                if (b.dependency.expanded_borrow == null or !std.mem.eql(u8, b.decl.symbol, import_path.std_prefix ++ "Io.zig:LockedStderr:clear")) continue;
+                const c = s.values.items[ref].kind.call;
+                if (c.len != 3 or s.arguments.items[c.start + 1] != frame.inputs[1]) continue;
+                expanded.emitted.stderr_lock = .{ .receiver = frame.inputs[0], .clear = index };
+            }
         }
     } else if (expanded == .packed_value) {
         if (pending.runtime_call) expanded.packed_value.ref = try s.runtimeValue(expanded.packed_value.ref);

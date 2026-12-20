@@ -12025,6 +12025,56 @@ test "an expanded setter receives only incoming bytes while a sibling can publis
     }
 }
 
+test "expanded stderr loan ends on every success path with the same receiver" {
+    const io =
+        \\const Io = @This();
+        \\userdata: ?*anyopaque,
+        \\vtable: *const VTable,
+        \\const Mode = union(enum) { a, b: u8 };
+        \\const VTable = struct { get: *const fn (?*anyopaque, ?Mode) error{Canceled}!LockedStderr };
+        \\const Writer = struct { a: usize, b: usize, c: usize, d: usize, buffer: []u8 };
+        \\var writer: Writer = .{ .a = 0, .b = 0, .c = 0, .d = 0, .buffer = &.{} };
+        \\pub const LockedStderr = struct {
+        \\    file_writer: *Writer,
+        \\    fn clear(ls: LockedStderr, bytes: []u8) error{Canceled}!void { ls.file_writer.buffer = bytes; }
+        \\};
+        \\fn get(_: ?*anyopaque, _: ?Mode) error{Canceled}!LockedStderr { return .{ .file_writer = &writer }; }
+        \\pub const instance: Io = .{ .userdata = null, .vtable = &.{ .get = get } };
+        \\pub fn lockStderr(self: Io, bytes: []u8, mode: ?Mode) error{Canceled}!LockedStderr {
+        \\    const ls = try self.vtable.get(self.userdata, mode);
+        \\    try ls.clear(bytes);
+        \\    return ls;
+        \\}
+        \\pub fn unlockStderr(_: Io) void { writer.buffer = &.{}; }
+    ;
+    const head =
+        \\const Io = @import("std").Io;
+        \\var saved: []u8 = undefined;
+        \\export fn start() u8 { return run(Io.instance, Io.instance, false) catch 1; }
+        \\fn run(io: Io, other: Io, early: bool) !u8 {
+        \\    var buf = [_]u8{7, 42};
+        \\    const lock = try io.lockStderr(&buf, null);
+    ;
+    const tail = "if (early) return 9; return lock.file_writer.buffer[1]; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "_ = other; defer io.unlockStderr();" ++ tail },
+        .{ .path = "std:std.zig", .bytes = "pub const Io = @import(\"Io.zig\");" },
+        .{ .path = "std:Io.zig", .bytes = io },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{
+        "_ = other;",
+        "defer other.unlockStderr();",
+        "_ = other; if (early) return 2; defer io.unlockStderr();",
+        "_ = other; defer io.unlockStderr(); saved = lock.file_writer.buffer;",
+    }) |body| {
+        files[0].bytes = head ++ body ++ tail;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    }
+}
+
 test "clearing a returned receiver does not revoke a copy saved by an expanded call" {
     const head =
         \\const Writer = struct {

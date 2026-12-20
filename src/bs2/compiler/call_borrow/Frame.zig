@@ -31,6 +31,7 @@ const Call = struct {
     requires: ?Guard,
     known: ?Guard,
     guarded: bool,
+    scoped: bool,
     expanded_end: Ref,
     allocator: ?borrow.Callbacks.AllocatorMethod,
 };
@@ -139,6 +140,41 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
     };
     return body;
 }
+
+pub const StderrLoan = struct {
+    receiver: Ref,
+    success: Ref,
+
+    // Follow the actual success edge through loops, early returns and lowered
+    // defers. An exit reachable without releasing this receiver defeats the loan.
+    pub fn released(scope: StderrLoan, scratch: Allocator, f: ir.Function, bindings: anytype) !bool {
+        const seen = try scratch.alloc(bool, f.blocks.len);
+        @memset(seen, false);
+        var work: std.ArrayList(Ref) = .empty;
+        try work.append(scratch, scope.success);
+        next: while (work.pop()) |i| {
+            if (seen[i]) continue;
+            seen[i] = true;
+            const block = f.blocks[i];
+            const start = if (i == 0) 0 else f.blocks[i - 1].end;
+            for (f.values[start..block.end], start..) |v, ref| {
+                if (v.kind != .call or v.kind.call.target != null) continue;
+                const b = &bindings[borrow.bindingIndex(bindings, @intCast(ref)) orelse return false];
+                if (b.stderr_loan != null) return false;
+                const c = v.kind.call;
+                if (c.len == 1 and f.arguments[c.start] == scope.receiver and b.dependency.kind == .call and
+                    std.mem.eql(u8, b.decl.symbol, "std:Io.zig:unlockStderr")) continue :next;
+            }
+            switch (block.exit) {
+                .ret => return false,
+                .trap => {},
+                .branch => |b| try work.appendSlice(scratch, &.{ b.yes, b.no }),
+                inline .jump, .enter, .repeat => |j| try work.append(scratch, j.target),
+            }
+        }
+        return true;
+    }
+};
 
 pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anytype, indirect: []const borrow.Callbacks.Call) !?*const Frame {
     if (f.naked != null or f.values.len > loan - local) return null;
@@ -302,7 +338,20 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     const table = f.values[target.load.ptr].kind;
                     break :method table == .load and table.load.ptr == f.arguments[c.start];
                 };
-                try calls.append(scratch, .{ .binding = binding, .shape = shape, .receiver_method = receiver_method, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded_end = expanded_end, .allocator = allocator });
+                const scoped = if (binding) |b| @hasField(@TypeOf(bindings[b]), "stderr_loan") and bindings[b].stderr_loan != null else false;
+                try calls.append(scratch, .{
+                    .binding = binding,
+                    .shape = shape,
+                    .receiver_method = receiver_method,
+                    .start = @intCast(args.items.len),
+                    .len = c.len,
+                    .known = known,
+                    .requires = conditions[i],
+                    .guarded = guarded,
+                    .scoped = scoped,
+                    .expanded_end = expanded_end,
+                    .allocator = allocator,
+                });
                 try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);
                 break :blk .{ .op = .call, .dst = i, .src = @intCast(calls.items.len - 1) };
             },
@@ -472,7 +521,24 @@ const Address = struct {
         return (p.base & ~loan) - local;
     }
 };
-const Effect = struct { to: Address, from: Address, requires: ?Guard = null, address_store: bool };
+const Effect = struct {
+    to: Address,
+    from: Address,
+    requires: ?Guard = null,
+    address_store: bool,
+
+    fn installsBuffer(e: Effect) bool {
+        return e.from.base == 1 and e.from.first == .direct and e.from.via == .direct and e.from.offset == .zero and
+            e.to.base == 0 and e.to.first == .direct and e.to.via == Offset.from(@offsetOf(std.Io.LockedStderr, "file_writer")) and
+            e.to.offset == Offset.from(@offsetOf(std.Io.File.Writer, "interface") + @offsetOf(std.Io.Writer, "buffer"));
+    }
+
+    fn advancesInPlace(e: Effect) bool {
+        return !e.address_store and e.to.base == e.from.base and e.to.first == .direct and
+            e.to.via == e.from.first and e.to.offset == e.from.via and @backingInt(e.to.offset) < 0x10000 and
+            (e.to.via == .direct or @backingInt(e.to.via) < 0x10000);
+    }
+};
 
 const Set = std.ArrayList(Address);
 const Relations = std.ArrayList(Effect);
@@ -692,6 +758,7 @@ const Scan = struct {
 
     const Allocation = struct {
         lent: bool = false,
+        scoped_buffer: bool = false,
         reach: enum { unseen, escaped, borrowed } = .unseen,
     };
 
@@ -1143,8 +1210,24 @@ const Scan = struct {
                                 if (s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
                                 if (s.inputs.items.len == 0) continue;
+                                // unlockStderr resets this one descriptor. Model it
+                                // as a local writer so a copy of its buffer still
+                                // carries the original allocation through a reload.
+                                if (c.scoped and e.installsBuffer()) {
+                                    const writer: Address = .{ .base = local + step.dst };
+                                    for (s.values[args[0]].items) |ls| try s.store(ls.shift(e.to.via), writer);
+                                    for (s.inputs.items) |from| {
+                                        if (from.base >= local) s.allocations[from.allocation()].scoped_buffer = true;
+                                        try s.store(writer.shift(e.to.offset), from);
+                                    }
+                                    continue;
+                                }
                                 try s.resolve(&s.outputs, e.to, args);
                                 for (s.outputs.items) |to| for (s.inputs.items) |from| {
+                                    // The shadow and the external writer are two
+                                    // views of one receiver. Advancing its buffer
+                                    // in place cannot publish it to a second one.
+                                    if (from.base >= local and to.base < local and s.allocations[from.allocation()].scoped_buffer and e.advancesInPlace()) continue;
                                     // A temporary loan through external storage loses its
                                     // stack identity on reload. Clearing the original slot
                                     // cannot revoke a copy saved by an expanded helper.
