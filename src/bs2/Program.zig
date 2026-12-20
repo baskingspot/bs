@@ -7022,12 +7022,7 @@ pub const Signature = struct {
                 try resolver.checkCallbackPointer(actual, i, .{ .record = expected.ty.record }, expected.passing == .writable);
                 continue;
             }
-            const slice: ?pointer.Info = switch (ty) {
-                .parameter => |index| if (sig.instance[index] == .type_arg and sig.instance[index].type_arg == .pointer) sig.instance[index].type_arg.pointer else null,
-                .type_of => |index| if (sig.instance[index] == .inferred_pointer) sig.instance[index].inferred_pointer else null,
-                else => null,
-            };
-            if (slice) |expected| {
+            if (sig.boundPointer(ty)) |expected| {
                 const got = actual.parameter(i);
                 if (expected.size != .slice or got.passing != expected.passing() or got.alignment != expected.attrs.alignment or got.sequenceType().sentinel() != expected.sentinel or
                     !got.elem.same(.{ .scalar = .{ .integer = expected.child } })) return error.TypeMismatch;
@@ -7399,6 +7394,14 @@ pub const Signature = struct {
         const arg = sig.instance[param.ty.parameter];
         if (arg != .inline_struct or arg.inline_struct != .tuple) return null;
         return arg.inline_struct.tuple.fields;
+    }
+
+    fn boundPointer(sig: *const Signature, ty: generic.Type) ?pointer.Info {
+        return switch (ty) {
+            .parameter => |index| if (sig.instance[index] == .type_arg and sig.instance[index].type_arg == .pointer) sig.instance[index].type_arg.pointer else null,
+            .type_of => |index| if (sig.instance[index] == .inferred_pointer) sig.instance[index].inferred_pointer else null,
+            else => null,
+        };
     }
 
     pub fn boundOptionalScalarPointer(sig: *const Signature, param: generic.Parameter) ?Lane {
@@ -8186,7 +8189,8 @@ pub const Signature = struct {
             }
             return;
         }
-        if (spec.optional_payload and spec.result == .parameter) {
+        const result_ptr = sig.boundPointer(spec.result);
+        if (spec.optional_payload and spec.result == .parameter and result_ptr == null) {
             const ty = sig.boundType(p, spec.result) orelse return error.UnsupportedSignature;
             switch (ty) {
                 .vector => |v| {
@@ -8205,12 +8209,12 @@ pub const Signature = struct {
             }
             return;
         }
-        if (spec.result == .type_call or (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_pointer)) {
+        if (spec.result == .type_call or result_ptr != null) {
             const payload: Result = if (spec.result == .type_call) blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.computedResult(decl, spec.result.type_call, sig.instance);
             } else blk: {
-                const ptr = sig.instance[spec.result.type_of].inferred_pointer;
+                const ptr = result_ptr.?;
                 if (ptr.size == .slice) break :blk .fromSlice(ptr);
                 if (ptr.size != .many or spec.wrapper != .optional or (ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
                 sig.result = .{ .optional_single = .{

@@ -8,6 +8,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible generic result preserves the slice type and writable storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(comptime T: type, x: T, ok: bool) error{Bad}!T {
+        \\    if (!ok) return error.Bad;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const text = take([]const u8, "abc", true) catch return 1;
+        \\    if (text.len != 3 or text[1] != 'b') return 2;
+        \\    var buf = [_]u8{ 3, 4 };
+        \\    const bytes = take([]u8, &buf, true) catch return 3;
+        \\    bytes[1] = 42;
+        \\    _ = take([]const u8, "abc", false) catch return buf[1];
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "generic optional word pairs keep both words and a separate presence tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
