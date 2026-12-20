@@ -4808,7 +4808,7 @@ pub const AggregatePeer = union(enum) {
         if (merged == .vector or merged == .array) {
             const vector = merged == .vector;
             const len = if (vector) merged.vector.len else merged.array.ty.len;
-            var lanes: ScalarPeers = .empty;
+            var vectors: scalar_peers.VectorPeers = .{};
             for (operands) |peer| {
                 const shape = switch (peer) {
                     .record, .exact_vector, .address_array => return error.TypeMismatch,
@@ -4823,14 +4823,13 @@ pub const AggregatePeer = union(enum) {
                     .vector => |v| v,
                 };
                 if (vector) {
-                    if (shape.len != len) return error.TypeMismatch;
-                    try lanes.add(shape.elem.peer(), false);
+                    try vectors.add(shape.len, shape.elem.peer());
                 } else {
                     if (!std.meta.eql(merged.array.ty, shape)) return error.TypeMismatch;
                     if (merged.array.sentinel != peer.array.sentinel) merged.array.sentinel = null;
                 }
             }
-            if (vector) merged.vector.elem = (try Scalar.fromPeers(lanes)).?;
+            if (vector) merged.vector.elem = (try Scalar.fromPeers(vectors.lanes)).?;
             return merged;
         }
         if (merged == .record) {

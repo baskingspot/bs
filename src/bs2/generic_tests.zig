@@ -15346,6 +15346,29 @@ test "generic peer types preserve runtime checks, literals and mixed widths" {
     try testing.expectError(error.TypeMismatch, s.compile(bad ++ "export fn start() u8 { return pick(true, 2); }", "start"));
 }
 
+test "generic vector result peers widen lanes in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const pick =
+        \\fn pick(a: anytype, b: anytype, c: anytype) @TypeOf(c, a, b) { return a; }
+    ;
+    try tests.checkSource(&s, pick ++
+        \\export fn start() u8 {
+        \\    const a = @Vector(3, f32){1, 42, 3};
+        \\    const b = @Vector(3, f64){4, 5, 6};
+        \\    const x = pick(a, b, a);
+        \\    const y = comptime pick(b, a, b);
+        \\    if (@TypeOf(x) != @Vector(3, f64) or @TypeOf(y) != @Vector(3, f64)) return 1;
+        \\    if (y[2] != 6) return 2;
+        \\    return @intFromFloat(x[1]);
+        \\}
+    , "start", 42);
+    const bad = pick ++ "export fn start() u8 { const a = @Vector(3,u8){1,2,3}; _ = pick(a, a, ";
+    try testing.expectError(error.TypeMismatch, s.begin(bad ++ "@Vector(2,f32){1,2}); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(bad ++ "@as(f32, 2)); return 0; }", "start"));
+    try testing.expectError(error.UnsupportedMixedSign, s.begin(bad ++ "@Vector(3,i8){1,2,3}); return 0; }", "start"));
+}
+
 test "parameter peers and known equal-width peers resolve in query order" {
     try checkRevisions(&.{.{
         \\fn pick(x: anytype, y: anytype, z: @TypeOf(y, x)) @TypeOf(x, y) { return z; }

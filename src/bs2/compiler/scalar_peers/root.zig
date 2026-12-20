@@ -78,6 +78,28 @@ pub const Peers = struct {
     }
 };
 
+/// Vector lanes peer by type, even when every lane is known.
+pub const VectorPeers = struct {
+    len: ?u32 = null,
+    lanes: Peers = .empty,
+
+    pub fn add(v: *VectorPeers, len: u32, lane: Peer) !void {
+        if (v.len) |prev| if (prev != len) return error.TypeMismatch;
+        v.len = len;
+        try v.lanes.add(lane, false);
+    }
+};
+
+test "vector peers keep the lane count and defer range checks until the last lane type" {
+    var v: VectorPeers = .{};
+    try v.add(3, .{ .integer = .c_uint });
+    try v.add(3, .{ .float = .dword });
+    try testing.expectError(error.TypeMismatch, v.lanes.result());
+    try v.add(3, .{ .float = .qword });
+    try testing.expectEqual(ir.Width.qword, (try v.lanes.result()).float);
+    try testing.expectError(error.TypeMismatch, v.add(2, .{ .float = .qword }));
+}
+
 test "equal widths preserve the first nominal type and a late known peer permits mixed signs" {
     for ([_]Int{ .usize, .c_ulong, .isize, .c_long }) |first| {
         for ([_]Int{ .usize, .c_ulong, .isize, .c_long }) |second| {

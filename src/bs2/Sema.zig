@@ -54,6 +54,7 @@ const PackedRange = @import("packed_value").Range;
 const PackedValue = @import("packed_value").Value;
 const pointer_type = @import("pointer_type");
 const ScalarPeers = @import("scalar_peers").Peers;
+const VectorPeers = @import("scalar_peers").VectorPeers;
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -68389,6 +68390,31 @@ fn bindInteger(s: *Sema, n: Number, ty: ?Int) !Program.Argument {
     return .{ .wide_int = .{ .ty = to, .number = n.small } };
 }
 
+fn vectorPeerResult(sig: *const Program.Signature, query: Program.generic.Peers) !?Program.Vector {
+    var it = query;
+    var vectors: VectorPeers = .{};
+    var other = false;
+    while (it.next()) |i| {
+        if (sig.vector_lens[i] != 0) {
+            try vectors.add(sig.vector_lens[i], sig.scalars[i].peer());
+            continue;
+        }
+        switch (sig.instance[i]) {
+            .inferred_vector => |v| try vectors.add(v.len, (try v.lane.child().scalar()).peer()),
+            .inline_vector => |v| switch (v) {
+                .float => |x| try vectors.add(@intCast(x.refs.len), .{ .float = x.width }),
+                .small => |x| try vectors.add(@intCast(x.refs.len), .{ .integer = x.lane }),
+                .boolean => |x| try vectors.add(@intCast(x.len), .boolean),
+                else => return error.UnsupportedSignature,
+            },
+            else => other = true,
+        }
+    }
+    const len = vectors.len orelse return null;
+    if (other) return error.TypeMismatch;
+    return (try vectorTypeValue(len, (try Program.Scalar.fromPeers(vectors.lanes)).?)).vector;
+}
+
 fn inlineFloatPeer(ty: Program.generic.Type, instance: []const Program.Argument) ?Program.Vector {
     if (ty != .type_of) return null;
     const arg = instance[ty.type_of];
@@ -74090,7 +74116,11 @@ const ArgumentBinding = struct {
         }
         // A folded vector result needs constant lanes. A snapshot would
         // turn the operands into loads before the result can fold.
-        if (value == .float_vector and s.evaluation.depth != 0 and g.result == .type_of and g.result.type_of == index) {
+        if (value == .float_vector and s.evaluation.depth != 0 and switch (g.result) {
+            .type_of => |n| n == index,
+            .peers => |q| std.mem.findScalar(Inst.Ref, q.refs, q.params[index].toRef()) != null,
+            else => false,
+        }) {
             ctx.inline_only.* = true;
             return s.inlineVector(value, false);
         }
@@ -75454,6 +75484,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             named.vector_result = v;
             break :result .vector;
         }
+        if (g.result == .peers) if (try vectorPeerResult(&sig, g.result.peers)) |v| {
+            named.vector_result = v;
+            inline_only = true;
+            break :result .inline_vector;
+        };
         if (g.result == .type_of) {
             const index = g.result.type_of;
             if (instance[index] == .inferred_vector or sig.vector_lens[index] != 0) {
