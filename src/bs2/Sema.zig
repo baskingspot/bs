@@ -95309,7 +95309,8 @@ const RecordPeers = struct {
     }
 };
 
-fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, context: ArmContext, captured: ?UnionExpression) anyerror!Local {
+fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, initial: ArmContext, captured: ?UnionExpression) anyerror!Local {
+    var context = initial;
     var sw = original;
     defer s.endSwitchCapture(sw);
     // Disjoint exit cases can run first. Only surviving values participate
@@ -95354,6 +95355,25 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         second: ?ir.Ref = null,
         table: ?Table = null,
         exits: ?[2]ir.Ref = null,
+
+        const Self = @This();
+
+        fn joinPointer(items: []const Self, sema: *Sema, last: OptionalSingle) !Local {
+            var tail = last;
+            var it = std.mem.reverseIterator(items);
+            while (it.next()) |arm| {
+                const end = try sema.endArm(tail.ptr);
+                const head = sema.blocks.items[arm.yes].exit.jump.value;
+                // Leading nulls reserved a scalar null before the pointer type was known.
+                if (arm.is_null) sema.values.items[head] = try sema.constant(0, usize_type);
+                if (tail.present) |present| {
+                    const pair = try sema.mergePair(arm.split, arm.yes, end, .{ head, if (arm.is_null) head else arm.second.? }, .{ tail.ptr, present });
+                    tail.ptr = pair[0];
+                    tail.present = pair[1];
+                } else tail.ptr = try sema.merge(arm.split, arm.yes, end, .qword);
+            }
+            return .{ .optional_single = tail };
+        }
     };
     const arms = try s.arena.alloc(Arm, sw.cases.len);
     const pending = s.early_returns.items.len;
@@ -95414,6 +95434,14 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
+        if (index == nulls and context == .scalar and arg_type == null and value == .optional_single) {
+            const ptr = value.optional_single;
+            context = .{ .optional_pointer = ptr.ty };
+            local_pointer = ptr.local_storage;
+            arm.* = .{ .split = split, .yes = try s.endArm(ptr.ptr), .second = ptr.present };
+            try s.beginElse(split);
+            continue;
+        }
         if (records.selected(index == nulls, value)) {
             arm.* = .{ .split = split, .yes = try s.endArm(try records.arm(s, value)) };
             try s.beginElse(split);
@@ -95547,17 +95575,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (context == .optional_pointer) {
         var tail = (try context.value(s, sw.fallback.result, depth + 1)).optional_single;
         tail.local_storage = local_pointer or tail.local_storage;
-        var it = std.mem.reverseIterator(arms);
-        while (it.next()) |arm| {
-            const end = try s.endArm(tail.ptr);
-            if (tail.present) |present| {
-                const head = s.blocks.items[arm.yes].exit.jump.value;
-                const pair = try s.mergePair(arm.split, arm.yes, end, .{ head, arm.second.? }, .{ tail.ptr, present });
-                tail.ptr = pair[0];
-                tail.present = pair[1];
-            } else tail.ptr = try s.merge(arm.split, arm.yes, end, .qword);
-        }
-        return .{ .optional_single = tail };
+        return Arm.joinPointer(arms, s, tail);
     }
     if (address_join != null or identities != null or wide != null or optional != null or (float != null and Program.floatWidth(float.?) == null)) {
         var pair = if (address_join) |*j| try j.arm(s, sw.fallback.result, depth + 1) else blk: {
@@ -95616,6 +95634,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             break :fallback .{ Program.Scalar{ .optional = .{ .integer = e.tag } }, try s.coerce(.{ .literal = 1 }, usize_type) };
         const fallback = try context.value(s, sw.fallback.result, depth + 1);
         const other = if (has_null) try s.nullPeer(fallback) else fallback;
+        if (arms.len == nulls and other == .optional_single) return Arm.joinPointer(arms, s, other.optional_single);
         if (records.selected(arms.len == nulls, other)) {
             if (s.early_returns.items.len != pending) return error.UnsupportedExpression;
             var ptr = try records.arm(s, other);

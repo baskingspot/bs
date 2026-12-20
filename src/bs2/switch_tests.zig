@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch captures an inferred optional record pointer from calls and null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Model = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Data = struct {
+        \\    const alpha: Model = .{ .n = 17 };
+        \\    const beta: Model = .{ .n = 25 };
+        \\};
+        \\fn a() ?*const Model { return &Data.alpha; }
+        \\fn b() ?*const Model { return &Data.beta; }
+        \\fn wrong() ?*const Other { return null; }
+        \\export fn start() u8 { return choose(1) + choose(2) + choose(3); }
+        \\fn choose(which: u8) u8 {
+        \\    if (switch (which) {
+    ;
+    const tail = "}) |m| return m.n; return 0; }";
+    try tests.checkSource(&s, head ++ "1 => a(), 2 => b(), else => null," ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "3 => null, 1 => a(), else => b()," ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "1 => null, else => b()," ++ tail, "start", 50);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "1 => a(), 2 => wrong(), else => null," ++ tail, "start"));
+}
+
 test "a switch expression lends the surviving enum payload after an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
