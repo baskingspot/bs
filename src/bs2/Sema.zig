@@ -23398,6 +23398,7 @@ pub const NamedParams = struct {
         }
         if (result.type_value == .single_pointer) {
             const p = result.type_value.single_pointer;
+            if (try p.optionalScalar()) |ty| return .{ .optional_single = ty };
             if (!p.optional and p.child == .address) return .{ .single = .init((try p.address()).pointee(), .forSingle(p.writable, false)) };
             if (p.optional or p.child != .scalar) return error.UnsupportedSignature;
             var ptr = Program.Result.Single.scalar(p.child.scalar, .forSingle(p.writable, p.is_volatile));

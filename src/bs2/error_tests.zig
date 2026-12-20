@@ -5585,6 +5585,46 @@ test "fallible generic pointers retain the pointee across a second dereference" 
     , "start"));
 }
 
+test "fallible generic optional pointers distinguish null from an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 1;
+        \\fn get(T: type, mode: u8) error{Bad}!T {
+        \\    if (mode == 0) return error.Bad;
+        \\    if (mode == 1) return null;
+        \\    return &n;
+        \\}
+        \\export fn start() u8 {
+        \\    const some = get(?*u8, 2) catch return 2;
+        \\    some.?.* = 42;
+        \\    const none = get(?*u8, 1) catch return 3;
+        \\    if (none != null) return 4;
+        \\    _ = get(?*u8, 0) catch return n;
+        \\    return 5;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const n: u8 = 42;
+        \\fn get(T: type) error{Bad}!T { return &n; }
+        \\export fn start() u8 {
+        \\    const p = get(?*u8) catch return 1;
+        \\    return p.?.*;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn get(T: type) error{Bad}!T {
+        \\    var n: u8 = 42;
+        \\    const alias = &n;
+        \\    return alias;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = get(?*u8) catch return 1;
+        \\    return p.?.*;
+        \\}
+    , "start"));
+}
+
 test "generic pointer slots preserve each nested qualifier" {
     var s = Session.init(gpa);
     defer s.deinit();
