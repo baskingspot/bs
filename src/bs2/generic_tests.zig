@@ -92,6 +92,47 @@ test "a sentinel array parameter takes its length from an anytype namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
 }
 
+test "generic union pointer through a mutable slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type, ptr: *T) usize {
+        \\    const bytes: []align(@alignOf(T)) u8 = @ptrCast(ptr);
+        \\    return bytes.len;
+        \\}
+        \\fn first(comptime T: type, items: []T) usize { return size(T, &items[0]); }
+        \\export fn start() usize {
+        \\    const U = union(enum) { n: u32, empty };
+        \\    var arr = [_]U{ .empty };
+        \\    return first(U, arr[0..]);
+        \\}
+    , "start", 8);
+}
+
+test "generic optional captured element pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    const P = @Pointer(.one, @typeInfo(T).pointer.attrs, u8, null);
+        \\    return struct {
+        \\        ptr: [*]u8,
+        \\        fn at(self: *@This(), n: usize) ?P {
+        \\            if (n >= 2) return null;
+        \\            return &self.ptr[n];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var arr = [_]u8{ 7, 41 };
+        \\    var box = Box([]u8){ .ptr = &arr };
+        \\    if (box.at(2) != null) return 1;
+        \\    box.at(1).?.* += 1;
+        \\    return arr[1];
+        \\}
+    , "start", 42);
+}
+
 test "generic mutable slice of a local tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

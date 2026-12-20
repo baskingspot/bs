@@ -9655,6 +9655,11 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
 }
 
 fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
+    if (arg == .type_arg and arg.type_arg == .single_pointer) {
+        const ptr = arg.type_arg.single_pointer;
+        if (ptr.child != .scalar or ptr.optional or ptr.allow_zero or ptr.is_volatile) return null;
+        return .{ .optional_single = .{ .child = .{ .scalar = ptr.child.scalar }, .passing = .forSingle(ptr.writable, false), .alignment = ptr.alignment, .nested = false } };
+    }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
     if (arg == .inline_enum) {
         const optional_enum = try resolver.enumResult(arg.inline_enum, true);
@@ -10002,7 +10007,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;
-            if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
+            if (elem == .pointer and elem.pointer.size == .slice) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
             if (elem == .single_pointer and !elem.single_pointer.optional) {
                 const ptr = try elem.single_pointer.address();
                 return .{ .optional_single = .{ .child = ptr.pointee(), .passing = ptr.passing, .nested = false } };

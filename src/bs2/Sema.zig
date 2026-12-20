@@ -21794,6 +21794,7 @@ const NamedParams = struct {
     }
 
     pub fn unionPointee(params: *NamedParams, index: usize, slot: usize) !?Program.Element {
+        if (try params.taggedArgument(slot, .inline_local)) |tagged| return try params.taggedElement(tagged);
         const binding = params.inline_locals[slot].*;
         if (binding != .nominal_type) return null;
         const t = binding.nominal_type;
@@ -35644,8 +35645,12 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         const ptr = try s.indexPtr(seq.ptr, index, elem.layout().size);
         if (use == .borrow) {
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-            const ns: Files.Namespace = .init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, try fileContainerName(file, tagged.inst));
-            return .{ .field = .{ .ptr = ptr, .elem = try params.incompleteType(ns), .writable = writableElement(seq, target.lhs), .local = seq.local_storage } };
+            // A local union has no file declaration to resolve again at the call site.
+            const child = if (fileContainerName(file, tagged.inst)) |name|
+                try params.incompleteType(.init(s.files.by_path.getIndex(tagged.file).?, tagged.inst, name))
+            else |_|
+                elem;
+            return .{ .field = .{ .ptr = ptr, .elem = child, .writable = writableElement(seq, target.lhs), .local = seq.local_storage } };
         }
         var slot = try s.taggedSlot(try s.namedUnion(file, elem.union_storage.inst), .{ .ptr = ptr, .ty = tagged, .borrows_local = seq.local_storage });
         slot.writable = writableElement(seq, target.lhs);
@@ -72512,7 +72517,7 @@ const FieldAddress = struct {
     }
 
     fn matches(a: FieldAddress, elem: Program.Element) bool {
-        if (a.elem == .address) return a.elem.same(elem);
+        if (a.elem == .address or a.elem == .union_storage) return a.elem.same(elem);
         if (a.elem == .incomplete) return elem == .incomplete and elem.incomplete == a.elem.incomplete;
         if (a.elem == .record) return elem == .record and a.elem.record.sameType(elem.record);
         return elem == .scalar and std.meta.eql(a.elem.scalar, elem.scalar);
@@ -72529,7 +72534,7 @@ const FieldAddress = struct {
     }
 
     fn value(a: FieldAddress) Local {
-        if (a.elem == .address) return .{ .field_address = a };
+        if (a.elem == .address or a.elem == .union_storage) return .{ .field_address = a };
         if (a.elem == .incomplete) return .{ .incomplete_pointer = .{ .identity = a.elem.incomplete, .ptr = a.ptr, .writable = a.writable, .alignment = a.alignment, .local = a.local, .base = a.writer } };
         if (a.elem == .record) return .{ .record = .{
             .ty = a.elem.record,
