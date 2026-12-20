@@ -70260,7 +70260,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
         if (stores.values.count() != 0) return error.UnsupportedBody;
         return s.endAggregateReturn(result);
     }
-    if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result == .plain_void or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.recordPayload() != null or result.arrayPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result == .plain_void or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         ref = returnOperand(p, ref);
     }
     const pending = s.early_returns.items.len;

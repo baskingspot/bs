@@ -7,6 +7,31 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional fixed array return selects a local or a call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Order = enum { forward, reverse };
+        \\fn swap(a: [3]u8) [3]u8 {
+        \\    return .{ a[2], a[1], a[0] };
+        \\}
+        \\fn pick(order: Order, x: u8) [3]u8 {
+        \\    var a: [3]u8 = undefined;
+        \\    a[0] = x;
+        \\    a[1] = 5;
+        \\    a[2] = 9;
+        \\    return if (order == .forward) a else swap(a);
+        \\}
+        \\export fn start() u32 {
+        \\    const a = pick(.forward, 2);
+        \\    const b = pick(.reverse, 4);
+        \\    if (a[0] != 2 or a[1] != 5 or a[2] != 9) return 1;
+        \\    if (b[0] != 9 or b[1] != 5 or b[2] != 4) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "loop transfer skips labeled switch destructure and its tail" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
