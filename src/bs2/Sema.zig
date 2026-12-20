@@ -18476,7 +18476,6 @@ const NamedParams = struct {
 
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
         const tag = try ty.runtimeTag();
-        if (optional and Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
         params.result = ty;
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = tag } } else .{ .integer = tag } };
     }
@@ -22077,6 +22076,20 @@ fn optionalEnum(s: *Sema, site: anytype, ty: *const Enum, value: ?Local) !Local 
     };
     const ref = if (value) |v| try s.packPayload((try s.enumValue(site, ty, v)).enum_value.ref) else try s.coerce(.{ .literal = 1 }, usize_type);
     return .{ .optional_enum = .{ .ty = ty, .ref = ref } };
+}
+
+fn optionalEnumOperand(s: *Sema, site: Ast.Node.Index, e: *const Enum, value: ?Local) !Local.Optional {
+    const payload: Program.Payload = .{ .integer = try e.runtimeTag() };
+    if (Program.storageWidth(payload.integer) != .qword)
+        return .{ .ty = payload, .ref = (try s.optionalEnum(site, e, value)).optional_enum.ref };
+    // Full-width tags leave no room for a presence byte in the payload.
+    const v = value orelse return (try s.optionalScalarConstant(payload, null)).optional;
+    if (v == .indirect_optional_enum) {
+        const src = v.indirect_optional_enum;
+        if (src.payload.ty != e) return error.TypeMismatch;
+        return .{ .ty = payload, .ref = src.payload.ref, .status = src.status };
+    }
+    return .{ .ty = payload, .ref = (try s.enumValue(site, e, v)).enum_value.ref, .status = try s.coerce(.{ .literal = 0 }, byte) };
 }
 
 fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
@@ -37886,20 +37899,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
                 .{ .enum_literal = name }
             else |_|
                 try s.infer(operand, depth + 1, null);
-            const payload: Program.Payload = .{ .integer = tag.ty };
-            const opt: Local.Optional = blk: {
-                if (Program.storageWidth(tag.ty) != .qword)
-                    break :blk .{ .ty = payload, .ref = (try s.optionalEnum(s.baseline, e, value)).optional_enum.ref };
-                // Full-width tags leave no room for a presence byte in the payload.
-                const v = value orelse break :blk (try s.optionalScalarConstant(payload, null)).optional;
-                if (v == .indirect_optional_enum) {
-                    const src = v.indirect_optional_enum;
-                    if (src.payload.ty != e) return error.TypeMismatch;
-                    break :blk .{ .ty = payload, .ref = src.payload.ref, .status = src.status };
-                }
-                break :blk .{ .ty = payload, .ref = (try s.enumValue(s.baseline, e, v)).enum_value.ref, .status = try s.coerce(.{ .literal = 0 }, byte) };
-            };
-            try s.storeOptional(ptr, offset, opt);
+            try s.storeOptional(ptr, offset, try s.optionalEnumOperand(s.baseline, e, value));
         },
         .tag => try s.storeTag(ptr, offset, try s.fieldEnum(record.?, ty), operand, depth),
         .void_value => try s.storeScalar(ptr, offset, .void_value, operand, depth),
@@ -56937,9 +56937,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         const payload = if (result == .error_scalar) result.error_scalar.payload else result.scalar;
         if (payload == .optional) {
             const value = try s.infer(ref, depth + 1, null);
-            const opt = try s.optionalEnum(node, ty, if (value == .null_value) null else value);
-            if (result == .error_scalar) return s.returnIndirectWord(opt.optional_enum.ref);
-            return s.endReturn(opt.optional_enum.ref);
+            const opt = try s.optionalEnumOperand(node, ty, if (value == .null_value) null else value);
+            if (result.wideOptional()) return s.returnWideOptional(opt);
+            if (result == .error_scalar) {
+                if (opt.status != null) return error.UnsupportedEnum;
+                return s.returnIndirectWord(opt.ref);
+            }
+            return s.endReturn(opt.ref);
         }
         if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
             if (try s.typeSwitch(i)) |sel| {
@@ -62644,8 +62648,12 @@ const CallResult = union(enum) {
     layout_factory: *const Program.Factory,
     function: *const Program.Argument.Callback,
 
-    fn enumResult(ty: *const Enum, result: Program.Result, ref: ir.Ref) CallResult {
+    fn enumResult(s: *Sema, ty: *const Enum, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
         const value: EnumValue = .{ .ty = ty, .ref = ref };
+        if (result.wideOptional()) return .{ .inline_optional = .{ .indirect_optional_enum = .{
+            .payload = value,
+            .status = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr.?, .offset = 0 } } }),
+        } } };
         return if (result.scalar == .optional) .{ .optional_enum = value } else .{ .enum_value = value };
     }
 };
@@ -65855,7 +65863,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         } else s.dispatch = .{ .candidate = raw };
     }
     if (saved) |trace| try trace.finish(s, raw);
-    if (params.result_enum) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, raw);
+    if (params.result_enum) |ty| if (!sig.result.fallible()) return CallResult.enumResult(s, ty, sig.result, raw, output.result_ptr);
     const value = if (ctx.names != null) try s.translateErrors(sig.result, raw, sig.result.storage(), ctx) else raw;
     return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = params.result_enum, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
 }
@@ -66180,7 +66188,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
         }
         if (named.result) |ty| {
-            if (!sig.result.fallible()) return .enumResult(ty, sig.result, expanded.emitted.value);
+            if (!sig.result.fallible()) return CallResult.enumResult(s, ty, sig.result, expanded.emitted.value, expanded.emitted.result_ptr);
             expanded.emitted.payload_enum = ty;
         }
     } else if (expanded == .packed_value) {
@@ -69023,7 +69031,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     };
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
     if (named.packed_result) |ty| if (!sig.result.fallible()) return .{ .inline_packed = ty.local(value) };
-    if (named.result) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, value);
+    if (named.result) |ty| if (!sig.result.fallible()) return try CallResult.enumResult(s, ty, sig.result, value, output.result_ptr);
     return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local and !prove_reads, .address_only = result_borrow.address_only, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
 }
 

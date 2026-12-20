@@ -1794,6 +1794,28 @@ test "mutable optional enums preserve nominal identity and present zero" {
     try testing.expectError(error.MissingMember, s.begin(source ++ ".missing" ++ end, "start"));
 }
 
+test "wide optional enum returns preserve all tag bits and nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = enum(usize) { zero, max = 0xffffffffffffffff, _ };
+        \\const B = enum(usize) { zero, max = 0xffffffffffffffff, _ };
+        \\fn pick(n: usize) ?A {
+        \\    if (n == 1) return .max;
+        \\    if (n > 1) return null;
+        \\    return @fromBackingInt(n);
+        \\}
+        \\export fn start() u8 {
+        \\    if (forward(2) != null) return 1;
+        \\    if (forward(1).? != .max) return 2;
+        \\    if (forward(0).? != .zero) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn forward(n: usize) ?A { return pick(n); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn forward(n: usize) ?B { return pick(n); }", "start"));
+}
+
 test "optional enum returns reject another declaration with the same tags" {
     var s = Session.init(gpa);
     defer s.deinit();
