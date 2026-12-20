@@ -833,6 +833,22 @@ pub fn guardedExit(tree: Ast, node: Node) bool {
     return tree.nodeTag(action) == .@"break" or tree.nodeTag(action) == .@"continue";
 }
 
+// A leading guard can join its two arms directly. A later capture must
+// preserve earlier bindings and skip the statements before the final break.
+pub fn capturedExit(tree: Ast, zir: Zir, baseline: Node, label: Inst.Index, statements: []const Node) bool {
+    if (statements.len < 4 or tree.nodeTag(statements[statements.len - 1]) != .@"break") return false;
+    const z: Reader = .{ .zir = zir };
+    for (statements[1 .. statements.len - 2]) |stmt| {
+        if (!guardedExit(tree, stmt) or tree.ifSimple(stmt).payload_token == null) continue;
+        for (z.block(label)) |inst| {
+            if (z.tag(inst) != .block or z.data(inst).pl_node.src_node.toAbsolute(baseline) != stmt) continue;
+            const cond = Branch.read(zir, inst) catch continue;
+            if (z.breakOperand(cond.yes[cond.yes.len - 1], label) != null) return true;
+        }
+    }
+    return false;
+}
+
 pub fn guardedComptimeBreak(tree: Ast, node: Node) ?Node {
     if (tree.nodeTag(node) != .if_simple) return null;
     const branch = tree.ifSimple(node);
@@ -1030,6 +1046,24 @@ test "a while guard controls only the checked inline step" {
     try testing.expect(runtimeTest(f.zir, check.condition));
     try testing.expect(!runtimeTest(f.zir, .bool_true));
     try testing.expect(whileContinue(f.zir, loop, baseline, loop) == null);
+}
+
+test "a captured break must target this value block" {
+    inline for (.{ "pick", "outer" }) |name| {
+        var f = try Fixture.init("fn run(x: ?u8) u8 { return outer: { const n = pick: { const y = x; if (y) |v| break :" ++ name ++ " v; const z: u8 = 3; break :pick z; }; break :outer n; }; }");
+        defer f.deinit();
+        const baseline = f.tree.nodeData(f.tree.rootDecls()[0]).node_and_node[0];
+        const z: Reader = .{ .zir = f.zir };
+        for (f.zir.instructions.items(.tag), 0..) |tag, i| {
+            if (tag != .block) continue;
+            const label: Inst.Index = @fromBackingInt(@intCast(i));
+            const node = z.data(label).pl_node.src_node.toAbsolute(baseline);
+            const stmts = f.tree.blockStatements(&f.buf, node) orelse continue;
+            if (stmts.len != 4) continue;
+            try testing.expectEqual(std.mem.eql(u8, name, "pick"), capturedExit(f.tree, f.zir, baseline, label, stmts));
+            break;
+        } else return error.MissingBlock;
+    }
 }
 
 test "a label exit changes arm order but cannot supply a surrounding value" {

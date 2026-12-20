@@ -7948,6 +7948,12 @@ const LabelTail = struct {
 };
 
 fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !?Local {
+    const p = &s.file.program;
+    if (s.evaluation.depth == 0 and iteration.capturedExit(p.tree, p.zir, s.baseline, inst, statements)) {
+        const value = try s.loopValue(inst, .{ .depth = depth, .arg_type = null });
+        try s.bindConst(inst.toRef(), value);
+        return value;
+    }
     return s.valueBody(inst, statements, s.file.program.blockBody(inst), result, depth);
 }
 
@@ -58080,10 +58086,17 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var closed: ?ir.Ref = null;
     var pos: usize = 0;
     if (labeled and value != null) {
-        // The final void break is synthetic. Only explicit breaks supply
-        // the value; every other path must leave the function.
-        if (!try s.lowerStatements(statements, parts[0], result, value.?.depth + 1)) return error.UnsupportedBody;
-        closed = try s.closedRepeat(header);
+        const outer_value = s.value_block;
+        s.value_block = null;
+        defer s.value_block = outer_value;
+        // Only an explicit final break supplies a fallthrough value.
+        const explicit = p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
+        if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], parts[0], result, value.?.depth + 1, null)) {
+            closed = try s.closedRepeat(header);
+        } else {
+            if (!explicit or valueTarget(p, parts[0]) != @backingInt(block)) return error.UnsupportedBody;
+            cleanup = cleanups.firstRun(p.zir, parts[0]);
+        }
     } else if (labeled) {
         const first = field_exit.?;
         if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], parts[0][0..first], result, field.?.depth, null)) {
@@ -58437,7 +58450,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (!labeled and (updates.ends_break or transfer != null) and value == null and terminal == null and closed == null) {
         try s.voidBreakOperand(parts[0][parts[0].len - 1]);
     }
-    if (tail == .save and !labeled) {
+    if (tail == .save and closed == null) {
         const v = value.?;
         const exit = terminal orelse parts[0][parts[0].len - 1];
         v.ref = try v.arm(s, p.data(exit).@"break".operand);
