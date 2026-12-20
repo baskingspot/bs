@@ -16087,6 +16087,7 @@ fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Loc
     // even though the linker supplies its final bits.
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .int, .negate, .float, .float128 => {},
+        .decl_literal, .enum_literal => {},
         .validate_ref_ty, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
         .decl_val => {
             const callee = p.decls.get(try p.declName(inst.toRef())) orelse return error.MissingMember;

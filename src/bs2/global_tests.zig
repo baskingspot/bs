@@ -6,6 +6,29 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable copies of a file record constant are independent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Self = @This();
+        \\const State = enum { idle, ready };
+        \\state: State,
+        \\count: u64,
+        \\const init: Self = .{ .state = .ready, .count = 17 };
+        \\export fn start() u8 {
+        \\    var a = init;
+        \\    var b = init;
+        \\    a.state = .idle;
+        \\    b.count = 25;
+        \\    if (a.count != 17 or b.state != .ready) return 1;
+        \\    if (a.state != .idle or b.count != 25) return 2;
+        \\    a = init;
+        \\    if (a.state != .ready or a.count != 17 or b.count != 25) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a typed constant calls a constructor on a factory alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
