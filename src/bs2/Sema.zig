@@ -62209,11 +62209,16 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             body = body[1..];
         }
         if (success.capture == .by_val) body = body[switch_cases.capturePrefix(p.zir, body, block.toRef())..];
+        defer _ = s.locals.swapRemove(block.toRef());
+        // The fused switch's labels belong to the unreachable else branch.
+        if (call.ty != .error_never and codes.count() == 0) {
+            if (success.capture == .by_val) try s.bindPayload(block.toRef(), call);
+            return s.resumeTrace(saved, try s.selectedStatements(block, branch_ast.ast.then_expr, body, result, depth));
+        }
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes }, .call = &call };
         const cases = try decodeLabels(labels, depth, .error_statement);
         const key: Operand = .typed(byte, try s.errorStatus(call));
         const ty = result orelse return unsupported;
-        defer _ = s.locals.swapRemove(block.toRef());
         if (call.ty == .error_never) {
             try s.locals.put(s.arena, block.toRef(), .{ .captured_error = .{ .names = codes, .ref = key.value.ref } });
             return s.resumeTrace(saved, try s.statementSwitch(block, branch_ast.ast.else_expr.unwrap().?, key, cases, ty, depth));

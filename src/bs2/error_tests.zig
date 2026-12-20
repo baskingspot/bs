@@ -5295,6 +5295,22 @@ test "error switch statements translate saved status codes before dispatch" {
     , "start", 42);
 }
 
+test "error switch statements skip labels only for an empty inferred set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\export fn start() u8 {
+        \\    if (read()) |n| return n else |err| switch (err) {
+        \\        error.Missing => return 17,
+        \\        else => return 1,
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, caller ++ "fn read() !u8 { return 42; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn read() !u8 { return error.Other; }", "start"));
+    try tests.checkSource(&s, caller ++ "fn read() error{Missing,Other}!u8 { return error.Missing; }", "start", 17);
+}
+
 test "error switch statements bind the call payload only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
