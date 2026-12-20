@@ -77862,6 +77862,15 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
         .layout_only => {
             if (ty.factory != null or ty.reified != null) return false;
             const member = try PointerLayout.recordMember(s, ty, index);
+            if (direct) if (member.factory) |child| {
+                if (child.scalarFields()) continue;
+                // A nominal enum or packed capture hides its integer carrier
+                // behind layout_only. Other factories can hide pointers.
+                if (child.factory.?.nominal != null and child.fields.len == 1 and child.fields[0].ty == .layout_only) {
+                    _ = try factoryWordScalar(child);
+                    continue;
+                }
+            };
             const file = s.files.by_path.get(ty.file).?;
             if (direct) if (try pointer.decode(&file.program.zir, member.raw.ty)) |ptr| {
                 if (ptr.passing.isMany()) continue;

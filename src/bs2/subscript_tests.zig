@@ -10,6 +10,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred calls through pointer captures borrow tuple arguments with factory fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Cell(comptime T: type) type {
+        \\    return extern struct { raw: T, fn init(x: T) @This() { return .{ .raw = x }; } };
+        \\}
+        \\const State = enum(u32) { idle, busy };
+        \\const Runner = extern struct { state: Cell(State), n: Cell(u32) };
+        \\var sink: usize = 0;
+        \\const Item = struct {
+        \\    n: usize,
+        \\    fn make(args: anytype) error{Bad}!Item {
+    ;
+    const tail =
+        \\        if (args[1] == 3) return error.Bad;
+        \\        return .{ .n = args[0].n.raw + args[1] };
+        \\    }
+        \\};
+        \\fn fill() error{Bad}!usize {
+        \\    var run: Runner = .{ .state = .init(.idle), .n = .init(1) };
+        \\    var items: [2]Item = undefined;
+        \\    for (&items, 0..) |*t, i| t.* = try .make(.{ &run, i });
+        \\    return items[0].n * 10 + items[1].n;
+        \\}
+        \\export fn start() usize { return fill() catch 99; }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 12);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = @intFromPtr(args[0]);" ++ tail, "start"));
+}
+
 test "array results preserve qualified record elements across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
