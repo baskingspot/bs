@@ -45,6 +45,86 @@ test "comptime anytype supplies the return type" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "3); }", "start"));
 }
 
+test "comptime scratch array of captured records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        rows: *const Rows,
+        \\        len: u32,
+        \\        const Rows = struct { items: [*]const T };
+        \\        fn index(self: @This(), out: []u32) void { out[0] = @intCast(self.rows.items[0].contents.len); }
+        \\        fn swap(a: *T, b: *T) void { const tmp = a.*; a.* = b.*; b.* = tmp; }
+        \\        fn fill(pairs: anytype, vals: []T) void {
+        \\            vals[0] = pairs[0][1];
+        \\            vals[1] = pairs[1][1];
+        \\            swap(&vals[0], &vals[1]);
+        \\        }
+        \\        inline fn init(comptime pairs: anytype) @This() {
+        \\            comptime {
+        \\                var vals: [pairs.len]T = undefined;
+        \\                fill(pairs, &vals);
+        \\                const copy = vals;
+        \\                var table = @This(){ .rows = &.{ .items = &copy }, .len = 0 };
+        \\                var indexes: [1]u32 = undefined;
+        \\                table.index(&indexes);
+        \\                table.len = indexes[0];
+        \\                return table;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { contents: []const u8 };
+        \\    const table = Table(Item).init(.{ .{ "a", Item{ .contents = "xx" } }, .{ "b", Item{ .contents = "*" } } });
+        \\    return @intCast(table.rows.items[0].contents[0] + table.len);
+        \\}
+    , "start", 43);
+}
+
+test "factory array default captures a record element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        values: [*]const T = &empty,
+        \\        count: u8 = 42,
+        \\        const empty = [0]T{};
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { contents: []const u8 };
+        \\    const table = Table(Item){};
+        \\    return table.count;
+        \\}
+    , "start", 42);
+}
+
+test "local record in comptime tuple pairs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u16) { a = 0, b = 8, _ };
+        \\inline fn read(comptime pairs: anytype) u8 {
+        \\    return pairs[0][1].contents[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { contents: []const u8, kind: Kind };
+        \\    return read(.{ .{ "key", Item{ .contents = "*", .kind = .b } } });
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\inline fn read(comptime pairs: anytype) u8 { return pairs[0][1].n; }
+        \\fn run(n: u8) u8 {
+        \\    const Item = struct { n: u8 };
+        \\    return read(.{ .{ "key", Item{ .n = n } } });
+        \\}
+        \\export fn start() u8 { return run(42); }
+    , "start"));
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

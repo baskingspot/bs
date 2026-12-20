@@ -4087,7 +4087,13 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     };
-                    const child = try s.boundType(array.elem_type);
+                    const binding = try s.typeBinding(array.elem_type);
+                    if (s.outer != null and array.sentinel == .none) if (recordIdentity(binding)) |record| {
+                        const seq = try s.arrayStorage(.{ .record = record }, len, null);
+                        try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+                        continue;
+                    };
+                    const child = if (binding == .type_value) binding.type_value else return error.TypeMismatch;
                     if (s.outer != null and (child.is(.void_type) or child.is(.type_type)) and array.sentinel == .none) {
                         const seq = try s.arrayStorage(if (child.is(.type_type)) .type_value else .{ .scalar = .void_value }, len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
@@ -4773,24 +4779,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         const r = local.optional_record;
         return .{ .optional_record = .{ .ty = r.ty, .ptr = try s.captureWord(outer.values.items[r.ptr]) } };
     }
-    const frozen = switch (local) {
-        .record => |r| if (r.writer == null) r.frozen orelse r.backing else null,
-        .tagged_field => |field| field.frozen,
-        else => null,
-    };
-    if (frozen) |output| {
-        // Rebase once per allocation, even when two views name different fields.
-        const base = if (local == .record) local.record.ptr else local.tagged_field.ptr;
-        const ptr = s.captured_literals.get(base) orelse blk: {
-            const address = try s.materializeRecord(output);
-            if (s.query_depth == 0) try s.captured_literals.put(s.arena, base, address);
-            break :blk address;
-        };
-        var captured = local;
-        if (local == .record) {
-            captured.record.ptr = ptr;
-            captured.record.producer = null;
-        } else captured.tagged_field.ptr = ptr;
+    if (try s.captureFrozen(local)) |captured| {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
@@ -5033,6 +5022,27 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     return captured;
 }
 
+fn captureFrozen(s: *Sema, local: Local) !?Local {
+    const output = switch (local) {
+        .record => |r| if (r.writer == null) r.frozen orelse r.backing else null,
+        .tagged_field => |field| field.frozen,
+        else => null,
+    } orelse return null;
+    // Rebase once per allocation, even when two views name different fields.
+    const base = if (local == .record) local.record.ptr else local.tagged_field.ptr;
+    const ptr = s.captured_literals.get(base) orelse blk: {
+        const address = try s.materializeRecord(output);
+        if (s.query_depth == 0) try s.captured_literals.put(s.arena, base, address);
+        break :blk address;
+    };
+    var captured = local;
+    if (local == .record) {
+        captured.record.ptr = ptr;
+        captured.record.producer = null;
+    } else captured.tagged_field.ptr = ptr;
+    return captured;
+}
+
 fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const source = if (local == .tuple) local.tuple.values else local.anonymous.values;
@@ -5046,6 +5056,10 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
         }
         if (field.* == .enum_value) {
             field.enum_value.ref = try s.captureWord(outer.values.items[field.enum_value.ref]);
+            continue;
+        }
+        if (field.* == .record) {
+            field.* = try s.captureFrozen(field.*) orelse return error.RuntimeArgument;
             continue;
         }
         if (field.* == .sequence and field.sequence.writer == .none and field.sequence.sentinel == null and !field.sequence.array and !field.sequence.array_ptr) {
@@ -11409,6 +11423,7 @@ const LayoutQuery = struct {
             if (q.scalar) |ctx| if (ctx.walk.factory(q.file)) |f| if (Program.generic.captureSlot(p.zir, i)) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .inline_enum) return .{ .enumeration = arg.inline_enum };
+                if (arg == .record_type) return .{ .record = arg.record_type.record };
             };
             if (q.scalar) |ctx| if (ctx.owner) |owner| if (owner.enclosing) |scope| {
                 if (q.file == q.sema.file and q.sema.caller.enclosing != null and scope.owner == q.sema.caller.enclosing.?.owner) {
@@ -12537,7 +12552,7 @@ const LayoutQuery = struct {
         }
         try shapes.put(arena, inst, null);
         if (decl.layout == .@"extern") try q.sema.validateExternFields(q.file, inst);
-        if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_align_body_lens != null or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
+        if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
         var fields = decl.iterateFields();
         const info: Shape = switch (decl.layout) {
             .@"packed" => q.integerShape(try q.packedBits(inst, null, depth)),
@@ -12574,6 +12589,14 @@ const LayoutQuery = struct {
                         break :blk_field try q.externUnionField(inst, ty, depth + 1) orelse return err;
                     };
                     layouts[field.idx] = shape_info.layout;
+                }
+                if (decl.field_align_body_lens != null) {
+                    fields = decl.iterateFields();
+                    while (fields.next()) |field| {
+                        const body = field.align_body orelse continue;
+                        const alignment = try p.fieldAlignment(inst, body, null);
+                        layouts[field.idx].alignment = @intCast(alignment.toByteUnits());
+                    }
                 }
                 const offsets = try arena.alloc(u32, layouts.len);
                 break :blk .{ .layout = try Layout.structure(.@"extern", layouts, offsets), .bits = null };
@@ -17518,7 +17541,7 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     if (s.evaluation.depth != 0 and s.query_depth == 0 and p.addresses.contains(ref)) if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.locals.get(p.data(i).un_node.operand)) |source| if (source.arrayValue()) {
             const seq = source.sequence;
-            if (seq.elem == .scalar or (seq.sentinel == null and (seq.elem == .enumeration or seq.elem == .slice or seq.elem == .type_value))) {
+            if (seq.elem == .scalar or (seq.sentinel == null and (seq.elem == .enumeration or seq.elem == .slice or seq.elem == .record or seq.elem == .type_value))) {
                 const len = std.math.cast(u32, try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel)) orelse return error.NoSpaceLeft;
                 const layout = try seq.elem.layout().array(len);
                 const ptr = if (layout.size == 0) try s.stackSpace(layout) else try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
@@ -20987,7 +21010,7 @@ pub const NamedParams = struct {
     fn copyableResult(s: *Sema, record: *const Program.Record) anyerror!bool {
         for (record.fields, 0..) |field, index| switch (field.ty) {
             .scalar => |ty| if (ty == .optional_context) return false,
-            .optional, .tag, .optional_tag, .slice, .record_pointer, .optional_context, .optional_error => {},
+            .optional, .tag, .optional_tag, .packed_record, .slice, .record_pointer, .optional_context, .optional_error => {},
             .record_slice => |view| if (view.writable or view.optional_element or view.target == null) return false,
             .optional_storage => |opt| {
                 const member = try PointerLayout.recordMember(s, record, index);
@@ -22947,6 +22970,7 @@ pub const NamedParams = struct {
             break :blk nominal.enum_type;
         } else switch (arg) {
             .inline_enum => |e| e,
+            .record_type => |r| return .{ .record = r.record },
             .type_arg => |t| return if (t.is(.type_type) and params.sema.evaluation.depth != 0) .type_value else .{ .scalar = if (t.is(.void_type)) .void_value else try t.scalar() },
             else => return error.UnsupportedSignature,
         };
@@ -28866,7 +28890,12 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             }
             if (base == .field_address and base.field_address.elem == .scalar and base.field_address.elem.scalar.zeroBit())
                 return s.loadScalar(base.field_address.ptr, base.field_address.elem.scalar);
-            if (base == .record and (base.record.borrow != .none or isAddress(p, operand.toIndex().?))) return s.recordCopy(base.record);
+            if (base == .record and (base.record.borrow != .none or isAddress(p, operand.toIndex().?))) {
+                var record = base.record;
+                // The copy leaves the pointer behind. Only its fields can retain a loan.
+                if (record.borrows_local and record.ty.kind == .@"extern" and !record.ty.publishesBorrow()) record.borrows_local = false;
+                return s.recordCopy(record);
+            }
             if (base == .incomplete_pointer and !base.incomplete_pointer.optional) {
                 const ptr = base.incomplete_pointer;
                 const elem: Program.Element = .{ .incomplete = ptr.identity };
@@ -52763,7 +52792,28 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             if (receiver != .record or receiver.record.borrow != .none) return error.UnsupportedBody;
             if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
         }
-        if (dest.ty.publishesBorrow()) s.retention.stores_descriptor = true;
+        if (dest.ty.publishesBorrow()) {
+            if (s.evaluation.depth != 0) checked: {
+                var offsets: std.ArrayList(u32) = .empty;
+                for (dest.ty.fields) |field| switch (field.ty) {
+                    .scalar => |ty| if (ty == .optional_context) break :checked,
+                    .tag => {},
+                    .slice => |slice| {
+                        if (slice.optional or slice.writable or !slice.elem.same(.byte)) break :checked;
+                        try offsets.append(s.arena, field.offset);
+                    },
+                    else => break :checked,
+                };
+                _ = try s.add(.{ .width = .qword, .kind = .{ .comptime_move = .{
+                    .dst = dest.ptr,
+                    .src = src.record.ptr,
+                    .bytes = dest.ty.layout.size,
+                    .byte_pointers = offsets.items,
+                } } });
+                return true;
+            }
+            s.retention.stores_descriptor = true;
+        }
         try s.copyRecordFields(dest.ptr, src.record);
         return true;
     }
@@ -74500,7 +74550,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             needs_expansion = true;
         },
         .record, .optional_record => |r| {
-            if (is_comptime) return error.RuntimeArgument;
+            if (is_comptime and (element != .record or r.writer != null or r.frozen == null)) return error.RuntimeArgument;
             needs_expansion = true;
             if (r.borrow == .none) {
                 // Copying a descriptor does not shorten its pointee's lifetime.
@@ -92348,9 +92398,9 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     if (bound) |local| {
         if (local == .nominal_type and local.nominal_type.pointer_mutable == null)
             return s.selectNominal(i, local.nominal_type);
-        if (isTypeQuery(p, operand)) if (recordIdentity(local)) |record| {
+        if (recordIdentity(local)) |record| {
             if (record.fileOwned()) return s.selectNominal(i, .{ .file = s.files.by_path.get(record.file).?, .index = record.inst });
-        };
+        }
         if (local == .enum_value) if (Program.generic.captureSlot(p.zir, operand)) |slot| {
             const c = s.caller.context(s.symbols) orelse return null;
             const arg = try c.factory.capture(p, slot);

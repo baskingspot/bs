@@ -229,13 +229,20 @@ const FrozenStorage = struct {
         return base;
     }
 
-    fn add(f: *FrozenStorage, g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType) !u32 {
+    fn add(f: *FrozenStorage, g: *Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType, remaining: *usize) !u32 {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
         const layout = switch (obj) {
             .integer => return error.UnsupportedBody,
             .array => |a| blk: {
                 if (ty != .many or ty.many.passing != .many or !ty.many.elem.same(a.elem)) return error.UnsupportedBody;
+                if (a.elem == .record) {
+                    // Rows may contain string pointers and uninitialized padding.
+                    if (f.offsets.get(ptr)) |base| return base;
+                    const base = try RecordOutput.readRows(f, parent, g, ptr, a.elem.record, a.len, remaining);
+                    try f.offsets.put(g.arena, ptr, base);
+                    return base;
+                }
                 if (a.elem == .type_value) {
                     f.contains_types = true;
                 } else if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
@@ -277,7 +284,7 @@ const FrozenStorage = struct {
                             std.mem.writeInt(u64, f.bytes.items[offset..][0..8], address, .little);
                             continue;
                         }
-                        const target = try f.add(g, parent, address, field.ty);
+                        const target = try f.add(g, parent, address, field.ty, remaining);
                         try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } });
                     },
                     .scalar => |scalar| for (0..scalar.layout().size) |i| {
@@ -447,7 +454,7 @@ pub const RecordOutput = struct {
                 }
                 if (graph.seals.types.contains(ptr)) {
                     if (!graph.outputs.returned or storage.forwarded != null) return error.UnsupportedBody;
-                    const offset = try storage.add(graph, parent, ptr, ty);
+                    const offset = try storage.add(graph, parent, ptr, ty, remaining);
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;
                 }
@@ -547,7 +554,7 @@ pub const RecordOutput = struct {
                         const source = parent.evaluation.snapshots.items[index];
                         const len = try mem.load(address + base + 8, 8);
                         if (sentinel or source != .array or !source.array.elem.same(.byte) or source.array.len != len) return error.UnsupportedBody;
-                        const target = try storage.add(graph, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } });
+                        const target = try storage.add(graph, parent, ptr, .{ .many = .{ .elem = .byte, .passing = .many } }, remaining);
                         try storage.slots.append(graph.arena, .{ .offset = offset + base, .target = .{ .interior = target } });
                         try out.words.append(arena, .scalar(base + 8, .qword, len));
                         continue;

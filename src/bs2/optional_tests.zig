@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested entry in a fallible iterator" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u16) { ready: bool, _: u15 };
+        \\const Iter = struct {
+        \\    n: u8,
+        \\    fn next(self: *Iter) !?Entry {
+        \\        if (self.n == 0) return null;
+        \\        self.n -= 1;
+        \\        const flags: Flags = @bitCast(@as(u16, 1));
+        \\        return .{ .value = self.n, .flags = flags };
+        \\    }
+        \\    const Entry = struct { value: u8, flags: Flags };
+        \\};
+        \\fn run() !u8 {
+        \\    var it = Iter{ .n = 43 };
+        \\    while (try it.next()) |entry| if (entry.flags.ready) return entry.value;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return run() catch 1; }
+    , "start", 42);
+}
+
 test "a statement switch captures payloads from an optional union field" {
     var s = Session.init(gpa);
     defer s.deinit();

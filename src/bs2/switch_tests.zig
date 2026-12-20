@@ -67,6 +67,22 @@ test "labeled switch arm evaluates its void break operand after continue guards"
     , "start", 23);
 }
 
+test "type switch distinguishes same layout record parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { a: u8 };
+        \\const B = extern struct { b: u8 };
+        \\fn read(comptime T: type, header: T) u8 {
+        \\    switch (T) {
+        \\        A => return header.a,
+        \\        else => return header.b,
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(A, .{ .a = 40 }) + read(B, .{ .b = 2 }); }
+    , "start", 42);
+}
+
 test "switch on a reflected error union payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

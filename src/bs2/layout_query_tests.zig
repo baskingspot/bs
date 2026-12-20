@@ -64,6 +64,16 @@ test "a pointer to a sibling record needs no copy of its union field" {
     , "start", 42);
 }
 
+test "extern size uses explicit field alignment with packed flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u16) { ready: bool, _: u15 };
+        \\const Header = extern struct { prefix: u8, flags: Flags align(1), size: u32 align(1) };
+        \\export fn start() u8 { return @sizeOf(Header) * 10 + @alignOf(Header); }
+    , "start", 71);
+}
+
 test "a union payload record uses its narrow integer alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

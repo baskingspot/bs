@@ -10,6 +10,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "copy an extern header from a local byte view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = extern struct { signature: [2]u8 align(1), count: u16 align(1) };
+        \\fn read(n: u8) !Header {
+        \\    var buf = [4]u8{ 1, 2, n, 0 };
+        \\    const bytes = buf[0..];
+        \\    const header: *align(1) Header = @ptrCast(bytes.ptr);
+        \\    return header.*;
+        \\}
+        \\export fn start() u8 {
+        \\    const h = read(40) catch return 0;
+        \\    return @intCast(h.count + h.signature[1]);
+        \\}
+    , "start", 42);
+}
+
 test "ordinary optional addresses keep the optional at its declared depth" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -809,8 +809,8 @@ pub const Value = struct {
             /// Explicit assignment to a borrowed scalar, not its initial allocation.
             local: ?Width = null,
         },
-        /// Interpreter-only storage transfer. Returns dst without observing the bytes.
-        comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
+        /// Interpreter-only storage transfer. Check escaping slice addresses without reading padding.
+        comptime_move: struct { src: Ref, dst: Ref, bytes: u32, byte_pointers: []const u32 = &.{} },
         /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
         copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
@@ -1362,9 +1362,12 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
                         try f.widthOf(chain, index, i, r.bytes) != .qword) return error.WidthMismatch;
                 },
-                inline .comptime_move, .copy_bytes => |r| {
+                inline .comptime_move, .copy_bytes => |r, tag| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
+                    if (tag == .comptime_move) for (r.byte_pointers) |offset| {
+                        if (r.bytes -| offset < 8) return error.OutOfBounds;
+                    };
                 },
                 .comptime_snapshot => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
@@ -1803,8 +1806,15 @@ pub const Function = struct {
                         try mem.poison(scratch[r.dst], scratch[r.bytes]);
                         break :blk scratch[r.dst];
                     },
-                    inline .comptime_move, .copy_bytes => |r| blk: {
+                    inline .comptime_move, .copy_bytes => |r, tag| blk: {
                         try mem.move(scratch[r.dst], scratch[r.src], r.bytes);
+                        if (tag == .comptime_move) for (r.byte_pointers) |offset| {
+                            const ptr = mem.load(scratch[r.dst] + offset, 8) catch |err| switch (err) {
+                                error.Uninitialized => null,
+                                else => return err,
+                            };
+                            try Machine.Fold.checkBytePointer(fold, ptr);
+                        };
                         break :blk scratch[r.dst];
                     },
                     .comptime_snapshot => |r| blk: {
@@ -1886,13 +1896,7 @@ pub const Function = struct {
                     .store => |s| blk: {
                         errdefer frame.failed_store = @intCast(i);
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
-                        if (s.check_byte_pointer) {
-                            const loans = (fold orelse return error.UnsupportedExecution).loans orelse return error.UnsupportedExecution;
-                            if (!loans.strings.contains(scratch[s.value])) {
-                                loans.stores_descriptor.* = true;
-                                if (loans.guarded.*) return error.UnsupportedBody;
-                            }
-                        }
+                        if (s.check_byte_pointer) try Machine.Fold.checkBytePointer(fold, scratch[s.value]);
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
                     },
@@ -2175,6 +2179,13 @@ pub const Machine = struct {
             caller: ?*const Value,
             operand: *const Value,
         }) = .empty,
+
+        fn checkBytePointer(fold: ?*Fold, ptr: ?u64) !void {
+            const loans = (fold orelse return error.UnsupportedExecution).loans orelse return error.UnsupportedExecution;
+            if (ptr) |address| if (loans.strings.contains(address)) return;
+            loans.stores_descriptor.* = true;
+            if (loans.guarded.*) return error.UnsupportedBody;
+        }
     };
 
     fold: ?*Fold = null,
