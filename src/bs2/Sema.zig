@@ -3732,6 +3732,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 view.alignment = seq.alignment;
                 break :blk .{ .emitted = .{ .ty = .{ .single = view }, .value = seq.ptr } };
             }
+            if (block_value != null and !seq.array and seq.writer == .none and seq.sentinel == null and seq.elem.same(.byte)) {
+                // Keep the view's offset, but move its immutable backing out of the evaluation arena.
+                var view = try s.storageView(seq);
+                view.base = try parent.arena.dupe(u8, view.base);
+                result.* = .{ .direct = .{ .string = view } };
+                try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+                return s.finish(.qword);
+            }
             if (!seq.array) return error.UnsupportedExpression;
             try parent.arrayOutput(outputs, seq.elem, try seq.fixedLen(s), seq.sentinel);
             try s.endReturn(seq.ptr);

@@ -21,6 +21,22 @@ test "comptime block flattens splatted rows into an array pointer" {
     , "start", 6 + 'c' + 'a');
 }
 
+test "comptime slice of splatted rows retains its bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const text: []const u8 = comptime rows: {
+        \\        const part = "a.Z";
+        \\        const buf: [2][part.len]u8 = @splat(part.*);
+        \\        break :rows @ptrCast(&buf);
+        \\    };
+        \\    for ("a.Za.Z", 0..) |c, i| if (text[i] != c) return i;
+        \\    return text.len;
+        \\}
+    , "start", 6);
+}
+
 test "inline slice of splatted rows retains its bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
