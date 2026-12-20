@@ -1156,8 +1156,9 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
             variant.resolved = resolved;
         }
     }
-    const tagged = try p.unionVariants(arena, name, inst, variants, if (external or count == 1) null else byte_tag);
-    tagged.implicit_tag = !external and count == 1;
+    const implicit = if (external) null else Record.Tagged.soleVariant(variants);
+    const tagged = try p.unionVariants(arena, name, inst, variants, if (external or implicit != null) null else byte_tag);
+    tagged.implicit_tag = implicit;
     tagged.has_pointer = has_pointer;
     tagged.has_slice = tagged.has_slice or has_pointer;
     if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.specialization) |scope| {
@@ -2179,16 +2180,27 @@ pub const Record = struct {
         // A storage-only record may carry an address without being a pointer variant.
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
-        implicit_tag: bool = false, // A single inferred tag has type u0.
+        implicit_tag: ?usize = null,
         safety_only: bool = false,
         layout: Layout,
+
+        // An uninhabited arm reserves its ordinal but needs no discriminant.
+        pub fn soleVariant(variants: []const Variant) ?usize {
+            var active: ?usize = null;
+            for (variants, 0..) |variant, i| {
+                if (variant.ty == .noreturn_type) continue;
+                if (active != null) return null;
+                active = i;
+            }
+            return active;
+        }
 
         pub fn mayBorrowPointer(t: *const Tagged) bool {
             return t.has_pointer or t.has_record_pointer;
         }
 
         pub fn declaredBy(t: *const Tagged, file: []const u8, inst: Inst.Index) bool {
-            return !t.bare and (t.tag_offset != null or t.implicit_tag) and t.inst == inst and std.mem.eql(u8, t.file, file);
+            return !t.bare and (t.tag_offset != null or t.implicit_tag != null) and t.inst == inst and std.mem.eql(u8, t.file, file);
         }
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {

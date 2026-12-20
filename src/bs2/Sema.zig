@@ -1483,7 +1483,14 @@ fn knownTag(value: Local) ?KnownTag {
     return switch (value) {
         .union_value => |v| .{ .ty = v.ty.tag orelse return null, .index = v.active },
         // Only a singleton's discriminant is independent of writes to the slot.
-        .union_slot => |slot| if (slot.ty.fields.count() == 1) .{ .ty = slot.ty.tag orelse return null, .index = 0 } else null,
+        .union_slot => |slot| blk: {
+            const tag = slot.ty.tag orelse return null;
+            if (slot.storage.tag_offset != null) return null;
+            for (slot.ty.fields.values(), 0..) |payload, index| {
+                if (payload != .noreturn_type) break :blk .{ .ty = tag, .index = index };
+            }
+            return null;
+        },
         else => null,
     };
 }
@@ -12377,6 +12384,7 @@ const LayoutQuery = struct {
                 const layout = try q.factoryField(owner, field.type_body.?) orelse break :blk null;
                 break :blk .{ .layout = layout, .bits = null };
             } else null;
+            if (variants) |items| items[field.idx] = .{ .name = p.zir.nullTerminatedString(field.name), .ty = ty };
             if (ty == .noreturn_type and decl.kind.layout() == .auto) continue;
             const child = resolved orelse if (p.alignedSelf(ty) != null) q.integerShape(usize_type.bits()) else if (try pointer.decode(&p.zir, ty)) |ptr| blk: {
                 if (ptr.passing.isSlice()) {
@@ -12392,7 +12400,6 @@ const LayoutQuery = struct {
             } else try q.shape(ty, depth + 1, shapes);
             if (variants) |items| {
                 const variant = &items[field.idx];
-                variant.* = .{ .name = p.zir.nullTerminatedString(field.name), .ty = ty };
                 if (ty.toIndex()) |idx| {
                     // Preserve the checked extent of a byte array, including lengths
                     // computed in a different file. Other aggregates only supply storage.
@@ -27189,7 +27196,7 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             const tag = knownTag(value) orelse {
                 if (value != .union_slot or value.union_slot.ty.tag != ty) return error.TypeMismatch;
                 const slot = value.union_slot;
-                return s.loadTag(slot.ptr, slot.storage.tag_offset.?, ty);
+                return s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, ty);
             };
             if (tag.ty != ty) return error.TypeMismatch;
             break :blk tag.number();
@@ -47082,7 +47089,10 @@ fn storeVariantTag(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Re
 fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, item: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, owner: ?VariantOwner) !bool {
     const p = &s.file.program;
     const index = try tagged.index(item.name);
-    if (tagged.implicit_tag) try s.clearVariant(ptr, offset, tagged.layout);
+    if (tagged.implicit_tag) |active| {
+        if (active != index) return error.TypeMismatch;
+        try s.clearVariant(ptr, offset, tagged.layout);
+    }
     if (tagged.tag_offset != null) try s.storeVariantTag(ptr, offset, tagged, try s.coerce(.{ .literal = index }, byte));
     const base = offset + tagged.payloadOffset();
     if (owner != null and owner.? == .record and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
@@ -48290,7 +48300,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
-        if (field.ty == .tagged and field.ty.tagged.tag_offset == null and field.default_body != null) {
+        if (field.ty == .tagged and field.ty.tagged.tag_offset == null and field.ty.tagged.implicit_tag == null and field.default_body != null) {
             if (!std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedSignature;
             const p = &s.file.program;
             const t = field.ty.tagged;
@@ -48695,7 +48705,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const bits = try s.scalarBits(try s.scalarInitializer(file, item.operand, ty, &walk, 0, record.baseline), ty);
             try s.visit(walk.reached.items);
             if (overridden) continue;
-            try s.storeVariantTag(ptr, offset + field.offset, tagged, try s.coerce(.{ .literal = tag }, byte));
+            if (tagged.tag_offset != null) try s.storeVariantTag(ptr, offset + field.offset, tagged, try s.coerce(.{ .literal = tag }, byte));
             const value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = bits } });
             _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset + tagged.payloadOffset(), .value = value } } });
             initialized += 1;
@@ -48743,6 +48753,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (s.evaluation.depth != 0) if (tagged.variants[@intCast(default.integer.number)].resolved) |ty| {
                 if (ty.* == .optional_record) try s.storePresence(try s.fieldPtr(ptr, dest + tagged.payloadOffset()), ty.optional_record.layout, .{ .known = false });
             };
+            if (tagged.implicit_tag != null) continue;
             dest += tagged.tag_offset orelse return error.UnsupportedBody;
         }
         const value = switch (default) {
@@ -56621,7 +56632,7 @@ const PointerLayout = struct {
                 .relocatable = borrows and only_const_views,
                 .has_record_pointer = record_pointer,
                 .tag_offset = shape.tag_offset,
-                .implicit_tag = count == 1,
+                .implicit_tag = Program.Record.Tagged.soleVariant(items),
                 .safety_only = decl.tag == .ordinary,
                 .layout = shape.layout,
             };
@@ -71646,9 +71657,8 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             }
             const field = value.tagged_field;
             const index = try field.ty.index(other.enum_literal);
-            if (field.ty.implicit_tag) return .{ .known = op == .eq };
-            const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
             if (frozenTag(value)) |active| return .{ .known = (active == index) == (op == .eq) };
+            const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
             const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
             return s.compare(op, tag, try s.coerce(.{ .literal = index }, byte), byte);
         }
@@ -91562,6 +91572,7 @@ fn constantOptionalTag(s: *Sema, e: *const Enum, bits: ?u64) !Local {
 
 fn frozenTag(obj: Local) ?usize {
     const field = obj.tagged_field;
+    if (field.ty.implicit_tag) |index| return index;
     const output = field.frozen orelse return null;
     return @intCast(output.wordAt(field.offset + (field.ty.tag_offset orelse return null)).bits);
 }
@@ -91570,9 +91581,8 @@ fn fieldDiscriminant(s: *Sema, obj: Local) !Local {
     const field = obj.tagged_field;
     const ty = try s.namedUnion(s.files.by_path.get(field.ty.file).?, field.ty.inst);
     const tag = ty.tag orelse return error.TypeMismatch;
-    if (field.ty.implicit_tag) return s.enumConstantValue(tag, 0);
+    if (frozenTag(obj)) |index| return s.enumConstantValue(tag, index);
     const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
-    if (frozenTag(obj)) |index| return .{ .enum_value = .{ .ty = tag, .ref = try s.coerce(.{ .literal = index }, tag.tag) } };
     return s.loadTag(field.ptr, field.offset + pos, tag);
 }
 
@@ -95520,7 +95530,7 @@ fn unionCaptureSwitch(s: *Sema, i: Inst.Index, depth: u32, slot: UnionSlot, mode
         }
         if (n == cases.len) sw.fallback = prong else cases[n] = .{ .ranges = ranges[n..][0..1], .arm = prong };
     }
-    const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
+    const key = try s.enumValue(i, tag, .{ .union_slot = slot });
     return .{ .typed(tag.tag, key.enum_value.ref), sw };
 }
 
@@ -95718,7 +95728,7 @@ fn unionStatement(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, depth: u32)
 
 fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionSlot, depth: u32) !bool {
     const tag = try slot.ty.switchTag(s, block);
-    const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
+    const key = try s.enumValue(block, tag, .{ .union_slot = slot });
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
@@ -97314,7 +97324,7 @@ fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct
     const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
     for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
     const sw = try s.unionCases(owner, arms, .{ .enumeration = tag });
-    const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
+    const key = try s.enumValue(owner, tag, .{ .union_slot = slot });
     return .{ .typed(tag.tag, key.enum_value.ref), sw, .{ .source = .{ .slot = slot }, .fields = &slot.ty.fields, .arms = arms } };
 }
 

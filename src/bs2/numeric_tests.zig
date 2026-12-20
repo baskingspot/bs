@@ -1356,11 +1356,29 @@ test "inline union defaults with a byte-sized backing and uninhabited arm" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\export fn start() u8 {
+        \\    const S = struct { u: union(enum(u1)) { a: noreturn, b: void } = .{ .b = {} }, x: u8 = 41 };
+        \\    const s: S = .{};
+        \\    if (@sizeOf(S) != 1 or s.u == .a or s.u != .b) return 0;
+        \\    return s.x + @as(u8, @backingInt(s.u));
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { u: union(enum(u1)) { a: void, b: void } = .{ .b = {} }, x: u8 = 41 };
+        \\    const s: S = .{};
+        \\    if (@sizeOf(S) != 2 or s.u == .a or s.u != .b) return 0;
+        \\    return s.x + @as(u8, @backingInt(s.u));
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const U = union(enum(u1)) { a: void, b: void };
+        \\fn read(comptime T: type, u: T) u8 { return @backingInt(u); }
+        \\export fn start() u8 {
         \\    const S = struct { u: union(enum(u1)) { a: noreturn, b: void } = .{ .b = {} } };
         \\    const s: S = .{};
-        \\    return @backingInt(s.u);
+        \\    return read(U, s.u);
         \\}
-    , "start", 1);
+    , "start"));
     try tests.checkSource(&s,
         \\export fn start() u8 {
         \\    const S = struct { u: union(enum(u2)) { a: u64, b: u64, c: noreturn } = .{ .b = 42 } };
