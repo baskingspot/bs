@@ -29,6 +29,21 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "anonymous type argument resolves an imported enum field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() usize { return size(struct { tag: lib.Token.Tag, byte: u8 }); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Token = struct { pub const Tag = enum(u16) { a, b }; };
+        },
+    }, "start", 4);
+}
+
 test "nested methods look up enum fields by name in their parent factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

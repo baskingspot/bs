@@ -63258,7 +63258,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             // the namespace list so later bindings replay at the same slots.
             if (decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
             return .{ .record_type = .{
-                .record = try p.recordType(owner) orelse return error.UnsupportedSignature,
+                .record = try s.bodyRecord(owner) orelse return error.UnsupportedSignature,
                 .symbol = try s.anonymousSymbol(decl.src_node),
             } };
         };
