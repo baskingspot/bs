@@ -67633,7 +67633,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const local = s.locals.get(s.recordSource(ref)) orelse break :blk false;
                 break :blk local == .union_slot and local.union_slot.writable and s.values.items[local.union_slot.ptr].kind == .alloc;
             } else false;
-            if (s.inline_parent == null and s.evaluation.depth == 0 and s.query_depth == 0 and (source == .optional_payload_unsafe or owned)) {
+            if (s.inline_parent == null and s.evaluation.depth == 0 and s.query_depth == 0 and
+                (source == .optional_payload_unsafe or source == .elem_ptr_load or owned))
+            {
                 if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
                 return s.endAggregateReturn(result);
             }

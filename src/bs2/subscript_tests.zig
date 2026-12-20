@@ -173,6 +173,40 @@ test "a factory lends a captured union array with a record variant to a mutable 
     }
 }
 
+test "returning a tagged array element rechecks a callee's local borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = union(enum) { bytes: []const u8, empty };
+        \\const Scratch = struct { buf: [2]u8 };
+        \\export fn start() u8 {
+        \\    const item = Queue(Item).get() catch return 0;
+        \\    return item.bytes[1];
+        \\}
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        fn get() error{Closed}!Elem {
+        \\            var scratch = Scratch{ .buf = .{ 7, 19 } };
+        \\            const items = [1]Elem{.{ .bytes = view(&scratch) }};
+        \\            return items[0];
+        \\        }
+        \\    };
+        \\}
+        \\fn view(p: *Scratch) []const u8 {
+    ;
+    try tests.checkSource(&s, source ++ "_ = p; return \"A*\"; }", "start", 42);
+    const escape = source ++ "return &p.buf; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "_ = p; return \"A+\"; }", "start", 43);
+    const direct = try std.mem.replaceOwned(u8, gpa, escape ++ "\x00", "view(&scratch)", "&scratch.buf");
+    defer gpa.free(direct);
+    try testing.expectError(error.UnsupportedBody, s.begin(direct[0 .. direct.len - 1 :0], "start"));
+}
+
 test "a factory returns a captured tagged union through an error set" {
     var s = Session.init(gpa);
     defer s.deinit();
