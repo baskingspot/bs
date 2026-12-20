@@ -1329,6 +1329,10 @@ const TupleStorage = struct {
             .record => |r| if (t.fields[index].ty == .tuple_pointer) .{ Program.Scalar{ .integer = usize_type }, r.ptr } else return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), r),
             .sequence => |seq| if (seq.array_ptr) .{ Program.Scalar{ .integer = usize_type }, seq.ptr } else return s.storePair(t.ptr, offset, seq.ptr, seq.len),
             .slice_ptr => |many| .{ Program.Scalar{ .integer = usize_type }, many.ptr },
+            .enum_value => |e| if (t.fields[index].ty == .tuple_enum and t.fields[index].ty.tuple_enum == e.ty)
+                .{ Program.Scalar{ .integer = try e.ty.runtimeTag() }, e.ref }
+            else
+                return error.TypeMismatch,
             else => try s.localWord(value),
         };
         _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = t.ptr, .offset = offset, .value = ref } } });

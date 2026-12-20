@@ -63,6 +63,23 @@ test "a slice forwarded through a record borrows the output buffer, not a copied
     try tests.checkSource(&s, prefix ++ "return buffer[0..];" ++ suffix, "start", 42);
 }
 
+test "borrowed loop tuple preserves non-byte enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u16) { a = 17, b = 300 };
+        \\const Row = struct { []const u8, E };
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ "x", .b }, .{ "ab", .a } };
+        \\    var total: u16 = 0;
+        \\    for (rows) |row| {
+        \\        if (row.@"0".len > 0) total += @intFromEnum(row.@"1");
+        \\    }
+        \\    return @intFromBool(total == 317);
+        \\}
+    , "start", 1);
+}
+
 test "nested enum index count specializes a sibling field factory" {
     var s = Session.init(gpa);
     defer s.deinit();
