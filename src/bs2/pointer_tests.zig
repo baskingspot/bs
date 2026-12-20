@@ -27,6 +27,29 @@ test "generic nested addresses preserve the pointer child" {
     , "start", 73);
 }
 
+test "nested pointer store replaces a defaulted factory record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(T: type) type { return struct { a: T, b: T }; }
+        \\const Cell = Pair(u32);
+        \\const initial: Cell = .{ .a = 9, .b = 11 };
+        \\const Inner = struct { prefix: u32, cell: Cell = initial };
+        \\const Outer = struct { guard: u32, inner: Inner };
+        \\fn reset(p: *Outer) void {
+        \\    const value = Cell{ .a = 17, .b = 25 };
+        \\    p.inner.cell = value;
+        \\}
+        \\fn apply(raw: *anyopaque) void { reset(@ptrCast(@alignCast(raw))); }
+        \\export fn start() u32 {
+        \\    var words = [_]u32{ 15, 7, 1, 2 };
+        \\    apply(&words);
+        \\    if (words[0] != 15 or words[1] != 7 or words[2] != 17) return 1;
+        \\    return words[2] + words[3];
+        \\}
+    , "start", 42);
+}
+
 test "nested methods bind enclosing vector aliases by address and by value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

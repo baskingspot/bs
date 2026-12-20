@@ -56861,12 +56861,12 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 const member = try PointerLayout.recordMember(s, ty, index);
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try member.optionalRecord(s) };
             }
-            // A shallow record can hide the slice behind its default. Recover
-            // the declared sentinel without evaluating that default.
+            // Recover the declared field type without evaluating the default
+            // that hid it in the shallow layout.
             if (!intermediate and f.ty == .layout_only) {
                 const member = try PointerLayout.recordMember(s, ty, index);
                 if (member.underaligned) return error.TypeMismatch;
-                if (optionalSentinelBytes(member.value))
+                if (member.value == .record or optionalSentinelBytes(member.value))
                     return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = member.value };
             }
             if (f.ty != .tag and f.ty != .slice and f.ty != .record and f.ty != .tagged and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
