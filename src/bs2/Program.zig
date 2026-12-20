@@ -51,7 +51,7 @@ zir: Zir,
 // Borrow both columns once. Debug leaves a Slice.items call on every read.
 tags: []const Inst.Tag,
 payloads: []const Inst.Data,
-borrowed: bool,
+syntax_allocator: ?Allocator,
 std_root_sibling: bool,
 addresses: pointer.Addresses,
 decls: names.Declarations,
@@ -76,18 +76,21 @@ const LocalRecords = struct {
     signature_members: std.AutoHashMapUnmanaged(SignatureMember, ?Inst.Index) = .empty,
 };
 
-/// Let the frontend free temporary buffers as it goes. The declaration and
-/// import indexes and cached record layouts live as long as the source.
+/// Pool small frontend allocations with the file. Bound the temporary storage
+/// retained there: larger allocations still return to the GPA as parsing goes.
 /// On Syntax or Lowering the caller owns failure via Diagnostic.deinit(gpa).
 pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
-    var tree = try Ast.parse(gpa, source, .{ .language = .newest });
-    errdefer tree.deinit(gpa);
+    const backing = try arena.create(std.heap.BufferFirstAllocator);
+    backing.* = .init(try arena.alloc(u8, 4096), gpa);
+    const syntax = backing.allocator();
+    var tree = try Ast.parse(syntax, source, .{ .language = .newest });
+    errdefer tree.deinit(syntax);
     // AstGen also renders parser errors, including invalid bytes inside tokens.
     // Files and Session compare source bytes and replay dependencies directly.
-    var zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree);
-    errdefer zir.deinit(gpa);
+    var zir = try frontend.AstGen.generateWithoutSourceHashes(syntax, tree);
+    errdefer zir.deinit(syntax);
     var p = try borrow(gpa, arena, file_path, &.{ .tree = tree, .zir = zir }, failure);
-    p.borrowed = false;
+    p.syntax_allocator = syntax;
     return p;
 }
 
@@ -186,7 +189,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .zir = zir,
         .tags = zir.instructions.items(.tag),
         .payloads = zir.instructions.items(.data),
-        .borrowed = true,
+        .syntax_allocator = null,
         .std_root_sibling = if (import_path.stdRelative(file_path)) |path| std.mem.findScalar(u8, path, '/') == null else false,
         .addresses = if (parsed.indexes) |idx| idx.addresses else try pointer.addresses(arena, &zir),
         .decls = .empty,
@@ -1544,10 +1547,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     return record;
 }
 
-pub fn deinit(p: *Program, gpa: Allocator) void {
-    if (!p.borrowed) {
-        p.zir.deinit(gpa);
-        p.tree.deinit(gpa);
+pub fn deinit(p: *Program) void {
+    if (p.syntax_allocator) |syntax| {
+        p.zir.deinit(syntax);
+        p.tree.deinit(syntax);
     }
     p.* = undefined;
 }
@@ -9937,7 +9940,7 @@ test "only a bare member falls back to the file inside a container" {
         \\const literal = @import("lib.zig").value;
         \\const deep = lib.inner.value;
     , &failure);
-    defer p.deinit(a);
+    defer p.deinit();
     const box = (try p.result(p.decls.get("Box").?.value_body.?)).toIndex().?;
     const other = (try p.result(p.decls.get("Other").?.value_body.?)).toIndex().?;
     const shadow = (try p.result(p.decls.get("Shadow").?.value_body.?)).toIndex().?;

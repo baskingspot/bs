@@ -167,7 +167,7 @@ pub const File = struct {
 
     fn destroy(file: *File) void {
         const arena = file.arena;
-        file.program.deinit(arena.child_allocator);
+        file.program.deinit();
         arena.deinit();
     }
 
@@ -197,7 +197,7 @@ pub const File = struct {
             .bytes => |source| try Program.parse(gpa, a, file.path, try a.dupeSentinel(u8, source, 0), failure),
             .syntax => |parsed| try Program.borrow(gpa, a, file.path, parsed, failure),
         };
-        errdefer file.program.deinit(gpa);
+        errdefer file.program.deinit();
         file.imports = .empty;
         file.named = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);

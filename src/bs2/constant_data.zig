@@ -1317,7 +1317,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
         \\const tuples = [2]struct { u32, u8, void }{ .{ 0x12345678, 9, {} }, .{ 10, 11, {} } };
         \\const empty: [0]u64 = .{};
     , &failure);
-    defer p.deinit(gpa);
+    defer p.deinit();
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ "rows", 4, &.{ 1, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0x21, 0x43, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0 } },
         .{ "wide", 8, &.{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe } },
