@@ -253,6 +253,17 @@ test "overflow tuple assignment reads the old flag before replacing both lanes" 
         \\}
         \\export fn start() u8 { return check(1); }
     , "start", 42);
+    try testing.expectError(error.NarrowingReturn, s.compile(
+        \\fn next(n: u64, extra: u1) struct { u64, u8 } {
+        \\    return .{ n + extra, 1 - extra };
+        \\}
+        \\fn check(x: u64) u8 {
+        \\    var p = @subWithOverflow(x, 2);
+        \\    p = next(10, p[1]);
+        \\    return p[1];
+        \\}
+        \\export fn start() u8 { return check(1); }
+    , "start"));
 }
 
 test "wide overflow fields can be destructured and updated independently" {
