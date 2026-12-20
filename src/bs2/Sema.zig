@@ -52,6 +52,7 @@ const PackedPieces = @import("packed_value").Pieces;
 const PackedRange = @import("packed_value").Range;
 const PackedValue = @import("packed_value").Value;
 const pointer_type = @import("pointer_type");
+const FloatSites = @import("scalar_peers").FloatSites;
 const ScalarPeers = @import("scalar_peers").Peers;
 const VectorPeers = @import("scalar_peers").VectorPeers;
 const Location = @import("source").Location;
@@ -15500,7 +15501,7 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
             if (!selfAddress(p, literal, item.operand)) continue;
             const field = record.fields[try record.fieldIndex(item.name)];
             if (field.ty != .record_pointer or field.ty.record_pointer.writable) continue;
-            return try s.constantTable(.{ .file = bound.index.? }, p.zir.nullTerminatedString(decl.name), record, literal);
+            return s.constantTable(.{ .file = bound.index.? }, p.zir.nullTerminatedString(decl.name), record, literal);
         }
     }
     if (symbol) |key| {
@@ -16203,7 +16204,8 @@ fn declSetName(s: *Sema, decl: Files.Decl) !?[]const u8 {
     if (!Program.generic.isRegular(p.zir, func) and p.tag(func) != .func_fancy) return error.TypeMismatch;
     if (!p.zir.getFnInfo(func).inferred_error_set) return null;
     if (decl.instance.len != 0) return error.TypeMismatch;
-    return try SetOrigin.init(decl).spell(s);
+    const name = try SetOrigin.init(decl).spell(s);
+    return name;
 }
 
 const SetOrigin = struct {
@@ -31727,7 +31729,8 @@ fn optionalCallbackSlot(s: *Sema, ty: Inst.Ref, arg: Inst.Ref) !?*Cursor {
     };
     if (p.tag(ptr) != .ptr_type or p.data(ptr).ptr_type.flags.is_mutable) return null;
     const sig = try s.localCallbackType(ptr, arg) orelse return null;
-    return try s.newCursor(.{ .callback = sig }, .read_only, true);
+    const cursor = try s.newCursor(.{ .callback = sig }, .read_only, true);
+    return cursor;
 }
 
 fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Local {
@@ -42641,7 +42644,7 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
     }
     try p.checkDecl(decl);
     _ = try p.scalarResult(body, value.toRef());
-    return try s.constantTable(found, name, record, literal);
+    return s.constantTable(found, name, record, literal);
 }
 
 fn constantTable(s: *Sema, found: names.Binding, name: []const u8, record: *const Program.Record, literal: aggregate.StructInit) !?Local {
@@ -53710,7 +53713,10 @@ fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     if (decl.kind == .@"const" and decl.type_body != null) if (decl.value_body) |body| {
         const value = (p.result(body) catch return null).toIndex() orelse return null;
         if (p.tag(value) == .struct_init) for (body) |step| {
-            if (p.tag(step) == .decl_ref and std.mem.eql(u8, try p.declName(step.toRef()), try p.declName(ref))) return try s.rootLocal(i);
+            if (p.tag(step) == .decl_ref and std.mem.eql(u8, try p.declName(step.toRef()), try p.declName(ref))) {
+                const table = try s.rootLocal(i);
+                return table;
+            }
         };
     };
     const spec = try p.staticPointer(decl) orelse return null;
@@ -66918,7 +66924,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: ScalarPeers = .empty;
-    var float_sites: @import("scalar_peers").FloatSites = .{};
+    var float_sites: FloatSites = .{};
     var extended: ?Inst.Ref = null;
     var error_peers: ErrorPeers = .{};
     var address_payload: ?Program.Result.OptionalSingle = null;

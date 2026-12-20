@@ -5,6 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 
 const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -1023,7 +1024,7 @@ pub const MemberType = struct {
 pub fn builtinDecl(files: *const Files, name: []const u8) bool {
     if (std.mem.eql(u8, name, "test_functions")) return files.is_test;
     if (std.mem.eql(u8, name, "wasi_exec_model")) return false;
-    for (@typeInfo(@import("builtin")).@"struct".decl_names) |decl| {
+    for (@typeInfo(builtin).@"struct".decl_names) |decl| {
         if (std.mem.eql(u8, name, decl)) return true;
     }
     return false;

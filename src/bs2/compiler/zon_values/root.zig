@@ -5,9 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 
 const frontend = @import("frontend");
-const names = @import("names");
 const Ref = frontend.Zir.Inst.Ref;
 const Node = frontend.Zoir.Node;
+const names = @import("names");
 
 pub const Scalar = enum { inferred, boolean, integer, float };
 pub const Value = union(enum) { null_value, boolean: bool, integer: i130, float: f128 };

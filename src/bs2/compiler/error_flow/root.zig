@@ -431,7 +431,8 @@ pub fn binaryMismatch(arena: Allocator, tag: Inst.Tag, lhs: ?std.lang.TypeId, rh
     };
     const a = @tagName(lhs orelse return error.TypeMismatch);
     const b = @tagName(rhs orelse return error.TypeMismatch);
-    return try arena.print("invalid operands to binary {s}expression: '{s}' and '{s}'", .{ kind, a, b });
+    const message = try arena.print("invalid operands to binary {s}expression: '{s}' and '{s}'", .{ kind, a, b });
+    return message;
 }
 
 test "error operands do not participate in numeric peer resolution" {
