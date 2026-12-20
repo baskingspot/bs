@@ -159,6 +159,13 @@ pub fn read(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scratch: []
     return path;
 }
 
+pub fn selectedMember(zir: *const Zir, root: Inst.Ref, selected: []const u8, member: []const u8, scratch: *[max_fields][]const u8) !Path {
+    const base = try read(zir, root, selected, scratch[0 .. scratch.len - 1]);
+    if (std.mem.findScalar(u8, member, ':') != null) return error.ExpectedName;
+    scratch[scratch.len - 1] = member;
+    return .init(base.start, scratch[scratch.len - base.fields.len - 1 ..]);
+}
+
 pub fn readLexical(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scratch: [][]const u8) error{ ExpectedName, NameTooDeep }!Path {
     var pos = scratch.len;
     if (field_name) |name| {

@@ -145,6 +145,33 @@ test "returned catch switch retries or forwards the remaining error" {
     , "start", 9);
 }
 
+test "inline switch returns the selected namespace's array with its own element type and length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Target = @This();
+        \\const Feature = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Family = enum { alpha, beta };
+        \\const alpha = struct { const all = [_]Feature{.{ .n = 40 }}; };
+        \\fn features(f: Family) []const Feature {
+        \\    return switch (f) {
+        \\        inline else => |family| &@field(Target, @tagName(family)).all,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (features(.alpha).len != 1 or features(.beta).len != 2) return 1;
+        \\    return features(.alpha)[0].n + features(.beta)[1].n;
+        \\}
+        \\const beta = struct { const all = [_]
+    ;
+    const good = head ++ "Feature{.{ .n = 7 }, .{ .n = 2 }};";
+    try tests.checkSource(&s, good ++ "};", "start", 42);
+    try tests.checkSource(&s, head ++ "Feature{.{ .n = 2 }, .{ .n = 7 }}; };", "start", 47);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other{.{ .n = 7 }, .{ .n = 2 }}; };", "start"));
+    try testing.expectError(error.ComptimeError, s.begin(good ++ "comptime { @compileError(\"invalid table\"); } };", "start"));
+}
+
 test "switch joins record pointers without copying or dropping const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

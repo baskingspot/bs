@@ -1294,9 +1294,16 @@ const Reader = struct {
         // An array reference can supply the result through a slice and a
         // destination coercion. Neither may hide an unrelated initializer.
         var source = value;
+        var destination: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
-            if (inst.tag == .as_node) source = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand;
+            if (inst.tag == .as_node) {
+                const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
+                source = cast.operand;
+                if (source.toIndex()) |operand| if (r.zir.instructions.items(.tag)[@backingInt(operand)] == .field_ptr) {
+                    destination = cast.dest_type;
+                };
+            }
         }
         // AstGen appends a coerced void break even when a final if returns
         // on both edges. Sema must lower the statements and prove no fallthrough.
@@ -1313,7 +1320,6 @@ const Reader = struct {
         }
         var array = source;
         var coercion: Inst.Ref = .none;
-        var destination: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
             if (inst.tag == .slice_start) array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
@@ -1459,6 +1465,10 @@ const Reader = struct {
                 if (tag != .array_init and tag != .array_init_ref and tag != .array_cat) return error.UnsupportedExpression;
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
+            .field_ptr_named => {
+                const user = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
+                if (user.tag != .field_ptr or r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression;
+            },
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
             .slice_start, .slice_end => if (source != i.toRef()) return error.UnsupportedExpression,
@@ -1493,7 +1503,7 @@ const Reader = struct {
                 }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
-                    .field_ptr_named_load => if (r.zir.extraData(Inst.FieldNamed, query.data.pl_node.payload_index).data.field_name != i.toRef()) return error.UnsupportedExpression,
+                    .field_ptr_named, .field_ptr_named_load => if (r.zir.extraData(Inst.FieldNamed, query.data.pl_node.payload_index).data.field_name != i.toRef()) return error.UnsupportedExpression,
                     .validate_struct_init_ty => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .block_comptime => {
                         // @Int and @Vector can wrap both operands in separate blocks.

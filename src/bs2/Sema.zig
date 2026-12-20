@@ -5232,7 +5232,8 @@ fn stringAlias(s: *Sema, file: *const Files.File, index: usize) !Files.Decl {
 fn qualifiedData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !?Binding {
     if (bound.index == null) {
         if (bound.owner == null or bound.field != null or bound.receiver != null) return null;
-        if (try bound.file.program.constantString(bound.decl) == null) return null;
+        const p = &bound.file.program;
+        if (try p.constantString(bound.decl) == null and (bound.decl.kind != .@"const" or try p.constantArray(bound.decl) == null)) return null;
     }
     const decl = if (bound.index) |index| try s.stringAlias(bound.file, index) else try s.dataDecl(bound);
     return s.dataBinding(target, .lexical, order, decl, reached, bound.owner);
@@ -20384,10 +20385,7 @@ const NamedParams = struct {
         const arg = sig.instance[member.parameter];
         if (arg != .enum_arg) return error.UnsupportedSignature;
         var fields: [names.max_fields][]const u8 = undefined;
-        const base = try names.read(&params.file.program.zir, member.root, arg.enum_arg, fields[0 .. fields.len - 1]);
-        if (std.mem.findScalar(u8, member.member, ':') != null) return error.ExpectedName;
-        fields[fields.len - 1] = member.member;
-        const target = names.Path.init(base.start, fields[fields.len - base.fields.len - 1 ..]);
+        const target = try names.selectedMember(&params.file.program.zir, member.root, arg.enum_arg, member.member, &fields);
         const ty = try params.sema.resolveType(params.file, target, params.call);
         if (ty != .enum_type) return error.UnsupportedSignature;
         if (member.slice != .none) {
@@ -74825,6 +74823,20 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     // A declaration can name a scalar as well as an array. Infer its address
     // so the singleton view inherits the global's alignment and mutability.
     if (p.tag(i) == .decl_ref and target.passing.isArray()) return s.infer(arg, depth + 1, null);
+    if (p.tag(i) == .field_ptr and target.passing == .slice and !s.locals.contains(arg)) member: {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        const lhs = field.lhs.toIndex() orelse break :member;
+        const name = p.zir.nullTerminatedString(field.field_name_start);
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = if (p.tag(lhs) == .field_ptr_named) blk: {
+            const select = p.zir.extraData(Inst.FieldNamed, p.data(lhs).pl_node.payload_index).data;
+            const tag = try s.stringArgument(select.field_name, depth + 1);
+            break :blk names.selectedMember(&p.zir, select.lhs, tag, name, &fields) catch break :member;
+        } else names.read(&p.zir, field.lhs, name, &fields) catch break :member;
+        const binding = try s.bindData(path, s.next_order) orelse break :member;
+        if (binding.dependency.kind != .data or binding.dependency.sequence_form != .array) return error.TypeMismatch;
+        return arrayAddress((try s.dataLocal(binding)).sequence);
+    }
     // `comptime &.{ ... }` still takes its element type and sentinel from
     // the enclosing pointer. Only look through pure literal construction.
     const initializer = if (p.tag(i) == .block_comptime and !s.locals.contains(arg)) blk: {
