@@ -58990,6 +58990,27 @@ const PointerLayout = struct {
             try s.visit(reached.items);
             return .{ .record = result };
         }
+        if (mode == .member and !mode.member.enumeration and p.tag(call) == .call) {
+            // bindFactory resolves names at file scope. A sibling must not
+            // accidentally select a file-level factory with the same name.
+            if (bound.owner) |owner| {
+                const direct = Program.generic.directCall(p.zir, body[0 .. body.len - 1], call.toRef(), &.{}) catch return null;
+                if (try names.lookup(&p.zir, &p.decls, .{ .owner = owner, .scope = .file }, direct.name) != .file) return null;
+            }
+            try p.checkDecl(decl);
+            const parent = if (try s.files.bindFactory(s.arena, bound.file, body, &reached)) |factory|
+                try s.boundFactoryScope(factory)
+            else blk: {
+                const value = try s.fileTypeCall(bound.file.declaration(bound.index orelse return null), call) orelse return null;
+                if (value != .factory) return null;
+                break :blk value.factory;
+            };
+            const source = parent.factory_file.?;
+            const member = try factoryMemberDecl(file, source, parent.factory.?, mode.member.name);
+            const owner = try Program.Factory.structDecl(&source.program, member, .probe) orelse return null;
+            try s.visit(reached.items);
+            return .{ .record = try s.factoryLayout(try s.armScope(parent, member, owner)) };
+        }
         if (p.tag(call) != .field_call) return null;
         const enclosing: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
         try p.checkDecl(decl);

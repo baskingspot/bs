@@ -33,6 +33,53 @@ test "a sibling constant catches a fallible record constructor before passing th
     , "start", 42);
 }
 
+test "error union result contains a nested factory member with captured options" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { label: []const u8, width: u8 };
+        \\fn Table(comptime options: Options) type {
+        \\    return struct {
+        \\        pub const Row = struct { cells: [options.width]u8 };
+        \\    };
+        \\}
+        \\const Catalog = struct {
+        \\    pub const Small = Table(.{ .label = "small", .width = 3 });
+        \\};
+        \\const Page = struct {
+        \\    row: Catalog.Small.Row,
+        \\    fn init() error{Empty}!Page { return .{ .row = .{ .cells = .{ 1, 2, 42 } } }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const page = Page.init() catch return 1;
+        \\    return page.row.cells[2];
+        \\}
+    ;
+    gpa.free(try s.compile(source, "start"));
+}
+
+test "error union result contains a nested factory member specialized on another factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\const Tiny = Box(u8);
+        \\fn Table(comptime T: type) type {
+        \\    return struct { pub const Row = struct { cell: T }; };
+        \\}
+        \\const Small = Table(Tiny);
+        \\const Page = struct {
+        \\    row: Small.Row,
+        \\    fn init() error{Empty}!Page { return .{ .row = .{ .cell = .{ .value = 42 } } }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const page = Page.init() catch return 1;
+        \\    return page.row.cell.value;
+        \\}
+    ;
+    gpa.free(try s.compile(source, "start"));
+}
+
 test "fallible type parameter returns a nullable pointer to a local record" {
     var s = Session.init(gpa);
     defer s.deinit();
