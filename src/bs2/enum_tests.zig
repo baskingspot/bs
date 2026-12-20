@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum method on a union payload in a record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Token = @import("token.zig");
+        \\const Extra = union { none: void, expected: Token.Tag, offset: usize };
+        \\const ParseError = struct { extra: Extra };
+        \\fn read(e: ParseError) u8 { return e.extra.expected.symbol()[0]; }
+        \\export fn start() u8 {
+        \\    if (read(.{ .extra = Extra{ .expected = .a } }) != 'A') return 1;
+        \\    return read(.{ .extra = Extra{ .expected = .b } });
+        \\}
+        },
+        .{ .path = "token.zig", .bytes =
+        \\pub const Tag = enum(u8) {
+        \\    a = 7, b = 29,
+        \\    pub fn symbol(tag: Tag) []const u8 { return if (tag == .a) "A" else "B"; }
+        \\};
+        },
+    }, "start", 'B');
+}
+
 test "a tuple forwards a runtime union tag beside a slice" {
     var s = Session.init(gpa);
     defer s.deinit();

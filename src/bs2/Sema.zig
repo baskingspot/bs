@@ -774,6 +774,11 @@ const UnionType = struct {
         return value;
     }
 
+    fn valueEnum(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Enum {
+        const member = try ty.qualifiedPayload(s, ref) orelse return ty.payloadEnum(s, ref);
+        return if (member == .tag) member.tag.captured else null;
+    }
+
     fn qualifiedPayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         if (ty.file.program.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -792,7 +797,7 @@ const UnionType = struct {
             if (def.file.program.data(child).extended.opcode == .enum_decl) {
                 const e = try s.fileEnum(def.file, child, null);
                 try s.visit(reached.items);
-                return .{ .tag = .{ .file = def.file.path, .name = path.fields[path.fields.len - 1], .ty = e.tag, .inst = child } };
+                return .{ .tag = .{ .file = def.file.path, .name = path.fields[path.fields.len - 1], .ty = e.tag, .inst = child, .captured = e } };
             }
         }
         if (ty.kind == .tagged and def.ref.toIndex() == null) {
@@ -1074,7 +1079,7 @@ const UnionSlot = struct {
                 if (try s.loadSingleRecord(slot.ty.file, ptr, slot.ptr, slot.storage.payload_offset, slot.pointer_local)) |value| return value;
             }
         }
-        if (try slot.ty.payloadEnum(s, ty)) |e| return s.loadTag(slot.ptr, slot.storage.payload_offset, e);
+        if (try slot.ty.valueEnum(s, ty)) |e| return s.loadTag(slot.ptr, slot.storage.payload_offset, e);
         if (slot.ty.file == s.file and ty.toIndex() != null) if (try s.localUnion(ty)) |nested| {
             const ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset);
             return s.unionCopy(try s.unionSlot(nested, ptr));
@@ -20105,7 +20110,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     const p = &s.file.program;
     const operand = items[0].operand;
     const zir = &owner.file.program.zir;
-    if (try owner.payloadEnum(s, ty)) |e| {
+    if (try owner.valueEnum(s, ty)) |e| {
         payload.* = .{ .enum_value = .{ .ty = e, .ref = try s.enumFieldValue(e, operand, depth + 1) } };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
@@ -27816,6 +27821,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                         }
                     };
                     const f = try PointerLayout.recordMember(s, ty, index);
+                    if (try s.recordUnionSlot(obj.record, member, f, field.lhs)) |slot| return .{ .union_slot = slot };
                     const file = s.files.by_path.getIndex(ty.file).?;
                     const owner = s.files.by_path.values()[file];
                     const ns: Files.Namespace = .init(file, ty.inst, ty.name);
