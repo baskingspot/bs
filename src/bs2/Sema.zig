@@ -83586,6 +83586,12 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         try s.checkSliceNamespace(i, field.lhs);
         const empty = if (base.toIndex()) |idx| p.tag(idx) == .typeof_builtin and (p.result(p.blockBody(idx)) catch .none) == .empty_tuple else base == .empty_tuple_type;
         if (!empty) {
+            if (base.toIndex()) |query| if (p.tag(query) == .typeof_builtin) {
+                if (recordIdentity(try s.typeQuery(query, .{}))) |record| if (record.factory != null) {
+                    const ty = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature;
+                    return s.loadLocalMember(i, field.lhs, .{ .record_type = ty }, name);
+                };
+            };
             if (try s.qualifiedUnionTag(field.lhs, name)) |tag| return s.enumValue(i, tag, .{ .enum_literal = name });
             return s.rootLocal(i);
         }
@@ -83780,6 +83786,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             .local_storage = ptr.local,
         });
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
+        if (f.value == .layout_only) if (f.field.array_view) |view| {
+            return s.recordCopy(.{ .ty = view, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
+        };
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
         if (f.value == .optional_records) {
             const a = f.value.optional_records;

@@ -7285,6 +7285,31 @@ test "constant union projections check every initializer and keep the selected v
     try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "(result catch unreachable).first.n; }", "start"));
 }
 
+test "typeof a selected field resolves the member in its factory scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct {
+        \\    left: Cell(5),
+        \\    right: Cell(9),
+        \\    fn Cell(comptime width: comptime_int) type {
+        \\        return struct {
+        \\            value: @This().Word,
+        \\            const Word = @Int(.unsigned, width);
+        \\        };
+        \\    }
+        \\    fn bits(self: *Pair, comptime side: enum { left, right }) u8 {
+        \\        const T = @TypeOf(@field(self, @tagName(side))).Word;
+        \\        return @bitSizeOf(T);
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var pair: Pair = undefined;
+        \\    return pair.bits(.left) * 10 + pair.bits(.right);
+        \\}
+    , "start", 59);
+}
+
 test "a nested union switch captures a slice of its own records" {
     var s = Session.init(gpa);
     defer s.deinit();
