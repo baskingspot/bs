@@ -23484,6 +23484,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             };
             if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
             if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
+            if (s.pointerLocal(ptr)) |local| if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
             if (s.locals.get(ptr)) |local| {
                 if (local == .comptime_array and local.comptime_array.slots == .records and !local.comptime_array.slice) {
                     var copy = local.comptime_array;
@@ -38669,6 +38670,12 @@ fn loadPointer(s: *Sema, ptr: Pointer) !Local {
 }
 
 fn storeThrough(s: *Sema, ptr: Pointer, operand: Inst.Ref, depth: u32) !void {
+    if (ptr.ty.isWordPair()) {
+        if (ptr.is_volatile) return error.UnsupportedBody;
+        if (operand == .undef) return s.poisonElement(ptr.ptr, ptr.element());
+        const value = try s.wideValue(operand, depth, ptr.ty);
+        return s.storePair(ptr.ptr, 0, value.lo, value.hi);
+    }
     if (!ptr.is_volatile or ptr.ty == Program.zero_bit) return s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, operand, depth);
     const value = try s.aggregateScalar(.{ .integer = ptr.ty }, operand, depth);
     _ = try s.add(.{ .width = Program.storageWidth(ptr.ty), .kind = .{ .store = .{ .ptr = ptr.ptr, .offset = 0, .value = value, .is_volatile = true } } });
@@ -38851,9 +38858,13 @@ fn enumElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !@FieldTy
 }
 
 fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
-    if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.TypeMismatch;
+    const ty = switch (seq.elem) {
+        .scalar => |scalar| if (scalar == .integer) scalar.integer else return error.TypeMismatch,
+        .wide_integer => |wide| if (wide.ty.isWordPair()) wide.ty else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
     const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
-    var ptr: Pointer = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar.integer, .writable = writableElement(seq, base), .local_storage = seq.local_storage, .field_alignment = proof.alignment, .allow_zero = proof.allow_zero };
+    var ptr: Pointer = .{ .ptr = try s.elementPtr(seq, index), .ty = ty, .writable = writableElement(seq, base), .local_storage = seq.local_storage, .field_alignment = proof.alignment, .allow_zero = proof.allow_zero };
     if ((seq.array or seq.array_ptr) and ptr.ty == byte) {
         if (s.knownInt(.typed(usize_type, index))) |offset| {
             if (s.knownInt(.typed(usize_type, seq.len))) |len| ptr.remaining_bytes = @intCast(@min(len -| offset, std.math.maxInt(u32)));
@@ -47457,8 +47468,7 @@ fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
         const ptr = dest.pointer;
         try s.locals.put(s.arena, base, .{ .integer_slot = .{ .ptr = ptr.ptr, .ty = ptr.ty } });
         defer _ = s.locals.swapRemove(base);
-        const value = try s.wideValue(store.rhs, 0, ptr.ty);
-        return s.storePair(ptr.ptr, 0, value.lo, value.hi);
+        return s.storeThrough(ptr, store.rhs, 0);
     }
     try s.locals.put(s.arena, base, dest);
     defer _ = s.locals.swapRemove(base);
@@ -58709,13 +58719,17 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     }
                 };
                 if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
-                if (s.locals.get(s.pointerBase(ptr))) |local| switch (local) {
-                    inline .integer_slot, .comptime_pair => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
-                        .{ .small = slot.ty.shiftCount() }
+                if (s.pointerLocal(ptr)) |local| {
+                    const wide: ?Int = switch (local) {
+                        inline .integer_slot, .comptime_pair => |slot| slot.ty,
+                        .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
+                        else => null,
+                    };
+                    if (wide) |ty| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
+                        .{ .small = ty.shiftCount() }
                     else
-                        .{ .layout_int = slot.ty } },
-                    else => {},
-                };
+                        .{ .layout_int = ty } };
+                }
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },

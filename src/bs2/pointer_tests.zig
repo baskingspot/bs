@@ -10,6 +10,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer captures update both words of wide array elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type {
+        \\    return struct {
+        \\        items: [2]T,
+        \\        const Self = @This();
+        \\        pub const initial: Self = .{ .items = @splat(0x2a_00000000_00000007) };
+        \\        fn change(self: *Self) void {
+        \\            for (&self.items, 0..) |*word, i| {
+        \\                word.* ^= i + 1;
+        \\                word.* ^= 0x03_00000000_00000000;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\fn run(comptime P: type) u8 {
+        \\    var p = P.initial;
+        \\    p.change();
+        \\    if (p.items[0] != 0x29_00000000_00000006) return 1;
+        \\    if (p.items[1] != 0x29_00000000_00000005) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return run(Pair(u128)); }
+    , "start", 0);
+}
+
 test "array pointer diagnostics preserve child notes and check exports after comptime failures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
