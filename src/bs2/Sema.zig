@@ -43201,6 +43201,7 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
 
 fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope {
     const index = s.files.by_path.getIndex(path) orelse return error.UnknownNamespace;
+    if (inst == .main_struct_inst) return .{ .file_namespace = .init(index, inst, null) };
     const file = s.files.by_path.values()[index];
     if (file == s.file) {
         if (s.localMethodScope(inst)) |scope| return scope else |err| if (err != error.UnknownNamespace) return err;
@@ -83061,7 +83062,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 selected = value.function;
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj == .union_type or (obj == .nominal_type and obj.nominal_type.pointer_mutable == null)) {
+            if (obj == .struct_type or obj == .union_type or (obj == .nominal_type and obj.nominal_type.pointer_mutable == null)) {
                 const ty = s.nominalIdentity(obj) orelse return error.UnsupportedExpression;
                 scope = try s.containerMethodScope(ty.file.path, ty.index);
                 target = .decl(member);

@@ -5,6 +5,40 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "captured struct methods use the imported file or nested namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Widget = @import("Widget.zig");
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        fn read() u8 {
+        \\            var value = T.init(.{});
+        \\            value.n += 1;
+        \\            return @intCast(value.n);
+        \\        }
+        \\    };
+        \\}
+        \\const A = Reader(Widget.Small);
+        \\const B = Reader(Widget);
+        \\export fn start() u8 { return 10 * A.read() + B.read(); }
+    ;
+    const widget =
+        \\n: u64,
+        \\const Self = @This();
+        \\pub const Options = struct {};
+        \\pub fn init(_: Options) Self { return .{ .n = 2 }; }
+        \\pub const Small = struct {
+        \\    n: u8,
+        \\    pub fn init(_: Options) Small { return .{ .n = 4 }; }
+        \\};
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "Widget.zig", .bytes = widget },
+    }, "start", 53);
+}
+
 test "a returned record copies an imported field with a named default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
