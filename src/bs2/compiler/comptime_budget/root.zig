@@ -33,6 +33,7 @@ const Graph = struct {
     remaining: usize = initial_limit,
     limit: usize = initial_limit,
     wrappers: usize = 0,
+    initializer: bool = false,
 };
 
 pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
@@ -46,21 +47,22 @@ pub fn restore(b: *Budget, saved: Branches) void {
     b.branches = saved;
 }
 
-const Array = struct { branches: Branches, graph: ?Graph };
+const Initializer = struct { branches: Branches, graph: ?Graph };
 
-/// A file array's graph dies before the next array. Charge the caller once
-/// before saving its pool. Nested evaluations cannot replenish the pool.
-pub fn beginArray(b: *Budget, depth: usize) !Array {
-    const graph = if (depth == 0) blk: {
+/// A top-level array or a named record freezes its storage and releases
+/// its graph. A comptime call can request many such records. Charge each
+/// once, but don't grant another pool inside an initializer.
+pub fn beginInitializer(b: *Budget, kind: enum { array, named_record }, depth: usize) !Initializer {
+    const graph = if (!b.graph.initializer and (depth == 0 or kind == .named_record)) blk: {
         try b.chargeLowering();
         const saved = b.graph;
-        b.graph = .{};
+        b.graph = .{ .initializer = true };
         break :blk saved;
     } else null;
     return .{ .branches = b.beginDeclaration(default_quota), .graph = graph };
 }
 
-pub fn endArray(b: *Budget, saved: Array, outcome: enum { success, failure }) void {
+pub fn endInitializer(b: *Budget, saved: Initializer, outcome: enum { success, failure }) void {
     if (saved.graph) |graph| b.graph = graph;
     if (outcome == .success) b.restore(saved.branches);
 }
@@ -137,7 +139,7 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
                 try caller.work(&b, prefix);
                 b.branches.raise(1026);
                 caller.quota = 1026;
-                const saved = try b.beginArray(depth);
+                const saved = try b.beginInitializer(.array, depth);
                 var child: Model = .{};
                 if (depth == 0) {
                     caller.lowered += 1;
@@ -151,7 +153,7 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
                 b.branches.raise(1031);
                 child.quota = 1031;
                 try child.work(&b, if (success) 3 else 1032);
-                b.endArray(saved, if (success) .success else .failure);
+                b.endInitializer(saved, if (success) .success else .failure);
                 var after = if (depth == 0) caller else child;
                 after.quota = if (success) caller.quota else child.quota;
                 after.spent = if (success) caller.spent else child.spent;
@@ -162,12 +164,25 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
     }
 }
 
+test "named records release sibling graphs without replenishing nested initializers" {
+    var b: Budget = .{};
+    for (0..2) |_| {
+        const outer = try b.beginInitializer(.named_record, 1);
+        for (0..1024) |_| try b.chargeLowering();
+        const nested = try b.beginInitializer(.named_record, 2);
+        try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+        b.endInitializer(nested, .failure);
+        b.endInitializer(outer, .failure);
+    }
+    try std.testing.expectEqual(1022, b.graph.remaining);
+}
+
 test "nested restores cannot refund lowerings or grant the same increase twice" {
     for ([_]u32{ 1023, 1024, 1025, 1028, 8191, 8192, 8193, std.math.maxInt(u32) }) |requested| {
         var b: Budget = .{};
         var m: Model = .{};
         try m.work(&b, 1024);
-        try std.testing.expectError(error.BudgetExceeded, b.beginArray(0));
+        try std.testing.expectError(error.BudgetExceeded, b.beginInitializer(.array, 0));
         try m.check(b);
         const outer = b.beginDeclaration(2);
         m.quota = 2;
@@ -193,7 +208,7 @@ test "nested restores cannot refund lowerings or grant the same increase twice" 
         b.branches.raise(requested);
         m.quota = requested;
         try m.work(&b, m.ceiling() - 1000 + 1);
-        try std.testing.expectError(error.BudgetExceeded, b.beginArray(0));
+        try std.testing.expectError(error.BudgetExceeded, b.beginInitializer(.array, 0));
         try m.check(b);
     }
 }

@@ -6092,10 +6092,10 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
     const value = blk: {
-        const saved = try s.evaluation.budget.beginArray(s.evaluation.depth);
-        errdefer s.evaluation.budget.endArray(saved, .failure);
+        const saved = try s.evaluation.budget.beginInitializer(.array, s.evaluation.depth);
+        errdefer s.evaluation.budget.endInitializer(saved, .failure);
         const result = try s.evaluate(bound, root, node);
-        s.evaluation.budget.endArray(saved, .success);
+        s.evaluation.budget.endInitializer(saved, .success);
         break :blk result;
     };
     const array: Program.Array = switch (value.result) {
@@ -14786,10 +14786,13 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
     if (symbol) |key| {
-        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-        const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
-        s.evaluation.budget.restore(saved);
-        const frozen = result.result.record;
+        const frozen = blk: {
+            const saved = try s.evaluation.budget.beginInitializer(.named_record, s.evaluation.depth);
+            errdefer s.evaluation.budget.endInitializer(saved, .failure);
+            const result = try s.evaluation.evaluate(s, owner, value, .{ .record = .{ .ty = record, .local = false, .named_storage = true } });
+            s.evaluation.budget.endInitializer(saved, .success);
+            break :blk result.result.record;
+        };
         var tree: LiteralTree = .{};
         _ = try tree.reserve(s.arena, record.layout.size, record.layout.alignment);
         for (frozen.words.items) |word| {
