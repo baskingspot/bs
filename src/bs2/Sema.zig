@@ -43598,11 +43598,16 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
                 return value.borrows_local;
             };
             if (tagged.variants[index].resolved == null and r.publishesBorrow()) {
-                // Only a fresh result slot can receive a storage-only record directly.
-                // Keep the call's borrow even when the record lacks field codecs.
-                if (!tagged.has_slice or ptr != s.return_ptr or s.locals.contains(item.operand)) return error.UnsupportedUnionType;
+                if (!tagged.has_slice or s.locals.contains(item.operand)) return error.UnsupportedUnionType;
                 const i = item.operand.toIndex() orelse return error.UnsupportedUnionType;
-                if (!error_flow.isCall(p.tag(i))) return error.UnsupportedUnionType;
+                // A literal exposes each store, so the owner can reject a local
+                // borrow even when the destination belongs to the caller.
+                if (p.tag(i) == .validate_ptr_struct_init) {
+                    const fields = try (stores orelse return error.UnsupportedBody).record(&p.zir, i, try s.arena.alloc(aggregate.InitField, r.fields.len));
+                    return s.initRecord(ptr, base, r, fields, stores, depth + 1);
+                }
+                // Only a fresh result slot can receive a storage-only call directly.
+                if (ptr != s.return_ptr or !error_flow.isCall(p.tag(i))) return error.UnsupportedUnionType;
                 const dest = try s.fieldPtr(ptr, base);
                 const call = try s.callResult(i, depth + 1, .{ .record = r, .payload = dest });
                 if (call != .emitted or call.emitted.ty != .record or !r.sameType(call.emitted.ty.record)) return error.TypeMismatch;

@@ -6129,6 +6129,30 @@ test "a sibling union's record can borrow input bytes but not the callee's stack
     ++ tail, "start"));
 }
 
+test "a union record store into a caller lends static bytes but rejects a local escape" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = union(enum) {
+        \\    empty, active: Active,
+        \\    const Active = struct { bytes: []const u8 };
+        \\};
+        \\const Box = struct { state: State };
+        \\fn set(box: *Box) void {
+    ;
+    const tail =
+        \\    box.state = .{ .active = .{ .bytes = bytes } };
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box = .{ .state = .empty };
+        \\    set(&box);
+        \\    return box.state.active.bytes[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const bytes: []const u8 = \"*\";" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "var buf = [_]u8{42}; const bytes: []const u8 = &buf;" ++ tail, "start"));
+}
+
 test "a tagged result forwards nested record calls without publishing local slices" {
     var s = Session.init(gpa);
     defer s.deinit();
