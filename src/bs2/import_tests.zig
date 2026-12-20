@@ -1679,7 +1679,7 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         \\    return [2]T;
         \\}
     };
-    inline for (.{ "anyopaque", "u128" }, .{ "root.zig", "lib.zig" }, .{ "anyopaque", "[2]T" }) |arg, path, ty| {
+    inline for (.{ "anyopaque", "u256" }, .{ "root.zig", "lib.zig" }, .{ "anyopaque", "[2]T" }) |arg, path, ty| {
         const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\");\nexport fn main() u8 { const R = lib.make(" ++ arg ++ "); _ = R; return 0; }" };
         try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ root, lib }, "main"));
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;
@@ -1687,6 +1687,15 @@ test "unsupported generic types distinguish a caller argument from a returned ty
         const source = if (std.mem.eql(u8, path, root.path)) root.bytes else lib.bytes;
         try testing.expectEqualStrings(ty, source[d.span.start..d.span.end]);
     }
+    const wide: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 {
+        \\    const R = lib.make(u128);
+        \\    const a = R{ 17, 25 << 100 };
+        \\    return @truncate(a[0] + (a[1] >> 100));
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ wide, lib }, "main", 42);
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
         \\export fn main() u8 {

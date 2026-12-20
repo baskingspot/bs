@@ -4564,6 +4564,12 @@ pub const FixedArray = struct {
     fn layout(a: FixedArray) Layout {
         return a.elem.layout().array(a.len) catch unreachable;
     }
+
+    pub fn element(a: FixedArray) Element {
+        if (a.elem == .integer and a.elem.integer.isWordPair())
+            return .{ .wide_integer = .{ .ty = a.elem.integer, .layout = a.elem.layout() } };
+        return .{ .scalar = a.elem };
+    }
 };
 
 pub const ArrayInfo = struct {
@@ -4579,7 +4585,7 @@ pub const ArrayType = struct {
     sentinel: ?u64,
 
     pub fn asField(a: ArrayType) Record.FieldType {
-        return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+        return .{ .array = .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel } };
     }
 
     fn asRow(a: ArrayType) Element {
@@ -4869,7 +4875,7 @@ pub const Result = union(enum) {
         sentinel: ?u64 = null,
 
         pub fn fixed(a: FixedArray) ArrayPayload {
-            return .{ .elem = .{ .scalar = a.elem }, .len = a.len };
+            return .{ .elem = a.element(), .len = a.len };
         }
 
         fn vectors(v: Vector, len: u32) !ArrayPayload {
@@ -9734,7 +9740,7 @@ pub const Signature = struct {
                 },
                 .array => |a| {
                     sig.result = .{ .error_array = .{
-                        .payload = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
+                        .payload = .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
                         .errors = set,
                         .wrapper = if (spec.optional_payload) .optional else .plain,
                     } };

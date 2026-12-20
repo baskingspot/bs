@@ -104,6 +104,35 @@ test "a constant array loop passes an earlier call result to a comptime paramete
     , "start", 789);
 }
 
+test "reflected factory array fields preserve both words of a generic splat result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn init(comptime T: type) T {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var value: T = undefined;
+        \\            inline for (info.field_names, info.field_types) |name, Field| {
+        \\                @field(value, name) = init(Field);
+        \\            }
+        \\            return value;
+        \\        },
+        \\        .array => |info| return @splat(init(info.child)),
+        \\        .int => return @as(T, 0x1000000000000002a),
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\fn Item(comptime len: usize) type {
+        \\    return struct { data: [len]u128 };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = init(Item(2));
+        \\    if (a.data[0] != 0x1000000000000002a or a.data[1] != 0x1000000000000002a) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a factory method alias compares an optional call result across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

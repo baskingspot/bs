@@ -12444,7 +12444,13 @@ const LayoutQuery = struct {
             _ = try row.array(len);
             return .{ .type_value = .{ .vector_array = .{ .len = len, .inner = inner, .vector = v } } };
         }
-        const elem: Program.Scalar = if (child.is(.void_type)) .void_value else try child.scalar();
+        // Array sentinels still have only one word of storage.
+        const elem: Program.Scalar = if (child.is(.void_type))
+            .void_value
+        else if (ty.sentinel == .none)
+            try child.valueScalar()
+        else
+            try child.scalar();
         return .{ .type_value = .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } } };
     }
 
@@ -41320,7 +41326,7 @@ fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     const local = try s.findLocal(ref) orelse return null;
     if (local != .type_value) return null;
     return switch (local.type_value) {
-        .array => |a| .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
+        .array => |a| .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
         .vector_array => |a| .{ .elem = a.element(), .len = a.len, .sentinel = null },
         .record_array => |a| try s.recordArraySpec(a),
         .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
@@ -100291,7 +100297,7 @@ const AggregateJoin = struct {
         const array: LayoutQuery.ArraySpec = switch (j.peer) {
             .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
             .record_array => |a| .{ .elem = .{ .record = a.elem }, .len = a.len, .sentinel = null },
-            .array => |a| .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
+            .array => |a| .{ .elem = a.ty.element(), .len = a.ty.len, .sentinel = a.sentinel },
             else => unreachable,
         };
         // No arm's length definition dominates the join.
