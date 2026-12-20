@@ -33,6 +33,35 @@ test "a sibling constant catches a fallible record constructor before passing th
     , "start", 42);
 }
 
+test "error union result array length projects sibling factory options" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Options = struct { label: []const u8, width: u8, extra: u8 = 1 };
+        \\fn Table(comptime options: Options) type {
+        \\    return struct { pub const capacity = options.width + options.extra; };
+        \\}
+        \\const Catalog = struct {
+        \\    pub const Small = Table(.{ .label = "small", .width = 3 });
+        \\    pub const Large = Table(.{ .width = 5, .label = "large", .extra = 2 });
+        \\};
+        \\const Page = struct {
+        \\    cells: [size]u8,
+        \\    const size = Catalog.Small.capacity + Catalog.Large.capacity;
+        \\    fn init() error{Empty}!Page { return .{ .cells = "
+    ;
+    const tail =
+        \\".* }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const page = Page.init() catch return 0;
+        \\    return page.cells.len;
+        \\}
+    ;
+    gpa.free(try s.compile(head ++ "abcdefghijk" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "abcdefghij" ++ tail, "start"));
+}
+
 test "error union result contains a nested factory member with captured options" {
     var s = Session.init(gpa);
     defer s.deinit();

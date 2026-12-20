@@ -59068,6 +59068,12 @@ const PointerLayout = struct {
                     arg.* = .{ .literal = try p.integer(try p.scalarResult(argument, ref)) };
                     continue;
                 }
+                if (ref.toIndex()) |literal| if (p.tag(literal) == .struct_init) {
+                    const name = try callee.declName(param.ty.ref);
+                    const record = try callee.argumentRecord(name) orelse return error.UnsupportedSignature;
+                    arg.* = try p.literalOptions(s.symbols, callee, record, call.inst, argument);
+                    continue;
+                };
                 const ty = try callee.typeValue(param.ty.ref).scalar();
                 if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
                 var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };

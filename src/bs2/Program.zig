@@ -7437,7 +7437,7 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     return caller.literalOptions(arena, p, record, call, expr);
 }
 
-fn literalOptions(caller: *const Program, arena: Allocator, callee: *const Program, record: *const Record, call: Inst.Index, expr: []const Inst.Index) !Argument {
+pub fn literalOptions(caller: *const Program, arena: Allocator, callee: *const Program, record: *const Record, call: Inst.Index, expr: []const Inst.Index) !Argument {
     const init = (try caller.result(expr)).toIndex() orelse return error.TypeMismatch;
     for (expr[0 .. expr.len - 1]) |i| {
         if (i == init) continue;
