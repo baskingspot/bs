@@ -32662,7 +32662,24 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
         const ty = try s.typeQuery(i, .{});
         return ty;
     };
-    return null;
+    // A typed sibling enum constant is a receiver, not a namespace alias.
+    const scope = s.caller.enclosing orelse return null;
+    const i = ref.toIndex() orelse return null;
+    if (scope.factory == null or p.tag(i) != .decl_ref) return null;
+    const found = try s.caller.lookup(try p.declName(ref));
+    if (found != .sibling) return null;
+    const decl = p.zir.getDeclaration(found.sibling);
+    if (decl.kind != .@"const" or decl.type_body == null) return null;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = names.read(&p.zir, try p.result(decl.type_body.?), null, &fields) catch return null;
+    const ty = try s.namedEnum(path, true) orelse return null;
+    try p.checkDecl(decl);
+    const body = decl.value_body orelse return null;
+    const value = if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[0].toRef())
+        try s.enumValue(i, ty, try s.capturedScalar(scope.owner, body[0]))
+    else
+        try s.rootLocal(i);
+    return value;
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {

@@ -8978,6 +8978,41 @@ test "record pointer alignment calls a method of a prior comptime argument" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "double" ++ end, "start"));
 }
 
+const aligned_factory =
+    \\const A = enum(u6) {
+    \\    word = 2, pair = 3,
+    \\    fn pick(a: A) A { return a; }
+    \\    fn bytes(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+    \\};
+    \\fn View(comptime T: type, comptime unit: A) type {
+    \\    return struct {
+    \\        const alignment: A = A.pick(unit);
+    \\        const count = @sizeOf(T);
+    \\        const Ptr = *align(alignment.bytes()) T;
+    \\        fn get(p: *align(8) u32) error{Bad}!Ptr { return p; }
+    \\        fn array(p: *align(8) [4]u8) error{Bad}!*align(alignment.bytes()) [count]u8 { return p; }
+    \\    };
+    \\}
+    \\export fn start() usize {
+    \\    const V = View(u32,
+;
+
+test "fallible factory method returns an aligned pointer alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail = "); var n: u32 align(8) = 42; const p = V.get(&n) catch return 1; return @typeInfo(@TypeOf(p)).pointer.attrs.@\"align\".?; }";
+    try tests.checkSource(&s, aligned_factory ++ ".word" ++ tail, "start", 4);
+    try tests.checkSource(&s, aligned_factory ++ ".pair" ++ tail, "start", 8);
+}
+
+test "fallible factory method returns an aligned array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail = "); var buf: [4]u8 align(8) = undefined; const p = V.array(&buf) catch return 1; return p.len + @typeInfo(@TypeOf(p)).pointer.attrs.@\"align\".?; }";
+    try tests.checkSource(&s, aligned_factory ++ ".word" ++ tail, "start", 8);
+    try tests.checkSource(&s, aligned_factory ++ ".pair" ++ tail, "start", 12);
+}
+
 test "factory slice alignment follows edits to a sibling block's enum field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

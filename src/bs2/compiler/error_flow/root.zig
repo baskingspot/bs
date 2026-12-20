@@ -220,8 +220,9 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
         },
         .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
         .ptr_type => {
-            // Program validates the entire dimension expression with generic.fixedArray.
-            if (body.len >= 2 and zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
+            // Alignment expressions may follow the array. Program checks both expressions.
+            const child = zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type;
+            if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .array_type)
                 return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false };
             try optionalChild(zir, body, ref);
         },
