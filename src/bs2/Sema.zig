@@ -17094,30 +17094,33 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.factory == null and bound.field == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
             switch (owner.tag(result)) {
-                .field_call => {
-                    const index = bound.index orelse break :probe;
-                    try owner.checkDecl(bound.decl);
-                    const value = try s.fileTypeCall(bound.file.declaration(index), result) orelse break :probe;
-                    try s.visit(walk.reached.items);
-                    return value;
+                .field_call => {},
+                .call, .block, .block_inline, .switch_block, .field_ptr_load => {
+                    var reached: std.ArrayList(Files.Namespace) = .empty;
+                    const selected = s.files.selectedBody(s.arena, owner, body, &reached) catch |err| switch (err) {
+                        error.OutOfMemory, error.MissingFile => return err,
+                        else => break :probe,
+                    };
+                    const alias = s.files.factoryAliasTarget(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
+                        error.OutOfMemory, error.MissingFile => return err,
+                        else => break :probe,
+                    } orelse break :probe;
+                    if (try s.resolvedFactoryScope(alias, &reached)) |factory| {
+                        try owner.checkDecl(bound.decl);
+                        try s.visit(walk.reached.items);
+                        try s.visit(reached.items);
+                        return .{ .factory = factory };
+                    }
+                    // A wrapper can forward arguments instead of returning a struct directly.
+                    if (owner.tag(result) != .call) break :probe;
                 },
-                .call, .block, .block_inline, .switch_block, .field_ptr_load => {},
                 else => break :probe,
             }
-            var reached: std.ArrayList(Files.Namespace) = .empty;
-            const selected = s.files.selectedBody(s.arena, owner, body, &reached) catch |err| switch (err) {
-                error.OutOfMemory, error.MissingFile => return err,
-                else => break :probe,
-            };
-            const alias = s.files.factoryAliasTarget(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
-                error.OutOfMemory, error.MissingFile => return err,
-                else => break :probe,
-            } orelse break :probe;
-            const factory = try s.resolvedFactoryScope(alias, &reached) orelse break :probe;
+            const index = bound.index orelse break :probe;
             try owner.checkDecl(bound.decl);
+            const value = try s.fileTypeCall(bound.file.declaration(index), result) orelse break :probe;
             try s.visit(walk.reached.items);
-            try s.visit(reached.items);
-            return .{ .factory = factory };
+            return value;
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {

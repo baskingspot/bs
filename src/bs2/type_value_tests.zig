@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported factory alias forwards a narrow integer across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const rows =
+        \\fn Grid(comptime width: u11, comptime base: u8) type {
+        \\    return struct { pub const size = width; pub const extra = base; };
+        \\}
+        \\fn Rows(comptime width: u11) type { return Grid(width, 31); }
+        \\pub const Large = Rows(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\export fn start() u16 {
+        \\    const A = rows.Large;
+        \\    return A.size + A.extra;
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes = rows ++ "256);" },
+    };
+    try tests.checkFiles(&s, &files, "start", 287);
+    files[1].bytes = rows ++ "127);";
+    try tests.checkFiles(&s, &files, "start", 158);
+}
+
 test "anonymous factory arguments select explicit and default namespace types" {
     var s = Session.init(gpa);
     defer s.deinit();
