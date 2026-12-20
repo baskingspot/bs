@@ -742,9 +742,16 @@ test "switch arms accept nested unary float operations" {
         \\    };
         \\    return value;
         \\}
+        \\fn transform(x: anytype) @TypeOf(x) {
+        \\    return switch (@typeInfo(@TypeOf(x))) {
+        \\        .float => @log2(x),
+        \\        else => x,
+        \\    };
+        \\}
         \\export fn main() u8 {
         \\    if (tolerance(.approx, -0x1p-10) != 0x1p-5) return 1;
         \\    if (tolerance(.overflow, 0x1p-10) != 0x1p-4) return 2;
+        \\    if (transform(@as(f64, 32)) != 5 or transform(@as(u8, 7)) != 7) return 3;
         \\    return 42;
         \\}
     );
