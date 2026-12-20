@@ -3609,12 +3609,18 @@ test "reflected callback names preserve opaque pointers, slices, named enums and
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\const Future = opaque {};
+        \\const Group = struct { state: u32 };
         \\const Mode = enum { read, write };
-        \\const Ops = struct { call: *const fn (*anyopaque, []const u8, Mode) ?[*]u8 };
+        \\const Ops = struct { call: *const fn (*anyopaque, []const u8, *Future, Mode, *const Group) ?[*]u8 };
         \\fn check(ops: Ops) u8 {
         \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const params = @typeInfo(ptr.child).@"fn".param_types;
+        \\    if (params[2].? != *Future) return 3;
+        \\    if (params[3].? != Mode) return 4;
+        \\    if (params[4].? != *const Group) return 5;
         \\    const name = @typeName(ptr.child);
-        \\    const expected = "fn (*anyopaque, []const u8, root.Mode) ?[*]u8";
+        \\    const expected = "fn (*anyopaque, []const u8, *root.Future, root.Mode, *const root.Group) ?[*]u8";
         \\    if (name.len != expected.len) return 1;
         \\    inline for (expected, 0..) |c, i| if (name[i] != c) return 2;
         \\    return 42;

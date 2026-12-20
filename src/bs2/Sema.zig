@@ -89783,14 +89783,21 @@ fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionTy
             slot.* = .{ .function_pointer_type = .{ .callback = sig.aggregate_info[index].callback } };
             continue;
         }
-        if (sig.named_params.isSet(index)) {
+        if (sig.named_params.isSet(index) and !sig.passing[index].isSingle()) {
             const e = resolved.enums[index] orelse return error.UnsupportedSignature;
             // Optional enums share the same declaration but not the parameter type.
             if (try resolved.signature.callbackScalarParameter(index) != .integer) return error.UnsupportedSignature;
             slot.* = .{ .enum_type = e };
             continue;
         }
-        const arg = sig.parameter(index);
+        var arg = resolved.signature.parameter(index);
+        if (arg.passing.isSingle() and arg.elem == .record) {
+            // Reflection needs the same declaration identity even when the layout is known.
+            const record = arg.elem.record;
+            if (record.factory != null or record.reified != null) return error.UnsupportedSignature;
+            const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+            arg.elem = .{ .incomplete = &file.program.zir.instructions.items(.data)[@backingInt(record.inst)] };
+        }
         if (sig.optional_pointers.isSet(index)) {
             slot.* = try optionalPointerShape(arg.singleType()) orelse return error.UnsupportedSignature;
         } else if (arg.passing.isSingle() and (arg.elem == .scalar or arg.elem == .incomplete)) {
