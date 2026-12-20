@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory method passes a sibling alias of an imported record as a type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const list = @import("list.zig");
+        \\fn alignment(comptime T: type) usize { return @alignOf(T); }
+        \\fn Pool(comptime Item: type) type {
+        \\    return struct {
+        \\        const Link = list.Node;
+        \\        pub const size = @max(@sizeOf(Link), @sizeOf(Item));
+        \\        pub fn run() usize { return alignment(Link); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Pool(u16).run() + Pool(u16).size; }
+    };
+    var list: Session.Source = .{ .path = "list.zig", .bytes =
+        \\pub const Node = struct {
+        \\    next: ?*Node = null,
+        \\    pub fn empty(n: Node) bool { return n.next == null; }
+        \\};
+    };
+    try tests.checkFiles(&s, &.{ root, list }, "start", 16);
+    list.bytes = "pub const Node = struct { value: u32, tag: u8 };";
+    try tests.checkFiles(&s, &.{ root, list }, "start", 12);
+}
+
 test "generic pointer receivers resolve the nested declaration before the file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

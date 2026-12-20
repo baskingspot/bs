@@ -12435,6 +12435,9 @@ const LayoutQuery = struct {
                 if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
+                if (p.tag(i) == .decl_val) if (q.scalar) |ctx| {
+                    if (try q.sema.siblingRecordAlias(q.file, ref, ctx.walk)) |bound| return q.recordLayout(bound.elem.record);
+                };
                 if (q.scalar == null and q.sema.file == q.file and p.tag(i) == .decl_val) {
                     if (q.sema.caller.context(q.sema.symbols)) |c| {
                         if (try c.factory.isSelf(p, ref)) try q.sema.bindLocal(ref);
@@ -37713,6 +37716,23 @@ fn recordFromPath(s: *Sema, target: names.Path) !?ImportedRecord {
         error.ExpectedNamespace, error.UnsupportedSignature => return null,
         else => return err,
     };
+}
+
+// Start the alias in its lexical scope, but take layout and identity from
+// the defining record. The caller owns the namespace visits, including replay.
+fn siblingRecordAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !?ImportedRecord {
+    const scope = walk.container orelse return null;
+    const p = &file.program;
+    const path = names.Path.decl(try p.declName(ref));
+    _ = try namespace.siblingDecl(&p.zir, scope, path) orelse return null;
+    var origin: Files.Origin = .empty;
+    const ns = s.files.bindScoped(.alias, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
+        error.ExpectedNamespace => return null,
+        else => return err,
+    } orelse return null;
+    const owner = s.files.by_path.values()[ns.file];
+    const record = try owner.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &walk.reached) orelse return null;
+    return .{ .ns = ns, .elem = .{ .record = record } };
 }
 
 fn localOwner(s: *const Sema) ?Inst.Index {
@@ -68529,6 +68549,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             if (try s.importPath(ref)) |path| {
                 if (path.fields.len == 0) if (try s.file.recordTypeArgument(path.start.decl)) |ty| return .{ .record_type = ty };
                 if (try s.recordFromPath(path)) |bound| return s.namedRecordArgument(bound.ns, bound.elem.record);
+            } else if (p.tag(i) == .decl_val) {
+                var walk: ScalarWalk = .lexical(s);
+                if (try s.siblingRecordAlias(s.file, ref, &walk)) |bound| {
+                    try s.visit(walk.reached.items);
+                    return s.namedRecordArgument(bound.ns, bound.elem.record);
+                }
             }
         }
     }
