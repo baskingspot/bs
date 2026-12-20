@@ -60735,19 +60735,20 @@ fn loopOwner(s: *Sema, base: Inst.Ref) ?*RecordValue {
     return owner;
 }
 
-// An earlier read can observe a setter on the previous trip. Seed only
-// owned receivers with a known local source. Leave unresolved arguments
-// and caller-owned records to finishBorrows and the retention graph.
-pub fn loopReceiver(s: *Sema, inst: Inst.Index) void {
-    const p = &s.file.program;
-    const call = p.zir.extraData(Inst.FieldCall, p.data(inst).pl_node.payload_index);
-    const receiver = s.locals.get(call.data.obj_ptr) orelse return;
+pub fn loopReceiver(s: *Sema, ref: Inst.Ref, start: usize, count: u32) void {
+    const receiver = s.locals.get(ref) orelse return;
     if (receiver != .record) return;
-    const base = receiver.record.writer orelse return;
+    s.seedLoopBorrow(receiver.record.writer orelse return, start, count);
+}
+
+// A read before a setter or replacement can see the previous iteration's
+// backing. Mark only owned records with a known local source. The normal
+// store and call checks still reject unanticipated borrows.
+fn seedLoopBorrow(s: *Sema, base: Inst.Ref, start: usize, count: u32) void {
     const owner = s.loopOwner(base) orelse return;
     if (!owner.ty.hasBorrow(.descriptor)) return;
     var buf: [Program.max_parameters]Inst.Ref = undefined;
-    const args = p.arguments(call.end, call.data.flags.args_len, &buf) catch return;
+    const args = s.file.program.arguments(start, count, &buf) catch return;
     for (args) |arg| {
         const value = s.locals.get(s.recordSource(arg)) orelse continue;
         switch (value) {
@@ -60859,7 +60860,11 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
     }
     if (s.cursorAt(store.lhs) != null) return .cursor;
     if (iteration.isCounter(p.zir, store)) return .ignore;
-    if (tag == .alloc or tag == .alloc_mut or tag == .alloc_comptime_mut or tag == .resolve_inferred_alloc) return .ignore;
+    if (tag == .alloc or tag == .alloc_mut or tag == .alloc_comptime_mut or tag == .resolve_inferred_alloc) {
+        const rhs = store.rhs.toIndex() orelse return .ignore;
+        if (p.callBodies(rhs)) |call| s.seedLoopBorrow(store.lhs, call.start, call.count);
+        return .ignore;
+    }
     return error.UnsupportedBody;
 }
 
@@ -74796,15 +74801,9 @@ const CallStorage = struct {
 // branches and lazy declarations have not been selected.
 fn argumentProjections(s: *Sema, i: Inst.Index) !void {
     const p = &s.file.program;
-    const start, const count = switch (p.tag(i)) {
-        inline .call, .field_call => |tag| blk: {
-            const call = p.zir.extraData(if (tag == .call) Inst.Call else Inst.FieldCall, p.data(i).pl_node.payload_index);
-            break :blk .{ call.end, call.data.flags.args_len };
-        },
-        else => return,
-    };
-    for (0..count) |index| {
-        for (p.argumentBody(start, count, index)) |step| {
+    const call = p.callBodies(i) orelse return;
+    for (0..call.count) |index| {
+        for (p.argumentBody(call.start, call.count, index)) |step| {
             if (p.tag(step) != .field_ptr_load) continue;
             _ = try s.recordProjection(step.toRef());
         }

@@ -12377,6 +12377,17 @@ fn literalMemberName(p: *const Program, ref: Inst.Ref) !?[]const u8 {
     return bytes[@intCast(lo)..@intCast(hi)];
 }
 
+pub fn callBodies(p: *const Program, i: Inst.Index) ?struct { start: usize, count: u32, receiver: ?Inst.Ref } {
+    switch (p.tag(i)) {
+        inline .call, .field_call => |kind| {
+            const Call = if (kind == .call) Inst.Call else Inst.FieldCall;
+            const call = p.zir.extraData(Call, p.data(i).pl_node.payload_index);
+            return .{ .start = call.end, .count = call.data.flags.args_len, .receiver = if (kind == .field_call) call.data.obj_ptr else null };
+        },
+        else => return null,
+    }
+}
+
 pub fn argumentBody(p: *const Program, start: usize, count: u32, index: usize) []const Inst.Index {
     const ends = p.zir.extra[start..][0..count];
     const offset = if (index == 0) count else ends[index - 1];

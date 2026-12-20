@@ -150,18 +150,16 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             if (target == updates.block) has_break = true;
             if (target == updates.continue_block) w.has_continue = true;
         },
-        inline .call, .field_call => |tag| {
-            if (tag == .field_call) bindings.loopReceiver(inst);
-            const Call = if (tag == .call) Inst.Call else Inst.FieldCall;
-            const call = p.zir.extraData(Call, p.data(inst).pl_node.payload_index);
-            const count = call.data.flags.args_len;
-            if (count == 0) continue;
+        .call, .field_call => {
+            const call = p.callBodies(inst).?;
+            if (call.count == 0) continue;
+            if (call.receiver) |ref| bindings.loopReceiver(ref, call.start, call.count);
             // Argument bodies are contiguous after their end offsets. A
             // fallback inside one still transfers to the enclosing loop.
-            const end = p.zir.extra[call.end + count - 1];
+            const end = p.zir.extra[call.start + call.count - 1];
             var args = updates;
             args.ends_break = false;
-            args.parts = .{ p.zir.bodySlice(call.end + count, end - count), &.{} };
+            args.parts = .{ p.zir.bodySlice(call.start + call.count, end - call.count), &.{} };
             if (try w.walk(input, args, bindings, depth + 1)) has_break = true;
         },
         .store_node => {

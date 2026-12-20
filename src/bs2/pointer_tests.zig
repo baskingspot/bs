@@ -2551,6 +2551,32 @@ test "a record copied across a back edge borrows the call input, not the result 
     try tests.checkSource(&s, good, "start", 42);
 }
 
+test "a loop carries the backing of a replacement record across earlier reads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct {
+        \\    items: []const u8,
+        \\    fn init(bytes: []const u8) View { return .{ .items = bytes }; }
+        \\};
+        \\export fn start() u8 { return read("!")[0]; }
+        \\fn read(input: []const u8) []const u8 {
+        \\    var view: View = undefined;
+        \\    var i: u8 = 0;
+    ;
+    const loop = "while (i < 2) : (i += 1) {";
+    const local = head ++ "var buf = [_]u8{ input[0], 42 };" ++ loop;
+    const use = "if (i == 1 and view.items[1] == 42) return \"*\";";
+    const lend = "if (i == 1) return view.items;";
+    const end = "} return input; }";
+    inline for (.{ ".init", "View.init" }) |init| {
+        const assign = "view = " ++ init;
+        try tests.checkSource(&s, local ++ use ++ assign ++ "(&buf);" ++ end, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(local ++ lend ++ assign ++ "(&buf);" ++ end, "start"));
+        try tests.checkSource(&s, head ++ loop ++ lend ++ assign ++ "(input);" ++ end, "start", '!');
+    }
+}
+
 test "a nested record assignment updates both a prior alias and the original bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
