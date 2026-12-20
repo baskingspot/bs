@@ -7598,12 +7598,18 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
 }
 
 fn guardedValueBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
-    if (stmts.len < 2 or tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
+    if (stmts.len == 0) return null;
     const branch_ast = tree.fullIf(stmts[0]) orelse return null;
     if (branch_ast.error_token != null) return null;
+    if (stmts.len == 1) {
+        const fallback = branch_ast.ast.else_expr.unwrap() orelse return null;
+        var buf: [2]Ast.Node.Index = undefined;
+        const arm = tree.blockStatements(&buf, fallback) orelse &.{fallback};
+        if (arm.len == 0 or tree.nodeTag(arm[arm.len - 1]) != .@"break") return null;
+    } else if (tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
     var buf: [2]Ast.Node.Index = undefined;
     const arm = tree.blockStatements(&buf, branch_ast.ast.then_expr) orelse &.{branch_ast.ast.then_expr};
-    if (branch_ast.payload_token == null and arm.len <= 1) return null;
+    if (stmts.len > 1 and branch_ast.payload_token == null and arm.len <= 1) return null;
     return if (arm.len != 0 and tree.nodeTag(arm[arm.len - 1]) == .@"break") branch_ast else null;
 }
 
@@ -7634,6 +7640,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         const cond = try p.conditional(block);
         // A nested label can consume the break itself and fall through.
         if (valueTarget(p, cond.yes) != @backingInt(inst)) break;
+        if (statements.len == 1 and valueTarget(p, cond.no) != @backingInt(inst)) break;
         const edge = try s.conditionBranch(block, cond.condition, depth);
         if (edge == .known) {
             if (!try s.statementBranches(block, branch_ast, cond, .{ .edge = edge }, result, depth)) {
@@ -7669,9 +7676,10 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             s.locals = try locals.clone(s.arena);
             defer s.restoreLocals(locals);
             if (branch_ast.ast.else_expr.unwrap()) |node| {
-                if (try s.selectedStatements(block, node, cond.no, result, depth)) return error.UnsupportedBody;
+                const exits = try s.selectedStatements(block, node, cond.no, result, depth);
+                if (exits != (statements.len == 1)) return error.UnsupportedBody;
             } else if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) return error.UnsupportedBody;
-            if (!try s.lowerStatements(statements[1..], body[pos + 1 ..], result, depth + 1)) return error.UnsupportedBody;
+            if (statements.len > 1 and !try s.lowerStatements(statements[1..], body[pos + 1 ..], result, depth + 1)) return error.UnsupportedBody;
             if (pending != s.early_returns.items.len) return error.UnsupportedBody;
             const value = s.locals.get(inst.toRef()) orelse return error.UnsupportedBody;
             if (pointer_value) |*addr| {

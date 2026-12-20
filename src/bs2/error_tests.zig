@@ -425,6 +425,31 @@ test "labeled null recovery runs only for the selected optional enum error" {
     , "start", 42);
 }
 
+test "both branches break to one value label and try bypasses its join" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(n: u32) !void { if (n == 99) return error.Bad; }
+        \\fn pick(n: u32) !u32 {
+        \\    const ident = blk: {
+        \\        if (n > 10) {
+        \\            try step(n);
+        \\            break :blk n + 1;
+        \\        } else {
+        \\            break :blk n;
+        \\        }
+        \\    };
+        \\    return ident;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = pick(38) catch return 0;
+        \\    const b = pick(3) catch return 0;
+        \\    const c = pick(99) catch return a + b;
+        \\    return c;
+        \\}
+    , "start", 42);
+}
+
 test "generic indirect error arguments keep the payload and remap the status" {
     var s = Session.init(gpa);
     defer s.deinit();
