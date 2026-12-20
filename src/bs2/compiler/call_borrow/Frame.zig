@@ -450,6 +450,30 @@ const local = result + 1;
 // Only stack addresses can receive the mark. It travels with the copy
 // exposed by a checked call, not the original owner or unrelated stores.
 const loan: u32 = 1 << 31;
+
+// An allocator context is either one exact field of an input record
+// (slot:offset), or a local arena (high bit and allocation index). Only
+// the former can identify storage after substitution into another frame.
+const Owner = enum(u32) {
+    none = 0xffffffff,
+    _,
+
+    const stack = 1 << 31;
+
+    fn isLocal(owner: Owner) bool {
+        return owner != .none and @backingInt(owner) & stack != 0;
+    }
+
+    fn identify(values: []const Address) Owner {
+        if (values.len == 0) return .none;
+        const p = values[0];
+        for (values[1..]) |other| if (!p.eql(other)) return .none;
+        if (p.offset != .zero or p.first != .direct) return .none;
+        if (p.base >= local and p.arena_context) return @fromBackingInt(stack | p.allocation());
+        if (p.base >= outside or @backingInt(p.via) >= 0x10000) return .none;
+        return @fromBackingInt((p.base << 16) | @backingInt(p.via));
+    }
+};
 const Address = struct {
     base: Ref,
     // One load uses via alone. Two use first then via, so a counter
@@ -473,6 +497,8 @@ const Address = struct {
     // A handle word describes one store into a local wrapper. A backing
     // candidate or a load from it can cross calls before we see that store.
     allocator: enum { none, handle, backing, contents } = .none,
+    owner: Owner = .none,
+    arena_context: bool = false,
 
     // After the first load, any second load and all deeper loads
     // together denote exactly the descendants of that first pointer.
@@ -488,7 +514,8 @@ const Address = struct {
     inline fn sameSource(p: Address, q: Address) bool {
         return p.base == q.base and p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
-            p.fragment_only == q.fragment_only and p.allocator == q.allocator;
+            p.fragment_only == q.fragment_only and p.allocator == q.allocator and
+            p.owner == q.owner and p.arena_context == q.arena_context;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -668,6 +695,7 @@ pub const Node = struct {
     body: ?*const Frame,
     allocator_wrapper: ?u8 = null,
     allocator_input: bool = false,
+    arena_allocator: bool = false,
     library: bool,
     loan_roots: []const Loan = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
@@ -699,6 +727,12 @@ pub const Summary = struct {
 
     pub fn closed(s: Summary) bool {
         return !s.unknown and !s.escapes;
+    }
+
+    // A self-store still defeats a strict privacy proof, but does not
+    // transfer the loan to another owner. Other escapes set the minimum.
+    pub fn containsLoans(s: Summary) bool {
+        return !s.unknown and s.first_escaped_alloc == std.math.maxInt(Ref);
     }
 
     // With only a by-value Allocator input, a table in a fresh extent is
@@ -787,6 +821,7 @@ const Scan = struct {
     outputs: Set = .empty,
     intermediate: Set = .empty,
     children: Set = .empty,
+    contexts: Set = .empty,
     copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
 
     const Allocation = struct {
@@ -854,6 +889,7 @@ const Scan = struct {
     const Applied = struct { receiver: Address, effect: Effect, guarded: bool, expanded: bool, requires: ?Guard };
 
     fn repeated(s: *Scan, c: Call, args: []const Ref, e: Effect) bool {
+        if (e.to.owner != .none or e.from.owner != .none) return false;
         if (e.from.base != e.to.base or e.from.base >= args.len) return false;
         // Only two indirect paths can produce a large cross product.
         if (e.from.via == .direct or e.to.via == .direct) return false;
@@ -974,6 +1010,8 @@ const Scan = struct {
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
+                old.to.owner == e.to.owner and old.from.owner == e.from.owner and
+                (e.from.owner == .none or old.to.data == e.to.data) and
                 old.to.field_key == e.to.field_key and
                 old.to.destinationPath() == e.to.destinationPath() and old.from.via == e.from.via and
                 (e.to.via != .direct or old.to.offset == e.to.offset) and
@@ -1083,12 +1121,24 @@ const Scan = struct {
                 s.memory_version += 1;
             }
         } else if (from.base < local) {
+            // Publishing a local arena's backing to a symbol, caller or
+            // result also publishes the handle stored in that backing.
+            if (from.owner.isLocal() and from.owner != to.owner and (to.data or to.base != outside)) {
+                const arena = @backingInt(from.owner) & ~@as(u32, Owner.stack);
+                s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, arena);
+                s.summary.guarded_escape = true;
+            }
             try s.expose(to, from);
         } else {
-            s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
-            s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
+            // The arena owns the copy of its own handle. This discharges
+            // the call's loan only; the frame still wrote a stack address.
+            const self_store = to.base == outside and to.allocator == .backing and to.owner != .none and to.owner == Owner.identify(&.{from});
+            if (!self_store) {
+                s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
+                s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
+                s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());
+            }
             s.summary.escapes = true;
-            s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());
             s.allocations[from.allocation()].reach = .escaped;
             // Saving a local address is a problem for this frame. It does
             // not write the values inside the object to that same slot.
@@ -1110,8 +1160,19 @@ const Scan = struct {
 
     fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
         into.clearRetainingCapacity();
+        const owner: Owner = blk: {
+            if (p.owner == .none or p.owner.isLocal()) break :blk .none;
+            const slot = @backingInt(p.owner) >> 16;
+            if (slot >= args.len) return error.TooComplex;
+            s.contexts.clearRetainingCapacity();
+            const offset: Offset = @fromBackingInt(@backingInt(p.owner) & 0xffff);
+            for (s.values[args[slot]].items) |arg| try s.read(&s.contexts, arg.shift(offset), false);
+            break :blk Owner.identify(s.contexts.items);
+        };
         if (p.base >= outside) {
-            try into.append(s.scratch, p);
+            var a = p;
+            a.owner = owner;
+            try into.append(s.scratch, a);
             return;
         }
         if (p.base >= args.len) return error.TooComplex;
@@ -1152,6 +1213,7 @@ const Scan = struct {
         for (into.items) |actual| {
             const value = if (p.allocator == .backing) backing(actual) orelse continue else actual;
             into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
+            if (p.owner != .none) into.items[kept].owner = owner;
             kept += 1;
         }
         into.items.len = kept;
@@ -1239,10 +1301,17 @@ const Scan = struct {
                         if (c.allocator) |op| {
                             if (op == .alloc or op == .remap) {
                                 // A remap can also reuse the original extent, added below.
-                                try s.add(step.dst, .{ .base = outside, .allocator = .backing });
+                                const owner: Owner = for (targets) |target| {
+                                    if (!nodes[target].library) break .none;
+                                } else if (targets.len == 0) .none else Owner.identify(s.values[args[0]].items);
+                                try s.add(step.dst, .{ .base = outside, .allocator = .backing, .owner = owner });
                                 s.inputs.clearRetainingCapacity();
                                 for (s.values[args[0]].items) |ctx| try s.descendants(&s.inputs, ctx, false);
-                                for (s.inputs.items) |p| try s.add(step.dst, (backing(p) orelse continue).shift(.any));
+                                for (s.inputs.items) |p| {
+                                    var a = backing(p) orelse continue;
+                                    a.owner = owner;
+                                    try s.add(step.dst, a.shift(.any));
+                                }
                                 if (op == .remap) for (s.values[args[1]].items) |p| try s.add(step.dst, p.shift(.any));
                             }
                         }
@@ -1262,6 +1331,9 @@ const Scan = struct {
                                 };
                                 if (!private and s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
+                                if (nodes[target].arena_allocator and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
+                                    input.arena_context = input.base >= local and input.offset == .zero;
+                                };
                                 if (s.inputs.items.len == 0) continue;
                                 // unlockStderr resets this one descriptor. Model it
                                 // as a local writer so a copy of its buffer still

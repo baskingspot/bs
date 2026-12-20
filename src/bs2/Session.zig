@@ -1776,9 +1776,10 @@ const Snapshot = struct {
             };
             try taken.put(scratch, target, {});
         };
-        for (units, nodes) |*u, *node| {
+        for (units, nodes, s.units.keys()) |*u, *node, key| {
             node.* = .{
                 .body = u.frame,
+                .arena_allocator = std.mem.eql(u8, key, import_path.std_prefix ++ "heap/ArenaAllocator.zig:allocator"),
                 .allocator_wrapper = u.retention.allocator_wrapper,
                 .allocator_input = u.retention.allocator_input,
                 .loan_roots = u.retention.loan_roots.items,
@@ -1853,7 +1854,7 @@ const Snapshot = struct {
                 if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
-                const closed = if (u.retention.check_frame != null) frame.closed() else !frame.unknown and !frame.loan_escapes;
+                const closed = if (u.retention.check_frame != null) frame.containsLoans() else !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(lent);
                 if (!closed or published.count() != 0) {
@@ -2080,7 +2081,7 @@ const Snapshot = struct {
                 const frame = erased.?[i];
                 const loans_closed = !frame.unknown and !frame.loan_escapes;
                 if (expanded.scope == .receiver and loans_closed) continue;
-                const closed = if (expanded.scope == .records) loans_closed else frame.closed();
+                const closed = if (expanded.scope == .records) loans_closed else frame.containsLoans();
                 if (closed and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(u.retention.lent_inputs).count() == 0) continue;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);

@@ -1243,6 +1243,79 @@ test "returning a method's success slice checks which storage survived the call"
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "an expanded call rechecks an arena handle store on replay" {
+    const root =
+        \\const std = @import("std");
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Reader = struct { bytes: []u8, prefix: [2]u8 };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var arena = std.Arena{};
+        \\    var buf = [_]u8{ 7, 19 };
+        \\    var reader = makeReader(&buf);
+        \\    put(arena.allocator());
+        \\    const r = parse(.{ .ptr = null }, &reader) catch return 1;
+        \\    return r.bytes[1] + r.count;
+        \\}
+        \\fn makeReader(bytes: []u8) Reader {
+        \\    return .{ .bytes = bytes, .prefix = .{ 5, 16 } };
+        \\}
+        \\inline fn parse(h: Handle, reader: *Reader) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .bytes = view(reader), .count = reader.bytes[0] + reader.prefix[1] };
+        \\}
+        \\fn view(r: *Reader) []const u8 { return r.bytes; }
+        \\fn put(a: std.A) void {
+        \\    const slot: *usize = @ptrCast(@alignCast(a.make()));
+        \\    slot.* = @intFromPtr(a.ptr);
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "}" },
+        .{ .path = "std:std.zig", .bytes =
+        \\pub const A = @import("mem/Allocator.zig");
+        \\pub const Arena = @import("heap/ArenaAllocator.zig");
+        },
+        .{ .path = "std:heap/ArenaAllocator.zig", .bytes =
+        \\const A = @import("../mem/Allocator.zig");
+        \\space: [8]u8 align(8) = undefined,
+        \\pub fn allocator(self: *@This()) A {
+        \\    return .{ .ptr = self, .vtable = &.{ .alloc = take } };
+        \\}
+        \\fn take(ctx: *anyopaque, n: usize, alignment: u8, ra: usize) ?[*]u8 {
+        \\    _ = n; _ = alignment; _ = ra;
+        \\    const self: *@This() = @ptrCast(@alignCast(ctx));
+        \\    return &self.space;
+        \\}
+        },
+        .{ .path = "std:mem/Allocator.zig", .bytes =
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\const VTable = struct { alloc: *const fn (*anyopaque, usize, u8, usize) ?[*]u8 };
+        \\pub fn make(a: @This()) [*]u8 {
+        \\    return a.vtable.alloc(a.ptr, 8, 3, 0) orelse unreachable;
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    for ([_][:0]const u8{
+        root ++ "saved = @intFromPtr(a.ptr); }",
+        root ++ "saved = @intFromPtr(slot); }",
+    }) |escape| {
+        files[0].bytes = escape;
+        try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.beginFiles(&files, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    files[0].bytes = root ++ "slot.* = 0; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
 test "local handle and external slice backing have distinct lifetimes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

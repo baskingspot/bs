@@ -1272,6 +1272,62 @@ test "Allocator.free requires one handle, the free slot and five arguments, and 
     };
 }
 
+test "a guarded helper can store an arena handle in the arena's own allocation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The factory writes the receiver into the caller's allocator record.
+    const factory = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 3);
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+    const f: ir.Function = .{
+        .values = &.{
+            buffer,
+            buffer,
+            buffer,
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 2, .len = 2 } } },
+        },
+        .arguments = &.{ 0, 1, 1, 2 },
+        .blocks = &.{.{ .end = 5, .exit = .{ .ret = 4 } }},
+        .result = .qword,
+    };
+    try f.validate();
+    const bindings: []const struct { call_ref: ?ir.Ref } = &.{ .{ .call_ref = 3 }, .{ .call_ref = 4 } };
+    const caller = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
+    const Case = enum { own, unrelated, global };
+    for (std.enums.values(Case)) |case| {
+        errdefer print("case={t}\n", .{case});
+        const helper = try allocatorCall(a, .alloc, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 4, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = if (case == .global) 7 else 6, .offset = 0, .value = if (case == .unrelated) 1 else 2 } } },
+        }, &.{ 2, 5, 5, 5 }, 5);
+        // Replay the same bodies after changing each target and restoring it.
+        const Target = enum { arena, other_factory, custom };
+        for ([_]Target{ .arena, .other_factory, .custom, .arena }) |target| {
+            const actual = try Frame.solve(a, testing.allocator, &.{
+                .{ .body = null, .library = target != .custom, .targets = &.{} },
+                .{ .body = factory, .library = true, .targets = &.{}, .arena_allocator = target != .other_factory },
+                .init(helper, &.{&.{0}}),
+                .init(caller, &.{ &.{1}, &.{2} }),
+            });
+            try testing.expectEqual(case == .own and target == .arena, actual[3].consumes(false));
+            try testing.expect(!actual[3].closed());
+        }
+    }
+}
+
 test "Allocator.alloc can return a pointer into the buffer supplied by its caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
