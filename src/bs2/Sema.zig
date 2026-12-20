@@ -47542,7 +47542,7 @@ const PointerLayout = struct {
 
     // A sibling factory's declaration isn't a file-level symbol. Bind its
     // parameters by ZIR identity, and keep the layout local to this call.
-    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const member, const call = try siblingCall(p, ns.container, ref) orelse return null;
@@ -47554,16 +47554,19 @@ const PointerLayout = struct {
         var params: [Program.max_parameters]Program.generic.Parameter = undefined;
         const spec = try Program.generic.decodeAt(p.zir, method.function, &params, &site, &.{});
         for (spec.params) |param| if (!param.is_comptime or param.ty != .ref or param.isTypeArgument()) return error.UnsupportedSignature;
-        const args = try s.arena.alloc(Program.Argument, spec.params.len);
+        const args = try s.symbols.alloc(Program.Argument, spec.params.len);
         try p.factoryArguments(spec, args, file, s.arena, call, s.files, reached) orelse return error.UnsupportedSignature;
-        var instance: Program.Factory = .init(.{ .local = .{ .source = s.caller.source(), .prefix = s.caller.symbol } }, owner, info.param_body[0..args.len], args);
-        const layout = try factoryFields(s, .init(ns.file, owner, null), &instance, reached);
+        const instance = try s.symbols.create(Program.Factory);
+        instance.* = .init(.{ .local = .{ .source = p.tree.getNodeSource(p.zir.getDeclaration(member).src_node), .prefix = file.path } }, owner, info.param_body[0..args.len], args);
+        const child: Files.Namespace = .init(ns.file, owner, null);
+        const layout = try factoryFields(s, child, instance, reached);
         // An extent alone cannot describe embedded borrows.
-        for (layout.fields) |field| switch (field.value) {
+        for (layout.fields) |part| switch (part.value) {
             .scalar => {},
             .array => |a| if (a.elem != .scalar) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
+        if (field) |dest| dest.array_view = try layout.materialize(s, child, .value);
         return layout.layout;
     }
 
@@ -47603,7 +47606,7 @@ const PointerLayout = struct {
                 const specialized = if (order != .auto) null else if (tag == .field_call)
                     try specializedLayout(s, file, walk.container, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
                 else
-                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), &reached);
+                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, &reached);
                 layout.* = specialized orelse blk: {
                     field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                     break :blk field.factory.?.layout;
@@ -47656,11 +47659,11 @@ const PointerLayout = struct {
                     layout.* = try elem.layout().array(len);
                 } else {
                     // An undefined array of named elements needs only its extent.
-                    const elem = try siblingFactoryLayout(s, ns, array.elem_type, &reached) orelse
-                        try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
+                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, null, &reached);
+                    const elem = specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
                     layout.* = try elem.array(len);
                     field.array_len = len;
-                    field.value = .{ .array_storage = .{ .layout = layout.* } };
+                    field.value = .{ .array_storage = .{ .layout = layout.*, .copy = if (specialized != null) .plain else .unsupported } };
                     try optionalRecords(file, scope, array.elem_type, layout.*, field);
                 }
             } else if (tag == .array_type_sentinel) {

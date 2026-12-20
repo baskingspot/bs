@@ -30,6 +30,35 @@ test "a named extern union honors reduced alignment inside an imported record" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "a partial record copy preserves bytes in both sibling factory specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tree = struct {
+        \\    slots: [3]Level(2),
+        \\    single: Level(3),
+        \\    mark: u8,
+        \\    fn Level(comptime n: usize) type {
+        \\        return struct { x: [1 << n]u16 = @splat(1) };
+        \\    }
+        \\};
+        \\fn make() !Tree {
+        \\    var v: Tree = undefined;
+        \\    v.mark = 1;
+        \\    const bytes: [*]u8 = @ptrCast(&v);
+        \\    bytes[1] = 11;
+        \\    bytes[33] = 29;
+        \\    return v;
+        \\}
+        \\export fn start() u8 {
+        \\    var v = make() catch return 0;
+        \\    v.mark += 1;
+        \\    const bytes: [*]const u8 = @ptrCast(&v);
+        \\    return v.mark + bytes[1] + bytes[33];
+        \\}
+    , "start", 42);
+}
+
 test "sibling factory array dimensions use each call's captured integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
