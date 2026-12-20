@@ -50,6 +50,38 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "a copied argument closes a publication only for the field with static storage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A private helper saves one field to a global. Its caller copies a
+    // record containing three addresses with different lifetimes.
+    const fields = [_]Place{ .global, .local, .caller };
+    const caller = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 8, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 16, .value = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    }, &.{3}, 7);
+    for (fields, 0..) |saved, i| {
+        const helper = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = @intCast(i * 8) } } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 4);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(summaries[0].published(null).isSet(0));
+        try testing.expectEqual(saved == .global, summaries[1].closesCall(caller, 0));
+        try testing.expect(!summaries[1].closesCall(caller, 1));
+    }
+}
+
 test "copying input bytes and saving the input address have different loan effects" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

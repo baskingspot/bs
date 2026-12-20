@@ -1779,17 +1779,18 @@ const Snapshot = struct {
     }
 
     // Recheck all call sites, including reused ones. A private function
-    // may publish a literal even when its signature also accepts stack data.
-    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs) bool {
+    // can publish static storage even when its signature accepts stack data.
+    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
         if (std.mem.findScalar(u8, name, ':') == null or s.units.getPtr(name).?.aliases.items.len != 0) return false;
         if (s.entry) |entry| if (std.mem.eql(u8, entry, name)) return false;
         for (s.data.values()) |data| for (data.pointers) |ptr| {
             if (std.mem.eql(u8, ptr.target, name)) return false;
         };
         var found = false;
-        for (s.units.values()) |*u| for (u.bindings(), u.relocations) |*dep, r| {
+        for (s.units.values(), frames) |*u, summary| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
             if (!std.mem.eql(u8, r.target, name)) continue;
-            if (r.kind != .call or !slots.subsetOf(dep.static_inputs)) return false;
+            if (r.kind != .call) return false;
+            if (!slots.subsetOf(dep.static_inputs) and !summary.closesCall(u.frame, binding)) return false;
             found = true;
         };
         return found;
@@ -1821,7 +1822,7 @@ const Snapshot = struct {
                 // Sema tracks returned borrows, including indirect returns.
                 const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(lent);
                 if (!closed or published.count() != 0) {
-                    if (!closed or !s.staticCallers(name, published)) {
+                    if (!closed or !s.staticCallers(name, published, frames.?)) {
                         if (live == null) live = try s.runtimeSymbols(scratch, queue);
                         if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                     }

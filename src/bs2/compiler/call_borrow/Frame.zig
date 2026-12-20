@@ -600,6 +600,17 @@ pub const Summary = struct {
         return !s.unknown and !s.escapes;
     }
 
+    // Substitution can resolve fields of a copied argument that the call
+    // instruction alone cannot identify as static. Require the call to be
+    // present (trap-only paths are omitted), with no transfers left over.
+    pub fn closesCall(s: Summary, body: ?*const Frame, binding: usize) bool {
+        if (!s.closed() or s.effects.items.len != 0) return false;
+        for ((body orelse return false).calls) |call| {
+            if ((call.binding orelse continue) == binding) return true;
+        }
+        return false;
+    }
+
     pub fn consumes(s: Summary, expanded: bool) bool {
         return !s.unknown and !s.guarded_escape and !(expanded and s.store_escape) and s.first_escaped_alloc >= s.expanded_copy_end;
     }

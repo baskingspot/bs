@@ -11511,12 +11511,15 @@ test "an expanded writer can publish static inputs only while every caller suppl
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s, head ++ "return first + run(\"!\"); }", "start", 82);
+    const global = "var storage = [_]u8{33};" ++ head ++ "return first + run(&storage); }";
+    try tests.checkSource(&s, global, "start", 82);
     const edit = head ++ "var bytes = [_]u8{33}; return first + run(&bytes); }";
     try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
     var fresh = Session.init(testing.allocator);
     defer fresh.deinit();
     try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, global, "start", 82);
 }
 
 test "an expanded loop forwards bytes but cannot publish the writer through a handle" {
