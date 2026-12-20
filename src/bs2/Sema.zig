@@ -63415,6 +63415,7 @@ fn selectedCaptureDecl(s: *Sema, decl: Program.Decl) !?Inst.Ref {
     const selected = try s.typeSwitch(sw) orelse return error.UnsupportedSignature;
     defer s.endSelection(sw, selected);
     const result = try selected.expression(p.zir, sw);
+    if (namespace.structIndex(&p.zir, result) != null) return result;
     if (Program.generic.captureSlot(p.zir, result.toIndex() orelse return null) == null) return null;
     return result;
 }
@@ -63423,7 +63424,10 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, arg);
-    if (try s.selectedCapture(ref)) |capture| return s.typeArgument(call, capture, returns_names, saved, depth + 1);
+    if (try s.selectedCapture(ref)) |capture| {
+        if (namespace.structIndex(&p.zir, capture)) |owner| return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
+        return s.typeArgument(call, capture, returns_names, saved, depth + 1);
+    }
     if (ref.toIndex()) |sw| if (p.tag(sw) == .switch_block) {
         if (try s.typeSwitch(sw)) |sel| {
             defer s.endSelection(sw, sel);

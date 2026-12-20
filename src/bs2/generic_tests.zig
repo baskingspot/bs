@@ -29,6 +29,29 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "factory switch exposes the selected struct schema to a generic call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Fields(comptime T: type) type {
+        \\    return struct {
+        \\        const Elem = switch (@typeInfo(T)) {
+        \\            .@"struct" => T,
+        \\            .@"union" => |u| struct {
+        \\                const Tag = u.tag_type.?;
+        \\                tags: Tag,
+        \\                data: u32,
+        \\            },
+        \\            else => unreachable,
+        \\        };
+        \\        fn count() usize { return len(Elem); }
+        \\    };
+        \\}
+        \\fn len(comptime T: type) usize { return @typeInfo(T).@"struct".field_names.len; }
+        \\export fn start() usize { return Fields(union(enum) { a: u8, b: u32, c: void }).count(); }
+    , "start", 2);
+}
+
 test "anonymous type argument resolves an imported enum field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
