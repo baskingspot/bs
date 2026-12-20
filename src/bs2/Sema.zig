@@ -16879,6 +16879,9 @@ fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDec
     if ((bound.index == null and bound.owner == null) or decl.kind != .@"const" or decl.linkage != .normal) return null;
     const ty = decl.type_body orelse return null;
     const initializer = decl.value_body orelse return null;
+    // A builtin type cannot name an enum. Leave its initializer to the
+    // scalar walk, which can resolve conditions in the enclosing factory.
+    if ((try p.result(ty)).toIndex() == null) return null;
     // A failed selector probe must leave the declaring namespace last for recordConstant.
     const original_len = reached.items.len;
     var matched = false;

@@ -22760,3 +22760,18 @@ test "factory method parameter captures a local record alias" {
         \\}
     , "start", 42);
 }
+
+test "factory scalar initializer selects on a sibling constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime wide: bool) type {
+        \\    return struct {
+        \\        const enabled = wide;
+        \\        const width: usize = if (enabled) 7 else 3;
+        \\        fn next(i: usize) usize { return i + width; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intCast(Table(true).next(1) * 4 + Table(false).next(2)); }
+    , "start", 37);
+}
