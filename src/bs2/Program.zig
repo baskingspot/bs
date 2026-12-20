@@ -7305,7 +7305,8 @@ pub const Signature = struct {
         };
     }
 
-    pub fn checkCallbackParams(sig: *const Signature, p: *const Program, proto: generic.Prototype, actual: *const Signature, resolver: anytype) !void {
+    pub fn checkCallbackParams(sig: *const Signature, p: *const Program, proto: generic.Prototype, resolved: anytype, resolver: anytype) !void {
+        const actual = &resolved.signature;
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);
         // The prototype decoder accepts only the default convention and .c.
@@ -7316,6 +7317,8 @@ pub const Signature = struct {
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
+            // A union and a usize share a carrier, not a source type.
+            if (try resolver.checkCallbackUnion(sig, ty, resolved.unions[i], actual.passing[i])) continue;
             if (ty == .parameter and sig.instance[ty.parameter] == .type_arg and sig.instance[ty.parameter].type_arg == .single_pointer) {
                 const expected = try sig.instance[ty.parameter].type_arg.single_pointer.address();
                 const got = actual.parameter(i);
@@ -7382,8 +7385,9 @@ pub const Signature = struct {
         }
     }
 
-    pub fn checkCallback(sig: *const Signature, p: *const Program, proto: generic.Prototype, actual: *const Signature, resolver: anytype, source: ?Files.Decl) !void {
-        try sig.checkCallbackParams(p, proto, actual, resolver);
+    pub fn checkCallback(sig: *const Signature, p: *const Program, proto: generic.Prototype, resolved: anytype, resolver: anytype, source: ?Files.Decl) !void {
+        try sig.checkCallbackParams(p, proto, resolved, resolver);
+        const actual = &resolved.signature;
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);
         if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {

@@ -5333,7 +5333,7 @@ fn callbackAlias(s: *Sema, file: *const Files.File, index: usize, call: ?Program
     const actual = try s.namedDeclSignature(method);
     if (actual.result_enum != null) return error.UnsupportedSignature;
     const proto = spec.result.prototype;
-    try sig.checkCallback(p, proto, &actual.signature, &named, method);
+    try sig.checkCallback(p, proto, &actual, &named, method);
     if (borrowsEnum(args)) {
         const info = p.zir.getFnInfo(proto.func);
         for (info.param_body[0..actual.signature.count], 0..) |param, i| {
@@ -19262,7 +19262,7 @@ const NamedParams = struct {
 
     // Direct calls can keep the known tag in the expansion. Callbacks and
     // optionals use a pointer to a private snapshot including the runtime tag.
-    const UnionArg = struct {
+    pub const UnionArg = struct {
         fields: *const UnionType,
         optional: bool,
         value: Local = undefined,
@@ -19379,6 +19379,20 @@ const NamedParams = struct {
         const func = (try p.result(decl.decl.value_body orelse return error.TypeMismatch)).toIndex() orelse return error.TypeMismatch;
         if (!p.zir.getFnInfo(func).inferred_error_set) return error.TypeMismatch;
         return params.sema.frameErrors(decl, false);
+    }
+
+    pub fn checkCallbackUnion(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type, actual: ?*UnionArg, passing: pointer.Passing) !bool {
+        const expected: ?*const UnionType = if (ty == .parameter) switch (sig.instance[ty.parameter]) {
+            .inline_local => switch (params.inline_locals[ty.parameter].*) {
+                .union_type => |u| u,
+                else => null,
+            },
+            .inline_union => |u| try params.sema.namedUnion(u.file, u.index),
+            else => null,
+        } else null;
+        const got = actual orelse return if (expected == null) false else error.TypeMismatch;
+        if (passing != .value or got.optional or got.fields != expected) return error.TypeMismatch;
+        return true;
     }
 
     pub fn checkCallbackPointer(params: *NamedParams, actual: *const Program.Signature, index: usize, expected: Program.Element, writable: bool) !void {
@@ -71255,11 +71269,18 @@ fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
     return actual.signature;
 }
 
-fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.Signature, result_enum: ?*const Enum, enums: @FieldType(NamedParams, "enums") } {
+const NamedSignature = struct {
+    signature: Program.Signature,
+    result_enum: ?*const Enum = null,
+    enums: @FieldType(NamedParams, "enums") = @splat(null),
+    unions: @FieldType(NamedParams, "unions") = @splat(null),
+};
+
+fn namedDeclSignature(s: *Sema, decl: Files.Decl) !NamedSignature {
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing };
     var site: Program.generic.Site = .declaration;
     const actual = decl.file.program.resolveFunction(s.symbols, decl.decl, &.{}, null, &named, decl.context(s.symbols), &site) catch |err| return s.signatureFailure(decl, site, err);
-    return .{ .signature = actual.signature, .result_enum = named.result, .enums = named.enums };
+    return .{ .signature = actual.signature, .result_enum = named.result, .enums = named.enums, .unions = named.unions };
 }
 
 fn checkPrototypeConvention(s: *Sema, file: *const Files.File, node: Ast.Node.Index, func: Inst.Index) !void {
@@ -76183,7 +76204,7 @@ const ArgumentBinding = struct {
                 break :blk .{ .function = coerced };
             }
             if (try s.externArgument(arg, depth + 1)) |f| {
-                try sig.checkCallback(callee, proto, f.signature, named, null);
+                try sig.checkCallback(callee, proto, &NamedSignature{ .signature = f.signature.* }, named, null);
                 const local = try s.arena.create(Local);
                 local.* = .{ .extern_function = f };
                 named.inline_locals[index] = local;
@@ -76210,12 +76231,12 @@ const ArgumentBinding = struct {
                     if (callee.tag(result) != .decl_val and callee.tag(result) != .field_ptr_load) return error.UnsupportedSignature;
                     const expected = try named.signatureType(ref);
                     if (expected != .enum_type or expected.enum_type != ty) return error.TypeMismatch;
-                    try sig.checkCallbackParams(callee, proto, actual, named);
+                    try sig.checkCallbackParams(callee, proto, &resolved, named);
                     break :blk .{ .function = key };
                 }
                 // A noreturn callback needs a view so @TypeOf sees the destination result.
                 if (actual.result != .never) {
-                    try sig.checkCallback(callee, proto, actual, named, source);
+                    try sig.checkCallback(callee, proto, &resolved, named, source);
                     break :blk .{ .function = key };
                 }
             }
@@ -78555,7 +78576,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
                 return err;
             };
-            try sig.checkCallback(callee, spec.?.result.prototype, &try s.declSignature(source), &named, source);
+            const callback_sig = try s.namedDeclSignature(source);
+            if (callback_sig.result_enum != null) return error.UnsupportedSignature;
+            try sig.checkCallback(callee, spec.?.result.prototype, &callback_sig, &named, source);
             return .{ .function = key };
         }
         // Expansion must not make ordinary runtime arguments comptime-known.

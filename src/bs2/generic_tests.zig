@@ -55,6 +55,28 @@ test "generic fallible identity preserves pointer slice elements" {
     , "start", 42);
 }
 
+test "a callback parameter keeps the nominal union type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const A = union(enum) { n: u8, empty: void };
+        \\const B = union(enum) { n: u8, empty: void };
+        \\fn apply(comptime T: type, comptime op: fn (T) u8) u8 {
+        \\    _ = op;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return apply(A, read); }
+        \\fn read(x:
+    ;
+    // No call inside apply can catch a missed signature mismatch.
+    const tail = ") u8 { _ = x; return 0; }";
+    try tests.checkSource(&s, source ++ "A" ++ tail, "start", 42);
+    inline for (.{ "B", "usize", "?A", "*const A" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.compile(source ++ ty ++ tail, "start"));
+    }
+    try tests.checkSource(&s, source ++ "A" ++ tail, "start", 42);
+}
+
 test "a return type captures a method selected by an enum literal" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
