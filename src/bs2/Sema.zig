@@ -67949,9 +67949,10 @@ const ArgumentBinding = struct {
             if (value.optional_single.local_storage) frame.local.data = true;
             return named.inlineLocal(index, value);
         }
-        if (!param.is_comptime and value == .optional_record and !value.optional_record.ty.hasBorrow(.any)) {
+        if (!param.is_comptime and value == .optional_record) {
             // A nullable payload address represents the whole value, not a
             // pointer parameter. Keep its presence and record type together.
+            if (value.optional_record.borrows_local) frame.local.data = true;
             return named.inlineLocal(index, value);
         }
         if (value == .optional_slice) {
