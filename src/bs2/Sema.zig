@@ -28845,6 +28845,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return .{ .incomplete_pointer = .{ .ptr = addr.ptr, .identity = null, .writable = writable, .local = addr.local, .base = addr.base } };
                 }
                 if ((ty.passing == .writable or ty.passing == .read_only) and ty.elem.toIndex() != null) {
+                    if (try s.reflectedPointerChild(try p.typeOperand(ty.elem))) |child|
+                        return s.singleConversion(i, cast.operand, depth, .scalar(try child.scalar(), ty.passing));
                     if (cast.operand.toIndex()) |op| if (p.tag(op) == .optional_payload_unsafe) {
                         var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
                         const child = try params.pointerIdentity(try p.typeOperand(ty.elem));
@@ -30856,9 +30858,10 @@ fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
 fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
     const params = try s.arena.alloc(names.Function.Param, f.params.len);
     for (f.params, params) |param, *slot| {
-        const name = if (param.ty) |ty| blk: {
-            if (ty.* != .type_value) return error.UnsupportedExpression;
-            break :blk try s.typeSpelling(ty.type_value);
+        const name = if (param.ty) |ty| switch (ty.*) {
+            .type_value => |t| try s.typeSpelling(t),
+            .enum_type => |e| try s.containerName(e.key.file, e.key.index),
+            else => return error.UnsupportedExpression,
         } else "anytype";
         slot.* = .{ .ty = name, .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
     }
@@ -30870,13 +30873,17 @@ fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
         inferred_from = try s.arena.print("{s}.{s}", .{ prefix, origin.file.program.zir.nullTerminatedString(origin.name) });
         result = result.error_union_type.payload;
     }
-    if (result.* != .type_value) return error.UnsupportedExpression;
+    const result_name = switch (result.*) {
+        .type_value => |t| try s.typeSpelling(t),
+        .optional_pointer_type => |ptr| try s.arena.print("?{s}", .{try s.typeSpelling(ptr.runtimeType() orelse return error.UnsupportedExpression)}),
+        else => return error.UnsupportedExpression,
+    };
     return .{
         .params = params,
         .variadic = f.varargs,
         .convention = if (f.convention == .auto) null else @tagName(f.convention),
         .inferred_from = inferred_from,
-        .result = try s.typeSpelling(result.type_value),
+        .result = result_name,
     };
 }
 
@@ -35520,7 +35527,7 @@ fn pointerSource(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
         return .{ .pointer = try s.globalPointer(binding) };
     };
     if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
-        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended, .try_ptr, .block => true,
+        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended, .@"try", .try_ptr, .block => true,
         else => false,
     }) {
         const address = try s.infer(ref, depth + 1, null);
@@ -35605,16 +35612,22 @@ fn alignmentValue(s: *Sema, ref: Inst.Ref) !Program.Alignment {
     return s.pointerAlignment(try s.file.program.typeOperand(ref));
 }
 
-fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
+fn reflectedPointerChild(s: *Sema, ref: Inst.Ref) !?Program.TypeValue {
     const p = &s.file.program;
-    const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    const ref = try p.typeOperand(operand);
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child")) {
             if (try s.infoOwner(field.lhs)) |info| if (info == .pointer_info) return info.pointer_info.child;
         }
     };
+    return null;
+}
+
+fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
+    const p = &s.file.program;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const ref = try p.typeOperand(operand);
+    if (try s.reflectedPointerChild(ref)) |child| return child;
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type)
         return (try query.pointerOrOptionalType(ref, 0)).?;
     if (namespace.structIndex(&p.zir, ref)) |owner| {
@@ -70129,7 +70142,7 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
         .single, .many, .descriptor_ptr => if (!direct) return false,
         .record_pointer => |ptr| {
             if (!direct) return false;
-            if (ptr.optional and ptr.array_len == null) continue;
+            if (ptr.array_len == null) continue;
             if (ptr.array_scalar == null or ptr.writable) return false;
         },
         .slice => |view| if (view.elem != .scalar) return false,
@@ -80726,17 +80739,27 @@ fn coerceExtern(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, i: I
 
 fn callbackPrototype(s: *Sema, sig: *const Program.Signature) !*const FunctionType {
     if (sig.named_result != null) return error.UnsupportedSignature;
+    const resolved = try s.callbackParams(sig);
     const params = try s.arena.alloc(FunctionType.Param, sig.count);
     for (params, 0..) |*param, index| {
-        if (!sig.runtime(index) or sig.named_params.isSet(index) or sig.callbacks.isSet(index)) return error.UnsupportedSignature;
+        if (!sig.runtime(index) or sig.callbacks.isSet(index)) return error.UnsupportedSignature;
         const slot = try s.arena.create(Local);
+        param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = false };
+        if (sig.named_params.isSet(index)) {
+            const e = resolved.enums[index] orelse return error.UnsupportedSignature;
+            // Optional enums share the same declaration but not the parameter type.
+            if (try resolved.signature.callbackScalarParameter(index) != .integer) return error.UnsupportedSignature;
+            slot.* = .{ .enum_type = e };
+            continue;
+        }
         const arg = sig.parameter(index);
-        if (arg.passing.isSingle() and arg.elem == .scalar and !sig.optional_pointers.isSet(index)) {
+        if (arg.passing.isSingle() and (arg.elem == .scalar or arg.elem == .incomplete) and !sig.optional_pointers.isSet(index)) {
             var ptr = Program.Result.Single.init(arg.elem, arg.passing);
             ptr.alignment = arg.alignment;
             slot.* = .{ .type_value = ptr.typeValue() };
+        } else if (arg.passing.isSlice() and arg.elem == .scalar and arg.elem.scalar == .integer and arg.sentinel_bits == null and !sig.optional_pointers.isSet(index)) {
+            slot.* = .{ .type_value = .{ .pointer = try pointer.Info.fromPassing(arg.elem.scalar.integer, arg.passing, arg.alignment) } };
         } else slot.* = .{ .type_value = try scalarTypeValue(try sig.callbackScalarParameter(index)) };
-        param.* = .{ .ty = slot, .is_comptime = false, .is_noalias = false };
     }
     const result = try s.arena.create(Local);
     result.* = switch (sig.result) {
@@ -82336,6 +82359,14 @@ const RecordAttributes = struct {
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
         const ty = binding.type_value;
         if (ty == .vector and body == null) return .{ .inline_optional = try s.wrapWide(ty, null) };
+        if (ty == .single_pointer and body == null) {
+            const addr = try ty.single_pointer.address();
+            return .{ .inline_optional = .{ .optional_single = try s.nullSingle(.{
+                .child = addr.pointee(),
+                .passing = addr.passing,
+                .nested = false,
+            }) } };
+        }
         if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
             .elem = .{ .scalar = ty.array.ty.elem },
             .len = ty.array.ty.len,

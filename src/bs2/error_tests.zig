@@ -1028,6 +1028,54 @@ test "an immediate tuple lends a captured record with many and optional pointers
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].data); return 40; } var saved: usize = 0;", "start"));
 }
 
+test "an immediate tuple lends a captured record with a required record pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { n: u8 };
+        \\const View = struct { node: *Node };
+        \\fn get(p: *Node) error{Empty}!View { return .{ .node = p }; }
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| return read(.{v}) else |_| return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var node = Node{ .n = 42 };
+        \\    return check(get(&node));
+        \\}
+        \\fn read(args: anytype) u8 {
+    ;
+    try tests.checkSource(&s, head ++ "return args[0].node.n; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0].node); return 0; } var saved: usize = 0;", "start"));
+}
+
+test "try assigns a reflected pointer field only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { data: *u8 };
+        \\fn get(p: *u8, ok: bool) error{Empty}!*u8 {
+        \\    if (!ok) return error.Empty;
+        \\    return p;
+        \\}
+        \\fn read(p: *u8, ok: bool) error{Empty}!u8 {
+        \\    const fields = @typeInfo(View).@"struct";
+        \\    const T = fields.field_types[0];
+        \\    if (fields.field_attrs[0].defaultValue(T) != null) return error.Empty;
+        \\    const info = @typeInfo(T).pointer;
+        \\    var view: View = undefined;
+        \\    view.data = try get(p, ok);
+        \\    const src: *info.child = view.data;
+        \\    return src.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var b: u8 = 42;
+        \\    const n = read(&b, true) catch return 1;
+        \\    _ = read(&b, false) catch return n;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "forwarding a fallible record distinguishes a local descriptor from its backing" {
     var s = Session.init(gpa);
     defer s.deinit();

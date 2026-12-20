@@ -2292,6 +2292,24 @@ test "a C callback field keeps its reflected prototype and alignment across edit
     try tests.checkSource(&s, good, "probe", 42);
 }
 
+test "reflected callback names preserve opaque pointers, slices, named enums and optional many pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { read, write };
+        \\const Ops = struct { call: *const fn (*anyopaque, []const u8, Mode) ?[*]u8 };
+        \\fn check(ops: Ops) u8 {
+        \\    const ptr = @typeInfo(@TypeOf(ops.call)).pointer;
+        \\    const name = @typeName(ptr.child);
+        \\    const expected = "fn (*anyopaque, []const u8, root.Mode) ?[*]u8";
+        \\    if (name.len != expected.len) return 1;
+        \\    inline for (expected, 0..) |c, i| if (name[i] != c) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(undefined); }
+    , "start", 42);
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();
