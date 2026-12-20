@@ -7,6 +7,32 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop transfer skips labeled switch destructure and its tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    var total: u32 = 0;
+        \\    var i: u32 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        const a: []const u8, const b: ?[]const u8 = pick: switch (i) {
+        \\            0 => {
+        \\                const first: []const u8 = "ab";
+        \\                break :pick .{ first, null };
+        \\            },
+        \\            1 => {
+        \\                total += 7;
+        \\                continue;
+        \\            },
+        \\            else => break :pick .{ "abcd", "12345" },
+        \\        };
+        \\        total += @intCast(10 * a.len + if (b) |old| old.len else 3);
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 75);
+}
+
 test "a labeled block conditionally writes before breaking with a bound enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

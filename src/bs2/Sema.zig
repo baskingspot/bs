@@ -50349,7 +50349,8 @@ fn destructureGuard(s: *Sema, sw: Inst.Index, key: Operand, cases: *switch_cases
         const fallback = i == cases.cases.len;
         const arm = if (fallback) cases.fallback else cases.cases[i].arm;
         if (switch_cases.armEnd(p.zir, sw, arm.body) != .transfer) continue;
-        const scope = label orelse return error.UnsupportedBody;
+        // Without a label the statement arm must verify a loop edge.
+        const scope = label orelse return null;
         const exit = switch_cases.directExit(p.zir, arm.body, .@"break") orelse return error.UnsupportedBody;
         if (try p.voidTarget(exit) != scope.target or scope.continue_block != null or scope.assignment or cases.select(s.knownInt(key)) != null) return error.UnsupportedBody;
         if (s.deferred.items.len != 0 or s.folded_return != null or s.value_block != null) return error.UnsupportedBody;
@@ -50382,9 +50383,8 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
     for (0..cases.cases.len + 1) |i| {
         const arm = if (i == cases.cases.len) cases.fallback else cases.cases[i].arm;
         switch (switch_cases.armEnd(p.zir, sw, arm.body)) {
-            .terminal => continue,
-            .transfer => return error.UnsupportedBody,
-            .live => return .{ .nodes = nodes, .fields = (try s.tupleStores(sw, arm.body, nodes)).fields },
+            .terminal, .transfer => continue,
+            .live => return .{ .nodes = nodes, .fields = (try s.switchTupleStores(sw, arm, nodes)).fields },
         }
     }
     return error.UnsupportedBody;
@@ -50393,6 +50393,7 @@ fn tupleDestinations(s: *Sema, sw: Inst.Index, cases: switch_cases.Switch, nodes
 const TupleStores = struct {
     fields: []Destructure.FieldStore,
     block: ?Inst.Index = null,
+    prong: ?Ast.Node.Index = null,
     inferred: bool = false,
     prefix: []const Inst.Index = &.{},
     actions: []const Inst.Index = &.{},
@@ -50405,6 +50406,23 @@ const TupleStores = struct {
         return true;
     }
 };
+
+fn switchTupleStores(s: *Sema, sw: Inst.Index, arm: switch_cases.Arm, nodes: []const Ast.Node.Index) !TupleStores {
+    const p = &s.file.program;
+    const body = arm.body;
+    if (body.len >= 2 and p.tag(body[body.len - 2]) == .extended) {
+        // A labeled break targets the switch itself. Its preceding statements
+        // belong to the prong, without a separate ZIR block.
+        const node = try switch_cases.statement(arm.index, p.tree, p.data(sw).pl_node.src_node.toAbsolute(s.baseline));
+        var buf: [2]Ast.Node.Index = undefined;
+        if (p.tree.blockStatements(&buf, node) != null) {
+            var stores = try s.breakStores(sw, nodes, body);
+            stores.prong = node;
+            return stores;
+        }
+    }
+    return s.tupleStores(sw, body, nodes);
+}
 
 fn tupleStores(s: *Sema, sw: Inst.Index, body: []const Inst.Index, nodes: []const Ast.Node.Index) !TupleStores {
     const p = &s.file.program;
@@ -50719,7 +50737,7 @@ fn emitTuple(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, resul
     const block = stores.block orelse return s.storeDestructureArm(stores.fields);
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
-    const stmts = p.tree.blockStatements(&buf, p.data(block).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
+    const stmts = p.tree.blockStatements(&buf, stores.prong orelse p.data(block).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
     const tail: usize = if (stores.fallback) |fallback| blk: {
         if (stmts.len < 2 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"return") return error.UnsupportedBody;
         const guard = stmts[stmts.len - 2];
@@ -50922,6 +50940,14 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             continue;
         }
         if (optional) |opt| {
+            if (opt == .optional_slice) {
+                const slice = opt.optional_slice;
+                const cursor = try s.newCursor(slice.elem, slice.passing, true);
+                cursor.field_alignment = slice.alignment;
+                cursor.sentinel_bits = slice.sentinel_bits;
+                try s.locals.put(s.arena, field.lhs, .{ .cursor = cursor });
+                continue;
+            }
             if (opt != .optional_single) return error.UnsupportedBody;
             const slot = try s.arena.create(OptionalSingle);
             slot.* = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
@@ -67784,7 +67810,7 @@ const ArmSource = union(enum) {
     label: *BreakScope,
     dispatch: StatementSwitch,
     switch_value: struct { slot: SwitchValue, arm: switch_cases.Arm },
-    tuple: TupleDestinations,
+    tuple: struct { destinations: TupleDestinations, arm: switch_cases.Arm },
 };
 
 // Lower in source order: each store is visible to the rest of this arm,
@@ -67856,8 +67882,9 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
             }
             break :blk false;
         },
-        .tuple => |tuple| blk: {
-            const stores = try s.tupleStores(block, body, tuple.nodes);
+        .tuple => |selection| blk: {
+            const tuple = selection.destinations;
+            const stores = try s.switchTupleStores(block, selection.arm, tuple.nodes);
             for (stores.fields, tuple.fields) |store, dest| if (store.lhs != dest.lhs) return error.UnsupportedBody;
             const parent = s.inline_loop;
             var dest: InlineLoop = undefined;
@@ -97586,8 +97613,14 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
         return s.lowerArm(block, .{ .switch_value = .{ .slot = slot, .arm = arm } }, arm.body, result, depth, null);
     }
     if (dispatch.tuple) |tuple| switch (switch_cases.armEnd(zir, block, arm.body)) {
-        .live => return s.lowerArm(block, .{ .tuple = tuple }, arm.body, result, depth, null),
-        .transfer => return error.UnsupportedBody,
+        .live => return s.lowerArm(block, .{ .tuple = .{ .destinations = tuple, .arm = arm } }, arm.body, result, depth, null),
+        .transfer => {
+            // Lower the prefix and close the loop edge as a statement. No
+            // destination gets a value from this arm.
+            const loop = s.loop_continue orelse return error.UnsupportedBody;
+            const last = arm.body[arm.body.len - 1];
+            if (s.file.program.tag(last) != .@"break" or loop.find(try s.file.program.breakTarget(last)) == null) return error.UnsupportedBody;
+        },
         .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
     };
     if (arm.forwarded_error != null) {
