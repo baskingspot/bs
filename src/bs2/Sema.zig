@@ -5194,11 +5194,11 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         }
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
-        // A forwarding type function has no literal struct for Files to bind.
+        // A forwarding factory or borrowed type argument needs Sema to bind it.
         // Resolve its captures before treating the call as a value constructor.
         if (last == 0 and root.decl.type_body == null and !s.replaying) {
             const before = reached.items.len;
-            const bound = PointerLayout.bindFactory(s, root.file, null, r.initializer, reached) catch |err| switch (err) {
+            const bound = PointerLayout.aliasFactory(s, root.file, root.decl.value_body.?, r.initializer, reached) catch |err| switch (err) {
                 error.OutOfMemory, error.MissingFile => return err,
                 else => null,
             };
@@ -19132,7 +19132,21 @@ const NamedParams = struct {
         const path = try names.read(&p.zir, i.toRef(), null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const order = s.next_order;
-        const def = try s.typeDefinition(params.file, path, &reached);
+        const def = s.typeDefinition(params.file, path, &reached) catch |err| {
+            if (err != error.UnsupportedSignature) return err;
+            const decl = p.decls.get(try p.declName(i.toRef())) orelse return err;
+            if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return err;
+            const body = decl.value_body orelse return err;
+            const call = (try p.result(body)).toIndex() orelse return err;
+            if (p.tag(call) != .call) return err;
+            if (try params.factoryResult(i.toRef())) |record| return .{ .record = record };
+            const target = try PointerLayout.aliasFactory(s, params.file, body, call, &reached);
+            if (target.params.len != 2) return err;
+            try p.checkDecl(decl);
+            const factory = try target.forwardedInstance(s, params.file, null, call, &reached);
+            try s.visit(reached.items);
+            return .{ .record = try s.factoryLayout(&try s.factoryMethodScope(target.file, factory, call)) };
+        };
         // Skip computed bindings with their own reads and nominal types.
         const literal = if (def.ref.toIndex()) |inst| def.file.program.tag(inst) == .vector_type else true;
         if (literal and order == s.next_order) {
@@ -49358,9 +49372,27 @@ const PointerLayout = struct {
         if (call.count != 2) return error.UnsupportedSignature;
         const first = call.argument(p.zir, 0);
         if (first.len != 1 or try Program.generic.operand(p.zir, b[3], first[0]) != info.param_body[0].toRef()) return error.UnsupportedSignature;
-        const fixed = call.argument(p.zir, 1);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, b[1].toRef(), if (p.tag(call.inst) == .field_call) call.name else null, &fields);
+        return bindPair(s, file, path, call, argument, reached);
+    }
+
+    fn aliasFactory(s: *Sema, file: *const Files.File, body: []const Inst.Index, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
+        const p = &file.program;
+        if (p.tag(i) == .call) {
+            const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], i.toRef(), &.{});
+            if (call.count == 2) {
+                const target = try bindPair(s, file, .decl(call.name), call, call.argument(p.zir, 0), reached);
+                try checkFactory(&target.file.program.zir, target.owner);
+                return target;
+            }
+        }
+        return bindFactory(s, file, null, i, reached);
+    }
+
+    fn bindPair(s: *Sema, file: *const Files.File, path: names.Path, call: Program.generic.Call, argument: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
+        const p = &file.program;
+        const fixed = call.argument(p.zir, 1);
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
@@ -49376,7 +49408,7 @@ const PointerLayout = struct {
             saved.* = cb.*;
             return .{ .file = target.file, .index = target.index, .owner = callee.returnedOwner(inner) orelse return error.UnsupportedSignature, .params = inner.param_body[0..2], .argument = argument, .callback = saved };
         }
-        if (!params[1].optional or fixed.len != 1 or try Program.generic.operand(p.zir, b[3], fixed[0]) != .null_value) return error.UnsupportedSignature;
+        if (!params[1].optional or fixed.len != 1 or try Program.generic.operand(p.zir, call.inst, fixed[0]) != .null_value) return error.UnsupportedSignature;
         const opt = (try callee.parameterType(inner.param_body[1])).toIndex() orelse return error.UnsupportedSignature;
         if (callee.tag(opt) != .optional_type) return error.UnsupportedSignature;
         if (try s.namedType(target.file, callee.data(opt).un_node.operand, reached) != .enum_type) return error.TypeMismatch;

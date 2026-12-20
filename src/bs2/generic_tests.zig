@@ -11366,6 +11366,32 @@ test "a forwarded factory alias captures a callback beside an enum type" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "\nfn equal(a: []const u8, b: []const u8) u8 { return @intFromBool(a.len == b.len); }", "probe"));
 }
 
+test "typed factory parameters preserve callback identity alongside enum arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum { a, b };
+        \\fn Box(comptime V: type, comptime eq: fn ([]const u8, []const u8) bool) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        const Self = @This();
+        \\        pub fn init() Self { return .{ .n = @sizeOf(V) }; }
+        \\        pub fn check(self: Self) bool { return self.n == 1 and eq("a", "x"); }
+        \\    };
+        \\}
+        \\fn other(a: []const u8, b: []const u8) bool { return a.len != b.len; }
+        \\const A = Box(E, same);
+        \\const B = Box(E, other);
+        \\fn use(box: A) bool { return box.check(); }
+        \\export fn start() u8 { return @intFromBool(use(
+    ;
+    const equal = ".init())); } fn same(a: []const u8, b: []const u8) bool { return a.len == b.len; }";
+    try tests.checkSource(&s, source ++ "A" ++ equal, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "B" ++ equal, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "A.init())); } fn same(a: []u8, b: []const u8) bool { return a.len == b.len; }", "start"));
+    try tests.checkSource(&s, source ++ "A" ++ equal, "start", 1);
+}
+
 test "forwarded and direct factory records agree only for the same callback" {
     const source =
         \\fn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }
