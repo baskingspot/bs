@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned packed array field splats one value and leaves its neighbor undefined" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u16) { value: u15, flag: bool };
+        \\const Table = struct { entries: [7]P, spare: [2]P };
+        \\fn make(n: u15) Table {
+        \\    return .{ .entries = @splat(.{ .value = n, .flag = true }), .spare = undefined };
+        \\}
+        \\export fn probe() u16 {
+        \\    const t = make(37);
+        \\    return
+    ;
+    try tests.checkSource(&s, head ++ " @as(u16, @bitCast(t.entries[6])) + t.entries[0].value; }", "probe", 0x804a);
+    try tests.checkSource(&s, head ++ " t.spare[0].value; }", "probe", error.Uninitialized);
+}
+
 test "whole packed element initialization needs no previous carrier" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

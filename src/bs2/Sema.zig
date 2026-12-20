@@ -41228,6 +41228,14 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
             return s.fillSplat(lanes, inner, depth + 1);
         }
     }
+    if (seq.elem == .packed_record) {
+        const child = try s.packedElementType(seq.elem);
+        const bits = try s.packedInput(child, operand, null, depth + 1, null);
+        if (empty) return;
+        var carriers = seq;
+        carriers.elem = .{ .scalar = .{ .integer = child.carrier } };
+        return s.storeSplat(carriers, bits);
+    }
     const fill = switch (seq.elem) {
         .scalar => |scalar| try s.scalarValue(scalar, operand, depth + 1),
         .slice => |child| blk: {
@@ -44765,7 +44773,10 @@ fn packedArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: PackedParam, de
 fn checkPackedLiteral(s: *Sema, ty: PackedType, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) !void {
     if (ref == .none) return;
     const i = ref.toIndex() orelse return error.TypeMismatch;
-    if (file.program.tag(i) == .struct_init_field_type or file.program.tag(i) == .struct_init_field_ptr or file.program.tag(i) == .array_init_elem_type) return;
+    switch (file.program.tag(i)) {
+        .struct_init_field_type, .struct_init_field_ptr, .array_init_elem_type, .splat_op_result_ty => return,
+        else => {},
+    }
     if (!std.meta.eql(ty.def, try s.packedDefinition(file, ref, walk))) return error.TypeMismatch;
 }
 
@@ -47801,10 +47812,12 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const view = try info.namedArrayField(s, ns, ptr, offset + field.offset, true, .none) orelse return error.UnsupportedBody;
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
+                if ((view.sequence.elem == .record or view.sequence.elem == .packed_record) and p.tag(rhs) == .splat and !s.locals.contains(init_field.operand)) {
+                    try s.initSplat(view.sequence, rhs, depth + 1);
+                    continue;
+                }
                 if (view.sequence.elem == .record) {
-                    if (p.tag(rhs) == .splat and !s.locals.contains(init_field.operand)) {
-                        try s.initSplat(view.sequence, rhs, depth + 1);
-                    } else try s.copyArray(view.sequence.ptr, view.sequence.elem, info.array_len, null, init_field.operand, depth + 1);
+                    try s.copyArray(view.sequence.ptr, view.sequence.elem, info.array_len, null, init_field.operand, depth + 1);
                     continue;
                 }
                 if (view.sequence.elem != .union_storage) return error.UnsupportedBody;
@@ -49006,17 +49019,21 @@ fn packedElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Packed
     return s.packedAddress(seq.elem, try s.elementPtr(seq, index), alignment, writableElement(seq, base), seq.local_storage);
 }
 
-fn packedAddress(s: *Sema, elem: Program.Element, ptr: ir.Ref, alignment: ?std.mem.Alignment, writable: bool, local: bool) !PackedPointer {
+fn packedElementType(s: *Sema, elem: Program.Element) !PackedType {
     const decl = elem.packed_record.decl;
     var walk: ScalarWalk = .{};
     // Reuse the namespace resolved for the signature so the queue
     // owns its comptime checks when we reconstruct the element layout.
     const identity = &decl.file.program.zir.instructions.items(.data)[@backingInt(decl.inst)];
     if (s.incomplete_types.get(identity)) |ns| try walk.reached.append(s.arena, ns);
-    const record = if (elem.packed_record.alias) |alias|
+    return if (elem.packed_record.alias) |alias|
         try s.packedFactoryAlias(alias.file.declaration(alias.index)) orelse return error.UnsupportedSignature
     else
         try s.packedType(.{ .file = decl.file, .ref = decl.inst.toRef() }, &walk);
+}
+
+fn packedAddress(s: *Sema, elem: Program.Element, ptr: ir.Ref, alignment: ?std.mem.Alignment, writable: bool, local: bool) !PackedPointer {
+    const record = try s.packedElementType(elem);
     return .{
         .carrier = record.carrier,
         .slot = .{ .ty = .{ .record = record }, .offset = 0 },
