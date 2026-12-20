@@ -33,6 +33,36 @@ test "a sibling constant catches a fallible record constructor before passing th
     , "start", 42);
 }
 
+test "error union result field factory takes a literal and a sibling integer bound" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Page = struct {
+        \\    count: @import("types.zig").Width(2, limit),
+        \\    const limit =
+    ;
+    const tail =
+        \\;
+        \\    fn init() error{Empty}!Page { return .{ .count = 256 }; }
+        \\};
+        \\export fn start() u16 {
+        \\    const page = Page.init() catch return 0;
+        \\    return page.count;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "11" ++ tail },
+        .{ .path = "types.zig", .bytes =
+        \\pub fn Width(comptime a: comptime_int, comptime b: comptime_int) type {
+        \\    return @Int(.unsigned, b - a);
+        \\}
+        },
+    };
+    gpa.free(try s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "10" ++ tail;
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+}
+
 test "error union result array length projects sibling factory options" {
     var s = Session.init(gpa);
     defer s.deinit();

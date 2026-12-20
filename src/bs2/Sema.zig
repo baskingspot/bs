@@ -59064,21 +59064,22 @@ const PointerLayout = struct {
             }
             if (!param.isTypeArgument()) {
                 if (param.ty != .ref) return error.UnsupportedSignature;
-                if (param.ty.ref == .comptime_int_type) {
-                    arg.* = .{ .literal = try p.integer(try p.scalarResult(argument, ref)) };
-                    continue;
-                }
                 if (ref.toIndex()) |literal| if (p.tag(literal) == .struct_init) {
                     const name = try callee.declName(param.ty.ref);
                     const record = try callee.argumentRecord(name) orelse return error.UnsupportedSignature;
                     arg.* = try p.literalOptions(s.symbols, callee, record, call.inst, argument);
                     continue;
                 };
-                const ty = try callee.typeValue(param.ty.ref).scalar();
-                if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
                 var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };
                 const value = try s.scalarExpr(file, try p.scalarResult(argument, ref), &walk, 0, baseline);
                 try reached.appendSlice(s.arena, walk.reached.items);
+                if (param.ty.ref == .comptime_int_type) {
+                    if (value != .integer) return error.TypeMismatch;
+                    arg.* = .{ .literal = value.integer.number };
+                    continue;
+                }
+                const ty = try callee.typeValue(param.ty.ref).scalar();
+                if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
                 arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = try s.scalarBits(value, ty) } } };
                 continue;
             }
@@ -59213,6 +59214,18 @@ const PointerLayout = struct {
         },
     };
 
+    fn integerFactoryLayout(s: *Sema, file: *const Files.File, index: usize, instance: []const Program.Argument, dest: *Field) !Layout {
+        // Keep comptime evaluation out of the caller's parameter slots.
+        const mark = s.values.items.len;
+        defer s.values.shrinkRetainingCapacity(mark);
+        const result = try expandFactory(.{ .sema = s, .file = file, .enclosing = null }, index, instance, .type_value);
+        if (result != .type_value) return error.UnsupportedSignature;
+        const scalar = try result.type_value.scalar();
+        if (scalar != .integer or scalar.integer.bits() > 64) return error.UnsupportedSignature;
+        dest.value = .{ .scalar = scalar };
+        return scalar.layout();
+    }
+
     fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const destination = if (output == .direct) output.direct else null;
         const p = &file.program;
@@ -59253,11 +59266,25 @@ const PointerLayout = struct {
         var origin: Files.Origin = .empty;
         const target = try s.files.bindScoped(.factory, s.arena, file, scope, path, reached, &origin);
         const callee = &target.file.program;
-        if (element != null or c.data.flags.args_len > 2) {
+        // Two arguments normally take the type-only path below. A named
+        // integer bound looks just like a type alias at the call site.
+        const integer_args = if (destination != null and c.data.flags.args_len == 2) blk: {
+            const decl = callee.decls.values()[target.index];
+            const info = callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
+            for (info.param_body[0..info.total_params_len]) |param| {
+                if (callee.tag(param) == .param_comptime and try callee.parameterType(param) == .comptime_int_type) break :blk true;
+            }
+            break :blk false;
+        } else false;
+        if (element != null or c.data.flags.args_len > 2 or integer_args) {
             const instance = if (element) |arg| try typeInstance(s, target.file, target.index, &.{arg}) else mixed: {
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
                 break :mixed try mixedArguments(s, file, scope, baseline, call, target.file.declaration(target.index), null, null, reached);
             };
+            if (integer_args and try callee.returnedStruct(target.index, instance) == null) {
+                const layout = try integerFactoryLayout(s, target.file, target.index, instance, destination.?);
+                return layout;
+            }
             var factory = if (element == null) blk: {
                 const mark = s.values.items.len;
                 defer s.values.shrinkRetainingCapacity(mark);
@@ -59268,15 +59295,8 @@ const PointerLayout = struct {
                 const inner = tailCall(callee, info) catch |err| {
                     if (err != error.UnsupportedSignature) return err;
                     // A field can compute its integer type from an enum's tag.
-                    // Keep comptime evaluation out of the caller's parameter slots.
-                    const mark = s.values.items.len;
-                    defer s.values.shrinkRetainingCapacity(mark);
-                    const result = try expandFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance, .type_value);
-                    if (result != .type_value) return err;
-                    const scalar = try result.type_value.scalar();
-                    if (scalar != .integer or scalar.integer.bits() > 64) return err;
-                    destination.?.value = .{ .scalar = scalar };
-                    return scalar.layout();
+                    const layout = try integerFactoryLayout(s, target.file, target.index, instance, destination.?);
+                    return layout;
                 };
                 if (inner.count == 2) return null;
                 const forwarded_layout = try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
