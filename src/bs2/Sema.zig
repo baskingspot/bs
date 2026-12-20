@@ -23503,15 +23503,15 @@ pub const NamedParams = struct {
             const element = try params.unionParameter(index, binding.union_type, false);
             return element;
         }
-        if (try params.taggedArgument(slot, .inline_local)) |tagged| {
-            const element = try params.taggedElement(tagged);
+        if (binding == .nominal_type) {
+            const t = binding.nominal_type;
+            if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .union_decl) return null;
+            const fields = try params.sema.namedUnion(t.file, t.index);
+            const element = try params.unionParameter(index, fields, false);
             return element;
         }
-        if (binding != .nominal_type) return null;
-        const t = binding.nominal_type;
-        if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .union_decl) return null;
-        const fields = try params.sema.namedUnion(t.file, t.index);
-        const element = try params.unionParameter(index, fields, false);
+        const tagged = try params.taggedArgument(slot, .inline_local) orelse return null;
+        const element = try params.taggedElement(tagged);
         return element;
     }
 
@@ -79807,6 +79807,10 @@ const CallArguments = struct {
                 }
                 // Inline output pointers share storage without taking a word.
                 for (pending.instance, 0..) |param, index| {
+                    if (pending.named.unions[index]) |u| {
+                        if (pending.sig.passing[index] == .writable and u.value == .incomplete_pointer and
+                            u.value.incomplete_pointer.union_slot != null) return .frame;
+                    }
                     if (param != .inline_local) continue;
                     const local = pending.named.inline_locals[index].*;
                     if ((handle == .alloc and local == .tuple_storage) or local == .vector_out or (local == .address_slot and local.address_slot.owns_slot)) return .frame;
@@ -81751,7 +81755,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
             const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
             const slot_result = sig.result == .error_single and sig.result.error_single.payload.child == .address;
-            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
+            const owned_union = if (sig.result.taggedPayload()) |u| !u.has_slice and !u.mayBorrowPointer() else false;
+            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result or owned_union) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
             if (snapshots != .none) {
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;

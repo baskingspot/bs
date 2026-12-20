@@ -12766,6 +12766,71 @@ test "an expanded tuple writer rechecks a copied context on replay" {
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded union writer rechecks a copied context on replay" {
+    const head =
+        \\const Options = struct { ctx: *anyopaque, n: *u8 };
+        \\var saved: usize = 0;
+        \\fn fill(T: type, out: *T, opts: Options) error{Bad}!void {
+        \\    const p: *u8 = @ptrCast(opts.ctx);
+        \\    out.* = .{ .sum = p.* + read(opts.n) };
+        \\}
+        \\fn make(T: type, opts: Options) error{Bad}!T {
+        \\    var t: T = undefined;
+        \\    try fill(T, &t, opts);
+        \\    return t;
+        \\}
+        \\export fn start() u8 {
+        \\    const T = union { flag: bool, sum: u8 };
+        \\    var a: u8 = 7;
+        \\    var b: u8 = 35;
+        \\    const t = make(T, .{ .ctx = &a, .n = &b }) catch return 1;
+        \\    return t.sum;
+        \\}
+        \\fn read(n: *u8) u8 {
+    ;
+    const tail = "return n.*; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    const escape = head ++ "saved = @intFromPtr(n); " ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
+test "a reflected union slice output cannot publish a local array" {
+    const head =
+        \\fn make(T: type) error{Bad}!T {
+        \\    var u: T = undefined;
+        \\    fill(T, &u);
+        \\    return u;
+        \\}
+        \\fn fill(T: type, out: *T) void {
+        \\    init(out);
+        \\}
+        \\fn init(out: anytype) void {
+        \\    const info = @typeInfo(@TypeOf(out.*)).@"union";
+        \\    out.* = @unionInit(@TypeOf(out.*), info.field_names[1], undefined);
+        \\    write(&@field(out.*, info.field_names[1]));
+        \\}
+        \\fn write(dst: anytype) void {
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { empty, data: []const u8 };
+        \\    const u = make(U) catch return 1;
+        \\    return u.data[1];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "dst.* = \"a*\";" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var local = [_]u8{ 1, 42 }; dst.* = &local;" ++ tail, "start"));
+}
+
 test "an expanded writer with a local handle rechecks escaping addresses" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
