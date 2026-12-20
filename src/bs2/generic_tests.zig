@@ -8,6 +8,19 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file constant passes a returned comparator as a comptime argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) fn(T, T) bool {
+        \\    return struct { fn less(a: T, b: T) bool { return a < b; } }.less;
+        \\}
+        \\const lessByte = make(u8);
+        \\fn apply(comptime f: fn(u8, u8) bool) u8 { return if (f(1, 2)) 42 else 0; }
+        \\export fn start() u8 { return apply(lessByte); }
+    , "start", 42);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

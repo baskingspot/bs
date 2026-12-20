@@ -4599,7 +4599,12 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     const target = try names.lookup(&p.zir, &p.decls, scope.container(), name);
     if (target == .missing) return error.UnknownFunction;
     if (target == .sibling) return if (call == null) s.bindMethod(file, scope, target.sibling) else error.ExpectedFunction;
-    const decl = file.declaration(target.file);
+    return s.callbackAlias(file, target.file, call, if (scope.factory != null) scope else null, reached);
+}
+
+fn callbackAlias(s: *Sema, file: *const Files.File, index: usize, call: ?Program.generic.Call, enclosing_factory: ?Program.Enclosing, reached: *std.ArrayList(Files.Namespace)) !Files.Decl {
+    const p = &file.program;
+    const decl = file.declaration(index);
     if (!p.isFunctionDecl(decl.decl)) return error.ExpectedFunction;
     try p.checkDecl(decl.decl);
     const factory = call orelse return decl;
@@ -4607,7 +4612,8 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     const spec = try p.genericSignature(decl.decl, s.arena, null, null, &site) orelse return error.ExpectedFunction;
     if (spec.wrapper != .plain or spec.result != .prototype) return error.ExpectedFunction;
     const args = try s.symbols.alloc(Program.Argument, spec.params.len);
-    if (scope.factory) |outer| {
+    if (enclosing_factory) |scope| {
+        const outer = scope.factory.?;
         if (factory.count != args.len) return error.ArgumentCount;
         for (spec.params, args, 0..) |param, *arg, pos| {
             if (!param.isTypeArgument()) return error.UnsupportedSignature;
@@ -4626,7 +4632,7 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
         if (arg != .record_type and arg != .type_arg and arg != .value_arg) return error.UnsupportedSignature;
         try checkFactoryArgs(&.{arg});
     }
-    const method = try s.returnedMethod(file, target.file, spec, args);
+    const method = try s.returnedMethod(file, index, spec, args);
     const sig = try Program.Signature.init(s.arena, args.len, undefined, args);
     var named: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
     const actual = try s.namedDeclSignature(method);
@@ -4808,9 +4814,15 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         else => return err,
     };
     if (function.receiver) |r| {
+        const root = function.file.declaration(function.index);
+        if (r.path.len == 0) {
+            const owner = &root.file.program;
+            const body = root.decl.value_body.?;
+            const call = try Program.generic.directCall(owner.zir, body[0 .. body.len - 1], try owner.result(body), &.{});
+            return s.callbackAlias(root.file, owner.decls.getIndex(call.name) orelse return error.UnknownFunction, call, null, reached);
+        }
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
-        const root = function.file.declaration(function.index);
         // A forwarding type function has no literal struct for Files to bind.
         // Resolve its captures before treating the call as a value constructor.
         if (last == 0 and root.decl.type_body == null and !s.replaying) {

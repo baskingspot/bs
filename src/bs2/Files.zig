@@ -1204,6 +1204,11 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     return .{ .file = bound.file, .index = bound.value.origin.file, .member = null, .factory_method = .{ .factory = bound.value, .name = fields[rest] } };
                 }
             }
+            // With no trailing fields the call produces the callable itself.
+            if (kind == .call and type_end == null and rest == fields.len and decl.linkage == .normal and decl.type_body == null) {
+                if (ref.toIndex()) |i| if (p.tag(i) == .call)
+                    return .{ .file = file, .index = index, .member = null, .receiver = .{ .initializer = i, .path = &.{} } };
+            }
             if (type_end == null and (kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
                 if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
