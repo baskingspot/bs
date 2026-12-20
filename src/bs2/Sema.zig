@@ -39179,6 +39179,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (info.tagged_union) |u| {
                     if (record.projected) return error.UnsupportedBody;
                     const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(ptr, offset + field.offset) };
+                    if (init_field.operand == .undef) {
+                        try s.poison(slot.ptr, try s.coerce(.{ .literal = slot.storage.layout.size }, usize_type));
+                        continue;
+                    }
                     const value = try s.infer(init_field.operand, depth + 1, null);
                     if (value != .union_value) return error.UnsupportedUnionType;
                     if (info.underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;

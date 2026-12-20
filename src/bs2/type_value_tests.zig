@@ -4278,6 +4278,19 @@ test "a qualified union parameter resolves in the method's enclosing record" {
     try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
 }
 
+test "an undefined ordinary union in a record leaves its siblings readable" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Data = union { a: u8, b: u64 };
+        \\const Node = struct { tag: u8, data: Data, index: u32 };
+        \\fn read(n: Node) u32 { return n.tag + n.index; }
+        \\export fn start() u32 { return read(.{ .tag = 7, .index = 35, .data =
+    ;
+    try tests.checkSource(&session, head ++ " Data{ .a = 12 } }); }", "start", 42);
+    try tests.checkSource(&session, head ++ " undefined }); }", "start", 42);
+}
+
 test "ordinary union assignment replaces the active field and preserves earlier reads" {
     var session = Session.init(gpa);
     defer session.deinit();
