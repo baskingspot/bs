@@ -35,6 +35,7 @@ const Layout = @import("types").Layout;
 const union_decl = @import("union_decl");
 const wide_literal = @import("wide_literal");
 
+const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
 const pointer = @import("pointer.zig");
@@ -2811,7 +2812,7 @@ pub const Array = struct {
         operands: []const Inst.Ref,
         evaluated: []const u8,
         snapshot: []const ?u8,
-        frozen: struct { count: u32, table: *const @import("constant_data.zig").Table },
+        frozen: struct { count: u32, table: *const constant_data.Table },
         uninitialized: u32,
     },
     /// Coerced storage bits. The terminator isn't an initializer operand.
@@ -6220,7 +6221,8 @@ pub const Factory = struct {
         const ty = p.data(last).ptr_type;
         if (!ty.flags.has_align) {
             if (expr.len != 3) return null;
-            return try f.capturedSlice(p, expr[0], last.toRef());
+            const slice = try f.capturedSlice(p, expr[0], last.toRef());
+            return slice;
         }
         const ptr = try pointer.aligned(&p.zir, ty);
         if (ptr.size != .slice or ptr.allow_zero) return null;
@@ -8889,7 +8891,8 @@ pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
         }
     };
     const payload = try p.optionalPayload(ref) orelse return null;
-    return try optionalScalarElement(payload);
+    const elem = try optionalScalarElement(payload);
+    return elem;
 }
 
 pub fn optionalScalarElement(payload: Payload) !Element {

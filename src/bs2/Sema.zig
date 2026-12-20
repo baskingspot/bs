@@ -1528,18 +1528,7 @@ const Local = union(enum) {
     enum_value: EnumValue,
     wide_enum: struct { ty: *const Enum, bits: Wide },
     indexed_enum: EnumValue,
-    enum_slot: struct {
-        ty: *const Enum,
-        ptr: ir.Ref,
-        alignment: ?std.mem.Alignment = null,
-        writable: bool = true,
-        local_storage: bool = true,
-        numeric_field: bool = false,
-
-        fn load(slot: @This(), s: *Sema) !Local {
-            return s.readTag(slot.ty, .{ .ptr = slot.ptr, .offset = 0, .numeric_field = slot.numeric_field });
-        }
-    },
+    enum_slot: EnumSlot,
     optional_enum: EnumValue,
     indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
     info_type,
@@ -66750,6 +66739,18 @@ const Emitted = struct {
     }
 };
 const EnumValue = struct { ty: *const Enum, ref: ir.Ref };
+const EnumSlot = struct {
+    ty: *const Enum,
+    ptr: ir.Ref,
+    alignment: ?std.mem.Alignment = null,
+    writable: bool = true,
+    local_storage: bool = true,
+    numeric_field: bool = false,
+
+    fn load(slot: EnumSlot, s: *Sema) !Local {
+        return s.readTag(slot.ty, .{ .ptr = slot.ptr, .offset = 0, .numeric_field = slot.numeric_field });
+    }
+};
 const CallResult = union(enum) {
     descriptor_symbol: []const u8,
     emitted: Emitted,
@@ -70388,7 +70389,8 @@ fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.
         break :blk value.factory;
     };
     var origin: Files.Origin = .empty;
-    return try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = scope }, reached, &origin, null);
+    const method = try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = scope }, reached, &origin, null);
+    return method;
 }
 
 fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {
@@ -70429,7 +70431,8 @@ fn fieldTypeKey(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, named: *c
         else => return null,
     };
     if (!projection) return null;
-    return try s.arena.print("{x}:{d}:{s}", .{ @intFromPtr(arg.enum_value.ty), tag, decl.symbol });
+    const key = try s.arena.print("{x}:{d}:{s}", .{ @intFromPtr(arg.enum_value.ty), tag, decl.symbol });
+    return key;
 }
 
 // Only these operands and bindings survive argument lowering. Pop its large

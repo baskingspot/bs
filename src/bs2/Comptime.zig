@@ -670,7 +670,8 @@ const Memo = struct {
         if (args.len != n + @as(usize, @intFromBool(record))) return null;
         const words = std.mem.sliceAsBytes(args[0..n]);
         // A quota increase that was a no-op here may matter in another declaration.
-        return try a.print("{d}:{d}:{s}{s}", .{ quota, decl.symbol.len, decl.symbol, words });
+        const bytes = try a.print("{d}:{d}:{s}{s}", .{ quota, decl.symbol.len, decl.symbol, words });
+        return bytes;
     }
 
     fn save(ctx: *Comptime, pending: Pending, bits: u64, result: Result) !void {

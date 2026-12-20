@@ -188,7 +188,7 @@ pub const Memory = struct {
 };
 
 test "arena growth preserves tagged addresses and sealed snapshots" {
-    var m = Memory.initArena(testing.allocator);
+    var m: Memory = .initArena(testing.allocator);
     defer testing.allocator.free(m.cells);
     var seals: Memory.Seals = .init(testing.allocator);
     defer seals.types.deinit(testing.allocator);

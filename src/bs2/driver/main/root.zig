@@ -606,17 +606,19 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
 test "a test root under std conflicts only when both modules claim the same source" {
     const testing = std.testing;
     const Replay = struct {
+        const Self = @This();
+
         expect_std: bool,
 
-        fn currentPath(_: @This(), _: Allocator) ![]const u8 {
+        fn currentPath(_: Self, _: Allocator) ![]const u8 {
             return "/work";
         }
 
-        fn library(_: @This(), _: *Revision, _: ?[]const u8) ![]const u8 {
+        fn library(_: Self, _: *Revision, _: ?[]const u8) ![]const u8 {
             return "/work/lib";
         }
 
-        fn readSource(h: @This(), gpa: Allocator, path: []const u8) ![:0]const u8 {
+        fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
             if (!h.expect_std and std.mem.startsWith(u8, path, "/work/lib/std/")) return error.UnexpectedLibraryRead;
             if (std.mem.eql(u8, path, "/work/lib/std/std.zig"))
                 return gpa.dupeSentinel(u8, "pub const leaf = @import(\"./leaf.zig\");", 0);
@@ -629,7 +631,7 @@ test "a test root under std conflicts only when both modules claim the same sour
             return gpa.dupeSentinel(u8, "test \"hidden\" { @compileError(\"filtered\"); }", 0);
         }
 
-        fn linkInputs(_: @This(), _: *Revision, _: *const cli.Build) !void {
+        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build) !void {
             unreachable;
         }
     };
@@ -647,9 +649,9 @@ test "a test root under std conflicts only when both modules claim the same sour
         .{ .root = "lib/std-copy/sub/deep/suite.zig", .expect_std = false },
     }) |case| {
         const root = case.root;
-        const host = Replay{ .expect_std = case.expect_std };
+        const host: Replay = .{ .expect_std = case.expect_std };
         const command = try cli.parse(arena.allocator(), &.{ "test", root, "--test-filter", "none", "-fno-emit-bin" });
-        var revision = Revision.init(arena.allocator(), root);
+        var revision: Revision = .init(arena.allocator(), root);
         if (case.conflict) |conflict| {
             try testing.expectError(error.ModuleConflict, revision.analyze(host, &session, command));
             try testing.expectEqualStrings("file exists in modules 'test' and 'std'", session.diagnostic.?.reason.lowering);
