@@ -54129,6 +54129,40 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             s.exit_defers = &.{};
             s.error_defers = null;
             const key: Operand = .typed(byte, status);
+            // Split labeled exits before joining the continuing error arms
+            // with success. Zero belongs to neither the cases nor the default.
+            // A loop crossing this label handles its own transfers instead.
+            if (s.catch_label) |label| if (s.runtime_depth == label.depth + label.pending.items.len) {
+                if (s.knownInt(key)) |known| {
+                    const arm = cases.select(known).?;
+                    if (valueTarget(p, arm.body) != @backingInt(label.target)) return s.statementSwitch(block, handler, key, cases, result, depth);
+                    cases.cases = &.{};
+                    cases.fallback = arm;
+                }
+                var live: std.ArrayList(switch_cases.Case) = try .initCapacity(s.arena, cases.cases.len);
+                for (0..cases.cases.len + 1) |index| {
+                    const fallback = index == cases.cases.len;
+                    const arm = if (fallback) cases.fallback else cases.cases[index].arm;
+                    if (valueTarget(p, arm.body) != @backingInt(label.target)) {
+                        if (!fallback) live.appendAssumeCapacity(cases.cases[index]);
+                        continue;
+                    }
+                    const split = if (!fallback) try s.switchBranch(key.value, cases.cases[index].ranges) else if (live.items.len == 0)
+                        (try s.runtimeCompare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime
+                    else blk: {
+                        var skipped: std.ArrayList(switch_cases.Range) = .empty;
+                        try skipped.append(s.arena, .{ .first = 0, .last = 0 });
+                        for (live.items) |case| try skipped.appendSlice(s.arena, case.ranges);
+                        const edge = try s.switchBranch(key.value, skipped.items);
+                        s.invertBranch(edge);
+                        break :blk edge;
+                    };
+                    try s.bindSwitchCapture(key, cases, arm);
+                    try label.breakArm(s, split, try switch_cases.statement(arm.index, p.tree, handler), arm.body, result, depth);
+                    if (fallback) cases.fallback = (live.pop() orelse return false).arm;
+                }
+                cases.cases = live.items;
+            };
             const failed = try s.failureEdge(call.ty, status);
             if (failed == .known) return failed.known and try s.statementSwitch(block, handler, key, cases, result, depth);
             // Join live error arms first, then merge their definitions with

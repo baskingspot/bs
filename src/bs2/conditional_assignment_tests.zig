@@ -399,6 +399,72 @@ test "catch break leaves a selected branch and runs the label's defer once" {
     , "start", 64);
 }
 
+test "catch switch breaks carry assignments through both cleanups and skip the tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: u8) error{Stop, Retry}!void {
+        \\    if (n == 1) return error.Stop;
+        \\    if (n == 2) return error.Retry;
+        \\}
+        \\fn run(input: ?u8) u8 {
+        \\    var x: u8 = 1;
+        \\    done: {
+        \\        defer x += 1;
+        \\        if (input) |n| if (n > 0) {
+        \\            defer x *= 2;
+        \\            x += n;
+        \\            check(n) catch |err| switch (err) {
+        \\                error.Stop => { x += 3; break :done; },
+        \\                error.Retry => x += 5,
+        \\            };
+        \\            x += 10;
+        \\        };
+        \\        x += 8;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != 11 or run(2) != 45) return 1;
+        \\    if (run(3) != 37 or run(null) != 10) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "catch switch default break excludes success and the returning error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: u8) error{Stop, Retry}!void {
+        \\    if (n == 1) return error.Stop;
+        \\    if (n == 2) return error.Retry;
+        \\}
+        \\fn run(input: ?u8, enabled: bool) u8 {
+        \\    var x: u8 = 3;
+        \\    done: {
+        \\        defer x *= 2;
+        \\        if (enabled) {
+        \\            if (input) |n| {
+        \\                x += n;
+        \\                check(n) catch |err| switch (err) {
+        \\                    error.Retry => return 41,
+        \\                    else => break :done,
+        \\                };
+        \\                return 50;
+        \\            }
+        \\        }
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1, true) != 8 or run(2, true) != 41 or run(3, true) != 50) return 1;
+        \\    if (run(1, false) != 6 or run(null, true) != 6) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "nested catch breaks carry payload writes and skip both tails after cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
