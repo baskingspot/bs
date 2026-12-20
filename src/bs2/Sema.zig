@@ -11338,6 +11338,8 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 &.{};
             const needs_evaluation = if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
                 if (error_flow.isCall(p.tag(inst))) break true;
+                // The scalar walk only resolves @backingInt of sibling enum tags.
+                if (p.tag(inst) == .backing_int and walk.tag_owner == null) break true;
                 // A shifted intermediate can spill before the final result
                 // fits back into ScalarValue. Keep it in the evaluator.
                 if (inst != root) switch (p.tag(inst)) {

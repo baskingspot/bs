@@ -10,6 +10,34 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "imported masks follow enum shift counts through edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const masks =
+        \\pub const mask = 1 << @backingInt(Bit.link);
+        \\pub const high = @as(u8, 128) >> @backingInt(Bit.link);
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const flags = @import("flags.zig");
+        \\export fn main() u8 { return flags.mask | flags.high; }
+        },
+        .{ .path = "flags.zig", .bytes = "pub const Bit = enum(u8) { a, b, link, _ };\n" ++ masks },
+    };
+    const checkFiles = @import("tests.zig").checkFiles;
+    try checkFiles(&s, &files, "main", 36);
+    files[1].bytes = "pub const Bit = enum(u8) { link = 7, _ };\n" ++ masks;
+    try checkFiles(&s, &files, "main", 129);
+    files[1].bytes = "pub const Bit = enum(u8) { link = 8, _ };\n" ++ masks;
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "main"));
+    try testing.expectEqual(3, s.diagnostic.?.reason.out_of_range.bits);
+    files[1].bytes = "pub const Bit = enum(i8) { link = -1, _ };\n" ++ masks;
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("-1", s.diagnostic.?.reason.negative_shift);
+    files[1].bytes = "pub const Bit = enum(u8) { link = 3, _ };\n" ++ masks;
+    try checkFiles(&s, &files, "main", 24);
+}
+
 test "invalid shift amounts point at the count before folding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
