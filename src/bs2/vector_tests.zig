@@ -11,6 +11,48 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector switch binds lane metadata before a runtime break or return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Count(comptime T: type) type {
+        \\    const bits = @typeInfo(T).int.bits;
+        \\    const width = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, width);
+        \\}
+        \\fn shift(comptime T: type, x: T, n: u16, left: bool) T {
+        \\    const amount = pick: switch (@typeInfo(T)) {
+        \\        .vector => |v| {
+        \\            const Child = v.child;
+        \\            const info = @typeInfo(Child).int;
+        \\            if (n < info.bits) break :pick @as(@Vector(v.len, Count(Child)), @splat(@as(Count(Child), @intCast(n))));
+        \\            return @splat(0);
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\    return if (left) x << amount else x >> amount;
+        \\}
+        \\export fn start() u8 {
+        \\    const V = @Vector(2, u7);
+        \\    if (!@reduce(.And, shift(V, .{ 99, 22 }, 2, false) == V{ 24, 5 })) return 1;
+        \\    if (!@reduce(.And, shift(V, .{ 99, 22 }, 2, true) == V{ 12, 88 })) return 2;
+        \\    return shift(V, .{ 99, 22 }, 7, true)[1];
+        \\}
+    , "start", 0);
+}
+
+test "generic vector arguments retain nonempty zero-bit lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn id(comptime T: type, x: T) T { return x; }
+        \\export fn start() u8 {
+        \\    const V = @Vector(3, u0);
+        \\    return @intFromBool(@reduce(.And, id(V, .{ 0, 0, 0 }) == V{ 0, 0, 0 }));
+        \\}
+    , "start", 1);
+}
+
 test "comptime array writes feed an extended float vector" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

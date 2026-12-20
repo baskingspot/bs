@@ -7639,9 +7639,10 @@ pub const Signature = struct {
         return if (arg == .type_arg and arg.type_arg == .vector) arg.type_arg.vector else null;
     }
 
-    pub fn emptyVector(sig: *const Signature, param: generic.Parameter) ?Vector {
+    pub fn zeroSizeVector(sig: *const Signature, param: generic.Parameter) ?Vector {
         const v = sig.parameterVector(param) orelse return null;
-        return if (!param.optional and v.len == 0) v else null;
+        if (param.optional) return null;
+        return if (v.len == 0 or (v.lane.bits() catch return null) == 0) v else null;
     }
 
     pub fn comptimeVector(sig: *const Signature, param: generic.Parameter) ?Vector {

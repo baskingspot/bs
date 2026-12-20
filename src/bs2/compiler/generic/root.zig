@@ -1142,8 +1142,13 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
                 if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedSignature;
             },
-            .ptr_type, .optional_type => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
-            .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,
+            .ptr_type, .optional_type, .dbg_stmt => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
+            .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => {},
+            .call, .field_call => {
+                if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature;
+                const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
+                if (bin.rhs != i.toRef()) return error.UnsupportedSignature;
+            },
             else => return error.UnsupportedSignature,
         },
         .call, .field_call, .reify_int => {

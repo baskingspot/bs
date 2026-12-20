@@ -12026,6 +12026,9 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const bin = p.storeOperands(i);
         const len = std.math.cast(u32, try q.length(bin.lhs, depth + 1)) orelse return error.Overflow;
+        if (q.scalar == null and q.file == q.sema.file) {
+            if (bin.rhs.toIndex()) |call| if (error_flow.isCall(p.tag(call))) try q.sema.bindLocal(bin.rhs);
+        }
         const child = try q.pointerOrOptionalType(bin.rhs, depth + 1) orelse try q.resolveType(bin.rhs, depth + 1);
         if (child == .vector) {
             const s = q.sema;
@@ -63296,6 +63299,11 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
         dest.* = inst.toRef();
         return;
     }
+    if (s.vector_result) |v| {
+        if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
+        const value = try s.coerceVector(try s.infer(p.data(inst).un_node.operand, 0, null), v);
+        return s.endReturn((try s.vectorArray(value)).ptr);
+    }
     switch (p.tag(inst)) {
         .ret_implicit => if (result != .error_void and result != .plain_void) return error.TypeMismatch,
         .ret_err_value => return s.returnError(inst, result),
@@ -75423,10 +75431,10 @@ const ArgumentBinding = struct {
             var remaining: usize = 4096;
             _ = try s.checkTuple(tuples[index].values, false, frame, &remaining, 0);
             break :blk .{ .inline_tuple = null };
-        } else if (sig.emptyVector(param)) |ty| blk: {
-            const value = try op.vectorInput(s, ty, depth);
-            if (value != .empty_vector or !std.meta.eql(value.empty_vector, ty)) return error.TypeMismatch;
+        } else if (sig.zeroSizeVector(param)) |ty| blk: {
+            const value = try s.coerceVector(try op.vectorInput(s, ty, depth), ty);
             ctx.inline_only.* = true;
+            if (ty.len != 0) break :blk try s.inlineVector(value, false);
             break :blk .{ .inline_vector = .{ .empty = ty } };
         } else if (sig.isVoid(param.ty)) blk: {
             try op.checkVoid(s, depth);
@@ -78836,6 +78844,11 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     child.folded_return = &returned;
     if (kind == .comptime_record) child.folded_record_owner = p.comptimeRecordOwner(try p.result(info.ret_ty_body), decl.enclosing);
     if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
+    if (kind == .inline_vector and child.inline_result != null) {
+        try child.joinReturns(0);
+        const v = child.vector_result.?;
+        return .{ .inline_vector = try child.loadLanes(child.inline_result.?, try v.storageLane(), v.len, false) };
+    }
     const last = (returned orelse return error.UnsupportedBody).toIndex().?;
     var operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
     // An enum specialization can borrow the selected struct until the caller
@@ -88124,22 +88137,36 @@ fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_
     const target = try switch_cases.statement(sel.index, p.tree, node);
     var buf: [2]Ast.Node.Index = undefined;
     const stmts = p.tree.blockStatements(&buf, target) orelse return error.UnsupportedBody;
-    if (stmts.len < 2 or !iteration.guardedExit(p.tree, stmts[0]) or p.tree.ifSimple(stmts[0]).payload_token != null) return error.UnsupportedBody;
+    var prefix: usize = 0;
+    while (prefix < stmts.len) : (prefix += 1) {
+        const local = p.tree.fullVarDecl(stmts[prefix]) orelse break;
+        if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
+    }
+    if (stmts.len < prefix + 2 or !iteration.guardedExit(p.tree, stmts[prefix]) or p.tree.ifSimple(stmts[prefix]).payload_token != null) return error.UnsupportedBody;
     for (sel.body, 0..) |inst, index| {
         if (p.tag(inst) != .ensure_result_used) continue;
         const guard = try p.ifStatement(inst);
         if (try p.breakTarget(guard.action) != i) return error.UnsupportedBody;
+        if (prefix != 0 and try s.statementsBeforeReturn(stmts[0..prefix], sel.body[0..index], result, depth + 1, null)) return null;
         const fallback = sel.body[index + 1 ..];
+        const rest = stmts[prefix + 1 ..];
         const edge = try s.conditionBranch(inst, guard.condition, depth);
         if (edge == .runtime) {
-            if (s.folded_return != null or s.value_block != null) return error.RuntimeArgument;
+            if (s.value_block != null) return error.RuntimeArgument;
+            if (s.folded_return != null) {
+                // A runtime guard needs both exits. Join snapshots of the
+                // vector lanes through the ordinary inline return path.
+                if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                _ = try (s.vector_result orelse return error.RuntimeArgument).storageLane();
+                s.folded_return = null;
+            }
             s.invertBranch(edge.runtime);
             s.runtime_depth += 1;
             defer s.runtime_depth -= 1;
-            if (try s.lowerArm(i, .{ .statements = stmts[1..] }, fallback, result, depth, null) != null) return error.UnsupportedBody;
+            if (try s.lowerArm(i, .{ .statements = rest }, fallback, result, depth, null) != null) return error.UnsupportedBody;
             try s.afterGuard(edge.runtime);
         } else if (!edge.known) {
-            if (!try s.lowerStatements(stmts[1..], fallback, result, depth + 1)) return error.UnsupportedBody;
+            if (!try s.lowerStatements(rest, fallback, result, depth + 1)) return error.UnsupportedBody;
             return null;
         }
         const value = try s.infer(p.data(guard.action).@"break".operand, depth + 1, null);
@@ -89038,7 +89065,7 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
             .call, .field_call, .elem_type, .array_init_elem_type, .struct_init_field_type, .splat_op_result_ty => return cast.operand,
-            .ret_type => if (s.folded_return != null or (s.outer != null and s.evaluation.depth != 0)) return cast.operand,
+            .ret_type => if (s.folded_return != null or s.vector_result != null or (s.outer != null and s.evaluation.depth != 0)) return cast.operand,
             else => {},
         };
     };
