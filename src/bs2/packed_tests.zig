@@ -8,6 +8,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "whole packed element initialization needs no previous carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u16) { value: u15, flag: bool };
+        \\const Table = struct { entries: [2]P };
+        \\fn fill(t: *Table, i: usize, n: u15) void {
+        \\    t.entries[i] =
+    ;
+    const tail =
+        \\;
+        \\}
+        \\export fn probe() u16 {
+        \\    var t: Table = undefined;
+        \\    fill(&t, 1, 37);
+        \\    return @bitCast(t.entries[
+    ;
+    const full = head ++ " .{ .flag = true, .value = n }" ++ tail;
+    try testing.expectError(error.Uninitialized, s.begin(head ++ " .{ .flag = undefined, .value = n }" ++ tail ++ "1]); }", "probe"));
+    try tests.checkSource(&s, full ++ "0]); }", "probe", error.Uninitialized);
+    try tests.checkSource(&s, full ++ "1]); }", "probe", 0x8025);
+    const alias = head ++
+        \\ .{ .flag = false, .value = n };
+        \\    t.entries[i] = .{ .flag = true, .value = @intFromBool(t.entries[i].flag) }
+    ;
+    try tests.checkSource(&s, alias ++ tail ++ "1]); }", "probe", 0x8001);
+}
+
+test "bitcast assignment infers a packed array element through a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct(u16) {
+        \\    value: u15, flag: bool,
+        \\    fn int(p: P) u16 { return @bitCast(p); }
+        \\};
+        \\const Table = struct { entries: [2]P };
+        \\fn set(t: *Table, i: usize, mask: u16) void {
+        \\    t.entries[i] =
+    ;
+    const tail =
+        \\;
+        \\}
+        \\export fn probe() u16 {
+        \\    var t: Table = undefined;
+        \\    const first: P = .{ .value = 5, .flag = false };
+        \\    const second: P = .{ .value = 37, .flag = false };
+        \\    t.entries[0] = first;
+        \\    t.entries[1] = second;
+        \\    set(&t, 1, 0x8000);
+        \\    return t.entries[1].int() + t.entries[0].value;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " mask" ++ tail, "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin("const Other = packed struct(u16) { bits: u16 }; " ++ head ++ " @as(Other, @bitCast(mask))" ++ tail, "probe"));
+    try tests.checkSource(&s, head ++ " @bitCast(t.entries[i].int() | mask)" ++ tail, "probe", 0x802a);
+    try testing.expectError(error.InvalidBitCast, s.begin(head ++ " @bitCast(@as(u32, mask))" ++ tail, "probe"));
+}
+
 test "partial packed initialization preserves source order and omitted defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -43845,8 +43845,6 @@ const PackedPointer = struct {
         return s.packedProjection(self.carrier, word.integer.value.ref, self.slot);
     }
 
-    // A returned pointer can alias an initializer's inputs. Each field
-    // must reach the destination before evaluating the next expression.
     fn initFields(self: PackedPointer, s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void {
         if (!self.writable) return error.TypeMismatch;
         if (self.slot.ty != .record or self.slot.in_host) return error.UnsupportedBody;
@@ -43855,8 +43853,23 @@ const PackedPointer = struct {
         const count = aggregate.Stores.components(zir, inst).len;
         if (count != ty.fields.len or ty.overlay) return error.UnsupportedBody;
         const fields = try stores.record(zir, inst, try s.arena.alloc(aggregate.InitField, count));
-        const slots = try s.arena.alloc(PackedInit.Slot, count);
         var walk: ScalarWalk = .{};
+        // Build the whole carrier without reading its previous (possibly
+        // undefined) bits. A later expression can observe earlier stores
+        // through an alias, so only defer them across ready values.
+        if (!self.is_volatile and self.carrier.bits() <= 64 and self.carrier == ty.carrier and count != 0) whole: {
+            for (fields[1..]) |field| {
+                const i = field.operand.toIndex() orelse continue;
+                switch (s.file.program.tag(i)) {
+                    .int, .int_big, .float, .enum_literal, .param => {},
+                    else => break :whole,
+                }
+            }
+            const value = try s.packedLocal(ty, fields, stores, &walk, 0, null);
+            try self.storeCarrier(s, value.packed_value.ref);
+            return self.markInitialized(s, &.{});
+        }
+        const slots = try s.arena.alloc(PackedInit.Slot, count);
         _ = try s.packedRecord(ty, .{ .file = s.file, .fields = fields, .baseline = s.baseline, .slots = slots }, &walk, 0);
         try s.visit(walk.reached.items);
         for (fields, slots) |field, slot| {
@@ -59940,7 +59953,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (store.rhs == .undef) return s.poison(row.ptr, try s.sequenceBytes(row));
             return s.copyArray(row.ptr, row.elem, try row.fixedLen(s), row.sentinel, store.rhs, 0);
         }
-        if (addr == .packed_ptr) return addr.packed_ptr.store(s, store.rhs, null);
+        if (addr == .packed_ptr) return s.storeElement(store, .{ .packed_ptr = addr.packed_ptr });
         if (addr == .incomplete_store) {
             const slot = addr.incomplete_store;
             if (store.rhs == .undef) return s.poison(slot.ptr, try s.coerce(.{ .literal = slot.size }, usize_type));
@@ -60115,6 +60128,7 @@ fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
     }
     try s.locals.put(s.arena, base, dest);
     defer _ = s.locals.swapRemove(base);
+    if (dest == .packed_ptr) return dest.packed_ptr.store(s, store.rhs, null);
     if (dest == .vector_storage) return s.assignVector(dest.vector_storage, store.rhs, 0);
     if (dest == .scalar_ptr) return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
     try s.storeThrough(dest.pointer, store.rhs, 0);
