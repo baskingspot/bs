@@ -9227,6 +9227,29 @@ test "inline tuple pointer captures project each field in declaration order" {
     , "main", 729012);
 }
 
+test "a mutable table snapshots a helper-filled comptime block result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn fill(t: *[3]u64) void {
+        \\    t[0] = 11;
+        \\    t[2] = 23;
+    ;
+    const block =
+        \\}
+        \\export fn start() u8 {
+        \\    var a = comptime blk: {
+        \\        var t: [3]u64 = undefined;
+        \\        fill(&t);
+    ;
+    const end = "break :blk t; };";
+    const tail = "a[0] += 1; return @intCast(a[0] + a[1] + a[2]); }";
+    try tests.checkSource(&s, head ++ "if (t[0] == 11) t[1] = 7 else t[1] = 8;" ++ block ++ end ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "if (t[0] != 11) t[1] = 7 else t[1] = 8;" ++ block ++ end ++ tail, "start", 43);
+    try tests.checkSource(&s, head ++ block ++ end ++ "a[1] = 9;" ++ tail, "start", 44);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ block ++ "if (t[1] == 7) unreachable;" ++ end ++ tail, "start"));
+}
+
 test "inline for passes frozen narrow integers to comptime parameters" {
     var s = Session.init(gpa);
     defer s.deinit();

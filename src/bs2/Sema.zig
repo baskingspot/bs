@@ -19878,7 +19878,24 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         if (words.ty.isWordPair()) return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = try s.wordAt(ptr, 0), .result_ptr = try s.fieldPtr(ptr, 8) } };
         return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = ptr, .result_ptr = ptr } };
     }
-    if (value.result == .array) return .{ .emitted = try s.materializeArray(value.result.array) };
+    if (value.result == .array) {
+        const a = value.result.array;
+        const array = s.materializeArray(a) catch |err| {
+            if (err != error.Uninitialized or p.tag(i) != .block_comptime or a.elem != .scalar) return err;
+            // Copying an array does not read its undefined cells. Static data
+            // has no holes, so copy only defined runs into fresh storage.
+            const seq = try s.arrayStorage(a.elem, a.len, a.sentinel);
+            var runs = std.mem.tokenizeScalar(?u8, a.bytes, null);
+            while (runs.next()) |run| {
+                const bytes = try s.symbols.alloc(u8, run.len);
+                for (bytes, run) |*b, cell| b.* = cell.?;
+                const dst = try s.fieldPtr(seq.ptr, @intCast(runs.index - run.len));
+                try s.copyToFreshArray(dst, try s.frozenArrayAddress(.byte, bytes), @intCast(bytes.len));
+            }
+            return .{ .frozen_slice = seq };
+        };
+        return .{ .emitted = array };
+    }
     if (value.result == .enum_slice) return if (s.type_result)
         .{ .frozen_enums = value.result.enum_slice }
     else
@@ -37538,7 +37555,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         const tag = s.file.program.tag(rhs.toIndex().?);
         // Fields and block results can alias existing storage even on the stack.
         const snapshot = tag == .block or tag == .field_ptr_load or tag == .field_ptr_named_load;
-        if (!snapshot and !error_flow.isCall(tag) and tag != .array_cat and tag != .load and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
+        if (!snapshot and !error_flow.isCall(tag) and tag != .block_comptime and tag != .array_cat and tag != .load and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
         if (snapshot or !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
         try s.bindMutableAggregate(dest, value);
         return null;
