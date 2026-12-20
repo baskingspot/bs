@@ -77,6 +77,25 @@ test "a constant array loop passes an earlier call result to a comptime paramete
     , "start", 789);
 }
 
+test "a factory method calls a sibling alias selected by labeled breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Counter(comptime up: bool) type {
+        \\    return struct {
+        \\        fn inc(n: u8) u8 { return n + 1; }
+        \\        fn dec(n: u8) u8 { return n - 1; }
+        \\        const fallback = switch (@import("builtin").cpu.arch) { .wasm32 => inc, else => dec };
+        \\        const step = if (up) pick: { break :pick inc; } else pick: { break :pick fallback; };
+        \\        fn read() u8 { return step(41); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Counter(
+    ;
+    try tests.checkSource(&s, source ++ "true).read(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "false).read(); }", "start", 40);
+}
+
 test "a dependent return type follows a field type parameter across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

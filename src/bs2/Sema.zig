@@ -5551,9 +5551,24 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.ExpectedFunction;
         try p.checkDecl(decl);
         const body = decl.value_body orelse return error.ExpectedFunction;
-        if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return error.ExpectedFunction;
+        var ref = try p.result(body);
+        const root = ref.toIndex() orelse return error.ExpectedFunction;
+        if (p.tag(root) == .block or p.tag(root) == .switch_block) {
+            var walk: ScalarWalk = .scoped(file, if (binding == .sibling) e else null);
+            ref = try p.scalarBody(body);
+            for (0..64) |depth| {
+                const i = ref.toIndex() orelse return error.ExpectedFunction;
+                ref = switch (p.tag(i)) {
+                    .block => try s.selectedScalar(file, i, &walk, @intCast(depth), decl.src_node),
+                    .switch_block => try p.scalarBody(try p.targetArm(s.files.platform(), i)),
+                    else => break,
+                };
+            } else return error.ExpressionTooDeep;
+            if (walk.reached.items.len != 0) try s.visit(walk.reached.items);
+        } else if (body.len != 2 or ref != body[0].toRef()) return error.ExpectedFunction;
+        if (p.tag(ref.toIndex() orelse return error.ExpectedFunction) != .decl_val) return error.ExpectedFunction;
         const scope = if (binding == .sibling) e.container() else null;
-        binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(body[0].toRef()));
+        binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref));
     } else return error.NameTooDeep;
     try s.checkDeclAttributes(file, method.decl);
     try p.checkDecl(method.decl);
