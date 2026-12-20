@@ -264,6 +264,30 @@ test "a loop local can be undefined and written again without touching the back 
     , "start", 107);
 }
 
+test "a loop store followed by a conditional discard invalidates the cached value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn run(stop: u32) u32 {
+        \\    var left: u32 = 3;
+        \\    var total: u32 = 0;
+        \\    while (true) {
+        \\        total += left;
+        \\        left -= 1;
+        \\        if (left == 0) {
+        \\            left = undefined;
+        \\        } else {
+        \\            total += 1;
+        \\        }
+        \\        if (total == stop) break;
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return run(8); }", "start", 8);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return run(9); }", "start", error.ReachedUnreachable);
+}
+
 test "a carried integer can be discarded before a separate loop exit test" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2535,6 +2559,22 @@ test "loop destructures join typed block exits before the next iteration" {
         \\}
         \\export fn start() u8 { return sum(3); }
     , "start", 21);
+}
+
+test "loop destructures update existing variables across iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(a: u8, b: u8) struct { u8, u8 } { return .{ b, a + b }; }
+        \\export fn start() u8 {
+        \\    var a, var b = pair(1, 2);
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        a, b = pair(a, b);
+        \\    }
+        \\    return a * 10 + b;
+        \\}
+    , "start", 93);
 }
 
 test "loop destructures bind call results and skip discarded projections" {

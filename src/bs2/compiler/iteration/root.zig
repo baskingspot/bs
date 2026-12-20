@@ -744,10 +744,15 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 const check = zir.extraData(Inst.ValidateDestructure, z.data(inst).pl_node.payload_index).data;
                 const ds = tree.assignDestructure(statements[n]);
                 if (check.destructure_node.toAbsolute(baseline) != statements[n] or check.expect_len != ds.ast.variables.len or ds.comptime_token != null) return error.UnsupportedBody;
-                // The projection/store pair is followed by resolution (or
-                // make_ptr_const) and debug info. Sema checks their operands.
+                // Only declarations add resolution and debug info after
+                // the projection/store pairs. Sema checks their operands.
                 for (ds.ast.variables) |node| {
-                    if (tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "_")) continue;
+                    if (tree.nodeTag(node) == .identifier) {
+                        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "_")) continue;
+                        if (body.len - pos <= 2) return error.UnsupportedBody;
+                        pos += 2;
+                        continue;
+                    }
                     const decl = tree.fullVarDecl(node) orelse return error.UnsupportedBody;
                     if (decl.ast.type_node != .none and (scope == .runtime_body or tree.tokenTag(decl.ast.mut_token) != .keyword_const)) return error.UnsupportedBody;
                     if (decl.comptime_token != null or body.len - pos <= 4) return error.UnsupportedBody;

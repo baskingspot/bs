@@ -52,6 +52,20 @@ test "a record copies an array of qualified enum tags" {
     , "start", 513);
 }
 
+test "array reassignment gives a splat its element type and preserves the sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var bits: [3:7]u4 = undefined;
+        \\    bits = @splat(9);
+        \\    bits[1] = 3;
+        \\    bits = @splat(bits[1] + 1);
+        \\    return @as(u8, bits[0]) + bits[1] + bits[2] + bits[3];
+        \\}
+    , "start", 19);
+}
+
 test "sentinel array pointer parameter tracks a named length" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -60480,6 +60480,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| {
             const tag = s.file.program.tag(rhs);
+            if (tag == .splat and !s.locals.contains(store.rhs)) return s.initSplat(seq, rhs, 0);
             if (tag == .load or tag == .field_ptr_load or tag == .field_ptr_named_load or tag == .array_init or error_flow.isCall(tag))
                 return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         };
@@ -67876,15 +67877,17 @@ fn joinDecision(s: *Sema, split: ir.Ref, yes: ir.Ref, left: Variables, right: Va
 }
 
 fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
-    var plan = try assignment_join.plan(s.variables, left, right);
-    // A byte view on both paths leaves the load to memory even when
-    // neither arm produced a scalar definition for the join.
     for (s.variables.keys(), s.variables.values()) |key, *v| {
+        if (v.uninitialized_slot == null and v.loop_scratch == null) continue;
+        const a = left.get(key) orelse return error.UnsupportedBody;
+        const b = right.get(key) orelse return error.UnsupportedBody;
+        // A discard invalidates even a store earlier in this iteration.
+        // The scratch slot carries both the value and its initialized bit.
+        if (v.loop_scratch != null and (a.ref == null or b.ref == null)) v.ref = null;
         if (v.uninitialized_slot == null) continue;
-        const a = left.get(key).?;
-        const b = right.get(key).?;
         v.byte_view_passed = (a.byte_view_passed or a.ref != null) and (b.byte_view_passed or b.ref != null);
     }
+    var plan = try assignment_join.plan(s.variables, left, right);
     if (plan.len == 0) {
         // Memory stores need control flow but no new scalar definition.
         const operand = s.blocks.items[split].exit.branch.lhs;
