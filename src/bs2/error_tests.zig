@@ -43,6 +43,22 @@ test "returned catch switch checks a scratch loan inside the expanded call" {
     try testing.expectEqual(12, s.diagnostic.?.location.column);
 }
 
+test "an inferred error union returns an aliased narrow integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = u6;
+        \\fn read(n: u8) !Index {
+        \\    if (n >= 64) return error.Overflow;
+        \\    return @intCast(n);
+        \\}
+        \\export fn start() u8 {
+        \\    const n = read(61) catch return 1;
+        \\    return read(64) catch n;
+        \\}
+    , "start", 61);
+}
+
 test "a union argument initializes a nested record with a qualified enum and error" {
     var s = Session.init(gpa);
     defer s.deinit();

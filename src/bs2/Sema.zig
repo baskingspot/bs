@@ -23681,6 +23681,8 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         break :blk .{ .slice = try pointer.Info.fromPassing(try Program.intType(ptr.elem), ptr.passing, null) };
     } else if (def.ref == .void_type)
         .{ .parameter_scalar = .void_value }
+    else if (p.countType(def.ref)) |int|
+        .{ .integer = int }
     else if (Program.intType(def.ref)) |int|
         .{ .integer = int }
     else |_|
