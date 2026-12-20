@@ -2423,6 +2423,8 @@ arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 failures: std.ArrayList(DeferredError),
 instruction_sites: std.ArrayList(struct { ref: ir.Ref, location: Failure }) = .empty,
+return_site: ?ErrorReturn = null,
+error_returns: std.ArrayList(struct { ref: ir.Ref, site: ErrorReturn }) = .empty,
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
@@ -2821,21 +2823,30 @@ fn inactiveMessage(scratch: Allocator, name: []const u8, active: []const u8) ![]
     return scratch.print("access of union field '{s}' while field '{s}' is active", .{ name, active });
 }
 
+pub const ErrorReturn = struct {
+    file: *const Files.File,
+    span: Ast.Span,
+    name: ?[]const u8 = null,
+    errors: ?Program.ErrorSet = null,
+};
+
+const UnexpectedError = struct { status: ir.Ref, errors: ?Program.ErrorSet };
+
 pub const DeferredError = struct {
-    const Message = union(enum) { reached, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
+    const Message = union(enum) { reached, unexpected_error: UnexpectedError, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
 
     block: usize,
     diagnostic: Diagnostic,
     message: Message,
 };
 
-const Stop = union(enum) { trap, breakpoint, unreachable_code, assembly, null_slice, panic: []const u8 };
+const Stop = union(enum) { trap, breakpoint, unreachable_code, unexpected_error: UnexpectedError, assembly, null_slice, panic: []const u8 };
 
 fn stopDiagnostic(s: *Sema, node: Ast.Node.Index, kind: Stop) !Diagnostic {
     const message = switch (kind) {
         .trap => "encountered @trap at comptime",
         .breakpoint => "encountered @breakpoint at comptime",
-        .unreachable_code => "reached unreachable code",
+        .unreachable_code, .unexpected_error => "reached unreachable code",
         .assembly => "unable to evaluate comptime expression",
         .null_slice => "slice of null pointer",
         .panic => |text| try s.evaluation.scratch.print("encountered @panic at comptime: {s}", .{text}),
@@ -2848,7 +2859,11 @@ fn endReached(s: *Sema, node: Ast.Node.Index, kind: Stop) !void {
         try s.failures.append(s.arena, .{
             .block = s.blocks.items.len,
             .diagnostic = try s.stopDiagnostic(node, kind),
-            .message = if (kind == .assembly) .assembly else .reached,
+            .message = switch (kind) {
+                .assembly => .assembly,
+                .unexpected_error => |info| .{ .unexpected_error = info },
+                else => .reached,
+            },
         });
     }
     try s.endTrap();
@@ -29578,7 +29593,7 @@ fn caughtUnionField(s: *Sema, field: Inst.Field) !?Local {
     const ref = p.data(test_inst).un_node.operand;
     if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return null;
-    if (!unwrap.traps or unwrap.capture or try p.result(cond.yes) != unwrap.payload) return null;
+    if (unwrap.trap == null or unwrap.capture or try p.result(cond.yes) != unwrap.payload) return null;
     const found = try s.caller.lookup(try p.declName(ref));
     if (found != .file) return null;
     const decl = p.decls.values()[found.file];
@@ -32583,7 +32598,7 @@ const PointerWord = struct {
 
 fn errorReturnTrace(s: *Sema) !Local {
     const child = try s.importRecord(.init(.{ .import = "std" }, &.{ "lang", "StackTrace" }), s.next_order, null, .value, .identity);
-    const ptr = if (s.trace == null) try s.coerce(.{ .literal = 0 }, usize_type) else try s.add(.{ .width = .qword, .kind = .error_trace });
+    const ptr = if (s.trace == null or s.evaluation.depth != 0) try s.coerce(.{ .literal = 0 }, usize_type) else try s.add(.{ .width = .qword, .kind = .error_trace });
     return .{ .optional_single = .{
         .ty = .{ .child = child.elem, .passing = .forSingle(true, false), .nested = false },
         .ptr = ptr,
@@ -41533,7 +41548,7 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
         try s.sequenceAs(operand, slice, depth + 1);
     if (ptr == s.return_ptr and ty.slice.optional and seq.local_storage) {
         if (seq.borrowFlag()) |local| {
-            try s.trapOnStatus(local);
+            try s.trapOnStatus(local, null);
             seq.local_storage = false;
         }
     }
@@ -47808,7 +47823,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         if (s.query_depth != 0) if (try current.queryInteger(s)) |value| return value;
         if (current.loop_scratch) |slot| {
             const missing = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot, .offset = current.ty.layout().size } } });
-            try s.trapOnStatus(missing);
+            try s.trapOnStatus(missing, null);
             return s.loadScalar(slot, current.ty);
         }
         if (current.uninitialized_slot) |slot| {
@@ -54650,7 +54665,7 @@ fn nestedTry(s: *Sema, inst: Inst.Index, depth: u32) !Local {
         if (s.evaluation.depth == 0) return error.UnsupportedExpression;
         const call = try s.emitCall(try comptime_call.tryCall(p.tree, p.zir, node, inst), depth + 1);
         if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
-        try s.trapOnStatus(try s.errorStatus(call));
+        try s.trapOnStatus(try s.errorStatus(call), null);
         try s.bindPayload(inst.toRef(), call);
         return s.locals.get(inst.toRef()).?;
     };
@@ -54801,7 +54816,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
     // Propagation fails before the success payload can be discarded.
     if (edge == .runtime or edge.known) {
         if (inside and s.evaluation.depth == 0) {
-            s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
+            s.report(s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node), .comptime_error);
             return error.ComptimeError;
         }
         if (result) |r| if (bare_codes == null and !r.fallible())
@@ -54811,12 +54826,18 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
     // Keep a typed success path for the enclosing expression even when an inline call always fails.
     if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
+        const previous = s.return_site;
+        defer s.return_site = previous;
+        if (s.evaluation.depth != 0) s.return_site = .{ .file = s.file, .span = p.tree.nodeToSpan(node) };
         if (bare_codes) |codes| {
             try s.checkPropagation(result.?, call, node);
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = raw } });
             try s.endExit(word, defers, word);
         } else if (result) |r| {
             try s.checkPropagation(r, call, node);
+            if (s.return_site) |*site| if (s.error_names == null) {
+                site.errors = r.errors();
+            };
             const status = if (s.error_names != null) raw else try s.translateErrors(call.ty, raw, .byte, .{ .dest = r.errors() });
             try s.endFailure(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status, if (call.identity_in_slot) call.result_ptr else null);
         } else {
@@ -55962,7 +55983,7 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedExpression;
         const call, const codes = try s.callWithErrorNames(unwrap.operand, depth);
         try s.bindConst(code.toRef(), .{ .captured_error = .{ .names = codes, .ref = try s.errorStatus(call) } });
-        return s.catchBranch(unwrap.payload, false, call);
+        return s.catchBranch(unwrap.payload, null, call);
     }
     if (unwrap.source == .chain) return s.catchSliceFallback(unwrap, depth);
     if (unwrap.source == .stored) {
@@ -55981,10 +56002,10 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     const call: Emitted = if (unwrap.source == .stored) try s.savedUnion(unwrap.operand) else if (s.folded_return != null) blk: {
         const value = try s.evaluate(s.caller, unwrap.operand, p.data(block).pl_node.src_node.toAbsolute(s.baseline));
         if (value.result != .word or value.result.word != .error_scalar) return error.TypeMismatch;
-        if (unwrap.traps and !value.result.word.emptyErrors() and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
+        if (unwrap.trap != null and !value.result.word.emptyErrors() and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
         break :blk try s.materializeWord(value);
     } else try s.emitCall(unwrap.operand, depth + 1);
-    return s.catchBranch(unwrap.payload, unwrap.traps, call);
+    return s.catchBranch(unwrap.payload, unwrap.trap, call);
 }
 
 // In `(opt orelse lookup()) catch fallback`, only the lookup can fail.
@@ -56017,7 +56038,7 @@ fn catchSliceFallback(s: *Sema, unwrap: error_flow.Catch, depth: u32) !ValueBran
     call.value = pair[0];
     call.result_ptr = pair[1];
     call.borrows_local = call.borrows_local or seq.local_storage;
-    return s.catchBranch(unwrap.payload, unwrap.traps, call);
+    return s.catchBranch(unwrap.payload, unwrap.trap, call);
 }
 
 fn emptyCatch(s: *Sema, call: Emitted) bool {
@@ -56042,10 +56063,10 @@ fn emptyCatch(s: *Sema, call: Emitted) bool {
     return true;
 }
 
-fn catchBranch(s: *Sema, payload: Inst.Ref, traps: bool, call: Emitted) !ValueBranch {
+fn catchBranch(s: *Sema, payload: Inst.Ref, trap: ?Ast.Node.Index, call: Emitted) !ValueBranch {
     if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
-    const edge: Edge = if (s.emptyCatch(call)) .{ .known = true } else if (traps) blk: {
-        try s.trapOnStatus(try s.errorStatus(call));
+    const edge: Edge = if (s.emptyCatch(call)) .{ .known = true } else if (trap) |handler| blk: {
+        try s.trapOnStatus(try s.errorStatus(call), .{ .node = handler, .errors = call.ty.errors() });
         break :blk .{ .known = true };
     } else try s.compare(.eq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte);
     return .{ .edge = edge, .payload = .{ .ref = payload, .call = call } };
@@ -56138,7 +56159,17 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
             s.diagnostic = try s.typeFailure(s.file).caughtInitializer(cond.condition, s.baseline, if (s.caller.enclosing) |e| e.container() else null);
         return err;
     }) orelse return error.UnsupportedBody;
-    if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
+    if (unwrap.trap == null) {
+        if (unwrap.capture) return error.UnsupportedBody;
+        // A comptime wrapper has no enclosing function result. An empty
+        // handler needs no exit path, but the operand must still run.
+        if (result == null) {
+            const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+            var buf: [2]Ast.Node.Index = undefined;
+            const body = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
+            if (body.len != 0) return error.UnsupportedBody;
+        }
+    }
     const outer = s.trace_targets;
     defer s.trace_targets = outer;
     const saved = if (unwrap.source == .chain) try s.saveCallTrace() else try s.saveTrace(cond.no);
@@ -56146,17 +56177,18 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     // A successful retry consumes the earlier failure even when the final
     // handler exits. A failed retry keeps both calls visible to the handler.
     const guard = s.returnGuard(block.toRef()) != null;
-    if (unwrap.source == .chain and (guard or unwrap.traps)) {
+    if (unwrap.source == .chain and (guard or unwrap.trap != null)) {
         if (saved) |index| try s.restoreTrace(index, status.ref);
     }
-    if (unwrap.traps) {
+    if (unwrap.trap) |handler| {
         if (status.ty == .error_never) {
-            try s.endTrap();
+            try s.endReached(handler, .{ .unexpected_error = .{ .status = status.ref, .errors = status.ty.errors() } });
             return true;
         }
-        try s.trapOnStatus(status.ref);
+        try s.trapOnStatus(status.ref, .{ .node = handler, .errors = status.ty.errors() });
         return false;
     }
+    if (result == null) return false;
     const failed = try s.failureEdge(status.ty, status.ref);
     if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
@@ -56202,7 +56234,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     return s.resumeTrace(saved, try s.catchArm(block, failed, cond.no, result.?, depth, true));
 }
 
-fn trapOnStatus(s: *Sema, status: ir.Ref) !void {
+fn trapOnStatus(s: *Sema, status: ir.Ref, trap: ?struct { node: Ast.Node.Index, errors: ?Program.ErrorSet }) !void {
     const zero = try s.coerce(.{ .literal = 0 }, byte);
     var failed = try s.compare(.neq, status, zero, byte);
     if (failed == .known) {
@@ -56210,7 +56242,9 @@ fn trapOnStatus(s: *Sema, status: ir.Ref) !void {
         // Even an always-failing inline call needs a typed continuation.
         failed = try s.runtimeCompare(.neq, status, zero, byte);
     }
-    try s.endTrap();
+    if (trap) |handler| {
+        try s.endReached(handler.node, .{ .unexpected_error = .{ .status = status, .errors = handler.errors } });
+    } else try s.endTrap();
     try s.beginElse(failed.runtime);
 }
 
@@ -59005,7 +59039,7 @@ fn endReturn(s: *Sema, result: ir.Ref) !void {
 }
 
 fn tracesReturns(s: *const Sema) bool {
-    return s.evaluation.depth == 0 and !s.comptime_argument and s.query_depth == 0;
+    return (s.evaluation.depth == 0 or s.return_site != null) and !s.comptime_argument and s.query_depth == 0;
 }
 
 // Earlier @errorReturnTrace queries in a C entry have already resolved to null.
@@ -59039,7 +59073,8 @@ fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.R
     // joins can relay the result through finishExit more than once.
     if (status) |code| if (s.tracesReturns()) {
         if (s.trace == null) s.trace = .owner;
-        _ = try s.add(.{ .width = .qword, .kind = .{ .trace_push = code } });
+        const ref = try s.add(.{ .width = .qword, .kind = .{ .trace_push = code } });
+        if (s.return_site) |site| try s.error_returns.append(s.arena, .{ .ref = ref, .site = site });
     };
     if (failure == null) if (s.trace_targets.on_return) |saved| {
         const ty = s.body_result orelse .plain_void;
@@ -61282,6 +61317,9 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
 fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
     const p = &s.file.program;
     const value = p.data(inst).str_tok;
+    const previous = s.return_site;
+    defer s.return_site = previous;
+    if (p.tag(inst) == .ret_err_value) s.return_site = null;
     return s.returnNamedError(value.get(p.zir), result, p.tree.tokenToSpan(value.src_tok.toAbsolute(p.tree.firstToken(s.baseline))));
 }
 
@@ -61296,6 +61334,14 @@ fn rejectNeverReturn(s: *Sema, span: Ast.Span) !void {
 }
 
 fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !void {
+    const previous = s.return_site;
+    defer s.return_site = previous;
+    if (s.evaluation.depth != 0) {
+        // A direct ret_err_value points at the error name. A value selected
+        // inside a ret_node belongs to the enclosing return expression.
+        s.return_site = previous orelse .{ .file = s.file, .span = span };
+        s.return_site.?.name = name;
+    }
     if (result == .never) return s.rejectNeverReturn(span);
     if (result == .bare_status) return s.endReturn(try s.coerce(.{ .literal = try s.returnStatus(name, result) }, byte));
     if (result == .bare_error) return s.endReturn(try s.bareErrorWord(result.bare_error, .{ .error_literal = .{ .name = name } }));
@@ -61425,6 +61471,9 @@ fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Nod
 }
 
 fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
+    if (s.return_site) |*site| if (s.error_names == null) {
+        site.errors = call.ty.errors();
+    };
     const value = if (s.error_names != null) call.value else try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = result.errors() });
     if (s.error_defers != null or s.returnsErrorIdentity()) {
         const status = try s.errorStatus(call);
@@ -61470,6 +61519,9 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
             if (operand != .void_value or (result != .plain_void and result != .error_void)) {
                 const value = expr orelse return error.UnsupportedBody;
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(value))).?;
+                const previous = s.return_site;
+                defer s.return_site = previous;
+                if (s.evaluation.depth != 0) s.return_site = .{ .file = s.file, .span = p.tree.nodeToSpan(node), .errors = if (s.error_names == null) result.errors() else null };
                 return s.returnExpr(operand, result, value, 0);
             }
         },
@@ -75962,6 +76014,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.blocks = from.blocks;
     s.failures = from.failures;
     s.instruction_sites = from.instruction_sites;
+    s.error_returns = from.error_returns;
     s.bindings = from.bindings;
     s.queries = from.queries;
     s.imports = from.imports;
@@ -87353,7 +87406,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         if (error_flow.mutableStorage(p.tag(stored)) or addressable) {
             if (p.tag(cond.yes[0]) != .err_union_payload_unsafe_ptr or p.data(cond.yes[0]).un_node.operand != operand or try p.result(cond.yes) != cond.yes[0].toRef()) return error.UnsupportedExpression;
             const call = try s.savedUnion(stored);
-            try s.trapOnStatus(try s.errorStatus(call));
+            try s.trapOnStatus(try s.errorStatus(call), .{ .node = p.tree.nodeData(node).node_and_node[1], .errors = call.ty.errors() });
             return payloadPointer(call, p.tag(stored));
         }
     };

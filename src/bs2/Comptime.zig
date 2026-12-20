@@ -536,7 +536,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
     blocks[blocks.len - 1] = .{ .end = @intCast(values.len), .exit = .{ .ret = result } };
-    const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = values[result].width };
+    const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = values[result].width, .trace = s.trace };
     // Calls may fill the wrapper's factory caches, so lower in its arena.
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
@@ -671,7 +671,8 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     // Forward branches (including short-circuit predicates) consume fuel
     // but not Zig's backwards-branch quota. Bound them independently.
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 32768, .branches = &ctx.budget.branches }, &graph.mem);
-    machine.folded = true;
+    var fold: ir.Machine.Fold = .{ .arena = a };
+    machine.fold = &fold;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
         const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];
@@ -704,6 +705,18 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 var diagnostic = failure.diagnostic;
                 const message: ?[]const u8 = switch (failure.message) {
                     .reached, .assembly => null,
+                    .unexpected_error => |caught| blk: {
+                        const actual = try statusName(caught.errors, slots[caught.status]) orelse
+                            try graph.caughtName(&fold, &frame.body.values[caught.status]) orelse break :blk null;
+                        const notes = try ctx.scratch.alloc(Diagnostic.Note, fold.returns.items.len);
+                        for (fold.returns.items, notes) |entry, *note| {
+                            const site = graph.error_returns.get(entry.site).?;
+                            note.* = Sema.sourceNote(&diagnostic, site.file, site.span, "error returned here");
+                        }
+                        diagnostic.reason = .{ .lowering = try ctx.scratch.print("caught unexpected error '{s}'", .{actual}) };
+                        diagnostic.notes = notes;
+                        break :blk null;
+                    },
                     .sentinel => |access| blk: {
                         diagnostic = try access.report(parent, slots[access.actual]);
                         break :blk null;
@@ -820,6 +833,12 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
         },
     };
     return .{ .bits = bits, .slots = machine.scratch };
+}
+
+fn statusName(errors: ?Program.ErrorSet, status: u64) !?[]const u8 {
+    const set = errors orelse return null;
+    for (set.members) |name| if (try set.status(name) == status) return name;
+    return null;
 }
 
 fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []const u64) !Value {
@@ -1010,6 +1029,7 @@ const Graph = struct {
     memo_words: ?[]const RecordOutput.Word = null,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     instruction_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
+    error_returns: std.AutoHashMapUnmanaged(*const ir.Value, Sema.ErrorReturn) = .empty,
     mem: memory.Memory,
     seals: memory.Memory.Seals,
     error_strings: ?u64 = null,
@@ -1143,6 +1163,21 @@ const Graph = struct {
         if (requirement) |r| try parent.comptimeReason(r.owner.*, r.node);
     }
 
+    // An inferred error set collapses ordinary failures to status 1. Follow
+    // the forwarded call, even if a later call failed before `return saved`.
+    fn caughtName(g: *const Graph, fold: *const ir.Machine.Fold, status: *const ir.Value) !?[]const u8 {
+        var source: ?*const ir.Value = if (status.kind == .call) status else null;
+        var it = std.mem.reverseIterator(fold.returns.items);
+        while (it.next()) |entry| {
+            if (source != null and source != entry.caller) continue;
+            const site = g.error_returns.get(entry.site).?;
+            if (site.name) |name| return name;
+            if (try statusName(site.errors, entry.status)) |name| return name;
+            source = if (entry.operand.kind == .call) entry.operand else null;
+        }
+        return null;
+    }
+
     fn functionIndex(g: *Graph, decl: Files.Decl) !ir.Ref {
         const slot = try g.decls.getOrPut(g.arena, decl.symbol);
         if (!slot.found_existing) slot.value_ptr.* = decl;
@@ -1203,6 +1238,7 @@ const Graph = struct {
         const ctx = sema.evaluation;
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         for (sema.instruction_sites.items) |site| try g.instruction_sites.put(a, &body.values[site.ref], site.location);
+        for (sema.error_returns.items) |site| try g.error_returns.put(a, &body.values[site.ref], site.site);
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;

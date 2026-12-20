@@ -537,7 +537,7 @@ pub const Catch = struct {
     operand: Inst.Index,
     source: enum { call, stored, chain, expression },
     payload: Inst.Ref,
-    traps: bool,
+    trap: ?Ast.Node.Index,
     capture: bool,
 };
 
@@ -567,11 +567,12 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     const payload = zir.instructions.get(@backingInt(yes[0]));
     const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;
     if (payload.tag != payload_tag or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
+    const handler = tree.nodeData(node).node_and_node[1];
     return .{
         .operand = operand,
         .source = if (stored) .stored else if (chain) .chain else if (expression) .expression else .call,
         .payload = yes[0].toRef(),
-        .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal,
+        .trap = if (tree.nodeTag(handler) == .unreachable_literal) handler else null,
         .capture = tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe,
     };
 }

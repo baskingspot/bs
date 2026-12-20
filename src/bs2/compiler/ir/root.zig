@@ -1640,7 +1640,7 @@ pub const Function = struct {
             var budget: Budget = .{ .blocks = fuel };
             var remaining = calls;
             while (true) {
-                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, false, &frame.trace, &pending)) |result| {
+                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, null, &frame.trace, &pending)) |result| {
                     if (remaining.len != 0) return error.CallMismatch;
                     return result;
                 }
@@ -1694,7 +1694,8 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, folded: bool, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, fold: ?*Machine.Fold, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+        const folded = fold != null;
         if (f.naked != null) return error.UnsupportedExecution;
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
@@ -1719,7 +1720,15 @@ pub const Function = struct {
                         break :blk 0;
                     },
                     .trace_push => |ref| blk: {
-                        if (!folded and scratch[ref] != 0) {
+                        if (scratch[ref] == 0) break :blk 0;
+                        if (fold) |ctx| {
+                            try ctx.returns.append(ctx.arena, .{
+                                .site = v,
+                                .status = scratch[ref],
+                                .caller = ctx.caller,
+                                .operand = &f.values[ref],
+                            });
+                        } else {
                             // Model the PC immediately after this site, independent of host addresses.
                             const pc = (@as(u64, frame.function) << 32) | (i + 1);
                             try trace.push(mem, pending, pc);
@@ -2108,7 +2117,20 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
 /// parameters, disjoint workspaces and memory through the entire evaluation.
 /// Discard after failure or completion. Memory effects and quota charges survive.
 pub const Machine = struct {
-    folded: bool,
+    /// Comptime records the executed return instructions for diagnostics.
+    /// They never become a program-visible @errorReturnTrace pointer.
+    pub const Fold = struct {
+        arena: Allocator,
+        caller: ?*const Value = null,
+        returns: std.ArrayList(struct {
+            site: *const Value,
+            status: u64,
+            caller: ?*const Value,
+            operand: *const Value,
+        }) = .empty,
+    };
+
+    fold: ?*Fold = null,
     /// Even zero-cell replays can propagate errors until a program requests
     /// the entry trace pointer. Nested owners use Memory on first failure.
     pending: Trace.Addresses,
@@ -2142,7 +2164,6 @@ pub const Machine = struct {
         try body.checkArity(parameters.len);
         if (frames.len == 0) return error.DepthExceeded;
         var m: Machine = .{
-            .folded = false,
             .pending = @splat(0),
             .parameters = parameters,
             .frames = frames,
@@ -2196,7 +2217,11 @@ pub const Machine = struct {
             const args = if (m.depth == 1) m.parameters else slots;
             const trace = &m.frames[frame.owner].trace;
             const pending = if (frame.owner == 0) &m.pending else null;
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.folded, trace, pending)) |result| {
+            if (m.fold) |ctx| ctx.caller = if (m.depth == 1) null else blk: {
+                const caller = &m.frames[m.depth - 2];
+                break :blk &caller.body.values[caller.next.? - 1];
+            };
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.fold, trace, pending)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;
@@ -2530,8 +2555,12 @@ test "exhausted error trace keeps its first 32 PCs and counts every failure" {
     try testing.expectEqual(0, mem.used);
     var stack: [1]Frame = undefined;
     var m = try Machine.init(0, f, &.{}, &.{}, &stack, &words, .{ .blocks = 1 }, &mem);
-    m.folded = true;
+    var fold: Machine.Fold = .{ .arena = testing.allocator };
+    defer fold.returns.deinit(testing.allocator);
+    m.fold = &fold;
     try testing.expectEqual(0, (try m.step()).done);
+    try testing.expectEqual(35, fold.returns.items.len);
+    try testing.expectEqual(&values[35], fold.returns.items[34].site);
     try testing.expectEqual(0, mem.used);
     mem = .init(&cells);
     const ptr = try f.executeMemory(&.{}, &.{}, &words, 1, &mem, &.{});

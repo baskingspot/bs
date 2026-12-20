@@ -287,7 +287,7 @@ pub const Diagnostic = struct {
             .expression_failure => |err| try w.print("{t} while analyzing expression\n", .{err}),
             .statement_failure => |err| try w.print("{t} while analyzing statement\n", .{err}),
             .comptime_failure => |err| try w.print("unable to evaluate comptime expression: {s}\n", .{@errorName(err)}),
-            .comptime_error => try w.writeAll("comptime try propagated an error\n"),
+            .comptime_error => try w.writeAll("function called at runtime cannot return value at comptime\n"),
             .branch_quota => |quota| try w.print("evaluation exceeded {d} backwards branches\n", .{quota}),
             .unsupported_test => try w.writeAll("unsupported test body: expected an empty body, a return, or a comparison guarding an error return\n"),
         }

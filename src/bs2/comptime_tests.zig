@@ -2040,6 +2040,52 @@ test "comptime expression: catch unreachable runs the call and traps on error" {
     const tail = ") catch unreachable; return 9; }";
     try tests.checkSource(&s, head ++ "true" ++ tail, "start", 9);
     try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "false" ++ tail, "start"));
+    try testing.expectEqualStrings("caught unexpected error 'Bad'", s.diagnostic.?.reason.lowering);
+}
+
+test "comptime catch lists failed returns before the still active calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(
+        \\fn read(ok: bool) !void {
+        \\    if (ok) return;
+        \\    return error.Empty;
+        \\}
+        \\fn parse() !void { try read(false); }
+        \\fn load() !void { return parse(); }
+        \\fn run() void { load() catch unreachable; }
+        \\comptime { run(); }
+    ));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings(
+        \\root.zig:7:30: error: caught unexpected error 'Empty'
+        \\root.zig:3:18: note: error returned here
+        \\root.zig:5:20: note: error returned here
+        \\root.zig:6:19: note: error returned here
+        \\root.zig:8:15: note: called at comptime here
+        \\
+    , text.written());
+}
+
+test "comptime catch names the saved failure even after a different error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ReachedUnreachable, s.supply(
+        \\fn first() !void { return error.First; }
+        \\fn second() !void { return error.Second; }
+        \\fn run() !void {
+        \\    const saved = first();
+        \\    second() catch {};
+        \\    return saved;
+        \\}
+        \\comptime { run() catch unreachable; }
+    ));
+    try testing.expectEqualStrings("caught unexpected error 'First'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(3, s.diagnostic.?.notes.len);
 }
 
 test "comptime expression: a guarded break exits only on the taken edge" {
@@ -3860,6 +3906,10 @@ test "comptime try unwraps now and try comptime propagates from the test" {
     defer s.deinit();
     _ = try s.requestTests("root.zig", &.{});
     try testing.expectError(error.ComptimeError, s.supply(helpers ++ "test { comptime try fail(); }"));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings("root.zig:5:17: error: function called at runtime cannot return value at comptime\n", text.written());
     _ = try s.requestTests("root.zig", &.{});
     try testing.expectEqual(null, try s.supply(helpers ++
         \\test "pass" {
