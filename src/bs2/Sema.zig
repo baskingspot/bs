@@ -1829,11 +1829,12 @@ const Local = union(enum) {
     optional_identity: ir.Ref,
     optional_error_type: error_sets.Set,
     enum_value: EnumValue,
-    wide_enum: struct { ty: *const Enum, bits: Wide },
+    wide_enum: WideEnumValue,
     indexed_enum: EnumValue,
     enum_slot: EnumSlot,
     optional_enum: EnumValue,
     indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
+    optional_wide_enum: struct { payload: WideEnumValue, present: ir.Ref },
     info_type,
     type_info: *const Local,
     function_type: *const FunctionType,
@@ -3590,7 +3591,9 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                         if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
                         const seq = try s.sequenceAs(p.data(inst).un_node.operand, ty.slice, 0);
                         const len = try seq.fixedLen(s);
-                        const elem: Program.Element = .{ .scalar = .{ .integer = try ty.slice.elem.enumeration.runtimeTag() } };
+                        const tag = ty.slice.elem.enumeration.tag;
+                        if (tag.bits() > 128) return error.UnsupportedEnum;
+                        const elem: Program.Element = .{ .scalar = .{ .integer = tag } };
                         if (len == 0 or elem.scalar.zeroBit()) {
                             result.* = .{ .direct = .{ .array = .{ .elem = elem, .len = @intCast(len), .bytes = &.{} } } };
                         } else {
@@ -4208,7 +4211,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         continue;
                     };
                     if (try s.enumTarget(array.elem_type)) |e| {
-                        if (array.sentinel != .none or e.tag.bits() > 64) return error.UnsupportedBody;
+                        if (array.sentinel != .none or e.tag.bits() > 128) return error.UnsupportedBody;
                         const seq = try s.arrayStorage(.{ .enumeration = e }, len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
@@ -23131,8 +23134,9 @@ pub const NamedParams = struct {
     }
 
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
-        if (!optional and ty.tag.isWordPair()) {
+        if (ty.tag.isWordPair()) {
             params.result = ty;
+            if (optional) return .{ .optional_wide = .{ .integer = ty.tag } };
             return .{ .wide = ty.tag };
         }
         const tag = try ty.runtimeTag();
@@ -30412,6 +30416,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (value == .optional_union_slot) return .{ .union_slot = value.optional_union_slot };
             if (value == .optional_array) return .{ .sequence = value.optional_array.payload };
             if (value == .optional_tuple) return value.optional_tuple.payload.snapshot(s);
+            if (value == .optional_wide_enum) return .{ .wide_enum = value.optional_wide_enum.payload };
             if (value == .indirect_optional_enum) return .{ .enum_value = value.indirect_optional_enum.payload };
             if (value == .optional_enum) {
                 const e = value.optional_enum;
@@ -37808,6 +37813,7 @@ fn runtimeWidePayload(s: *Sema, child: Program.TypeValue, value: Local) anyerror
 
 // Only the tag distinguishes absence. Every payload bit pattern is live.
 fn widePresence(s: *Sema, value: Local) !ir.Ref {
+    if (value == .optional_wide_enum) return value.optional_wide_enum.present;
     if (value == .optional_wide) if (value.optional_wide.present) |tag| return tag;
     const present = if (value == .optional_wide) value.optional_wide.payload != null else value != .null_value;
     const tag = try s.coerce(.{ .literal = @intFromBool(present) }, byte);
@@ -70386,6 +70392,17 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.returnPacked(result, bits);
     }
     if (s.return_enum) |ty| {
+        if (result == .optional_wide) {
+            const value = try s.infer(ref, depth + 1, null);
+            if (value == .null_value) {
+                try s.zeroStorage(s.return_ptr.?, 0, result.indirectLayout().?);
+                return s.endReturn(try s.widePresence(value));
+            }
+            const input: Local = if (value == .optional_wide_enum) .{ .wide_enum = value.optional_wide_enum.payload } else value;
+            const pair = (try s.enumValue(node, ty, input)).wide_enum.bits;
+            try s.storePair(s.return_ptr.?, 0, pair.lo, pair.hi);
+            return s.endReturn(try s.widePresence(value));
+        }
         if (result == .wide) {
             const value = try s.enumValue(node, ty, try s.infer(ref, depth + 1, null));
             return s.returnPair(value.wide_enum.bits);
@@ -72482,6 +72499,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .optional_tuple => |tuple| .{ .ref = tuple.present, .ty = byte },
         .optional_error => |err| .{ .ref = err.ref, .ty = byte },
         .optional_enum => |e| .{ .ref = e.ref, .absent = 1 },
+        .optional_wide_enum => |e| .{ .ref = e.present, .ty = byte },
         .indirect_optional_enum => |e| .{ .ref = e.status, .ty = byte, .absent = 1 },
         .optional_packed => |v| .{ .ref = v.status orelse v.ref, .ty = if (v.status != null) byte else usize_type, .absent = 1 },
         .optional_union => |u| .{ .ref = u.value, .absent = 1 },
@@ -77547,6 +77565,7 @@ const Emitted = struct {
     }
 };
 const EnumValue = struct { ty: *const Enum, ref: ir.Ref };
+const WideEnumValue = struct { ty: *const Enum, bits: Wide };
 const EnumSlot = struct {
     ty: *const Enum,
     ptr: ir.Ref,
@@ -77623,6 +77642,10 @@ const CallResult = union(enum) {
     }
 
     fn enumResult(s: *Sema, ty: *const Enum, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
+        if (result == .optional_wide) return .{ .inline_optional = .{ .optional_wide_enum = .{
+            .payload = .{ .ty = ty, .bits = (try s.loadWide(ptr.?, ty.tag)).wide },
+            .present = ref,
+        } } };
         if (result == .wide) {
             const pair = try s.wideResult(.{ .ty = result, .value = ref, .result_ptr = ptr });
             return .{ .wide_enum = .{ .ty = ty, .bits = pair.wide } };
@@ -90640,6 +90663,7 @@ const ReflectedList = union(enum) {
             .enum_values => |e| return if (e == .known) numberLocal(e.known.number(index)) else error.RuntimeArgument,
             .frozen_enums => |e| {
                 const stride = (Program.Element{ .enumeration = e.ty }).layout().size;
+                if (e.ty.tag.isWordPair()) return s.enumConstantValue(e.ty, std.mem.readInt(i128, e.bytes[index * stride ..][0..16], .little));
                 var bytes: [8]u8 = @splat(0);
                 @memcpy(bytes[0..stride], e.bytes[index * stride ..][0..stride]);
                 return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
@@ -99897,6 +99921,16 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         arm_value.optional_single.ptr = try s.merge(split, yes, try s.endArm(right.ptr), .qword);
         arm_value.optional_single.local_storage = left.local_storage or right.local_storage;
         return arm_value;
+    }
+    if (arm_value == .wide_enum) {
+        const e = arm_value.wide_enum.ty;
+        const a = arm_value.wide_enum.bits;
+        const yes = try s.endArm(a.lo);
+        try second.beginElse(s, split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, arg_type, null);
+        const b = (try s.enumValue(i, e, other)).wide_enum.bits;
+        const pair = try s.mergePair(split, yes, try s.endArm(b.lo), .{ a.lo, a.hi }, .{ b.lo, b.hi });
+        return .{ .wide_enum = .{ .ty = e, .bits = .{ .ty = e.tag, .lo = pair[0], .hi = pair[1] } } };
     }
     if (arm_value == .wide and (if (arg_type) |ty| ty == .integer and ty.integer.isWordPair() else s.numericArm(else_ref, depth) != .float)) {
         const a = arm_value.wide;

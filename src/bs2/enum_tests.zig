@@ -3355,6 +3355,36 @@ test "mutable optional enums preserve nominal identity and present zero" {
     try testing.expectError(error.MissingMember, s.begin(source ++ ".missing" ++ end, "start"));
 }
 
+test "generic optional enum returns distinguish two-word tags from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u128) { zero, high = (1 << 80) + 7 };
+        \\inline fn tags(comptime T: type, comptime nums: []const comptime_int) []const T {
+        \\    comptime {
+        \\        var a: [nums.len]T = undefined;
+        \\        for (&a, nums) |*e, n| e.* = @fromBackingInt(@intCast(n));
+        \\        const final = a;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn lookup(comptime T: type, n: anytype) ?T {
+        \\    const items = comptime tags(T, @typeInfo(T).@"enum".field_values);
+        \\    for (items) |t| {
+        \\        if (@backingInt(t) == n) return t;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (lookup(E, @as(u128, 7)) != null) return 1;
+        \\    if ((lookup(E, @as(u128, 0)) orelse E.high) != .zero) return 2;
+        \\    if ((lookup(E, @as(u128, (1 << 80) + 7)) orelse E.zero) != .high) return 3;
+        \\    if ((lookup(E, @as(u128, 7)) orelse E.high) != .high) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "wide optional enum returns preserve all tag bits and nominal identity" {
     var s = Session.init(gpa);
     defer s.deinit();
