@@ -2361,21 +2361,22 @@ pub const Record = struct {
 
     // Moving whole records between external buffers copies descriptors and
     // opaque payloads without certifying their borrows as read-only bytes.
-    pub fn byteView(r: *const Record, use: enum { read_only, relocate, many }) bool {
+    pub fn byteView(r: *const Record, use: enum { read_only, cast, relocate, many }) bool {
+        const moving = use == .relocate or use == .cast;
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
             .void_value => if (use != .many) return false,
             .array => |a| switch (use) {
                 .read_only => return false,
-                .relocate => if (!a.elem.same(.byte)) return false,
+                .relocate, .cast => if (!a.elem.same(.byte)) return false,
                 .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
-            .tag, .packed_record => if (use != .relocate) return false,
-            .optional_record => |child| if (use != .relocate or !child.scalarFields()) return false,
+            .tag, .packed_record => if (!moving) return false,
+            .optional_record => |child| if (!moving or !child.scalarFields()) return false,
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,
-                .relocate => if (!ptr.optional or ptr.writable) return false,
+                .relocate, .cast => if (!ptr.optional or ptr.writable) return false,
                 .many => {
                     if (ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false;
                     found = true;
@@ -2386,20 +2387,22 @@ pub const Record = struct {
                 found = true;
             },
             .record_slice => {
-                if (use != .relocate) return false;
+                if (!moving) return false;
                 found = true;
             },
             .record => |child| {
                 if (child.scalarFields()) continue;
-                if (use != .relocate or !child.byteView(.relocate)) return false;
+                if (!moving or !child.byteView(use)) return false;
                 found = true;
             },
             .tagged => |tagged| {
-                if (!tagged.read_only_bytes and (use != .relocate or !tagged.relocatable)) return false;
+                if (!tagged.read_only_bytes and (!moving or !tagged.relocatable)) return false;
                 found = true;
             },
             .slice => |slice| {
-                if ((slice.writable and use != .many) or !slice.elem.same(.byte)) return false;
+                // Typed copies and allocator remaps preserve an existing
+                // writable descriptor. Arbitrary bytes do not establish one.
+                if ((slice.writable and use != .many and use != .relocate) or !slice.elem.same(.byte)) return false;
                 found = true;
             },
             .optional_storage => |opt| {

@@ -16478,6 +16478,52 @@ test "aligned offsets into allocator results require the allocation method" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
+test "a remapped byte range recovers records with nested writable slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const A = @import("std").A;
+        \\const Buffer = struct { bytes: []align(8) u8 };
+        \\const Item = struct { buffer: Buffer, id: usize };
+        \\fn keep(_: *anyopaque, bytes: []u8, _: u8, _: usize, _: usize) ?[*]u8 {
+        \\    return bytes.ptr;
+        \\}
+        \\fn restore(comptime T: type, a: A, bytes: []u8, n: usize) ?[]T {
+        \\    const ptr = a.move(bytes, n) orelse return null;
+        \\    return @ptrCast(@alignCast(ptr[0..n]));
+        \\}
+        \\export fn start() usize {
+        \\    var data = [_]usize{ 8, 0, 9, 8, 0, 40 };
+        \\    var ctx: usize = 0;
+        \\    const a = A{ .ptr = &ctx, .vtable = &.{ .first = keep, .second = keep, .remap = keep, .other = keep } };
+        \\    const items = restore(Item, a, @ptrCast(&data), 48) orelse return 1;
+        \\    return items.len + items[1].id;
+        \\}
+    ;
+    const head =
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\const VTable = struct {
+        \\    first: *const fn (*anyopaque, []u8, u8, usize, usize) ?[*]u8,
+        \\    second: *const fn (*anyopaque, []u8, u8, usize, usize) ?[*]u8,
+        \\    remap: *const fn (*anyopaque, []u8, u8, usize, usize) ?[*]u8,
+        \\    other: *const fn (*anyopaque, []u8, u8, usize, usize) ?[*]u8,
+        \\};
+        \\pub inline fn move(a: @This(), bytes: []u8, n: usize) ?[*]u8 { return a.vtable.
+    ;
+    const tail = "(a.ptr, bytes, 3, n, 0); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
+        .{ .path = "std:mem/Allocator.zig", .bytes = head ++ "remap" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = head ++ "remap(a.ptr, bytes, 3, n + 8, 0); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = head ++ "other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "aligned offsets recheck table storage and transitive arithmetic on edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -144,6 +144,27 @@ test "record copies preserve packed fields alongside borrowed bytes" {
     , "start"));
 }
 
+test "copying typed records preserves a nested writable byte slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Buffer = struct { bytes: []u8 };
+        \\const Item = struct { buffer: Buffer };
+        \\fn copy(raw: [*]align(8) u8, src: []const Item) void {
+        \\    const dst: [*]Item = @ptrCast(raw);
+        \\    @memcpy(dst[0..src.len], src);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 37, 5 };
+        \\    const src = [_]Item{.{ .buffer = .{ .bytes = &bytes } }};
+        \\    var dst: [1]Item = undefined;
+        \\    copy(@ptrCast(&dst), &src);
+        \\    dst[0].buffer.bytes[0] += 5;
+        \\    return bytes[0];
+        \\}
+    , "start", 42);
+}
+
 test "record copies preserve optional byte views and cannot publish a caller's stack" {
     var s = Session.init(gpa);
     defer s.deinit();

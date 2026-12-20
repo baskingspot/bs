@@ -37249,7 +37249,11 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
                 .many, .mutable_many => elem.record.byteView(.relocate) or elem.record.byteView(.many),
                 else => false,
             },
-            .sequence => |seq| mode.isSlice() and seq.elem.same(.byte) and !seq.local_storage and elem.record.byteView(.relocate),
+            .sequence => |seq| blk: {
+                if (!mode.isSlice() or !seq.elem.same(.byte) or seq.local_storage) break :blk false;
+                const remapped = call_borrow.Handles.remappedRange(s.borrowPrefix(), s.retention.calls_indirect.items, seq.ptr, seq.len);
+                break :blk elem.record.byteView(if (remapped) .relocate else .cast);
+            },
             else => false,
         };
         if (!allowed and !column) return error.TypeMismatch;
@@ -81220,9 +81224,12 @@ fn alignedAddressInput(s: *const Sema, args: []const ir.Ref) call_borrow.Displac
         return call_borrow.displacement(values, s.blocks.items, args[1], s.sliceInputLength(base) orelse return .unknown);
     // An allocation has no slice length word. Only a checked table can
     // supply the displacement from the original allocation address.
-    const prefix: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = .byte };
-    if (!call_borrow.Handles.allocationResult(prefix, s.retention.calls_indirect.items, args[0])) return .unknown;
+    if (!call_borrow.Handles.allocatorResult(s.borrowPrefix(), s.retention.calls_indirect.items, args[0], .alloc)) return .unknown;
     return call_borrow.displacement(values, s.blocks.items, args[1], null);
+}
+
+fn borrowPrefix(s: *const Sema) ir.Function {
+    return .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = .byte };
 }
 
 fn sliceInputLength(s: *const Sema, base: ir.Ref) ?ir.Ref {

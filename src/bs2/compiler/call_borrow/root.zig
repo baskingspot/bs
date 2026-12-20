@@ -1214,14 +1214,27 @@ pub const Handles = struct {
 
     // Frame and Sema record indirect calls in emission order. Count back
     // from the end of the prefix, usually just past the allocation.
-    pub fn allocationResult(f: ir.Function, indirect: []const Callbacks.Call, ref: ir.Ref) bool {
-        if (f.values[ref].kind != .call or allocatorMethod(f, ref, .alloc) == null) return false;
+    pub fn allocatorResult(f: ir.Function, indirect: []const Callbacks.Call, ref: ir.Ref, op: Callbacks.AllocatorMethod) bool {
+        if (f.values[ref].kind != .call or allocatorMethod(f, ref, op) == null) return false;
         var index = indirect.len;
         for (f.values[ref..]) |v| if (v.kind == .call and v.kind.call.target != null) {
             if (index == 0) return false;
             index -= 1;
         };
-        return indirect[index].allocator == .alloc;
+        return indirect[index].allocator == op;
+    }
+
+    // Only ptr[0..new_len] denotes the full remap result. A range from
+    // another call or with a different bound cannot inherit its storage.
+    pub fn remappedRange(f: ir.Function, indirect: []const Callbacks.Call, ptr: ir.Ref, len: ir.Ref) bool {
+        const base = addressBase(f.values, ptr);
+        if (!allocatorResult(f, indirect, base, .remap)) return false;
+        const requested = f.arguments[f.values[base].kind.call.start + 4];
+        if (len == requested) return true;
+        const size = f.values[len].kind;
+        if (size != .binary or size.binary.op != .sub or size.binary.lhs != requested) return false;
+        const start = f.values[size.binary.rhs].kind;
+        return start == .constant and start.constant == 0;
     }
 
     pub fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
