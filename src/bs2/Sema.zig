@@ -36544,10 +36544,16 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = .element(ptr, elem, false), .writable = true, .owns_slot = true } });
             return null;
         }
-        if (bound == .array and store.rhs == .undef) {
+        if (bound == .array) {
             const a = bound.array;
-            const seq = try s.arrayStorage(.{ .scalar = a.ty.elem }, a.ty.len, a.sentinel);
-            try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+            const spec: LayoutQuery.ArraySpec = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel };
+            const value: Local = if (store.rhs == .undef)
+                .{ .sequence = try s.arrayStorage(spec.elem, spec.len, spec.sentinel) }
+            else if (store.rhs.toIndex() != null)
+                try s.arrayInitializer(spec, store.rhs)
+            else
+                return error.TypeMismatch;
+            try s.bindMutableAggregate(store.lhs, value);
             return null;
         }
         if (bound.extendedFloat()) {

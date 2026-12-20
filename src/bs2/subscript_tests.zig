@@ -66,6 +66,29 @@ test "sentinel array pointer parameter tracks a named length" {
     try tests.checkSource(&s, "const count = 5;" ++ body, "start", 12);
 }
 
+test "mutable imported array aliases check and own call results" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u16 {
+        \\    var words: lib.Words = lib.make();
+        \\    words[0] += 3;
+        \\    return words[0] + words[1];
+        \\}
+    ;
+    const make = "pub fn make() [2]u16 { return .{ 7, 513 }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "pub const Words = [2]u16;" ++ make },
+    };
+    try tests.checkFiles(&s, &files, "start", 523);
+    files[1].bytes = "pub const Words = [3]u16;" ++ make;
+    try testing.expectError(error.ArrayLengthMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const Words = [2]u32;" ++ make;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "shifted array dimensions preserve nested record width and length" {
     var s = Session.init(gpa);
     defer s.deinit();
