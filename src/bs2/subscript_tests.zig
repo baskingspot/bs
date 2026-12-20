@@ -2622,6 +2622,34 @@ test "an extern many pointer walks qualified records at their declared stride" {
     , "start", 42);
 }
 
+test "undefined slice reads diagnose the first required value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const illegal = "use of undefined value here causes illegal behavior";
+    inline for (.{
+        .{ "comptime { var a: []u8 = undefined;", "_ = a[0..0];", 6, "slice of undefined" },
+        .{ "comptime { const a: []u8 = undefined;", "_ = a[0..undefined];", 10, illegal },
+        .{ "comptime { const a: []u8 = undefined;", "_ = a[undefined..undefined];", 7, illegal },
+        .{ "comptime { var a: []u8 = undefined;", "a[0] = 2;", 2, illegal },
+        .{ "comptime { var a: [*c]u8 = null;", "_ = a[0..0];", 6, "slice of null pointer" },
+        .{ "comptime { const a: [*c]u8 = null;", "_ = a[undefined..0];", 6, "slice of null pointer" },
+        .{ "comptime { const a: [*]u8 = undefined;", "_ = a[3..4];", 6, "non-zero length slice of undefined pointer" },
+        .{ "comptime { const a: *u8 = undefined;", "_ = a.*;", 6, "cannot dereference undefined value" },
+        .{ "export fn f() void { comptime var a: []const u16 = &.{ 1, 2 }; a.len = undefined;", "_ = &a.*;", 7, "cannot dereference slice with undefined length" },
+        .{ "export fn f() void { comptime var a: []const u8 = \"abc\"; a.len = undefined;", "@compileError(a);", 15, "use of slice with undefined length here causes illegal behavior" },
+    }) |case| {
+        _ = try s.request("obj.zig", null);
+        if (s.supply(case[0] ++ "\n" ++ case[1] ++ " }")) |_| return error.TestUnexpectedResult else |err| if (err == error.OutOfMemory) return err;
+        const d = s.diagnostic orelse return error.TestUnexpectedResult;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[3], d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(case[2], d.location.column);
+    }
+    try tests.checkSource(&s, "export fn start() u8 { comptime var a: []const u8 = \"abc\"; a.len = undefined; return a.ptr[1]; }", "start", 'b');
+    try tests.checkSource(&s, "export fn start() usize { comptime var a: []const u16 = &.{ 1, 2 }; a.len = undefined; a.len = 2; return a.*.len; }", "start", 2);
+}
+
 test "empty ranges on undefined many pointers need no address" {
     var s = Session.init(gpa);
     defer s.deinit();
