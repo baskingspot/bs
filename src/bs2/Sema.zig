@@ -3681,6 +3681,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
             },
             .literal => |n| .{ .integer = .{ .literal = n } },
             .enum_arg => |name| try s.parameterEnum(binding.param, name),
+            .captured_enum => |t| try s.enumValue(s.caller.decl.src_node, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
             .union_arg => |u| try s.parameterUnion(binding.param, u, null),
             .null_enum => try s.parameterEnum(binding.param, null),
             .value_arg => |v| try s.scalarBinding(v),
@@ -4527,7 +4528,13 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             else => return err,
         };
         if (binding) |found| switch (found) {
-            .sibling => |index| return s.bindMethod(s.file, e, index),
+            .sibling => |index| {
+                // A qualified function alias changes the method's lexical owner.
+                const decl = p.zir.getDeclaration(index);
+                const body = decl.value_body orelse return s.bindMethod(s.file, e, index);
+                if (target.fields.len != 0 or target.explicit_container or body.len < 3 or p.tag(body[body.len - 2]) != .field_ptr_load)
+                    return s.bindMethod(s.file, e, index);
+            },
             .missing => {
                 if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction;
                 if (e.source == null and e.factory == null) if (e.parent) |parent| {
@@ -6698,7 +6705,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .vector_array_arg, .tuple_layout => unreachable, // Only factory captures.
+            .vector_array_arg, .captured_enum, .tuple_layout => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -15581,7 +15588,8 @@ fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local 
 fn optionEnum(s: *Sema, owner: []const u8) !*const Enum {
     // Local aliases already have precise declaration reads for replay.
     if (try s.rootEnum(owner)) |ty| return ty;
-    const value = try s.resolveType(s.file, .decl(owner), null);
+    const path: names.Path = if (std.mem.cutScalar(u8, owner, ':')) |parts| .init(.{ .decl = parts[0] }, &.{parts[1]}) else .decl(owner);
+    const value = try s.resolveType(s.file, path, null);
     if (value != .enum_type) return error.UnsupportedSignature;
     return value.enum_type;
 }
@@ -16434,6 +16442,14 @@ const NamedParams = struct {
         }, reached);
     }
 
+    // Resolve @This() in the alias's own scope. Its spelling isn't a file
+    // name when the layout needs imported fields.
+    fn aliasRecord(params: *NamedParams, member: Inst.Index) !?*const Program.Record {
+        const p = &params.file.program;
+        if (try p.recordType(params.enclosing.?.owner)) |r| return r;
+        return params.fileRecord(try p.result(p.zir.getDeclaration(member).value_body.?), .value);
+    }
+
     pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?NamedType {
         const e = params.enclosing orelse return null;
         const p = &params.file.program;
@@ -16454,13 +16470,7 @@ const NamedParams = struct {
         }
         const index = sibling orelse return null;
         const container = if (try p.isThisAlias(index)) blk: {
-            if (!isPacked(p, e.owner.toRef())) {
-                if (try p.recordType(e.owner)) |r| return .{ .record = r };
-                // Resolve the alias's @This() in its own scope. Its spelling
-                // isn't a file name when the layout needs imported fields.
-                const this = try p.result(p.zir.getDeclaration(index).value_body.?);
-                return .{ .record = try params.fileRecord(this, .value) orelse return null };
-            }
+            if (!isPacked(p, e.owner.toRef())) return .{ .record = try params.aliasRecord(index) orelse return null };
             break :blk e.owner;
         } else namespace.container(&p.zir, p.zir.getDeclaration(index));
         if (container) |child| {
@@ -17416,6 +17426,9 @@ const NamedParams = struct {
         if (params.enclosing) |e| if (e.factory) |f| return f.selfType(params.sema.symbols, p, operand, params);
         const i = (try p.typeOperand(operand)).toIndex() orelse return null;
         if (p.tag(i) == .decl_val) {
+            if (params.enclosing) |e| if (e.source == null and namespace.structIndex(&p.zir, owner.toRef()) != null and !isPacked(p, owner.toRef())) {
+                if (try packedOrMember(p, e, i.toRef())) |member| if (try p.isThisAlias(member)) return params.aliasRecord(member);
+            };
             if (params.enclosing != null) if (try p.recordType(owner)) |r| {
                 if (std.mem.cutScalarLast(u8, r.name, ':')) |parts| if (std.mem.eql(u8, parts[1], try p.declName(i.toRef()))) return r;
             };
@@ -17455,6 +17468,7 @@ const NamedParams = struct {
             .inline_local => {
                 const value = params.inline_locals[i].*;
                 if (value == .union_type or (value == .anonymous and value.anonymous.types_only) or
+                    (p.tag(call.params[i]) == .param_comptime and value == .record and value.record.frozen != null) or
                     (p.tag(call.params[i]) == .param_comptime and value == .enum_value and s.knownEnumTag(value) != null))
                     try child.locals.put(s.arena, call.params[i].toRef(), value);
             },
@@ -34901,6 +34915,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
             word_count += 1;
             continue;
         }
+        if (field.ty == .tag) continue;
         if (field.ty != .scalar or field.ty.scalar.zeroBit()) return .{ .record = record };
     }
     // Reuse the checked, coerced stores rather than evaluating any input twice.
@@ -65020,6 +65035,14 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         return result;
     }
     if (value == .source_location) return .{ .source_location = value.source_location };
+    if (value == .enum_value) {
+        const ty = value.enum_value.ty;
+        const n = s.knownEnumTag(value) orelse return .fixed;
+        if (ty.key.file != s.file or ty.key.capture != null) return .fixed;
+        const owner = ty.name orelse return .fixed;
+        const field = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return .fixed;
+        return .{ .captured_enum = .{ .owner = try s.symbols.dupe(u8, owner), .member = ty.fields.keys()[field] } };
+    }
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
     if (value == .type_value and (value.type_value == .array or value.type_value == .vector_array or value.type_value == .vector or value.type_value == .small)) return .{ .type_arg = value.type_value };
@@ -65071,6 +65094,30 @@ fn freezeNominal(s: *Sema, factory: *Program.Factory) !void {
     factory.nominal = .{ .file = file.path, .inst = inst };
     const carrier = if (arg == .inline_enum) try arg.inline_enum.runtimeTag() else (try s.factoryNominal(factory.nominal.?)).packed_type.backing;
     factory.args = try s.symbols.dupe(Program.Argument, &.{.{ .type_arg = .{ .ref = try Program.intRef(carrier) } }});
+}
+
+fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
+    const output = record.frozen orelse return error.RuntimeArgument;
+    const fields = try s.symbols.alloc(Program.Option, record.ty.fields.len);
+    for (fields, record.ty.fields) |*option, field| {
+        const value: Program.Option.Value = switch (field.ty) {
+            .tag => |tag| blk: {
+                if (tag.captured != null or !std.mem.eql(u8, tag.file, s.file.path) or tag.name.len == 0) return error.UnsupportedSignature;
+                const ty = try s.fieldEnum(record.ty, field.ty);
+                const n = decode(ty.tag, output.wordAt(field.offset).bits);
+                const index = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return error.UnsupportedEnum;
+                break :blk .{ .tag = .{ .owner = tag.name, .member = ty.fields.keys()[index] } };
+            },
+            .scalar => |ty| switch (ty) {
+                .boolean => .{ .boolean = output.wordAt(field.offset).bits != 0 },
+                .integer => |int| .{ .integer = .{ .ty = int, .number = decode(int, output.wordAt(field.offset).bits) } },
+                else => return error.UnsupportedSignature,
+            },
+            else => return error.UnsupportedSignature,
+        };
+        option.* = .{ .name = field.name, .value = value };
+    }
+    return .{ .options = .{ .schema = record.ty.literal, .fields = fields } };
 }
 
 fn factoryUnionArg(local: Local) !Program.Argument {
@@ -65607,11 +65654,13 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 .{ .file = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnsupportedSignature };
             const e = try s.symbols.create(Files.Decl.Enclosing);
             var factory: Program.Factory = .init(origin, inst, params, frozen);
+            if (decl.enclosing) |scope| factory.parent = scope.factory;
             try child.freezeNominal(&factory);
             for (factory.args, 0..) |arg, index| {
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;
                 if (arg == .inline_local) {
-                    frozen[index] = try factoryUnionArg(named.inline_locals[index].*);
+                    const local = named.inline_locals[index].*;
+                    frozen[index] = if (local == .record) try child.factoryOptions(local.record) else try factoryUnionArg(local);
                     continue;
                 }
                 try checkFactoryArgs(&.{arg});
@@ -71124,7 +71173,8 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             const c = s.caller.context(s.symbols) orelse return null;
             const arg = try c.factory.capture(p, slot);
             const key = local.enum_value.ty.key;
-            return p.selectCapturedEnum(s.arena, block, &key.file.program, key.index, arg.enum_arg);
+            const name = if (arg == .captured_enum) arg.captured_enum.member else arg.enum_arg;
+            return p.selectCapturedEnum(s.arena, block, &key.file.program, key.index, name);
         };
         if (local == .type_value) {
             const selected = try s.selectType(i, local.type_value);

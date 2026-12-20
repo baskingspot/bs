@@ -2279,12 +2279,17 @@ pub const Record = struct {
         // A value view can leave defaults opaque that a global view resolves.
         // The file and ZIR declaration identify both in this snapshot.
         if (a.fileOwned() and b.fileOwned()) return std.mem.eql(u8, a.file, b.file) and std.meta.eql(a.layout, b.layout);
-        const left_factory = a.factory orelse return false;
-        const right_factory = b.factory orelse return false;
-        const x = left_factory.parent orelse left_factory;
-        const y = right_factory.parent orelse right_factory;
-        if (!x.sameNominal(y)) return false;
-        if (x.args.len != y.args.len or !a.same(b)) return false;
+        var x: *const Factory = a.factory orelse return false;
+        var y: *const Factory = b.factory orelse return false;
+        // A nested factory can take its own arguments as well as capturing
+        // the enclosing specialization. Equal layouts do not imply equal types.
+        while (true) {
+            if (!x.sameNominal(y) or x.args.len != y.args.len) return false;
+            for (x.args, y.args) |left, right| if (!left.sameCapture(right)) return false;
+            x = x.parent orelse break;
+            y = y.parent orelse return false;
+        }
+        if (y.parent != null or !a.same(b)) return false;
         if (x.origin == .local) {
             if (y.origin != .local or !std.mem.eql(u8, x.origin.local.prefix, y.origin.local.prefix)) return false;
             // The prefix identifies the enclosing specialization. Its runtime
@@ -2299,7 +2304,6 @@ pub const Record = struct {
                 if (!captured_record) return false;
             }
         } else if (y.origin != .file or x.origin.file != y.origin.file) return false;
-        for (x.args, y.args) |left, right| if (!left.sameCapture(right)) return false;
         return true;
     }
 
@@ -4918,6 +4922,7 @@ pub const Argument = union(enum) {
     // A T or present ?T with T an optional many pointer. The outer null is .singleton.
     many_payload: union(enum) { address: u64, literal: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
+    captured_enum: @FieldType(Option.Value, "tag"),
     tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
@@ -5054,6 +5059,7 @@ pub const Argument = union(enum) {
             },
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
+            .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and (e == b.inline_enum or (std.meta.eql(e.key, b.inline_enum.key) and
                 e.key.file.program.tag(e.key.index) == .extended and e.key.file.program.data(e.key.index).extended.opcode == .enum_decl)),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
@@ -5154,6 +5160,10 @@ pub const Argument = union(enum) {
             if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .many_payload and arg.many_payload == .literal) arg.many_payload.literal = try arena.dupe(u8, arg.many_payload.literal);
             if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
+            if (arg.* == .captured_enum) {
+                arg.captured_enum.owner = try arena.dupe(u8, arg.captured_enum.owner);
+                arg.captured_enum.member = try arena.dupe(u8, arg.captured_enum.member);
+            }
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
             if (arg.* == .union_arg) {
                 arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
@@ -5378,6 +5388,12 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
         // the original call intact for Sema after argument inference.
         const original = signature.result.type_call;
         if (call.inst == original.inst and generic.isInline(p.zir, index)) return null;
+        // Substitution cannot evaluate a helper that takes comptime values.
+        if (call.inst == original.inst and generic.isRegular(p.zir, index)) values: {
+            const params = buf[0..call.count];
+            generic.comptimeParameters(p.zir, index, params) catch break :values;
+            for (params) |param| if (!param.isTypeArgument()) return null;
+        }
         if (scope == null and call.inst == original.inst and generic.isRegular(p.zir, index) and returnedOwner(p, p.zir.getFnInfo(index)) != null) return null;
         if (scope == null and original.count > 0) switch (try original.typeArgument(p.zir, 0)) {
             .type_of, .type_call => return null,
@@ -7905,7 +7921,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .record_slice, .record_pointer_type, .many_payload, .tuple_layout => false,
+            .vector_array_arg, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

@@ -11191,6 +11191,98 @@ test "generic record fields resolve enum literals in the defining file across ed
     try tests.checkFiles(&s, &.{ root, lib }, "start", 46);
 }
 
+test "generic method result follows a sibling type alias and freezes option fields across edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Wrapper = struct {
+        \\    const Self = @This();
+        \\    inner: Set,
+        \\    pub const Iterator = Set.Iterator;
+        \\    pub fn iterator(self: *const Self, comptime options: Options) Iterator(options) {
+        \\        return self.inner.iterator(options);
+        \\    }
+        \\};
+        \\const Set = struct {
+        \\    const Self = @This();
+        \\    mask: u8,
+        \\    pub fn iterator(self: *const Self, comptime options: Options) Iterator(options) {
+        \\        return Iterator(options).init(self.mask);
+        \\    }
+        \\    pub fn Iterator(comptime options: Options) type { return Word(u8, options); }
+        \\};
+        \\fn Word(comptime T: type, comptime options: Options) type {
+        \\    const direction = options.direction;
+        \\    const kind = options.kind;
+        \\    return struct {
+        \\        const Self = @This();
+        \\        bits: T,
+        \\        fn init(mask: T) Self { return .{ .bits = mask }; }
+        \\        pub fn next(self: *const Self) T {
+        \\            const n = switch (direction) { .forward => self.bits, .reverse => self.bits + 1 };
+        \\            return if (kind == .set) n else n + 2;
+        \\        }
+        \\    };
+        \\}
+        \\fn score(a: anytype) u8 {
+        \\    var first = a.iterator(.{});
+        \\    var second = a.iterator(.{ .direction = .reverse });
+        \\    var third = a.iterator(.{ .kind = .unset });
+        \\    return first.next() * 40 + second.next() * 6 + third.next();
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Wrapper = .{ .inner = .{ .mask = 3 } };
+        \\    return score(&a);
+        \\}
+        \\const Options = struct {
+        \\    pub const Direction = enum { forward, reverse };
+        \\    pub const Kind = enum { set, unset };
+        \\    kind: Kind = .set,
+        \\    direction: Direction =
+    ;
+    try tests.checkSource(&s, source ++ ".forward };", "start", 149);
+    try tests.checkSource(&s, source ++ ".reverse };", "start", 190);
+    try tests.checkSource(&s, source ++ ".forward };", "start", 149);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
+test "generic method result keeps outer type and inner option captures" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const Options = struct { reverse: bool = false };
+        \\fn Set(comptime T: type) type {
+        \\    return struct {
+        \\        mask: T,
+        \\        fn iterator(self: *const @This(), comptime options: Options) Iterator(options) {
+        \\            return .{ .bits = self.mask };
+        \\        }
+        \\        fn Iterator(comptime options: Options) type { return Word(options.reverse); }
+        \\        fn Word(comptime reverse: bool) type {
+        \\            return struct {
+        \\                bits: T,
+        \\                fn next(self: *const @This()) T { return if (reverse) self.bits + 1 else self.bits; }
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Set(u8) = .{ .mask = 3 };
+        \\    var first = a.iterator(.{});
+    ;
+    try tests.checkSource(&s, source ++
+        \\    first = a.iterator(.{ .reverse = false });
+        \\    var second = a.iterator(.{ .reverse = true });
+        \\    return first.next() * 10 + second.next();
+        \\}
+    , "start", 34);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
+}
+
 test "generic digit conversion uses reflected widths and a conditional switch operand" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

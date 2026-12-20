@@ -308,6 +308,7 @@ pub const Decl = struct {
             .inline_enum => |e| try name.writer.print("E{d}:{s}:{d};", .{ e.key.file.path.len, e.key.file.path, @backingInt(e.key.index) }),
             .inline_tuple, .inline_local, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
+            .captured_enum => |t| try name.writer.print("E{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
             .function => |key| {
                 if (key.view) |view| {
                     try name.writer.writeByte('[');
