@@ -34,6 +34,44 @@ test "discarded addresses check child reads and writes without loading the slot"
     try testing.expectEqualStrings("'error.B' not a member of destination error set", s.diagnostic.?.notes[1].message);
 }
 
+test "field coercion checks the decoded string default when reflecting another field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn check(comptime name: anytype) void { if (name.len != 2) @compileError("wrong name"); }
+        \\export fn start() u8 {
+        \\    const Entry = struct { id: u8, text:
+    ;
+    const tail =
+        \\ };
+        \\    comptime check(@typeInfo(Entry).@"struct".field_names[0]);
+        \\    return 42;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " []u8 = \"a\\n\"," ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '[]u8', found '*const [2:0]u8'", d.reason.lowering);
+    try testing.expectEqualStrings("cast discards const qualifier", d.notes[0].message);
+    try tests.checkSource(&s, head ++ " []const u8 = \"a\\n\"," ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " []u8 = \"\"," ++ tail, "start", 42);
+}
+
+test "field coercion preserves the constness of a record address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Node = struct { n: u8, link: *";
+    const tail =
+        \\Node };
+        \\const node: Node = .{ .link = &node, .n = 42 };
+        \\export fn start() u8 { return node.link.n; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '*root.Node', found '*const root.Node'", d.reason.lowering);
+    try testing.expectEqualStrings("cast discards const qualifier", d.notes[0].message);
+    try tests.checkSource(&s, head ++ "const " ++ tail, "start", 42);
+}
+
 test "record with a sibling length constant bounds an array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

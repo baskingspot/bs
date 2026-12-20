@@ -6723,13 +6723,27 @@ fn checkFieldAlignments(s: *Sema, file: *const Files.File, decl: anytype) !void 
     }
 }
 
-fn checkDefaultCaptures(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
-    if (decl.captures.len == 0 or decl.field_default_body_lens == null) return;
+fn checkFieldDefaults(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
+    if (decl.field_default_body_lens == null) return;
+    const p = &s.file.program;
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
     // Layout demands defaults even for explicitly initialized fields. Stay
     // in the outer body: @TypeOf and unselected arms own separate bodies.
     var fields = decl.iterateFields();
     while (fields.next()) |field| {
-        for (field.default_body orelse continue) |i| try s.checkParameterCapture(decl.captures, i, decl.fields_baseline_src_node);
+        const body = field.default_body orelse continue;
+        if (decl.captures.len != 0) for (body) |i| try s.checkParameterCapture(decl.captures, i, decl.fields_baseline_src_node);
+        const value = (p.result(body) catch continue).toIndex() orelse continue;
+        if (p.tag(value) != .str) continue;
+        const dest = try query.initPointer(p.result(field.type_body) catch continue, 0) orelse continue;
+        const len = p.data(value).str.get(p.zir).len;
+        const conversion: Conversion = .{
+            .from = .{ .ptr = .{ .kind = .array, .writable = false, .len = @intCast(len), .sentinel = 0 }, .elem = "u8", .natural = 1 },
+            .to = dest,
+        };
+        if (conversion.issue(null) == null) continue;
+        const node = containerFieldAt(&p.tree, decl.src_node, field.idx).ast.value_expr.unwrap().?;
+        return s.explainPointer(node, conversion, null, error.TypeMismatch);
     }
 }
 
@@ -6845,8 +6859,8 @@ const RuntimeFields = struct {
 };
 
 fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
+    try s.checkFieldDefaults(decl);
     if (decl.captures.len == 0) return;
-    try s.checkDefaultCaptures(decl);
     const p = &s.file.program;
     var fields = decl.iterateFields();
     while (fields.next()) |field| for (field.type_body) |inst| {
@@ -15394,6 +15408,17 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     }
     try walk.reached.appendSlice(s.arena, selection.reached.items);
     try s.visit(walk.reached.items);
+    // Freeze a self-link as a relocation in its own table. Evaluating the
+    // address as a separate initializer would require the value being built.
+    if (bound.file == s.file and bound.index != null and p.tag(value) == .struct_init and record.hasBorrow(.record_address)) {
+        const literal = try s.readStruct(p, value);
+        for (literal.fields) |item| {
+            if (!selfAddress(p, literal, item.operand)) continue;
+            const field = record.fields[try record.fieldIndex(item.name)];
+            if (field.ty != .record_pointer or field.ty.record_pointer.writable) continue;
+            return try s.constantTable(.{ .file = bound.index.? }, p.zir.nullTerminatedString(decl.name), record, literal);
+        }
+    }
     if (symbol) |key| {
         const frozen = blk: {
             const saved = try s.evaluation.budget.beginInitializer(.named_record, s.evaluation.depth);
@@ -26749,10 +26774,8 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         },
         .type_info => {
             const ty = try s.arena.create(Local);
-            const binding = try s.reflectionBinding(p.data(i).un_node.operand);
+            const binding = try s.typeInfoBinding(p.data(i).un_node.operand);
             ty.* = if (binding == .inferred_set) .{ .error_set = try binding.inferred_set.resolve(s) } else binding;
-            if (ty.* == .struct_type and ty.struct_type == .declared and ty.struct_type.declared.file == s.file)
-                try s.checkFieldTypes(ty.struct_type.declared.schema());
             _ = try typeId(ty.*);
             return .{ .type_info = ty };
         },
@@ -37211,7 +37234,7 @@ fn bodyRecord(s: *Sema, owner: Inst.Index) anyerror!?*const Program.Record {
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(owner);
     try s.checkFieldAlignments(s.file, decl);
-    try s.checkDefaultCaptures(decl);
+    try s.checkFieldDefaults(decl);
     if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) {
         // A named local can still need the body's resolver for file aliases.
         // A method replays its signature without the outer body's bindings.
@@ -42382,6 +42405,11 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
     }
     try p.checkDecl(decl);
     _ = try p.scalarResult(body, value.toRef());
+    return try s.constantTable(found, name, record, literal);
+}
+
+fn constantTable(s: *Sema, found: names.Binding, name: []const u8, record: *const Program.Record, literal: aggregate.StructInit) !?Local {
+    const p = &s.file.program;
     const index = if (found == .file) found.file else p.decls.getIndex(try s.methodOwnerName()) orelse return null;
     try s.reads.append(s.arena, .declSource(p, index));
     var binding = try s.recordTable(p, record, literal, null);
@@ -42616,6 +42644,28 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
     return local;
 }
 
+fn checkRecordAddress(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), item: aggregate.InitField) !void {
+    const p = &s.file.program;
+    if (!field.writable or field.array_len != null or field.optional_child != null or p.tag(item.operand.toIndex() orelse return) != .decl_ref) return;
+    const found = try s.caller.lookup(try p.declName(item.operand));
+    if (found != .file) return;
+    const decl = p.decls.values()[found.file];
+    if (decl.kind != .@"const") return;
+    const ty = try p.result(decl.type_body orelse return);
+    if (p.tag(ty.toIndex() orelse return) != .decl_val) return;
+    const owner = try declaredContainer(p, null, ty) orelse return;
+    const child = try s.pointee(record, field, .value);
+    if (child != .record or child.record.inst != owner or !std.mem.eql(u8, child.record.file, s.file.path)) return;
+    const span = s.initializerSpan(item) orelse return;
+    const name = try s.containerName(s.file, owner);
+    const src: Conversion.Type = .{ .ptr = .{ .kind = .single, .writable = false }, .elem = name, .natural = child.record.layout.alignment };
+    var dest = src;
+    dest.ptr = .{ .kind = .single, .writable = true, .optional = field.optional, .is_volatile = field.is_volatile, .alignment = field.alignment };
+    const conversion: Conversion = .{ .from = src, .to = dest };
+    const msg = (try conversion.explain(s.evaluation.scratch, null)).?;
+    return s.typeDiagnosticAt(s.file, span, "{s}", .{msg.text}, &.{msg.note.?});
+}
+
 fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, operand: Inst.Ref, depth: u32) !ir.Ref {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.TypeMismatch;
@@ -42754,6 +42804,13 @@ pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Ta
     return (try s.recordTable(p, table.record, literal, null)).dependency.kind.literal_aggregate;
 }
 
+fn selfAddress(p: *const Program, literal: aggregate.StructInit, operand: Inst.Ref) bool {
+    const owner = literal.ty.toIndexAllowNone() orelse return false;
+    if (p.tag(owner) != .declaration or p.tag(operand.toIndex() orelse return false) != .decl_ref) return false;
+    const decl = p.zir.getDeclaration(owner);
+    return decl.kind == .@"const" and std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), p.declName(operand) catch return false);
+}
+
 fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, literal: aggregate.StructInit, factory: ?*const Program.Factory) !Binding {
     // Only literal fields can outlive this frame. Never publish a stack
     // address or keep initializer references across edits.
@@ -42780,7 +42837,13 @@ fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, litera
             continue;
         }
         if (field.ty == .record_pointer) {
-            if (!field.ty.record_pointer.optional or item.operand != .null_value) return error.UnsupportedSignature;
+            const link = field.ty.record_pointer;
+            if (link.optional and item.operand == .null_value) continue;
+            if (link.writable or link.array_len != null or link.optional_child != null or !selfAddress(p, literal, item.operand)) return error.UnsupportedSignature;
+            const elem = try s.pointee(child, link, .value);
+            if (elem != .record or !elem.record.sameType(child)) return error.TypeMismatch;
+            try checkAlignment(elem, null, link.alignment);
+            try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .interior = 0 } });
             continue;
         }
         var operand = item.operand;
@@ -43436,7 +43499,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
             },
             .record_pointer, .single, .optional_single => {
-                if (try s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth)) borrows_local = true;
+                const local = s.storePointerField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth) catch |err| {
+                    if (err == error.UnsupportedBody and field.ty == .record_pointer) try s.checkRecordAddress(record, field.ty.record_pointer, init_field);
+                    return err;
+                };
+                if (local) borrows_local = true;
             },
             .indirect_optional => |elem| {
                 var tree: LiteralTree = .{};
@@ -53286,7 +53353,16 @@ fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {
         .file => |index| index,
         else => return null,
     };
-    const spec = try p.staticPointer(p.decls.values()[index]) orelse return null;
+    const decl = p.decls.values()[index];
+    // A projection through a self-link needs the addressable table, not a
+    // namespace lookup for each component of the path.
+    if (decl.kind == .@"const" and decl.type_body != null) if (decl.value_body) |body| {
+        const value = (p.result(body) catch return null).toIndex() orelse return null;
+        if (p.tag(value) == .struct_init) for (body) |step| {
+            if (p.tag(step) == .decl_ref and std.mem.eql(u8, try p.declName(step.toRef()), try p.declName(ref))) return try s.rootLocal(i);
+        };
+    };
+    const spec = try p.staticPointer(decl) orelse return null;
     if (spec.access.optional or (spec.child != null and spec.child.? != .record)) return null;
     const receiver = try s.rootLocal(i);
     return if (receiver == .record) receiver else null;
@@ -75206,6 +75282,10 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (param.is_comptime and value != .tuple) {
+            if (value == .sequence and value.sequence.constString() and !value.sequence.array and !value.sequence.array_ptr) {
+                _ = try s.knownBytes(value.sequence);
+                return named.inlineLocal(index, value);
+            }
             if (value == .sequence and value.sequence.recordLiteral(s)) return named.inlineLocal(index, value);
             if (value.arrayValue() and value.sequence.elem == .record) {
                 const seq = value.sequence;
@@ -80741,6 +80821,13 @@ fn infoUnion(s: *Sema) !*const UnionType {
     return result;
 }
 
+fn typeInfoBinding(s: *Sema, target: Inst.Ref) !Local {
+    const binding = try s.reflectionBinding(target);
+    if (binding == .struct_type and binding.struct_type == .declared and binding.struct_type.declared.file == s.file)
+        try s.checkFieldTypes(binding.struct_type.declared.schema());
+    return binding;
+}
+
 fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
@@ -80908,7 +80995,7 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     const binding = if (s.locals.get(source)) |local|
         if (local == .type_info) local.type_info.* else return null
     else
-        try s.reflectionBinding(Program.generic.typeInfoOperand(p.zir, field) orelse return null);
+        try s.typeInfoBinding(Program.generic.typeInfoOperand(p.zir, field) orelse return null);
     if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
     const payload = try s.infoPayload(binding);
     return payload;
@@ -85407,7 +85494,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     }
     const ty = if (bound) |local|
         if (local == .type_info) local.type_info.* else return null
-    else if (p.tag(operand) == .type_info) try s.reflectionBinding(p.data(operand).un_node.operand) else return null;
+    else if (p.tag(operand) == .type_info) try s.typeInfoBinding(p.data(operand).un_node.operand) else return null;
     var selected = try switch_cases.selectEnum(p.zir, block, try typeId(ty));
     if (selected.capture != .none) {
         const capture = block.payload_capture_placeholder.unwrap() orelse i;
