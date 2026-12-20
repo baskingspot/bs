@@ -33,6 +33,38 @@ test "runtime switch selects sentinel arrays for a returned record field" {
     , "start", 22);
 }
 
+test "enum block joins multiple guarded breaks before a labeled switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Status = enum { inexact, exact };
+        \\const Mode = enum { keep, up, maybe };
+        \\fn adjust(n: u32, mode: Mode) u32 {
+        \\    var value = n;
+        \\    const status: Status = blk: {
+        \\        if (n < 2) {
+        \\            value += 1;
+        \\            break :blk .exact;
+        \\        }
+        \\        const rem = n % 2;
+        \\        if (rem == 0) break :blk .exact;
+        \\        choose: switch (mode) {
+        \\            .keep => {},
+        \\            .up => value += 1,
+        \\            .maybe => if (n > 3) continue :choose .up,
+        \\        }
+        \\        break :blk .inexact;
+        \\    };
+        \\    return if (status == .exact) value else value + 10;
+        \\}
+        \\export fn start() u32 {
+        \\    if (adjust(1, .up) != 2 or adjust(2, .up) != 2) return 1;
+        \\    if (adjust(3, .maybe) != 13 or adjust(5, .maybe) != 16) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "factory method returns a nested record with an optional sibling pointer in a tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

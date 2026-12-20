@@ -437,7 +437,8 @@ pub const Branch = struct {
         const first = b.yes[b.yes.len - 1];
         const last = b.no[b.no.len - 1];
         if (z.tag(first) != .@"break") {
-            if (targets.value_block and !targets.inline_loop and !exitsFunction(z.tag(first))) return .invalid_value;
+            // Redispatch terminates this arm without supplying the enclosing block's value.
+            if (targets.value_block and !targets.inline_loop and !exitsFunction(z.tag(first)) and z.tag(first) != .switch_continue) return .invalid_value;
             return .then_first;
         }
         if (fallback != null and (exitsFunction(z.tag(last)) or z.tag(last) == .ret_load or z.tag(last) == .switch_continue)) return .else_first;

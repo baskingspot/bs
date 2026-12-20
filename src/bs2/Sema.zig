@@ -91133,7 +91133,10 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     const first = if (@TypeOf(selected) == Local) selected else try s.infer(selected, depth + 1, null);
     var pointers: PointerPeers = .{};
     const slice = if (first == .sequence and !first.sequence.array) try pointers.arm(s, first) else null;
-    const word = if (slice == null) try s.localWord(first) else undefined;
+    const word: struct { Program.Scalar, ir.Ref } = switch (first) {
+        .enum_value => |e| .{ .{ .integer = try e.ty.runtimeTag() }, e.ref },
+        else => if (slice == null) try s.localWord(first) else undefined,
+    };
     if (slice == null and word[0] != .integer and word[0] != .boolean) return error.UnsupportedBody;
     const width = if (slice != null and s.inline_depth != 0) result.storage().integer() else null;
     const supplied: [4]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slice.?.ptr, slice.?.len.? } else undefined;
@@ -91152,7 +91155,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
         s.variables = try incoming.clone(s.arena);
         if (payload_var) |binding| if (try s.inferVariable(binding.lhs, binding.rhs)) |variable| try s.bindVariable(binding.lhs, variable);
         const p = &s.file.program;
-        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null) {
+        if (tail.len == 1 and p.tree.fullSwitch(tail[0]) != null and slice == null and first != .enum_value) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == tail[0]) {
                 const value = try s.breakSwitch(inst, .{ .break_value = s.value_block.? }, depth + 1, word[0], null);
                 const ty, const bits = try s.localWord(value);
@@ -91169,6 +91172,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
             if (!s.locals.contains(target)) return error.UnsupportedBody;
             break :joined target;
         } else try p.result(body);
+        if (first == .enum_value) break :blk try s.enumFieldValue(first.enum_value.ty, fallback, depth + 1);
         if (slice == null) break :blk try s.scalarValue(word[0], fallback, depth + 1);
         other = try pointers.arm(s, try s.infer(fallback, depth + 1, null));
         break :blk other.ptr;
@@ -91192,7 +91196,9 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     const no = try s.endArm(right);
     const ty, const left = word;
     try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left, right }});
-    return .typed(ty, try s.merge(split, yes, no, ty.storage()));
+    const merged = try s.merge(split, yes, no, ty.storage());
+    if (first == .enum_value) return .{ .enum_value = .{ .ty = first.enum_value.ty, .ref = merged } };
+    return .typed(ty, merged);
 }
 
 fn guardedValue(s: *Sema, label: ValueArm.Label, block: Inst.Index, guard: Program.IfStatement, fallback: Inst.Ref) !Local {
