@@ -45523,16 +45523,17 @@ fn packedSlot(s: *Sema, ptr: Inst.Ref) !?PackedInit.Slot {
     return null;
 }
 
-// A nested packed type's own name is declared in its parent. Resolve it
-// identically in method signatures, literal initializers and bit casts.
+// A nested method can name a packed type in an enclosing namespace,
+// including its own type. Keep signatures, literals and bit casts in sync.
 fn packedOrMember(p: *const Program, scope: Program.Enclosing, ref: Inst.Ref) !?Inst.Index {
     const name = try p.declName(ref);
     if (try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), name)) |index| return index;
-    if (scope.source != null or scope.factory != null or !isPacked(p, scope.owner.toRef())) return null;
+    if (scope.source != null or scope.factory != null) return null;
     const path = names.Path.decl(name);
     const parent = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null;
     const index = (try namespace.siblingDecl(&p.zir, parent, path)).?;
-    return if (namespace.container(&p.zir, p.zir.getDeclaration(index)) == scope.owner) index else null;
+    const child = namespace.container(&p.zir, p.zir.getDeclaration(index)) orelse return null;
+    return if (isPacked(p, child.toRef())) index else null;
 }
 
 fn packedCallOwner(s: *Sema, dest: Inst.Ref, call: Inst.Index) !?Files.Namespace {

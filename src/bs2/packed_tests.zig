@@ -3133,6 +3133,24 @@ test "an enum method bitcasts into a sibling packed struct" {
     , "start", 0x1000_0000_0000_0005);
 }
 
+test "a nested method bitcasts a byte into its parent's packed type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Wire = struct {
+        \\    const Mode = enum(u2) { a, b, c, d };
+        \\    const Header = packed struct(u8) { count: u6, mode: Mode };
+        \\    const Reader = struct {
+        \\        fn read(bytes: []const u8) u8 {
+        \\            const h: Header = @bitCast(bytes[0]);
+        \\            return @as(u8, h.count) + @intFromEnum(h.mode);
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Wire.Reader.read("\xa8"); }
+    , "start", 42);
+}
+
 test "a packed field resolves its enclosing enum in a nested namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
