@@ -84647,7 +84647,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index) switch (instance[index]) {
                 .type_arg => |ty| if (ty.is(.anyopaque_type)) try named.rejectOpaqueResult(decl.decl, .{ .type_value = ty }),
                 .inline_local => switch (named.inline_locals[index].*) {
-                    .nominal_type => |t| if (t.isOpaque()) try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*),
+                    .nominal_type => |t| {
+                        if (t.isOpaque()) try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*);
+                        const source = &t.file.program;
+                        if (t.pointer_mutable == null and source.tag(t.index) == .extended and source.data(t.index).extended.opcode == .union_decl and
+                            source.zir.getUnionDecl(t.index).kind.layout() == .auto and namespace.captures(&source.zir, t.index).len == 0)
+                        {
+                            const ty = try s.namedUnion(t.file, t.index);
+                            if (ty.kind == .tagged) instance[index] = try named.inlineLocal(index, .{ .union_type = ty });
+                        }
+                    },
                     // @TypeOf on a field and field_types must give the same result slot.
                     .inline_array_type => |a| if (a.attrs == null and a.elem == .record and a.len != null) {
                         const r = a.elem.record;
@@ -85296,7 +85305,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
         if (g.wrapper == .plain and g.result == .parameter and instance[g.result.parameter] == .inline_local and named.inline_locals[g.result.parameter].* == .union_type) {
             const ty = named.inline_locals[g.result.parameter].union_type;
-            if (ty.kind != .@"extern") return error.UnsupportedSignature;
+            if (ty.kind != .@"extern" and ty.kind != .tagged) return error.UnsupportedSignature;
+            if (ty.kind == .tagged and (ty.reified() or ty.bare or ty.comptime_payload)) return error.UnsupportedSignature;
             named.union_result = .{ .named = ty };
             sig.result = .plain_void;
         } else if (named.packed_result) |ty| {
@@ -86783,6 +86793,14 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         }
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;
         const result = try value.union_value.snapshot(&child);
+        if (result_type == .named and ty.kind == .tagged) switch (result.union_value.payload.*) {
+            .void_value, .integer, .boolean, .float => {
+                const slot = try child.unionSlot(ty, null);
+                try child.storeUnion(slot, result);
+                return .{ .union_slot = slot };
+            },
+            else => return error.UnsupportedUnionType,
+        };
         var leaf = result.union_value.payload;
         while (leaf.* == .union_value) leaf = leaf.union_value.payload;
         if (leaf.* == .record and leaf.record.borrows_local) return error.UnsupportedBody;

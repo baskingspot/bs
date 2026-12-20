@@ -1351,6 +1351,25 @@ test "enum field defaults check the backing integer against the field type" {
     try testing.expectError(error.InvalidEnumTag, s.begin(prefix ++ suffix, "start"));
 }
 
+test "a reflected tagged union result carries its tag and payload into a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, n: u64) T {
+        \\    return @unionInit(T, "b", n);
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct { u: union(enum(u2)) { a: u64, b: u64, c: noreturn } };
+        \\    var s: S = undefined;
+        \\    inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, T| {
+        \\        @field(s, name) = make(T, 42);
+        \\    }
+        \\    if (@backingInt(s.u) != 1) return 0;
+        \\    return @intCast(s.u.b);
+        \\}
+    , "start", 42);
+}
+
 test "inline union defaults with a byte-sized backing and uninhabited arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
