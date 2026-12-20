@@ -7096,6 +7096,20 @@ test "reflected argument tuples preserve integer and local record pointers throu
         \\}
     ;
     try tests.checkSource(&s, slices, "start", 191);
+    const local = head ++ erased ++
+        \\var saved: []const u8 = "";
+        \\fn read(bytes: []const u8, dest: *usize) void {
+        \\    dest.* += bytes.len + bytes[1];
+    ;
+    const call = "}" ++ start ++
+        \\    const data = [_]u8{ 7, 38, 5 };
+        \\    var n: usize = 1;
+        \\    run(read, .{ &data, &n });
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, local ++ call, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(local ++ "saved = bytes;" ++ call, "start"));
     const mixed = head ++ erased ++
         \\const Input = struct { n: usize, bias: u8 };
         \\const Other = struct { n: usize, bias: u8 };
