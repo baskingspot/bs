@@ -60,6 +60,57 @@ test "optional factory parameter carries null and array payloads" {
     , "start", 42);
 }
 
+test "indirect optional fields preserve the selected slot and its const child" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const helpers =
+        \\fn copy(dst: anytype, src: anytype) void { dst.* = src.*; }
+        \\fn bind(dst: anytype, src: anytype) void { dst.* = src; }
+        \\fn clear(dst: anytype) void { dst.* = null; }
+    ;
+    const init =
+        \\    const Item = struct { n: u32 };
+        \\    const Box = struct { a: *const ?*const Item, b: *const ?*const Item };
+        \\    var box = Box{ .a = &&.{ .n = 42 }, .b = &null };
+    ;
+    const head = helpers ++ "export fn start() u32 {" ++ init;
+    const slot =
+        \\    var h = box.b.*;
+        \\    bind(&box.b, &h);
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const empty = Box{ .a = &null, .b = &null };
+        \\    copy(&@field(box, "b"), &box.a);
+        \\    copy(&box.a, &empty.b);
+        \\    if (box.a.* != null) return 1;
+        \\    return box.b.*.?.n;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, head ++ slot ++
+        \\    const saved = box.b;
+        \\    if (saved.* != null) return 1;
+        \\    h = box.a.*;
+        \\    return saved.*.?.n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "copy(&box.b, &box.a); clear(box.a); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const frozen = box; copy(&frozen.a, &box.b); return 0; }", "start"));
+
+    const save = helpers ++ "fn save(addr: usize) u32 {" ++ init;
+    const publish =
+        \\    const out: *Box = @ptrFromInt(addr);
+        \\    copy(&out.a, &box.b);
+        \\    return 42;
+        \\}
+        \\export fn start() u32 {
+        \\    var words: [2]usize = undefined;
+        \\    return save(@intFromPtr(&words));
+        \\}
+    ;
+    try tests.checkSource(&s, save ++ publish, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(save ++ slot ++ publish, "start"));
+}
+
 test "a reflected pointer field keeps its anonymous child and writable slot" {
     var s = Session.init(gpa);
     defer s.deinit();

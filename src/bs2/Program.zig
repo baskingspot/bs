@@ -2159,6 +2159,7 @@ pub const Record = struct {
             .error_void_storage => ErrorSet.layout.alignment,
             .error_union => |eu| eu.layout.alignment,
             .optional_record => |r_child| r_child.layout.alignment,
+            .indirect_optional => 8,
             .tagged => |t| t.layout.alignment,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout().alignment,
             .packed_record => |child| (Scalar{ .integer = child.int }).layout().alignment,
