@@ -17720,6 +17720,15 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.index) |index| try s.checkRuntimeInitializer(bound.file.declaration(index));
         try comptime_reference.check(s, bound.file, bound.decl);
     }
+    // A sibling can project a comptime integer wider than ScalarValue.
+    if (s.caller.enclosing) |scope| {
+        if (scope.factory != null and bound.file == s.file and bound.owner == scope.owner and bound.factory == null and bound.field == null) {
+            if (try s.capturedMember(i, scope, bound.decl)) |value| {
+                try s.visit(walk.reached.items);
+                return value;
+            }
+        }
+    }
     if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
         if (try s.fileExtern(index, 0)) |value| {
             try s.visit(walk.reached.items);
@@ -93535,7 +93544,8 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
 }
 
 fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Program.Decl) !?Local {
-    const p = &scope.factory_file.?.program;
+    const file = scope.factory_file orelse s.file;
+    const p = &file.program;
     const body = decl.value_body orelse return null;
     if (decl.kind != .@"const") return null;
     const projection = try Program.Factory.capturedProjection(p, body) orelse return null;
@@ -93551,7 +93561,7 @@ fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Progr
     if (s.file.program.tag(i) == .field_ptr and (capture == .inline_struct or capture == .record_type)) {
         const base: Local = if (capture == .inline_struct) .{ .struct_type = capture.inline_struct } else .{ .record_type = capture.record_type };
         if (s.nominalIdentity(base)) |t| {
-            const value = try s.nestedNamespace(scope.factory_file.?, t, name);
+            const value = try s.nestedNamespace(file, t, name);
             return value;
         }
     }

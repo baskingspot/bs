@@ -22545,6 +22545,27 @@ test "factory aliases project a type from a parameter record" {
     try tests.checkFiles(&s, &files, "start", 40);
 }
 
+test "factory methods read wide sibling constants from their own options record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { limit: comptime_int };
+        \\fn Box(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const limit = opts.limit;
+        \\        fn read() comptime_int { return limit; }
+        \\    };
+        \\}
+        \\const A = Box(.{ .limit = 0x1_00000000_00000000_00000000_00000007 });
+        \\const B = Box(.{ .limit = 0x2_00000000_00000000_00000000_00000007 });
+        \\export fn start() u8 {
+        \\    if (A.read() != 0x1_00000000_00000000_00000000_00000007) return 1;
+        \\    if (B.read() != 0x2_00000000_00000000_00000000_00000007) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "factory method parameter uses an integer alias sized by a parameter record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
