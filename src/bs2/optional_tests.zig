@@ -4136,6 +4136,33 @@ test "return initializer forwards imported optional record fields" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an imported optional field of a mutable record supports value and pointer receivers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = @import("item.zig");
+        \\const Pair = struct { first: ?Item, second: ?Item };
+        \\fn read(value: ?Item) u8 {
+        \\    var pair = Pair{ .first = .{ .n = 9 }, .second = value };
+        \\    const old = pair.second.?.get();
+        \\    pair.second.?.set(13);
+        \\    return old + pair.first.?.get() + pair.second.?.get();
+        \\}
+        \\export fn start() u8 { return read(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ ".{ .n = 20 }); }" },
+        .{ .path = "item.zig", .bytes =
+        \\n: u8,
+        \\pub fn get(item: @This()) u8 { return item.n; }
+        \\pub fn set(item: *@This(), n: u8) void { item.n = n; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = source ++ "null); }";
+    try tests.checkFiles(&s, &files, "start", error.ReachedUnreachable);
+}
+
 test "incomplete pointer captures an optional record before clearing it" {
     const source =
         \\const Child = @import("child.zig");

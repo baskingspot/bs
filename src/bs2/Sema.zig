@@ -33129,9 +33129,12 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     if (a.payload.publishesBorrow() and (obj.record.borrow != .none or (local_copy and obj.record.writer != null))) return error.UnsupportedSignature;
                     return try s.optionalRecordArray(try s.fieldPtr(obj.record.ptr, member.offset), a, local_copy or obj.record.borrows_local);
                 }
-                if (member.ty == .optional_storage and !obj.record.writable(field.lhs)) {
+                if (member.ty == .optional_storage) {
                     const info = try PointerLayout.recordMember(s, ty, index);
-                    if (info.optional_child != null) member.ty = .{ .optional_record = try info.optionalPayload(s) };
+                    if (info.optional_child != null) member.ty = if (obj.record.writable(field.lhs))
+                        try info.optionalRecord(s)
+                    else
+                        .{ .optional_record = try info.optionalPayload(s) };
                 }
                 if (member.ty == .optional_record) return .{ .optional_record_storage = .{
                     .ty = member.ty.optional_record,
