@@ -839,7 +839,7 @@ const UnionType = struct {
     fn addField(ty: *UnionType, s: *Sema, name: []const u8, payload: Inst.Ref) !void {
         if (ty.kind == .@"extern" and try ty.qualifiedPayload(s, payload) == null) try checkExternField(&ty.file.program, payload);
         if (payload.toIndex()) |i| switch (ty.file.program.tag(i)) {
-            .field_ptr_load => ty.qualified_payload = true,
+            .field_ptr_load, .import => ty.qualified_payload = true,
             .extended => if (isTupleDecl(&ty.file.program, i)) {
                 ty.tuple_payload = true;
             },
@@ -971,11 +971,12 @@ const UnionType = struct {
     }
 
     fn qualifiedType(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
-        if (ty.file.program.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
+        const tag = ty.file.program.tag(ref.toIndex() orelse return null);
+        if (tag != .field_ptr_load and tag != .import) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&ty.file.program.zir, ref, null, &fields);
-        const scope = if (ty.reified()) null else try namespace.lexicalScope(&ty.file.program.zir, &ty.file.program.decls, ty.owner, path);
+        const scope = if (tag == .import or ty.reified()) null else try namespace.lexicalScope(&ty.file.program.zir, &ty.file.program.decls, ty.owner, path);
         var origin: Files.Origin = .empty;
         const def: Files.MemberType = if (scope != null)
             try s.files.memberType(s.arena, ty.file, scope, path, &reached, &origin)
@@ -23959,7 +23960,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
     for (0..64) |_| {
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
-            .int_type, .ptr_type, .array_type, .field_ptr_load, .error_union_type => return ty,
+            .int_type, .ptr_type, .array_type, .field_ptr_load, .import, .error_union_type => return ty,
             .reify_int => {
                 if (file != s.file) return error.UnsupportedUnionCapture;
                 const width = try Program.generic.castTarget(p.zir, p.storeOperands(i).rhs);

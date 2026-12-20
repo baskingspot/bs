@@ -7066,6 +7066,21 @@ test "a mutable record selected from a const binding has its own storage" {
     , "start", 37);
 }
 
+test "a tagged union payload names an imported root record" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const Item = @import("item.zig");
+        \\const Choice = union(enum) { empty, item: Item };
+        \\fn read(c: Choice) u8 { return c.item.code; }
+        \\export fn start() u8 { return read(.{ .item = .{ .code = 42 } }); }
+    ;
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "item.zig", .bytes = "code: u8," },
+    }, "start", 42);
+}
+
 test "imported union fields preserve sibling slices in a selected record initializer" {
     var session = Session.init(gpa);
     defer session.deinit();
