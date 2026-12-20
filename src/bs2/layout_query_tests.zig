@@ -207,6 +207,35 @@ test "namespace field lists follow edits to the reflected struct" {
     try tests.checkSource(&s, "const Row = struct { data: []const u8, opt: ?struct { n: u64, cols: []u8 } };" ++ reflected, "start", 74);
 }
 
+test "a record field uses the nested layout of an imported factory alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const state =
+        \\const lib = @import("lib.zig");
+        \\const List = lib.Table(Row);
+        \\view: List.Slice,
+        \\offset: usize,
+        \\pub fn init() @This() { return .{ .view = undefined, .offset = 30 }; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const State = @import(\"state.zig\"); export fn start() usize { const s = State.init(); return s.view.ptrs.len + s.offset; }" },
+        .{ .path = "state.zig", .bytes = state ++ "const Row = struct { a: u8, b: u16 };" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const names = @typeInfo(T).@"struct".field_names;
+        \\        pub const Slice = struct { ptrs: [names.len][*]u8, len: usize };
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[1].bytes = state ++ "const Row = struct { a: u8, b: u16, c: u32, comptime { if (@sizeOf(u8) != 1) unreachable; } };";
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[1].bytes = state ++ "const Row = struct { a: u8, b: u16, c: u32, comptime { unreachable; } };";
+    try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
+}
+
 test "nested result sizes its pointer array from the factory and cannot publish local bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

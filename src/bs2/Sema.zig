@@ -41934,11 +41934,16 @@ const PointerLayout = struct {
             return Program.ErrorSet.layout;
         }
         // Resolve a file alias in its own scope, outside the containing record.
-        if (sibling == null and path.start == .decl and path.fields.len == 0) alias: {
+        if (sibling == null and path.start == .decl and path.fields.len <= 1) alias: {
             const decl = p.decls.get(path.start.decl) orelse break :alias;
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :alias;
             const body = decl.value_body orelse break :alias;
             const call = (try p.result(body)).toIndex() orelse break :alias;
+            if (path.fields.len == 1) {
+                if (p.tag(call) != .field_call) break :alias;
+                try p.checkDecl(decl);
+                return try specializedLayout(s, file, null, body, call, .{ .member = .{ .name = path.fields[0], .field = field } }, reached) orelse error.UnsupportedSignature;
+            }
             if (p.tag(call) == .call) {
                 try p.checkDecl(decl);
                 const record = try directFactoryRecord(s, file, body, call, reached);
@@ -42682,13 +42687,19 @@ const PointerLayout = struct {
         return (try factoryFields(s, ns, enclosing.factory.?, reached)).layout;
     }
 
-    const Destination = union(enum) { direct: ?*Field, sibling: ?*?*const Field.SiblingFactory, local: **const Program.Record };
+    const Destination = union(enum) {
+        direct: ?*Field,
+        sibling: ?*?*const Field.SiblingFactory,
+        local: **const Program.Record,
+        member: struct { name: []const u8, field: ?*Field },
+    };
 
     fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const destination = if (output == .direct) output.direct else null;
         const p = &file.program;
         const c = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
         if (output == .local and c.data.flags.args_len != 2) return null;
+        if (output == .member and c.data.flags.args_len != 1) return null;
         var element: ?Program.Argument = null;
         const options = if (c.data.flags.args_len == 1) blk: {
             const argument = (try names.setCall(&p.zir, i)).argument;
@@ -42696,7 +42707,8 @@ const PointerLayout = struct {
             if (destination == null or namespace.structIndex(&p.zir, initializer.toRef()) != null) {
                 const ty = try BoundFactory.elementType(argument, s, file, scope, i, reached);
                 const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return null;
-                if (destination == null) try checkFactory(&ty.file.program.zir, inst);
+                // memberType queued the named row's namespace checks with the layout.
+                if (destination == null and !(output == .member and ty.prefix != null)) try checkFactory(&ty.file.program.zir, inst);
                 element = .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             } else if (p.tag(initializer) != .struct_init and p.tag(initializer) != .struct_init_empty_result) return null;
             break :blk argument;
@@ -42717,6 +42729,16 @@ const PointerLayout = struct {
             };
             const factory = try callee.returnedStruct(target.index, instance) orelse return null;
             const enclosing = try s.factoryScope(target.file, factory);
+            if (output == .member) {
+                const child = output.member;
+                const parent = enclosing.factory.?;
+                const member = try names.findMember(&callee.zir, parent.scope, callee.zir.typeDecls(parent.owner), child.name) orelse return error.MissingMember;
+                if (target.file != file and !callee.zir.getDeclaration(member).is_pub) return error.PrivateFunction;
+                var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = enclosing, .call = reached };
+                const record = try parent.memberRecord(s.symbols, callee, child.name, &resolver) orelse return error.UnsupportedSignature;
+                if (child.field) |f| f.value = .{ .record = record };
+                return record.layout;
+            }
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             if (output == .sibling) {
                 const sibling = try siblingLayout(s, ns, enclosing, output.sibling, reached);
