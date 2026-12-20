@@ -16207,6 +16207,23 @@ test "runtime vector reduction guards a generic vector return" {
     if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
 }
 
+test "generic result peers project anonymous arguments directly and inside a factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn first(z: anytype) @TypeOf(z.re, z.im) { return z.re; }
+        \\fn second(z: anytype) Box(@TypeOf(z.re, z.im)) { return .{ .value = z.im }; }
+        \\fn sum(x: f32, y: f64) f64 {
+        \\    const a = first(.{ .re = x, .im = y });
+        \\    const b = second(.{ .re = y, .im = x });
+        \\    if (@TypeOf(a) != f64 or @TypeOf(b.value) != f64) return 0;
+        \\    return a + b.value;
+        \\}
+        \\export fn start() u8 { return @intFromFloat(sum(21, 9)); }
+    , "start", 42);
+}
+
 test "generic result peers widen projected fields in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

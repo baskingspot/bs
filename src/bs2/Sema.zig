@@ -21486,7 +21486,7 @@ const NamedParams = struct {
                 const ty = if (p.tag(query) == .typeof_builtin and p.blockBody(query).len == 1)
                     try params.inferredType(child, instance, try Program.generic.typeOfParameter(p.zir, query, call.params))
                 else
-                    try child.typeQuery(query, .{ .indices = call.params, .instance = instance });
+                    try child.typeQuery(query, .{ .indices = call.params, .instance = instance, .inline_locals = &params.inline_locals });
                 try child.locals.put(child.arena, query.toRef(), ty);
                 continue;
             }
@@ -21669,7 +21669,7 @@ const NamedParams = struct {
                 try child.locals.put(s.arena, param.inst.toRef(), try child.callbackLocal(param.inst, .{ .returned = arg.function }));
             };
             break :blk try child.infer(query.toRef(), 0, null);
-        } else try child.typeQuery(query, .{ .formals = formals, .instance = instance });
+        } else try child.typeQuery(query, .{ .formals = formals, .instance = instance, .inline_locals = &params.inline_locals });
         if (ty == .record_type) return .{ .record = ty.record_type.record };
         if (ty != .type_value) return error.UnsupportedSignature;
         return valueResult(ty.type_value);
@@ -67527,6 +67527,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
     formals: []const Program.generic.Parameter = &.{},
     indices: ?[]const Inst.Index = null,
     instance: []const Program.Argument = &.{},
+    inline_locals: []const *const Local = &.{},
 }) anyerror!Local {
     if (s.query_depth >= 64) return error.ExpressionTooDeep;
     s.query_depth += 1;
@@ -67578,6 +67579,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             .string => |str| if (inputs.indices == null and inputs.formals[index].isStringArgument()) try s.comptimeBytes(str.view()) else try s.inlineString(.{ .literal = str.view() }),
             .literal => |n| .{ .integer = .{ .literal = n } },
             .value_arg => |v| try s.scalarBinding(v),
+            .inline_local => switch (inputs.inline_locals[index].*) {
+                .anonymous => |a| .{ .anonymous = a },
+                else => continue,
+            },
             // Like captureWord, give runtime inputs an unknown value in the
             // query's scratch IR. No caller address crosses the frame.
             .inferred => |ty| .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .parameter = 0 } })),
