@@ -166,6 +166,15 @@ const Snapshot = struct {
     deferred_retention: std.array_hash_map.String(Location) = .empty,
     reused: usize = 0,
 
+    // Both arenas start with short strings or small lists. Give them room
+    // for the first declarations without a series of tiny GPA allocations.
+    // Freeing the last allocation rewinds the cursor but keeps the chunk.
+    fn reserve(arena: *std.heap.ArenaAllocator) !Allocator {
+        const a = arena.allocator();
+        a.free(try a.alloc(u8, 4096));
+        return a;
+    }
+
     fn demandExtern(s: *Snapshot, name: []const u8) void {
         const names = std.StaticStringMap(math_symbols.Runtime).initComptime(math_symbols.symbols(ir.FloatUnary));
         const required = names.get(name) orelse return;
@@ -519,7 +528,7 @@ const Snapshot = struct {
     };
 
     fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
-        const scratch = s.pending.allocator();
+        const scratch = try reserve(&s.pending);
         s.files.selections = .{ .arena = scratch };
         var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
         errdefer queue.work.deinit(queue.gpa);
@@ -2054,7 +2063,7 @@ fn startRequest(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     d.snapshot.files.abi = s.abi;
     d.snapshot.files.linux_range = s.linux_range;
     d.snapshot.files.cpu = cpu;
-    const arena = d.snapshot.arena.allocator();
+    const arena = try Snapshot.reserve(&d.snapshot.arena);
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);
     try d.snapshot.files.enqueue(arena, first);
