@@ -10385,7 +10385,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
         };
-        if (isCapture(p.tree, init_node)) {
+        // AstGen fuses an error-union if with its else switch. Like a
+        // captured catch, an error prong can bypass the binding's tail.
+        if (isCapture(p.tree, init_node) or (label != null and p.tree.fullIf(init_node) != null and
+            p.tag(ref.toIndex() orelse return unsupported) == .switch_block_err_union))
+        {
             if (s.value_block) |target| if (count == statements.len and valueTarget(p, body) == @backingInt(target) and
                 p.tag(ref.toIndex() orelse return unsupported) == .switch_block_err_union)
             {

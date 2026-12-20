@@ -5920,6 +5920,38 @@ test "error switch statements skip labels only for an empty inferred set" {
     try tests.checkSource(&s, caller ++ "fn read() error{Missing,Other}!u8 { return error.Missing; }", "start", 17);
 }
 
+test "error switch binds a slice or leaves the label or function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(n: u8) error{ Impossible, Missing, Denied, Bad, Fatal }!usize {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Denied;
+        \\    if (n == 2) return error.Bad;
+        \\    if (n == 3) return error.Fatal;
+        \\    return 2;
+        \\}
+        \\fn find(n: u8) error{Fatal,Bad}!u8 {
+        \\    search: {
+        \\        var buf = [_]u8{ 5, 11, 17 };
+        \\        const bytes = if (read(n)) |len| buf[0..len] else |err| switch (err) {
+        \\            error.Impossible => unreachable,
+        \\            error.Missing, error.Denied => break :search,
+        \\            error.Bad, error.Fatal => |e| return e,
+        \\        };
+        \\        return bytes[bytes.len - 1];
+        \\    }
+        \\    return 7;
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    return find(n) catch |err| switch (err) { error.Bad => 23, error.Fatal => 31 };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(0) + check(1); }", "start", 14);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(2) * 2 + check(3); }", "start", 77);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(4); }", "start", 11);
+}
+
 test "a loop rechecks the slice returned by an expanded fallible record call" {
     var s = Session.init(gpa);
     defer s.deinit();
