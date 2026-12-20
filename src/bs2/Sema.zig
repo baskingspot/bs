@@ -16812,7 +16812,14 @@ const NamedParams = struct {
     pub fn unionElementType(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
         const s = params.sema;
         const arena = s.evaluation.symbols;
-        const tagged = try file.program.declaredVariants(arena, fileContainerName(file, inst) catch "", inst, Variants{ .sema = s, .file = file, .slice_element = true });
+        const name = fileContainerName(file, inst) catch "";
+        const tagged = file.program.declaredVariants(arena, name, inst, Variants{ .sema = s, .file = file, .slice_element = true }) catch |err| blk: {
+            // A recursive factory payload may expose only its storage. That
+            // still determines the element stride and discriminant offset.
+            if (err != error.UnsupportedSignature or name.len == 0) return err;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            break :blk try params.taggedStorage(file, inst, name, &reached);
+        };
         try s.visit(&.{});
         return params.taggedElement(tagged);
     }
@@ -19437,6 +19444,22 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .{ .packed_value = .{ .ty = record, .ref = try s.packedInput(record, operand, stores, depth + 1, null) } };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
+    if (owner.factory_layouts.len != 0) if (owner.factory_layouts[active]) |layout| {
+        // A layout proves the stride, not the payload's identity or lifetime.
+        const call = ty.toIndex().?;
+        if (owner.file.program.tag(call) != .field_call) return error.UnsupportedUnionType;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const target = try PointerLayout.bindFactory(s, owner.file, null, call, &reached);
+        if (target.params.len != 2) return error.UnsupportedUnionType;
+        const factory = try target.forwardedInstance(s, owner.file, null, call, &reached);
+        const record = try s.factoryLayout(&try s.factoryScope(target.file, factory));
+        try s.visit(reached.items);
+        if (!std.meta.eql(record.layout, layout)) return error.UnsupportedUnionLayout;
+        const value = try s.recordOperand(operand, record, depth + 1);
+        if (value.borrows_local) return error.UnsupportedUnionType;
+        payload.* = .{ .record = value };
+        return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+    };
     if (try owner.aggregatePayload(s, ty)) |member| {
         if (member == .scalar) {
             payload.* = .typed(member.scalar, try s.scalarValue(member.scalar, operand, depth + 1));
@@ -28988,7 +29011,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     if (seq.elem == .incomplete and use == .borrow) return .{ .field = try s.incompleteElementAddress(seq, target.lhs, index) };
     if (seq.elem == .incomplete and (use == .store or use == .init_record)) {
         if (!writableElement(seq, target.lhs)) return error.TypeMismatch;
-        const elem = try s.capturedUnionElement(seq.elem.incomplete);
+        const elem = try s.sliceUnionElement(seq.elem.incomplete);
         const size = if (elem) |e| e.layout().size else (try s.incompleteElementLayout(seq)).layout.layout.size;
         // Poison needs only the stride. A typed copy also requires natural alignment.
         return .{ .incomplete_store = .{
@@ -37105,7 +37128,7 @@ fn incompleteElementLayout(s: *Sema, seq: Sequence) !struct { ns: Files.Namespac
 }
 
 fn incompleteElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
-    const stride = if (try s.capturedUnionElement(seq.elem.incomplete)) |elem| blk: {
+    const stride = if (try s.sliceUnionElement(seq.elem.incomplete)) |elem| blk: {
         if (underaligned(elem, seq.alignment)) return error.TypeMismatch;
         break :blk elem.layout().size;
     } else (try s.incompleteElementLayout(seq)).layout.layout.size;
@@ -37218,7 +37241,7 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
 
 fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Local {
     var seq = source;
-    if (seq.elem == .incomplete) if (try s.capturedUnionElement(seq.elem.incomplete)) |elem| {
+    if (seq.elem == .incomplete) if (try s.sliceUnionElement(seq.elem.incomplete)) |elem| {
         if (underaligned(elem, seq.alignment)) return error.TypeMismatch;
         seq.elem = elem;
     };
@@ -38866,6 +38889,16 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     view.array_ptr = (!open or try seq.knownExtent(s)) and (s.knownInt(len) != null or (s.evaluation.depth != 0 and s.query_depth == 0));
     view.sentinel = sentinel;
     return .{ .sequence = view };
+}
+
+fn sliceUnionElement(s: *Sema, identity: ?*const Inst.Data) !?Program.Element {
+    const key = identity orelse return null;
+    if (s.incomplete_types.get(key)) |ns| {
+        const file = s.files.by_path.values()[ns.file];
+        if (key.extended.opcode == .union_decl and namespace.captures(&file.program.zir, ns.container).len == 0)
+            return s.resolveUnionElement(file, ns.container, null);
+    }
+    return s.capturedUnionElement(key);
 }
 
 fn capturedUnionElement(s: *Sema, identity: ?*const Inst.Data) !?Program.Element {
@@ -42645,15 +42678,13 @@ const PointerLayout = struct {
             const arg: Program.Argument = if (ty.ref.toIndex() == null) .{ .type_arg = .{ .ref = ty.ref } } else blk: {
                 const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
                 const kind = ty.file.program.data(inst).extended.opcode;
-                if (kind == .union_decl) {
-                    try checkFactory(&ty.file.program.zir, inst);
-                    break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
-                }
-                if (kind != .struct_decl) return error.UnsupportedSignature;
+                if (kind != .struct_decl and kind != .union_decl) return error.UnsupportedSignature;
+                if (kind == .union_decl) try checkFactory(&ty.file.program.zir, inst);
                 // A slice descriptor needs only the identity. Resolve its stride
                 // on the first element access, after the owner layout is complete.
                 var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
                 _ = try params.incompleteType(ty.container(s.files, inst));
+                if (kind == .union_decl) break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
                 break :blk .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
             };
             return .init(.{ .file = target.index }, target.owner, target.params, try s.evaluation.symbols.dupe(Program.Argument, &.{ arg, .null_enum }));

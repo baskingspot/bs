@@ -285,6 +285,47 @@ test "a forwarded factory alias binds its static constructor without a receiver"
     , "start", 37);
 }
 
+test "a forwarded slice exposes its union element outside the factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Mode = enum { other };
+        \\fn List(comptime T: type) type { return Inner(T, null); }
+        \\fn Inner(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("bad");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: Slice,
+        \\        pub const Slice = if (mode) |_| []align(8) T else []T;
+        \\        fn init() Self { return Self{ .items = &.{} }; }
+        \\    };
+        \\}
+        \\const Value = union(enum) { array:
+    ;
+    const aliases =
+        \\, object: u8 };
+        \\const ns = @This();
+        \\const A = ns.List(Value);
+    ;
+    const tail = aliases ++
+        \\export fn start() u8 {
+        \\    const a = A.init();
+        \\    return @intFromBool(a.items.len == 0 or a.items[a.items.len - 1] == .array);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 1);
+    try tests.checkSource(&s, head ++ "A" ++ tail, "start", 1);
+
+    const init = head ++ "A" ++ aliases ++
+        \\const B = ns.List(u8);
+        \\export fn start() u8 {
+        \\    const v = Value{ .array =
+    ;
+    const check = ".init() }; return @intFromBool(v == .array); }";
+    try tests.checkSource(&s, init ++ "A" ++ check, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(init ++ "B" ++ check, "start"));
+}
+
 test "a generic method takes a writable slice of its captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
