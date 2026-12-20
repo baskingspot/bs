@@ -344,12 +344,13 @@ test "ZON scalar range error names the literal and the failing import" {
         \\    return @intFromBool(x == y);
         \\}
     };
-    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "n.zon", .bytes = "// value\n  -17" } }, "main"));
-    const d = s.diagnostic.?;
-    var text: Io.Writer.Allocating = .init(gpa);
-    defer text.deinit();
-    try d.write(&text.writer);
-    try testing.expectEqualStrings("n.zon:2:3: error: type 'i5' cannot represent integer value '-17'\nroot.zig:3:27: note: imported here\n", text.written());
+    for ([_][:0]const u8{ "// value\n  -17", "// value\n  -17.0" }) |bytes| {
+        try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "n.zon", .bytes = bytes } }, "main"));
+        var text: Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try s.diagnostic.?.write(&text.writer);
+        try testing.expectEqualStrings("n.zon:2:3: error: type 'i5' cannot represent integer value '-17'\nroot.zig:3:27: note: imported here\n", text.written());
+    }
 }
 
 test "ZON inferred aggregates, zero lanes and immutable integer addresses survive edits" {
@@ -393,6 +394,8 @@ test "ZON null has its own type distinct from an absent optional" {
     const opt: Session.Source = .{ .path = "root.zig", .bytes = optional };
     try helpers.checkFiles(&s, &.{ opt, .{ .path = "data.zon", .bytes = "0" } }, "main", 3);
     try helpers.checkFiles(&s, &.{ opt, none }, "main", 0);
+    try helpers.checkFiles(&s, &.{ opt, .{ .path = "data.zon", .bytes = " null" } }, "main", 0);
+    try testing.expectEqual(2, s.committed.?.reused);
     try helpers.checkFiles(&s, &.{ root, none }, "main", 1);
     try testing.expectEqual(1, s.committed.?.reused);
     for ([_]struct { [:0]const u8, anyerror }{

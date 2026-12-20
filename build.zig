@@ -194,6 +194,9 @@ pub fn build(b: *std.Build) void {
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
+    const zon_values = domains.add("compiler/zon_values");
+    zon_values.addImport(frontend.name, frontend.module);
+    bs2.addImport("zon_values", zon_values);
     const function_coercion = domains.add("compiler/function_coercion");
     function_coercion.addImport("names", names);
     bs2.addImport("function_coercion", function_coercion);
