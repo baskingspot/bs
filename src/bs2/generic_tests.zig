@@ -35,6 +35,48 @@ test "a selected block inherits the return type for a bit cast" {
     , "start", 1);
 }
 
+test "array results evaluate fallible dimensions in each specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn size(n: u8) !usize { if (n == 0) return error.Empty; return n + 1; }
+        \\fn make(comptime n: u8) [size(n) catch |err| @compileError(@errorName(err))]u8 { return @splat(7); }
+        \\export fn start() usize { const a = make(
+    ;
+    const suffix = "); const b = make(4); return a[2] + b[4] + a.len + 5*b.len; }";
+    try tests.checkSource(&s, prefix ++ "2" ++ suffix, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ "0" ++ suffix, "start"));
+    try testing.expectEqualStrings("Empty", s.diagnostic.?.reason.lowering);
+}
+
+test "a direct result call and a caught local call agree on the array length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(n: u8) usize { return n + 1; }
+        \\fn checked(n: u8) !usize { if (n == 0) return error.Empty; return n + 1; }
+        \\fn make(comptime n: u8) [size(n)]u8 {
+        \\    const a: [checked(n) catch unreachable]u8 = @splat(21);
+        \\    return a;
+        \\}
+        \\export fn start() u8 { const a = make(2); return a[0] + a[2]; }
+    , "start", 42);
+}
+
+test "a computed array pointer checks length and preserves the sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn size(text: []const u8) !usize { if (text.len == 0) return error.Empty; return text.len; }
+        \\fn make(comptime text: []const u8) *const [size(text) catch |err| @compileError(err):0]u8 { return "AB"; }
+        \\export fn start() u8 { const a = make(
+    ;
+    const suffix = "); return a[0] + a[2]; }";
+    try tests.checkSource(&s, prefix ++ "\"xy\"" ++ suffix, "start", 65);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "\"xyz\"" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "\"\"" ++ suffix, "start"));
+}
+
 test "a generic record initializer coerces only the selected arm to the local type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

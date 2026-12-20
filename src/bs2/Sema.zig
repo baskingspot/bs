@@ -2449,7 +2449,7 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
 
 const CapturedError = struct { names: *ErrorNames, ref: ir.Ref };
 pub const DeferredError = struct {
-    const Message = union(enum) { literal, computed, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 } };
+    const Message = union(enum) { literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 } };
 
     block: usize,
     diagnostic: Diagnostic,
@@ -2485,7 +2485,18 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
     const p = &s.file.program;
     const data = p.data(i).un_node;
     const msg = data.operand.toIndex() orelse return error.UnsupportedBody;
-    if (p.tag(msg) == .block_comptime) {
+    if (p.tag(msg) == .err_union_code or p.tag(msg) == .error_name) {
+        const ref = if (p.tag(msg) == .error_name) p.data(msg).un_node.operand else data.operand;
+        const value = s.locals.get(ref) orelse return error.UnsupportedBody;
+        if (value != .captured_error) return error.UnsupportedBody;
+        try s.failures.append(s.arena, .{
+            .block = s.blocks.items.len,
+            .diagnostic = sourceDiagnostic(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .comptime_error),
+            // @compileError needs a string, but an untaken handler never
+            // coerces the error value to its argument type.
+            .message = if (p.tag(msg) == .error_name) .{ .capture = value.captured_error } else .invalid_type,
+        });
+    } else if (p.tag(msg) == .block_comptime) {
         const extra = p.zir.extraData(Inst.BlockComptime, p.data(msg).pl_node.payload_index);
         const body = p.zir.bodySlice(extra.end, extra.data.body_len);
         if (body.len < 2 or try p.exitTarget(body[body.len - 1], .break_inline) != msg) return error.UnsupportedBody;
@@ -2524,7 +2535,8 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
 pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptime.Outputs) !ir.Function {
     const result = &outputs.result;
     const p = &s.file.program;
-    if (p.tag(root) == .ptr_type and p.data(root).ptr_type.flags.has_align and (s.caller.instance.len != 0 or s.caller.context(s.symbols) != null)) {
+    const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
+    if (array_dimension or (p.tag(root) == .ptr_type and p.data(root).ptr_type.flags.has_align and (s.caller.instance.len != 0 or s.caller.context(s.symbols) != null))) {
         // A factory method can depend on its enclosing scope without having
         // any comptime parameters of its own.
         s.beginFunction();
@@ -2534,9 +2546,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             for (s.caller.instance) |arg| if (arg == .tuple or arg == .inline_tuple or arg == .inline_error or arg == .inline_mask or arg == .inline_vector) return error.UnsupportedSignature;
             try s.bindInstance(info.param_body[0..info.total_params_len], &sig);
         }
-        const extra = p.zir.extraData(Inst.PtrType, p.data(root).ptr_type.payload_index);
-        var alignment = p.zir.refSlice(extra.end, 1)[0];
-        if (alignment.toIndex()) |block| if (p.tag(block) == .block) {
+        var dimension = if (array_dimension) (try p.arrayType(root.toRef())).len else blk: {
+            const extra = p.zir.extraData(Inst.PtrType, p.data(root).ptr_type.payload_index);
+            break :blk p.zir.refSlice(extra.end, 1)[0];
+        };
+        if (!array_dimension) if (dimension.toIndex()) |block| if (p.tag(block) == .block) {
             const cond = try p.conditional(block);
             const edge = try s.branch(cond.condition, 0);
             if (edge != .known) return error.RuntimeArgument;
@@ -2546,15 +2560,15 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                 .field_call, .call => if (p.callStatement(step)) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
-            alignment = try p.result(arm);
+            dimension = try p.result(arm);
             // AstGen pushes the u29 result location into the arms. Check the
             // interpreted value with byteAlignment, after the method returns.
-            if (alignment.toIndex()) |i| if (p.tag(i) == .as_node) {
+            if (dimension.toIndex()) |i| if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-                if (cast.dest_type == .u29_type) alignment = cast.operand;
+                if (cast.dest_type == .u29_type) dimension = cast.operand;
             };
         };
-        const word = try s.expression(alignment, 0, usize_type);
+        const word = try s.expression(dimension, 0, usize_type);
         try s.endReturn(try s.coerce(word, usize_type));
         result.* = .{ .direct = .{ .word = .{ .scalar = .{ .integer = usize_type } } } };
         return s.finish(.qword);
@@ -16710,17 +16724,20 @@ const NamedParams = struct {
     }
 
     pub fn resultAlignment(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!std.mem.Alignment {
-        const s = params.sema;
         const p = &params.file.program;
         const ptr = p.zir.extraData(Inst.PtrType, p.data(index).ptr_type.payload_index);
         const alignment = p.zir.refSlice(ptr.end, 1)[0];
         if (alignment.toIndex()) |i| if (p.tag(i) == .field_ptr_load) return pointer.byteAlignment(try params.namedDimension(alignment));
+        return pointer.byteAlignment(try params.resultDimension(decl, index, instance));
+    }
+
+    pub fn resultDimension(params: *NamedParams, decl: Program.Decl, index: Inst.Index, instance: []const Program.Argument) anyerror!u64 {
+        const s = params.sema;
         if (s.replaying) return error.UnsupportedExpression;
         var owner: Files.Decl = .init(params.file, decl, params.file.program.zir.nullTerminatedString(decl.name));
         owner.enclosing = params.enclosing;
         owner.instance = instance;
-        const value = try s.evaluate(owner, index, decl.src_node);
-        return pointer.byteAlignment(value.bits);
+        return s.evaluateDimension(owner, index, decl.src_node);
     }
 
     pub fn computedParameter(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, param: Program.generic.Parameter) !void {
@@ -46017,7 +46034,16 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
         return s.errorBranch(b, &cond, depth);
     };
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
-    if (unwrap.capture) return error.UnsupportedExpression;
+    if (unwrap.capture) {
+        const body = branch_data.no;
+        if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
+        if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
+        const code = body[0];
+        if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedExpression;
+        const call, const codes = try s.callWithErrorNames(unwrap.operand, depth);
+        try s.bindConst(code.toRef(), .{ .captured_error = .{ .names = codes, .ref = try s.errorStatus(call) } });
+        return s.catchBranch(unwrap.payload, false, call);
+    }
     if (unwrap.source == .chain) return s.catchSliceFallback(unwrap, depth);
     if (unwrap.source == .stored) {
         const ref = unwrap.operand.toRef();
@@ -51314,7 +51340,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const source = try cast.operand(s, depth);
                 if (single.child == .record) break :casted try cast.recordArray(s, ref, source, single.child, len, single.writable, single.alignment);
                 break :casted (try cast.single(s, ref, source, single.typeValue())).sequence;
-            } else try s.sequenceAs(ref, .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment }, depth + 1);
+            } else try s.sequenceAs(ref, .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment, .sentinel_bits = single.array_sentinel }, depth + 1);
             if (s.knownInt(.typed(usize_type, seq.len)) != len) return error.TypeMismatch;
             if (seq.local_storage) return error.UnsupportedBody;
             break :blk seq.ptr;
@@ -55199,6 +55225,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .len = try s.coerce(.{ .literal = len }, usize_type),
         .writer = if (ty.writable) call.array_writer orelse ref else .none,
         .alignment = ty.alignment,
+        .sentinel = ty.array_sentinel,
         .local_storage = call.borrows_local,
     } };
     if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);

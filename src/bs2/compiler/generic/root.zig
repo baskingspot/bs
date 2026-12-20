@@ -71,6 +71,8 @@ pub const Array = struct {
     params: []const Inst.Index,
     len: Inst.Ref,
     named_len: bool,
+    computed: ?Inst.Index = null,
+    sentinel: ?u64 = null,
     elem: Inst.Ref,
 };
 
@@ -450,6 +452,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             };
             break :result .{ .ref = vector.toRef() };
         }
+        if (body.len >= 3 and !info.inferred_error_set) {
+            const ref = try operand(zir, func, body[body.len - 1]);
+            if (try arrayExpr(zir, body[0 .. body.len - 1], ref, params, true)) |array| break :result .{ .array = array };
+        }
         break :result try typeBody(zir, func, body, params);
     };
     if (result == .pointer) {
@@ -634,6 +640,10 @@ pub fn typeOfParameter(zir: Zir, query: Inst.Index, params: []const Inst.Index) 
 }
 
 pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!?Array {
+    return arrayExpr(zir, body, result, params, false);
+}
+
+fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index, allow_computed: bool) Error!?Array {
     if (body.len == 0) return null;
     const last = body[body.len - 1];
     if (result != last.toRef()) return null;
@@ -648,6 +658,24 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
         if (zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != body[index].toRef()) return null;
     }
     const array = zir.instructions.get(@backingInt(body[index]));
+    const mode: Array.Mode = if (inst.tag != .ptr_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only;
+    if (allow_computed and index != 0 and (array.tag == .array_type or array.tag == .array_type_sentinel)) {
+        const ty = if (array.tag == .array_type_sentinel) zir.extraData(Inst.ArrayTypeSentinel, array.data.pl_node.payload_index).data else blk: {
+            const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
+            break :blk Inst.ArrayTypeSentinel{ .len = bin.lhs, .elem_type = bin.rhs, .sentinel = .none };
+        };
+        if (ty.len == body[index - 1].toRef()) switch (zir.instructions.items(.tag)[@backingInt(body[index - 1])]) {
+            .call, .block => {
+                for (body[0 .. index - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                    .decl_val, .dbg_stmt, .decl_ref, .field_ptr_load => {},
+                    else => return error.UnsupportedSignature,
+                };
+                if (ty.sentinel != .none and (mode == .value or ty.sentinel != .zero)) return error.UnsupportedSignature;
+                return .{ .mode = mode, .params = params, .len = ty.len, .named_len = false, .computed = body[index], .elem = ty.elem_type, .sentinel = if (ty.sentinel == .none) null else 0 };
+            },
+            else => {},
+        };
+    }
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     var named_len = false;
@@ -673,7 +701,7 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
         else => return error.UnsupportedSignature,
     };
     return .{
-        .mode = if (inst.tag == .array_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only,
+        .mode = mode,
         .params = params,
         .len = bin.lhs,
         .named_len = named_len,

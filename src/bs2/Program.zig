@@ -2536,6 +2536,10 @@ pub fn lengthCall(p: *const Program, operand: Inst.Ref, root: Inst.Index, decl: 
     var call: ?Inst.Index = null;
     for (body) |step| {
         if (error_flow.isCall(p.tag(step))) call = step;
+        // A catch keeps the call inside the block that tests its status.
+        if (step == root and p.tag(step) == .block) {
+            for (p.blockBody(step)) |inner| if (error_flow.isCall(p.tag(inner))) return inner;
+        }
         if (step == root) return call;
     }
     return null;
@@ -3862,6 +3866,7 @@ pub const Result = union(enum) {
         allow_zero: bool,
         alignment: ?std.mem.Alignment,
         array_len: ?u32,
+        array_sentinel: ?u64 = null,
 
         pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
             return init(.{ .scalar = child }, passing);
@@ -3878,7 +3883,7 @@ pub const Result = union(enum) {
                 .mode = if (ptr.writable) .writable else .read_only,
                 .alignment = ptr.alignment,
                 .allow_zero = ptr.allow_zero,
-                .sentinel = null,
+                .sentinel = ptr.array_sentinel,
             } };
             return .{ .single_pointer = .{
                 .child = if (ptr.child == .incomplete) .{ .incomplete = ptr.child.incomplete } else .{ .scalar = ptr.child.scalar },
@@ -6729,8 +6734,7 @@ pub const Signature = struct {
         };
     }
 
-    fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, resolver: anytype) !Result.ArrayPayload {
-        const len = try dimension(instance, p, array.params, array.len, 0);
+    fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
         const elem = try arrayElement(instance, p, array.params, array.elem, resolver);
         if (elem == .vector) return .vectors(elem.vector, std.math.cast(u32, len) orelse return error.UnsupportedSignature);
         return .fixed(try .init(try elem.integer(), len));
@@ -7578,13 +7582,17 @@ pub const Signature = struct {
         }
         if (spec.result == .array) {
             const array = spec.result.array;
+            const len = if (array.computed) |root| blk: {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                break :blk try resolver.resultDimension(decl, root, sig.instance);
+            } else try dimension(sig.instance, p, array.params, array.len, 0);
             if (array.mode == .value) {
                 if (spec.wrapper != .plain) return error.UnsupportedSignature;
-                sig.result = .{ .array = try arrayResult(sig.instance, p, array, resolver) };
+                sig.result = .{ .array = try arrayResult(sig.instance, p, array, len, resolver) };
             } else {
-                const len = try dimension(sig.instance, p, array.params, array.len, 0);
                 const ty = try fixedArrayLen(sig.instance, p, array, len, resolver);
-                const ptr = Result.arrayPointer(ty, array.mode);
+                var ptr = Result.arrayPointer(ty, array.mode);
+                ptr.array_sentinel = array.sentinel;
                 sig.result = switch (spec.wrapper) {
                     .plain => .{ .single = ptr },
                     .fallible => .{ .error_single = .{ .payload = ptr, .errors = set } },
@@ -8768,8 +8776,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         };
         if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
-            if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, resolver) };
-            const ty = try Signature.fixedArray(&.{}, p, array);
+            const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
+            if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, len, resolver) };
+            const ty = try Signature.fixedArrayLen(&.{}, p, array, len, null);
             return .{ .single = Result.arrayPointer(ty, array.mode) };
         }
         const last = body[body.len - 2];
