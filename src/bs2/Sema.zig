@@ -31196,9 +31196,12 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         if (a.elem == .incomplete) return error.TypeMismatch;
         const stride = a.elem.layout().size;
         const known = s.evaluation.depth != 0 or (s.values.items[a.ptr].kind == .constant and s.values.items[b.ptr].kind == .constant);
+        const start = s.values.items.len;
         const bytes = try s.binary(if (known) .sub else .sub_wrap, usize_type, .typed(usize_type, a.ptr), .typed(usize_type, b.ptr));
         const kind = &s.values.items[bytes.value.ref].kind;
-        if (s.evaluation.depth != 0 and kind.* == .binary) kind.binary.pointer_check = .distance;
+        // Frame analysis needs the distinction too: a distance used as a
+        // slice length does not lend either pointer to the result.
+        if ((s.evaluation.depth != 0 or bytes.value.ref >= start) and kind.* == .binary) kind.binary.pointer_check = .distance;
         return .{ .integer = if (stride == 1) bytes else try s.binary(if (known) .div else .div_exact, usize_type, bytes, .{ .literal = stride }) };
     };
     if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
@@ -61697,8 +61700,13 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             if (sw.payload_capture_placeholder.unwrap()) |slot| _ = s.locals.swapRemove(slot.toRef());
         }
         const aggregate_label = if (use == .statement) try s.aggregateSwitchExit(sw) else null;
-        const labeled_binding = use == .binding and use.binding != null and s.catch_label != null and
-            use.binding.?.scope.target == s.catch_label.?.target;
+        const labeled_binding = use == .binding and s.catch_label != null and blk: {
+            const target = s.catch_label.?.target;
+            if (use.binding) |tail| break :blk tail.scope.target == target;
+            // A mutable initializer has no statement tail. Its handler can
+            // still leave the enclosing label across an inner value block.
+            break :blk switch_cases.exitArm(p.zir, sw, target) != null;
+        };
         const mode: switch_cases.Mode = if (aggregate_label) |owner| .{ .catch_label = owner } else if (statement and use != .statement_label) .error_statement else switch (use) {
             .returned => if (s.loop_continue) |loop| .{ .catch_loop = loop.targets } else .catch_return,
             .stored => .catch_return,
@@ -61708,7 +61716,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
             .binding => blk: {
                 if (!binding) break :blk .returns;
-                if (use.binding) |tail| if (tail.scope.tuple != null or labeled_binding) break :blk .{ .catch_label = tail.scope.target };
+                if (labeled_binding) break :blk .{ .catch_label = s.catch_label.?.target };
+                if (use.binding) |tail| if (tail.scope.tuple != null) break :blk .{ .catch_label = tail.scope.target };
                 const loop: ?switch_cases.Loop = if (s.loop_continue) |l| l.targets else null;
                 if (record_value or call.optionalEnumPayload()) break :blk .{ .catch_record = loop };
                 if (s.inline_loop) |dest| if (dest.tuple != null and dest.runtime_depth == s.runtime_depth)

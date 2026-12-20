@@ -9,6 +9,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable catch binding can leave an outer label across a value block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn get(n: u8) error{Missing, Bad}!Item {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn run(n: u8) error{Bad}!u8 {
+        \\    outer: {
+        \\        const value = blk: {
+        \\            var item = get(n) catch |err| switch (err) {
+        \\                error.Missing => break :outer,
+        \\                else => |e| return e,
+        \\            };
+        \\            item.n += 2;
+        \\            break :blk item.n;
+        \\        };
+        \\        return value;
+        \\    }
+        \\    return 17;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run(0) catch return 1) != 17) return 2;
+        \\    if (run(1)) |_| return 3 else |e| if (e != error.Bad) return 4;
+        \\    return run(40) catch 5;
+        \\}
+    , "start", 42);
+}
+
 test "returned catch switch checks a scratch loan inside the expanded call" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -10836,6 +10868,32 @@ test "fallible slices with a fixed child retain the comptime sentinel and caller
         \\fn escape() error{Short}![]u8 { var b = [_]u8{37}; return try view(&b, 37); }
         \\export fn start() usize { const v = escape() catch return 0; return v.len; }
     , "start"));
+}
+
+test "a pointer distance can size a returned slice without lending its scratch buffer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { start: usize, bytes: []const u8 };
+        \\fn wrap(n: usize, input: []const u8) ![]const u8 {
+        \\    var buf = [_]u8{ 1, 2, 3, 4 };
+        \\    const bytes = try make(.{ .start = n, .bytes = input }, &buf);
+        \\    return bytes;
+        \\}
+        \\export fn start() usize {
+        \\    const bytes = wrap(1, "a(bc") catch return 0;
+        \\    return bytes.len + bytes[1];
+        \\}
+        \\fn make(options: Options, src: []const u8) error{Bad}![]const u8 {
+        \\    if (options.start >= src.len) return error.Bad;
+    ;
+    const same = source ++ "const len = src[3..].ptr - src[options.start..].ptr;";
+    const different = source ++ "const len = src[3..].ptr - options.bytes.ptr;";
+    const result = "return options.bytes[0..len]; }";
+    try tests.checkSource(&s, same ++ result, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(same ++ "return src[0..len]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(different ++ result, "start"));
+    try tests.checkSource(&s, same ++ result, "start", 42);
 }
 
 test "a fallible slice returned after a local argument must outlive the frame" {

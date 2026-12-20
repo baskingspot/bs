@@ -39,14 +39,14 @@ const Call = struct {
 };
 
 const Step = struct {
-    op: enum { argument, stack, external, move, load, store, copy, call, result },
+    op: enum { argument, stack, external, move, distance, load, store, copy, call, result },
     refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install, interior, union_word } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
     src: Ref,
     offset: Offset = .zero,
-    bytes: u32 = 0, // Copy length, or index into interiors for a shared-base store.
+    bytes: u32 = 0, // Copy length, right operand of a distance, or index into interiors for a shared-base store.
 };
 
 // An indexed element moves by whole strides. Keep the residue so that a
@@ -448,7 +448,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             },
             .poison => |op| .{ .op = .move, .dst = i, .src = op.dst },
             .binary => |op| blk: {
-                if (op.pointer_check == .distance) continue;
+                if (op.pointer_check == .distance) break :blk .{ .op = .distance, .dst = i, .src = op.lhs, .bytes = op.rhs };
                 if (op.op != .add and op.op != .sub_wrap and op.op != .sub and op.op != .add_wrap and op.op != .bit_or and op.op != .bit_and and op.op != .xor) continue;
                 if (op.pointer_check != .offset and f.values[op.rhs].kind != .constant) try steps.append(scratch, .{ .op = .move, .dst = i, .src = op.rhs, .offset = .any });
                 // A checked index into a small array cannot touch adjacent
@@ -579,14 +579,14 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
     };
     for (steps.items) |step| switch (step.op) {
         .argument, .stack, .external, .load, .call => possible[step.dst] = true,
-        .move, .store, .copy, .result => {},
+        .move, .distance, .store, .copy, .result => {},
     };
     var kept: usize = 0;
     var observable = false;
     for (steps.items) |step| {
         switch (step.op) {
-            .move => {
-                if (!possible[step.src]) continue;
+            .move, .distance => {
+                if (!possible[step.src] and (step.op != .distance or !possible[step.bytes])) continue;
                 possible[step.dst] = true;
             },
             .store, .copy, .result => {
@@ -1576,6 +1576,22 @@ const Scan = struct {
                     },
                     .external => try s.add(step.dst, .{ .base = outside, .data = step.refinement == .data }),
                     .argument => try s.add(step.dst, .{ .base = step.src }),
+                    .distance => {
+                        const left = s.values[step.src].items;
+                        const right = s.values[step.bytes].items;
+                        // Relocating a common base cancels out. Preserve both
+                        // sources for unrelated pointers and mixed alternatives.
+                        if (left.len != 0 and right.len != 0) same: {
+                            const base = left[0].base;
+                            if (base == outside) break :same;
+                            for ([_][]const Address{ left, right }) |side| {
+                                for (side) |p| if (p.base != base or p.via != .direct or p.offset == .any or p.fragment_only) break :same;
+                            }
+                            continue;
+                        }
+                        for (left) |p| try s.add(step.dst, p.shift(.any));
+                        for (right) |p| try s.add(step.dst, p.shift(.any));
+                    },
                     .move => for (0..s.values[step.src].items.len) |idx| {
                         var p = s.values[step.src].items[idx];
                         if (step.refinement == .parent and step.offset != .any) p = p.requirePrefix(@intCast(@abs(step.offset.residue())), step.field_key) orelse continue;
