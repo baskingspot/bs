@@ -771,16 +771,18 @@ pub const Summary = struct {
         return s.publishedLoans(hidden_result, .empty);
     }
 
-    pub fn publishedLoans(s: Summary, hidden_result: ?u8, byte_slice_words: borrow.Inputs) borrow.Inputs {
+    pub fn publishedLoans(s: Summary, hidden_result: ?u8, byte_slice_starts: borrow.Inputs) borrow.Inputs {
         if (s.unknown) return .full;
         var inputs: borrow.Inputs = .empty;
         for (s.effects.items) |e| {
             if (e.from.base >= outside or e.to.base == e.from.base or e.to.base == result) continue;
             if (e.from.fragment_only) continue;
             if (hidden_result) |slot| if (e.to.base == slot and e.to.via == .direct) continue;
-            // A byte slice lends its address, not pointers in the data.
+            // A byte slice lends its address, not its length or the data
+            // copied from it. Consecutive slices have distinct start slots.
             // Keep the effects themselves for substitution into callers.
-            if (e.from.via != .direct and byte_slice_words.isSet(e.from.base)) continue;
+            if (e.from.base != 0 and byte_slice_starts.isSet(e.from.base - 1)) continue;
+            if (e.from.via != .direct and byte_slice_starts.isSet(e.from.base)) continue;
             // Parent recovery exposes the owner's own address and the
             // pointer fields it contains. The objects past those pointers
             // have separate owners. Keep their effects for substitution

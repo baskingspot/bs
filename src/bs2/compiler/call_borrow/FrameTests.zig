@@ -115,6 +115,30 @@ test "two indirect reads do not publish a third field's context" {
     }
 }
 
+test "a saved slice length does not publish the slice or hide a neighboring pointer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var slices: Inputs = .empty;
+    slices.set(0);
+    slices.set(2);
+    for (0..5) |slot| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .parameter = 2 } },
+            .{ .width = .qword, .kind = .{ .parameter = 3 } },
+            .{ .width = .qword, .kind = .{ .parameter = 4 } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = @intCast(slot) } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 7);
+        const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(slot != 1 and slot != 3, summaries[0].publishedLoans(null, slices).isSet(slot));
+        try testing.expect(summaries[0].published(null).isSet(slot));
+    }
+}
+
 test "copying input bytes and saving the input address have different loan effects" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

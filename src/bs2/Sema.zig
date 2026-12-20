@@ -2131,7 +2131,7 @@ pub const Retention = struct {
     check_loans: ?Location,
     loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
-    byte_slice_words: call_borrow.Inputs = .empty,
+    byte_slice_starts: call_borrow.Inputs = .empty,
     allocator_wrapper: ?u8 = null,
     allocator_input: bool = false,
     check_expanded: ?Location,
@@ -7709,8 +7709,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         }
         if (ty.passing.isSlice() and ty.elem.same(.byte)) check_bytes = true;
         if ((ty.passing == .slice or ty.passing == .slice_z) and ty.elem.same(.byte) and span.len == 2) {
-            s.retention.byte_slice_words.set(slot);
-            s.retention.byte_slice_words.set(slot + 1);
+            s.retention.byte_slice_starts.set(slot);
         }
         if (ty.passing == .array_value) check_array = true;
         if (ty.passing == .slice or (s.typed_record_inputs.isSet(slot) and ty.passing.isSingle())) loans.set(slot);
