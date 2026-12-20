@@ -119,9 +119,21 @@ pub const Joined = struct {
         const join = for (f.values[start..f.blocks[success].end], start..) |v, i| switch (v.kind) {
             .alloc, .constant, .data, .tls_address, .load, .binary, .copy => {},
             .store => |st| {
-                if (st.ptr < start or f.values[st.ptr].kind != .alloc or st.offset != 0 or v.width != .qword) return null;
+                if (st.offset != 0 or v.width != .qword) return null;
                 const source = f.values[st.value].kind;
                 if (source != .load or source.load.ptr != receiver or source.load.offset != 0 or st.value < initialized) return null;
+                // A worker can change its copy. Keep tracking the private
+                // receiver, never a handle reloaded from shared storage.
+                if (storage) |context| {
+                    if (st.ptr == context) continue;
+                    const ptr = f.values[st.ptr].kind;
+                    if (ptr == .binary and ptr.binary.op == .add and ptr.binary.lhs == context) {
+                        const offset = f.values[ptr.binary.rhs].kind;
+                        const size = f.values[context].kind.alloc.size;
+                        if (offset == .constant and size >= 8 and offset.constant <= size - 8) continue;
+                    }
+                }
+                if (st.ptr < start or f.values[st.ptr].kind != .alloc) return null;
                 receiver = st.ptr;
                 initialized = @intCast(i + 1);
             },
@@ -266,6 +278,38 @@ test "thread join covers the record stored in the packet, not a sibling loan" {
     try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result, result }) == null);
     args[3] = 3;
     try std.testing.expect(spawn.prove(f, &bindings, &.{ context, result }) == null);
+}
+
+test "thread join keeps the private receiver when a copy goes to the worker" {
+    const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    const values = [_]ir.Value{
+        alloc, // context
+        alloc, // spawn result
+        .{ .width = .qword, .kind = .{ .data = 2 } },
+        .{ .width = .qword, .kind = .{ .data = 3 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .value = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
+        .{ .width = .qword, .kind = .{ .copy = 5 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .value = 8, .offset = 0 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 7, .len = 1 } } },
+    };
+    var args = [_]ir.Ref{ 2, 3, 3, 3, 3, 3, 3, 1 };
+    const blocks = [_]ir.Block{
+        .{ .end = 8, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 6, .rhs = 7, .yes = 1, .no = 2 } } },
+        .{ .end = 8, .exit = .{ .ret = 6 } },
+        .{ .end = 11, .exit = .{ .ret = 7 } },
+    };
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .blocks = &blocks, .result = .qword };
+    const bindings = [_]struct { call_ref: ?ir.Ref }{ .{ .call_ref = 5 }, .{ .call_ref = 10 } };
+    const spawn: Joined.Spawn = .{ .slot = 1, .status = 6 };
+    const roots = [_]call_borrow.Frame.Loan{ .{ .storage = 0 }, .{ .expanded_result = 1 } };
+    try f.validate();
+    try std.testing.expect(spawn.prove(f, &bindings, &roots) != null);
+    args[7] = 0; // The worker can overwrite its copy before the join.
+    try f.validate();
+    try std.testing.expect(spawn.prove(f, &bindings, &roots) == null);
 }
 
 test "thread join needs a private output, matching packet word and later load" {
