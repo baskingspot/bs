@@ -15186,6 +15186,34 @@ test "local record type arguments lay out float slices, inline record slices and
     , "start", 48);
 }
 
+test "a factory captures reflected anonymous slice elements across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\export fn start() usize {
+        \\    const R = struct { a: []struct { x: u8 }, b: []const struct { y: u64 } };
+        \\    return @import("inspect.zig").size(R);
+        \\}
+    ;
+    const inspect =
+        \\fn Box(comptime T: type) type {
+        \\    return struct { fn width() usize { return @sizeOf(T); } };
+        \\}
+        \\pub fn size(comptime R: type) usize {
+        \\    var n: usize = 0;
+        \\    inline for (@typeInfo(R).@"struct".field_types) |F| {
+        \\        const B = Box(@typeInfo(F).pointer.child);
+        \\        n += B.width();
+        \\    }
+        \\    return n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "inspect.zig", .bytes = inspect },
+    }, "start", 9);
+}
+
 test "local record type arguments retain integer slice sentinels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

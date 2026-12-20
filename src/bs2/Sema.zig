@@ -75057,6 +75057,7 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
                         .record, .optional_record => |r| r,
                         .record_pointer => |link| if (link.local_child == record.inst and std.mem.eql(u8, parent.record.file, record.file)) record else continue,
                         .array => |a| if (a.elem == .record) a.elem.record else continue,
+                        .slice => |slice| if (slice.elem == .record) slice.elem.record else continue,
                         else => continue,
                     };
                     if (child != record) continue;
