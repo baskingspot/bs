@@ -16616,6 +16616,40 @@ test "the first borrow can occur on a skipped path and stores respect the branch
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 39 });
 }
+
+test "a recovered parent's enum field carries a number unless written with an address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Count = enum(usize) {
+        \\    answer = 42, _,
+        \\    fn number(c: Count) usize { return @backingInt(c); }
+        \\};
+        \\const Leaf = struct { n: usize };
+        \\const Data = struct { count: Count };
+        \\const Wrap = struct { ptr: *Data, child: Leaf };
+        \\var saved: usize = 0;
+        \\fn use(w: *Data) void {
+    ;
+    const tail =
+        \\    saved = w.count.number();
+        \\}
+        \\fn read(child: *Leaf) void {
+        \\    const w: *Wrap = @alignCast(@fieldParentPtr("child", child));
+        \\    const ptr = w.ptr;
+        \\    use(ptr);
+        \\}
+        \\export fn start() usize {
+        \\    var other: Data = .{ .count = .answer };
+        \\    var w: Wrap = .{ .ptr = &other, .child = .{ .n = 7 } };
+        \\    read(&w.child);
+        \\    return saved;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "w.count = @fromBackingInt(@intFromPtr(w));" ++ tail, "start"));
+}
+
 test "a numeric array shift through a recovered parent does not publish the owner" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

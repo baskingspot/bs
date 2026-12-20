@@ -1523,7 +1523,18 @@ const Local = union(enum) {
     enum_value: EnumValue,
     wide_enum: struct { ty: *const Enum, bits: Wide },
     indexed_enum: EnumValue,
-    enum_slot: struct { ty: *const Enum, ptr: ir.Ref, alignment: ?std.mem.Alignment = null, writable: bool = true, local_storage: bool = true },
+    enum_slot: struct {
+        ty: *const Enum,
+        ptr: ir.Ref,
+        alignment: ?std.mem.Alignment = null,
+        writable: bool = true,
+        local_storage: bool = true,
+        numeric_field: bool = false,
+
+        fn load(slot: @This(), s: *Sema) !Local {
+            return s.readTag(slot.ty, .{ .ptr = slot.ptr, .offset = 0, .numeric_field = slot.numeric_field });
+        }
+    },
     optional_enum: EnumValue,
     indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
     info_type,
@@ -25693,6 +25704,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (member.ty == .tag) return .{ .enum_slot = .{
                     .ty = try s.fieldEnum(ty, member.ty),
                     .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                    .numeric_field = true,
                     .writable = obj.record.writable(field.lhs),
                     .alignment = ty.fieldPointer(obj.record.field_alignment, member),
                 } };
@@ -25925,7 +25937,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .captured_tuple_ptr) return base.captured_tuple_ptr.snapshot(s);
-            if (base == .enum_slot) return s.loadTag(base.enum_slot.ptr, 0, base.enum_slot.ty);
+            if (base == .enum_slot) return base.enum_slot.load(s);
             if (base == .pointer) return s.loadPointer(base.pointer);
             if (base == .optional_slot) return s.loadOptional(base.optional_slot.ptr, 0, base.optional_slot.ty);
             if (base == .scalar_ptr) return s.loadScalar(base.scalar_ptr.ptr, base.scalar_ptr.ty);
@@ -26062,7 +26074,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
                 }
                 if (local == .enum_slot) {
                     const slot = local.enum_slot;
-                    if (slot.ty.tag.bits() <= 64) return s.loadTag(slot.ptr, 0, slot.ty);
+                    if (slot.ty.tag.bits() <= 64) return slot.load(s);
                     if (slot.ty.large_values != null) return .{ .indexed_enum = .{ .ty = slot.ty, .ref = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 0 } } }) } };
                     return .{ .wide_enum = .{ .ty = slot.ty, .bits = (try s.loadWide(slot.ptr, slot.ty.tag)).wide } };
                 }
@@ -31053,6 +31065,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     return .{ .enum_slot = .{
                         .ty = try s.fieldEnum(ty, member.ty),
                         .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                        .numeric_field = true,
                         .writable = obj.record.writable(field.lhs),
                     } };
                 }
@@ -40252,9 +40265,13 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
 }
 
 fn loadTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum) !Local {
+    return s.readTag(e, .{ .ptr = ptr, .offset = offset });
+}
+
+fn readTag(s: *Sema, e: *const Enum, access: ir.Load) !Local {
     if (e.tag.bits() == 0) return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(0, e.tag)) } };
     const width = Program.storageWidth(try e.runtimeTag());
-    return .{ .enum_value = .{ .ty = e, .ref = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } }) } };
+    return .{ .enum_value = .{ .ty = e, .ref = try s.add(.{ .width = width, .kind = .{ .load = access } }) } };
 }
 
 fn storeTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, operand: Inst.Ref, depth: u32) !void {
@@ -72623,7 +72640,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const passing = sig.parameter(0).passing;
             if (passing == .value) {
                 const value = switch (obj) {
-                    .enum_slot => |slot| try s.loadTag(slot.ptr, 0, slot.ty),
+                    .enum_slot => |slot| try slot.load(s),
                     .packed_ptr => |ptr| try ptr.load(s),
                     else => obj,
                 };
@@ -79226,7 +79243,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .incoming_descriptors = a.elem == .address and record.whole_parameter and !record.borrows_local,
             .columns = if (a.elem == .address) s.receiverColumns(record, base, a.len) else null,
         } },
-        .tag => try s.loadTag(record.ptr, f.offset, try s.fieldEnum(record.ty, f.ty)),
+        .tag => try s.readTag(try s.fieldEnum(record.ty, f.ty), .{ .ptr = record.ptr, .offset = f.offset, .numeric_field = true }),
         .optional_tag => |tag| blk: {
             const e = try s.fieldEnum(record.ty, .{ .tag = tag });
             const opt = try s.loadOptional(record.ptr, f.offset, .{ .integer = tag.ty });
