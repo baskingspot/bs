@@ -24690,7 +24690,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             try s.switchReturns(i, key, &sw, depth, null);
             if (sw.fallback.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
             for (sw.cases) |case| if (case.arm.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
-            if (try s.switchPointer(i, key, sw, depth)) |ptr| return ptr;
+            if (try s.switchBlocks(i, key, sw, depth, expected)) |value| return value;
             return s.switchValue(key, sw, depth, .{ .scalar = expected });
         },
         .splat => {
@@ -54068,7 +54068,7 @@ const ArmSource = union(enum) {
     statements: []const Ast.Node.Index,
     label: *BreakScope,
     dispatch: StatementSwitch,
-    pointer: struct { slot: *OptionalSingle, arm: switch_cases.Arm },
+    switch_value: struct { slot: SwitchValue, arm: switch_cases.Arm },
     tuple: TupleDestinations,
 };
 
@@ -54106,17 +54106,26 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
             try dest.initialize(s, body, result, depth);
             break :blk false;
         },
-        .pointer => |dest| blk: {
+        .switch_value => |dest| blk: {
             const p = &s.file.program;
             const value = if (dest.arm.value_block) |i| val: {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                 var buf: [2]Ast.Node.Index = undefined;
                 const stmts = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
                 break :val try s.valueBlock(i, stmts, result, depth) orelse return error.UnsupportedBody;
-            } else try s.infer(dest.arm.result, depth + 1, null);
-            if (value != .optional_single) return error.TypeMismatch;
-            try s.storeOptionalSingle(dest.slot.ptr, value.optional_single);
-            dest.slot.local_storage = dest.slot.local_storage or value.optional_single.local_storage;
+            } else try s.infer(dest.arm.result, depth + 1, if (dest.slot == .word) dest.slot.word.arg_type else null);
+            switch (dest.slot) {
+                .pointer => |slot| {
+                    if (value != .optional_single) return error.TypeMismatch;
+                    try s.storeOptionalSingle(slot.ptr, value.optional_single);
+                    slot.local_storage = slot.local_storage or value.optional_single.local_storage;
+                },
+                .word => |word| {
+                    const ref = try word.join(s, value);
+                    if (word.ty) |ty| incoming.getPtr(block.toRef()).?.ty = ty;
+                    s.variables.getPtr(block.toRef()).?.ref = ref;
+                },
+            }
             break :blk false;
         },
         .tuple => |tuple| blk: {
@@ -77289,7 +77298,9 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     return false;
 }
 
-fn switchPointer(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Switch, depth: u32) !?Local {
+const SwitchValue = union(enum) { pointer: *OptionalSingle, word: *LoopValue };
+
+fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Switch, depth: u32, expected: ?Program.Scalar) !?Local {
     if (sw.fallback.value_block == null) {
         for (sw.cases) |case| {
             if (case.arm.value_block != null) break;
@@ -77301,20 +77312,34 @@ fn switchPointer(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swi
     var dest: ?Inst.Ref = null;
     for (0..sw.cases.len + 1) |index| {
         const arm = if (index == sw.cases.len) sw.fallback else sw.cases[index].arm;
-        const i = arm.result.toIndex() orelse return error.UnsupportedExpression;
-        if (p.tag(i) != .as_node) return error.UnsupportedExpression;
-        const ty = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type;
+        if (switch_cases.directExit(p.zir, arm.body, .@"unreachable") != null) continue;
+        const cast = breakCast(p, arm.result) orelse {
+            dest = null;
+            break;
+        };
+        const ty = cast.dest_type;
         if (dest != null and dest != ty) return error.TypeMismatch;
         dest = ty;
     }
-    const opt = try s.localOptionalPointer(dest.?) orelse return error.UnsupportedExpression;
-    if (opt != .optional_single) return error.UnsupportedExpression;
-    var slot: OptionalSingle = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
     const result = s.body_result orelse return error.UnsupportedExpression;
-    if (try s.dispatchStatements(block, .{ .node = node, .key = key, .cases = sw, .pointer = &slot }, result, depth)) return error.UnsupportedBody;
-    const value = try s.loadOptionalSingle(slot);
-    return value;
+    var plan: StatementSwitch = .{ .node = node, .key = key, .cases = sw };
+    if (dest) |ty| if (try s.localOptionalPointer(ty)) |opt| {
+        if (opt != .optional_single) return error.UnsupportedExpression;
+        var slot: OptionalSingle = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
+        plan.value = .{ .pointer = &slot };
+        if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
+        return try s.loadOptionalSingle(slot);
+    };
+    // Join the break operand alongside the locals written on that same edge.
+    var word: LoopValue = .{ .depth = depth, .arg_type = expected };
+    try s.variables.put(s.arena, block.toRef(), .{ .ty = expected orelse .{ .integer = usize_type }, .ref = null });
+    defer _ = s.variables.orderedRemove(block.toRef());
+    plan.value = .{ .word = &word };
+    if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
+    _ = try word.resolveLiterals(s);
+    word.ref = s.variables.get(block.toRef()).?.ref.?;
+    return word.result();
 }
 
 fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, arm: switch_cases.Arm, result: Program.Result, depth: u32, mode: enum { isolated, continuation }) !?Variables {
@@ -77325,7 +77350,13 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, ar
         .transfer => return error.UnsupportedBody,
         .terminal => if (!exitsFunction(s.file.program.tag(arm.body[arm.body.len - 1]))) return error.UnsupportedBody,
     };
-    if (dispatch.pointer) |slot| return s.lowerArm(block, .{ .pointer = .{ .slot = slot, .arm = arm } }, arm.body, result, depth, null);
+    if (dispatch.value) |slot| {
+        if (switch_cases.directExit(zir, arm.body, .@"unreachable")) |exit| {
+            try s.blockFailure(exit);
+            return null;
+        }
+        return s.lowerArm(block, .{ .switch_value = .{ .slot = slot, .arm = arm } }, arm.body, result, depth, null);
+    }
     if (dispatch.tuple) |tuple| switch (switch_cases.armEnd(zir, block, arm.body)) {
         .live => return s.lowerArm(block, .{ .tuple = tuple }, arm.body, result, depth, null),
         .transfer => return error.UnsupportedBody,
@@ -77359,11 +77390,11 @@ const StatementSwitch = struct {
     payload: ?*const Emitted = null,
     tagged: ?*const Local = null,
     tuple: ?TupleDestinations = null,
-    pointer: ?*OptionalSingle = null,
+    value: ?SwitchValue = null,
     destination: ?SwitchDestination = null,
 
     fn hasDestination(d: StatementSwitch) bool {
-        return d.tuple != null or d.pointer != null or d.destination != null;
+        return d.tuple != null or d.value != null or d.destination != null;
     }
 
     fn breaksTo(d: StatementSwitch, p: *const Program, owner: Inst.Index) bool {
@@ -77397,7 +77428,7 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     const sw = dispatch.cases;
     // Explicit returns coerce to the function result independently. Only
     // arms breaking to this switch can contribute to an assignment join.
-    if (dispatch.pointer == null and sw.fallback.result != .void_value) {
+    if (dispatch.value == null and sw.fallback.result != .void_value) {
         for (sw.cases) |case| {
             if (case.arm.result == .void_value) break;
         } else {

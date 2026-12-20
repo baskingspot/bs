@@ -1342,6 +1342,41 @@ test "a known switch ignores stores in an unselected value block" {
     , "start", 42);
 }
 
+test "runtime switch value blocks join the result and only the selected stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { skip, plain, left, right, invalid };
+        \\fn choose(mode: Mode, n: u8, hits: *u8) u8 {
+        \\    var marker: u8 = 1;
+        \\    const count = switch (mode) {
+        \\        .skip => return 99,
+        \\        .plain => 2 * n,
+        \\        .left => l: {
+        \\            hits.* += 1;
+        \\            marker = 10;
+        \\            break :l n + marker;
+        \\        },
+        \\        .right => r: {
+        \\            hits.* += 5;
+        \\            marker = 30;
+        \\            break :r n;
+        \\        },
+        \\        .invalid => unreachable,
+        \\    };
+        \\    return marker + count;
+        \\}
+        \\export fn start() u8 {
+        \\    var hits: u8 = 0;
+        \\    if (choose(.skip, 7, &hits) != 99 or hits != 0) return 1;
+        \\    if (choose(.plain, 7, &hits) != 15 or hits != 0) return 2;
+        \\    if (choose(.left, 7, &hits) != 27 or hits != 1) return 3;
+        \\    if (choose(.right, 7, &hits) != 37 or hits != 6) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "an optional pointer switch joins assignments only from live prongs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
