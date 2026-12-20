@@ -44330,7 +44330,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .ref_deref) word.load() else try s.projectionBase(lhs, storage),
         .single_payload => try s.projectionBase(lhs, storage),
         .slice_address => |addr| try addr.load(s),
-        .pointer, .incomplete_pointer => if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, storage, null) } else storage,
+        .pointer, .incomplete_pointer, .enum_slot => if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, storage, null) } else storage,
         .record => |r| if (op == .slice_end) blk: {
             const p = &s.file.program;
             const source = referenceBase(p, lhs);
@@ -44512,7 +44512,18 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (base == .record and base.record.ty.kind == .tuple and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const fields = base.record.ty.fields;
         const index = try s.tupleIndex(start_ref, depth, fields.len);
-        if (op == .elem_ptr_node and fields[index].ty != .tag) return error.TypeMismatch;
+        if (op == .elem_ptr_node) {
+            const field = fields[index];
+            if (field.ty != .tag) return error.TypeMismatch;
+            const r = base.record;
+            return .{ .enum_slot = .{
+                .ty = try s.fieldEnum(r.ty, field.ty),
+                .ptr = try s.fieldPtr(r.ptr, field.offset),
+                .alignment = r.ty.fieldPointer(r.field_alignment, field),
+                .writable = r.writable(lhs),
+                .local_storage = r.borrow == .none or r.local_projection,
+            } };
+        }
         return s.recordMember(base.record, fields[index].name, lhs, i.toRef());
     }
     if ((base == .tuple or base == .tuple_storage) and (op == .elem_ptr_load or op == .elem_ptr_node)) {
@@ -67167,6 +67178,7 @@ const FieldAddress = struct {
     fn fromLocal(v: Local) !FieldAddress {
         return switch (v) {
             .field_address => v.field_address,
+            .enum_slot => |p| .{ .elem = .{ .enumeration = p.ty }, .ptr = p.ptr, .alignment = p.alignment, .writable = p.writable, .local = p.local_storage },
             .scalar_ptr => |p| .{ .elem = .{ .scalar = p.ty }, .ptr = p.ptr, .alignment = p.alignment, .writable = p.writable, .local = p.local_storage },
             .incomplete_pointer => |p| if (p.optional) error.TypeMismatch else .{ .elem = .{ .incomplete = p.identity }, .ptr = p.ptr, .writable = p.writable, .alignment = p.alignment, .local = p.local, .writer = p.base },
             .pointer => |p| .{

@@ -26,6 +26,21 @@ test "runtime indexing of wide integer array literals retains each word" {
     , "run", 42);
 }
 
+test "a single-element slice addresses the selected enum tuple field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { item = 42, next = 17, _ };
+        \\const Data = union { pair: struct { Index, Index }, raw: u64 };
+        \\export fn start() u32 {
+        \\    const data = Data{ .pair = .{ .next, .item } };
+        \\    const pair = &data.pair;
+        \\    const inputs = (&pair[1])[0..1];
+        \\    return @backingInt(inputs[0]);
+        \\}
+    , "start", 42);
+}
+
 test "copying back an input slice cannot publish a sibling stack slice" {
     var s = Session.init(gpa);
     defer s.deinit();
