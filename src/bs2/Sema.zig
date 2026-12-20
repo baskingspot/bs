@@ -9979,9 +9979,12 @@ const LayoutQuery = struct {
     }
 
     fn unionDefinition(q: LayoutQuery, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?TypeDefinition {
-        const s = q.sema;
-        const path = try s.importPath(ref) orelse return null;
-        const def = s.typeDefinition(q.file, path, reached) catch |err| switch (err) {
+        const path = try q.sema.importPath(ref) orelse return null;
+        return q.unionDefinitionPath(path, reached);
+    }
+
+    fn unionDefinitionPath(q: LayoutQuery, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !?TypeDefinition {
+        const def = q.sema.typeDefinition(q.file, path, reached) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -15353,7 +15356,7 @@ const NamedParams = struct {
     result: ?*const Enum = null,
     packed_result: ?PackedParam = null,
     vector_result: ?Program.Vector = null,
-    union_result: ?Inst.Ref = null,
+    union_result: ?union(enum) { local: Inst.Ref, named: *const UnionType } = null,
     last_alias: ?struct {
         name: frontend.Zir.NullTerminatedString,
         file: *const Files.File,
@@ -16507,14 +16510,30 @@ const NamedParams = struct {
     }
 
     pub fn unionResult(params: *NamedParams, ref: Inst.Ref, c_abi: bool) !?Program.Result {
+        const p = &params.file.program;
+        if (p.tag(ref.toIndex().?) == .field_ptr_load) {
+            if (c_abi or params.call == null or params.enclosing != null) return null;
+            // Resolve in the callee's file. The safety tag belongs to the
+            // expanded union slot, not a language-level tagged result.
+            const s = params.sema;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.read(&p.zir, ref, null, &fields) catch return null;
+            const query: LayoutQuery = .{ .sema = s, .file = params.file };
+            const def = try query.unionDefinitionPath(path, &reached) orelse return null;
+            const owner = def.extended().?;
+            if (def.file.program.zir.getUnionDecl(owner).kind != .auto) return null;
+            try s.visit(reached.items);
+            params.union_result = .{ .named = try s.namedUnion(def.file, owner) };
+            return .plain_void;
+        }
         const scope = params.enclosing orelse return null;
         if (scope.factory != null) return null;
-        const p = &params.file.program;
         if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| {
             const parent = scope.parent orelse return null;
             if (c_abi or p.data(scope.owner).extended.opcode != .union_decl or p.zir.getUnionDecl(scope.owner).kind.layout() != .auto) return null;
             if (!namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, slot)) return null;
-            params.union_result = ref;
+            params.union_result = .{ .local = ref };
             return .plain_void;
         }
         if (p.tag(ref.toIndex().?) != .decl_val) return null;
@@ -16536,7 +16555,7 @@ const NamedParams = struct {
         if (c_abi) {
             try params.checkCUnion(try params.sema.localUnionDecl(child));
         } else if (p.zir.getUnionDecl(child).kind.layout() != .auto) return null;
-        params.union_result = ref;
+        params.union_result = .{ .local = ref };
         return .plain_void;
     }
 
@@ -64616,8 +64635,11 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         try child.finishFold(s, body_start);
         return .{ .frozen_enums = .{ .ty = sig.result.slice.elem.enumeration, .values = tags } };
     }
-    if (named.union_result) |ref| {
-        const ty = try child.localUnion(ref) orelse return error.TypeMismatch;
+    if (named.union_result) |result_type| {
+        const ty = switch (result_type) {
+            .local => |ref| try child.localUnion(ref) orelse return error.TypeMismatch,
+            .named => |u| u,
+        };
         child.return_union = ty;
         var returned: ?Inst.Ref = null;
         child.folded_return = &returned;
@@ -64625,8 +64647,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         const operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
         const value = try child.infer(operand, 0, null);
-        if (value == .union_slot and ty.kind == .@"extern") {
+        if (value == .union_slot and (ty.kind == .@"extern" or result_type == .named)) {
             if (value.union_slot.ty != ty) return error.TypeMismatch;
+            if (result_type == .named and value.union_slot.borrows_local) return error.UnsupportedBody;
             return .{ .union_slot = (try child.unionCopy(value.union_slot)).union_slot };
         }
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;

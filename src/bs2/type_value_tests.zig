@@ -5578,6 +5578,25 @@ test "ordinary union method mutates the receiver slot" {
     , "start", 53);
 }
 
+test "qualified ordinary union result snapshots the safety tag and payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Node = struct { const Data = union { small: u8, wide: u64 }; };
+        \\fn get(x: u8) Node.Data {
+        \\    var data: [2]Node.Data = undefined;
+        \\    data[1] = .{ .small = x };
+        \\    return data[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const a = get(43);
+        \\    const b = get(9);
+        \\    if (b.small != 9) return 0;
+    ;
+    try tests.checkSource(&session, head ++ "return a.small; }", "start", 43);
+    try tests.checkSource(&session, head ++ "return @intCast(a.wide); }", "start", error.ReachedUnreachable);
+}
+
 test "local sibling ordinary union return uses its declared field type" {
     var session = Session.init(gpa);
     defer session.deinit();

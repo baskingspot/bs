@@ -8997,7 +8997,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 if (try p.selfUnionResult(scope.owner, last.toRef())) |ty| return ty;
                 if (try resolver.localTaggedResult(last.toRef())) |tagged| return .{ .tagged = tagged };
             };
-            if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2) {
+            if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and (body.len == 2 or p.tag(last) == .field_ptr_load)) {
                 if (try resolver.unionResult(last.toRef(), c_abi)) |ty| return ty;
             }
             if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
