@@ -8556,7 +8556,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
                     continue;
                 }
-                if (p.tree.nodeTag(node) == .@"orelse" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
+                if (iteration.discardedOrelse(p.tree, node, statements[count..])) {
                     if (discarded != 0 or store != null) return unsupported;
                     const cond = try p.conditional(inst);
                     if (cond.yes.len != 3 or p.tag(cond.yes[0]) != .optional_payload_unsafe or p.tag(cond.yes[1]) != .ensure_result_non_error or
@@ -58167,6 +58167,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     pos += try s.destructureBlock(statements[count], inst, parts[0][pos + 1 ..], result, 0);
                     count += 1;
                     continue;
+                }
+                if (iteration.discardedOrelse(p.tree, node, statements[count..])) {
+                    const terminated = try s.statementsBeforeReturn(statements[count..][0..1], &.{inst}, result, 0, null);
+                    count += 1;
+                    if (!terminated) continue;
+                    closed = try s.closedRepeat(header);
+                    break;
                 }
                 if (!iteration.scopeStatement(p.tree, node, statements[count..])) continue;
                 const scope_base = s.variables.count();

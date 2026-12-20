@@ -527,6 +527,12 @@ pub fn discardRhs(tree: Ast, stmt: Node) ?Node {
     return ungroup(tree, rhs);
 }
 
+// The success arm checks the discarded payload, so there is no trailing
+// ensure_result_non_error for the assignment itself.
+pub fn discardedOrelse(tree: Ast, node: Node, remaining: []const Node) bool {
+    return tree.nodeTag(node) == .@"orelse" and remaining.len != 0 and discardRhs(tree, remaining[0]) == node;
+}
+
 // AstGen pushes the discard into each prong, leaving no check after the switch.
 pub fn discardedSwitch(tree: Ast, zir: Zir, inst: Inst.Index, baseline: Node, remaining: []const Node) ?Node {
     if (remaining.len == 0) return null;
@@ -618,7 +624,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         pos += 2;
                     }
                     n += 1;
-                } else if (scopeStatement(tree, node, statements[n..])) n += 1;
+                } else if (scopeStatement(tree, node, statements[n..]) or discardedOrelse(tree, node, statements[n..])) n += 1;
                 continue;
             },
             .compile_error => {
@@ -1167,6 +1173,25 @@ test "indexed slice keeps binding, guard and update in execution order" {
         else => {},
     };
     try testing.expectEqual(markers.len, n);
+}
+
+test "only a discarded orelse consumes its loop statement at the block" {
+    var f = try Fixture.init(
+        \\fn last(xs: []const ?u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (xs) |x| {
+        \\        _ = (x orelse break);
+        \\        n = x orelse continue;
+        \\    }
+        \\    return n;
+        \\}
+    );
+    defer f.deinit();
+    const loop = try f.read();
+    for (loop.statements, 0..) |stmt, i| {
+        const rhs = ungroup(f.tree, f.tree.nodeData(stmt).node_and_node[1]);
+        try testing.expectEqual(i == 0, discardedOrelse(f.tree, rhs, loop.statements[i..]));
+    }
 }
 
 test "discarded element leaves only the offset counter binding" {
