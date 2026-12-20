@@ -8,6 +8,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic array length uses enum tag bits in parameter order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum(u3) { a, b };
+        \\const Code = enum(u8) { x, y };
+        \\fn pack(comptime A: type, comptime B: type, bytes: anytype) [@bitSizeOf(A) + 2 * @bitSizeOf(B)]u8 {
+        \\    return bytes;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pack(Kind, Code, "
+    ;
+    const tail =
+        \\".*);
+        \\    const b = pack(Code, Kind, "abcdefghijklmn".*);
+        \\    return a.len + b.len;
+        \\}
+    ;
+    testing.allocator.free(try s.compile(head ++ "abcdefghijklmnopqrs" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "abcdefghijklmnopqr" ++ tail, "start"));
+}
+
+test "generic array length combines integer and enum bit sizes with tuple length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shade = enum(u16) { red, green };
+        \\fn pack(comptime A: type, comptime B: type, items: anytype) [@divExact(@bitSizeOf(A), 8) + @divExact(@bitSizeOf(B), 8) * items.len]u8 {
+        \\    return "abcdefg".*;
+        \\}
+        \\export fn start() u8 {
+        \\    const a: [7]u8 = pack(u8, Shade, .{ .red, .green, .red });
+        \\    return a.len;
+        \\}
+    ;
+    testing.allocator.free(try s.compile(source, "start"));
+}
+
 test "method calls through an imported factory alias retain the enclosing argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

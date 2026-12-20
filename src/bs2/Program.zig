@@ -8318,7 +8318,14 @@ pub const Signature = struct {
                 return arg.value_arg.integerBits();
             },
             .size_of, .bit_size_of => {
-                const value = try arrayTypeValue(instance, p, params, p.data(i).un_node.operand);
+                const operand = p.data(i).un_node.operand;
+                // Only the size query sees the tag. Array elements retain enum identity.
+                if (p.tag(i) == .bit_size_of) if (operand.toIndex()) |param| {
+                    if (std.mem.findScalar(Inst.Index, params, param)) |slot| {
+                        if (instance[slot] == .inline_enum) return instance[slot].inline_enum.tag.bits();
+                    }
+                };
+                const value = try arrayTypeValue(instance, p, params, operand);
                 if (value == .layout_int and p.tag(i) == .bit_size_of) return value.layout_int.bits();
                 const ty = try value.integer();
                 return if (p.tag(i) == .bit_size_of) ty.bits() else if (ty == zero_bit) 0 else (Scalar{ .integer = ty }).layout().size;
@@ -8371,6 +8378,8 @@ pub const Signature = struct {
                     const slot = std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature;
                     const arg = instance[slot];
                     if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_local) return resolver.inlineArrayLength(slot);
+                    if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_tuple and arg.inline_tuple == null) return resolver.inlineTupleLength(slot);
+                    if (arg == .tuple) return arg.tuple.len;
                     if (arg == .string) return arg.string.len;
                     if (arg != .inferred_array) return error.UnsupportedSignature;
                     return arg.inferred_array.ty.len;

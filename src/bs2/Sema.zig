@@ -21418,6 +21418,11 @@ pub const NamedParams = struct {
         return pointer.byteAlignment(layout.alignment);
     }
 
+    pub fn inlineTupleLength(params: *NamedParams, slot: usize) !u64 {
+        if (slot >= params.dimension_tuples.len) return error.UnsupportedSignature;
+        return (params.dimension_tuples[slot] orelse return error.UnsupportedSignature).len;
+    }
+
     pub fn inlineArrayLength(params: *NamedParams, slot: usize) !u64 {
         const value = params.inline_locals[slot].*;
         if (value != .sequence or (!value.sequence.array and !value.sequence.array_ptr)) return error.UnsupportedSignature;
@@ -86415,7 +86420,7 @@ const ArgumentBinding = struct {
         if (value == .anonymous and value.anonymous.scope != null) return named.inlineLocal(index, value);
         if (value == .tuple) {
             tuples[index] = value.tuple;
-            if (value.tuple.inferred and ctx.generic.result == .array and ctx.generic.result.array.computed != null) {
+            if (value.tuple.inferred and ctx.generic.result == .array) {
                 if (named.dimension_tuples.len == 0) {
                     named.dimension_tuples = try s.arena.alloc(?[]const TupleField, tuples.len);
                     @memset(named.dimension_tuples, null);
