@@ -4761,6 +4761,7 @@ pub const Option = struct {
         integer: struct { ty: Int, number: Int.Literal },
         endian: std.lang.Endian,
         tag: struct { owner: []const u8, member: []const u8 },
+        optional_tag: struct { file: []const u8, owner: []const u8, bits: ?u64 },
         optional_bytes: ?[]const u8,
     };
 
@@ -4768,6 +4769,8 @@ pub const Option = struct {
         if (!std.mem.eql(u8, a.name, b.name)) return false;
         return switch (a.value) {
             .tag => |t| b.value == .tag and std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
+            .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
+                std.mem.eql(u8, t.file, b.value.optional_tag.file) and std.mem.eql(u8, t.owner, b.value.optional_tag.owner),
             .optional_bytes => |v| blk: {
                 if (b.value != .optional_bytes) return false;
                 const bytes = v orelse return b.value.optional_bytes == null;
@@ -5528,6 +5531,10 @@ pub const Argument = union(enum) {
                         .tag => |*t| {
                             t.owner = try arena.dupe(u8, t.owner);
                             t.member = try arena.dupe(u8, t.member);
+                        },
+                        .optional_tag => |*t| {
+                            t.file = try arena.dupe(u8, t.file);
+                            t.owner = try arena.dupe(u8, t.owner);
                         },
                         .optional_bytes => |v| if (v) |bytes| {
                             field.value.optional_bytes = try arena.dupe(u8, bytes);
@@ -6766,7 +6773,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .tag, .endian, .optional_bytes => unreachable,
+        .tag, .endian, .optional_tag, .optional_bytes => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }

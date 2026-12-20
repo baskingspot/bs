@@ -6405,6 +6405,38 @@ test "named comptime record arguments preserve file constants in factory capture
     try tests.checkSource(&s, body ++ ".{ .enabled = false };", "start", 7);
 }
 
+test "factory options preserve optional enum fields across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const modes: Session.Source = .{ .path = "modes.zig", .bytes = "pub const Mode = enum { small, large };" };
+    const head =
+        \\const Mode = @import("modes.zig").Mode;
+        \\const Options = struct { mode: ?Mode = null, enabled: bool = true };
+        \\fn Make(comptime T: type, comptime opts: Options) type {
+        \\    if (opts.mode) |m| {
+        \\        if (m == .small) return struct { fn read() u8 { return 3; } };
+        \\    }
+        \\    return struct {
+        \\        fn read() u8 {
+        \\            if (!opts.enabled) return 7;
+        \\            if (opts.mode) |m| return if (m == .large) 42 else 99;
+        \\            return @sizeOf(T);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Wrap(u16).read(); }
+        \\fn Wrap(comptime T: type) type { return Make(T,
+    ;
+    var root: Session.Source = .{ .path = "root.zig", .bytes = head ++ ".{ .mode = null }); }" };
+    try tests.checkFiles(&s, &.{ root, modes }, "start", 2);
+    root.bytes = head ++ ".{ .mode = .small }); }";
+    try tests.checkFiles(&s, &.{ root, modes }, "start", 3);
+    root.bytes = head ++ ".{ .mode = .large }); }";
+    try tests.checkFiles(&s, &.{ root, modes }, "start", 42);
+    root.bytes = head ++ ".{ .enabled = false }); }";
+    try tests.checkFiles(&s, &.{ root, modes }, "start", 7);
+}
+
 test "factory sibling constants project captured record fields per specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

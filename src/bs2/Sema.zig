@@ -42111,6 +42111,11 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
             word_count += 1;
             continue;
         }
+        if (field.ty == .optional_tag) {
+            // storeOptional writes the payload and a trailing presence byte.
+            word_count += 1;
+            continue;
+        }
         if (field.ty == .tag) continue;
         if (field.ty != .scalar or field.ty.scalar.zeroBit()) return .{ .record = record };
     }
@@ -78966,6 +78971,10 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
     const fields = try s.symbols.alloc(Program.Option, record.ty.fields.len);
     for (fields, record.ty.fields) |*option, field| {
         const value: Program.Option.Value = switch (field.ty) {
+            .optional_tag => |tag| blk: {
+                if (tag.captured != null or tag.name.len == 0) return error.UnsupportedSignature;
+                break :blk .{ .optional_tag = .{ .file = tag.file, .owner = tag.name, .bits = optionalTagBits(output, field) } };
+            },
             .tag => |tag| blk: {
                 if (tag.captured != null or !std.mem.eql(u8, tag.file, s.file.path) or tag.name.len == 0) return error.UnsupportedSignature;
                 const ty = try s.fieldEnum(record.ty, field.ty);
@@ -83523,6 +83532,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                     break :blk s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(order) });
                 },
                 .tag => |t| s.enumValue(i, try s.optionEnum(t.owner), .{ .enum_literal = t.member }),
+                .optional_tag => |t| blk: {
+                    const file = s.files.by_path.get(t.file) orelse return error.MissingFile;
+                    const ty = try s.fileNamedEnum(file, .decl(t.owner), false) orelse return error.UnsupportedSignature;
+                    break :blk s.constantOptionalTag(ty, t.bits);
+                },
                 .optional_bytes => |v| .{ .optional_bytes = v },
             };
         }
@@ -83718,6 +83732,18 @@ fn taggedField(record: RecordValue, member: Program.Record.Field) Local {
         .frozen = if (record.writer == null) record.frozen else null,
         .borrows_local = member.ty.tagged.has_slice and record.borrows_local,
     } };
+}
+
+fn optionalTagBits(output: *const Comptime.RecordOutput, field: Program.Record.Field) ?u64 {
+    const size = field.ty.scalarOptional().?.scalar().layout().size;
+    if (output.wordAt(field.offset + size).bits == 0) return null;
+    return output.wordAt(field.offset).bits;
+}
+
+fn constantOptionalTag(s: *Sema, e: *const Enum, bits: ?u64) !Local {
+    const opt = (try s.optionalScalarConstant(.{ .integer = e.tag }, bits)).optional;
+    if (opt.status) |status| return .{ .indirect_optional_enum = .{ .payload = .{ .ty = e, .ref = opt.ref }, .status = status } };
+    return .{ .optional_enum = .{ .ty = e, .ref = opt.ref } };
 }
 
 fn frozenTag(obj: Local) ?usize {
@@ -84211,6 +84237,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     };
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
         .slice => if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes),
+        .optional_tag => |tag| return s.constantOptionalTag(try s.fieldEnum(record.ty, .{ .tag = tag }), optionalTagBits(output, f)),
         .scalar, .tag => {
             const word = output.wordAt(f.offset);
             const ref = try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } });
