@@ -63631,6 +63631,7 @@ const RecordPointer = struct {
     // The sequence already contributes its borrow through LocalArguments.
     local_sequence: bool = false,
     local_address: bool = false,
+    recovered_field: bool = false,
     owned: bool = false,
     owns_table: bool = false,
 
@@ -64307,7 +64308,7 @@ fn literalAddress(s: *Sema, i: Inst.Index, expected: ?*const Program.Record, dep
     return value.record.constAddress();
 }
 
-const RecordAddress = struct { ptr: ir.Ref, base: ?Inst.Ref = null, local: bool = false, temporary: bool = false };
+const RecordAddress = struct { ptr: ir.Ref, base: ?Inst.Ref = null, local: bool = false, temporary: bool = false, recovered_field: bool = false };
 
 fn incompleteRecordAddress(s: *Sema, ctx: @FieldType(Local, "incomplete_pointer"), elem: Program.Element, writable: bool, optional: bool, alignment: ?std.mem.Alignment) !RecordAddress {
     if ((writable and !ctx.writable) or (ctx.optional and !optional)) return error.TypeMismatch;
@@ -64555,9 +64556,15 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
             if (r.borrow != .immutable_data and s.values.items[r.ptr].kind != .constant) {
                 // A stored pointer can outlive its holder, unlike an embedded field.
                 const projection = s.localProjection(arg) orelse return .{ .ptr = r.ptr, .base = r.writer, .local = r.local_projection or r.borrows_local };
-                if (projection.obj != .record or r.local_projection or r.borrows_local) return error.TypeMismatch;
-                const owner = projection.obj.record.ty;
-                if (owner.fields[try owner.fieldIndex(projection.name)].ty != .record_pointer) return error.TypeMismatch;
+                if (projection.obj != .record) return error.TypeMismatch;
+                const owner = projection.obj.record;
+                if (owner.ty.fields[try owner.ty.fieldIndex(projection.name)].ty != .record_pointer) return error.TypeMismatch;
+                if (r.local_projection or r.borrows_local) {
+                    // A loaded pointer is a snapshot, not a borrow of the
+                    // parent's storage. Only a checked call may consume it.
+                    if (owner.recovered_input != owner.ptr) return error.TypeMismatch;
+                    return .{ .ptr = r.ptr, .local = true, .recovered_field = true };
+                }
             }
             return .{ .ptr = r.ptr };
         }
@@ -64611,6 +64618,12 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
     // even when the callee reads it through a const pointer.
     for (records) |*arg| {
         const addressed = arg.ty;
+        if (arg.recovered_field and s.evaluation.depth == 0 and s.query_depth == 0) {
+            local_record_pointer = true;
+            recovered_inputs.set(arg.address_slot.?);
+            arg.local = false;
+            arg.local_address = false;
+        }
         if (arg.base) |base| {
             const r = &s.locals.getPtr(base).?.record;
             arg.ty = r.ty;
@@ -65625,6 +65638,7 @@ const CallArguments = struct {
                         .writable = writable,
                         .local = address.local,
                         .local_address = address.local,
+                        .recovered_field = address.recovered_field,
                         .address_slot = slot,
                         .temporary_slot = if (address.temporary) slot else null,
                         .value_slot = if (erased_record or (address.base == null and ty.elem == .incomplete)) slot else null,

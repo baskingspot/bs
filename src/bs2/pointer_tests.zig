@@ -60,6 +60,33 @@ test "writing one slice to two fields leaves a third field independent" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = @intFromPtr(pair.input.bytes.ptr); }", "start"));
 }
 
+test "a helper may read but not publish a pointer loaded from a recovered parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Leaf = struct { n: u8 };
+        \\const Wrap = struct { ptr: *Leaf, child: Leaf };
+        \\var saved: usize = 0;
+        \\fn use(x: *Leaf) u8 {
+    ;
+    const tail =
+        \\    return x.n;
+        \\}
+        \\fn read(child: *Leaf) u8 {
+        \\    const w: *Wrap = @alignCast(@fieldParentPtr("child", child));
+        \\    const ptr = w.ptr;
+        \\    return use(ptr);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Leaf = .{ .n = 42 };
+        \\    var w: Wrap = .{ .ptr = &a, .child = .{ .n = 9 } };
+        \\    return read(&w.child);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(x);" ++ tail, "start"));
+}
+
 test "compound update of a wide integer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
