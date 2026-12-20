@@ -62121,10 +62121,29 @@ fn errorUnionArgument(s: *Sema, arg: Inst.Ref, ty: Program.Scalar, depth: u32, o
 }
 
 fn indirectErrorArgument(s: *Sema, arg: Inst.Ref, dest: Program.Result, depth: u32, ordinary: bool) !Local {
-    const payload = dest.error_scalar.payload;
     const set = dest.errors() orelse return error.UnsupportedSignature;
-    var value = try s.errorUnionArgument(arg, payload, depth, ordinary);
+    var value = if (dest == .error_wide) blk: {
+        var codes: ErrorNames = .empty;
+        const input = try s.inferredCall(arg, depth, &codes) orelse try s.infer(arg, depth, null);
+        if (input == .fallible) {
+            if (codes.open) return error.TypeMismatch;
+            try checkStoredPayload(dest, null, input.fallible);
+            break :blk input;
+        }
+        if (input == .error_literal) return .{ .fallible = .{
+            .ty = dest,
+            .value = try s.failureCode(input, set, .implicit),
+            .result_ptr = try s.stackSpace(dest.indirectLayout().?),
+        } };
+        const pair = try s.wideOperand(input, dest.error_wide.payload.integer);
+        return .{ .fallible = .{
+            .ty = dest,
+            .value = try s.coerce(.{ .literal = 0 }, byte),
+            .result_ptr = (try s.stackWide(pair)).ptr,
+        } };
+    } else try s.errorUnionArgument(arg, dest.error_scalar.payload, depth, ordinary);
     if (value == .union_success) {
+        const payload = dest.error_scalar.payload;
         const bits = try s.payloadBits(try .fromScalar(payload), value.union_success.*);
         return .{ .fallible = .{
             .ty = dest,
@@ -62136,7 +62155,7 @@ fn indirectErrorArgument(s: *Sema, arg: Inst.Ref, dest: Program.Result, depth: u
     if (set.missing(call.ty.errors() orelse return error.TypeMismatch) != null) return error.TypeMismatch;
     call.value = try s.translateErrors(call.ty, call.value, .byte, .{ .dest = set });
     call.ty = dest;
-    if (call.result_ptr == null) call.result_ptr = try s.stackSpace(payload.layout());
+    if (call.result_ptr == null) call.result_ptr = try s.stackSpace(dest.indirectLayout().?);
     return value;
 }
 
@@ -72044,11 +72063,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     .error_union_type => |eu| blk: {
                         if (eu.set != .explicit or eu.payload.* != .type_value) return error.UnsupportedSignature;
                         if (eu.payload.type_value.is(.void_type)) break :blk .{ .error_void = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature };
+                        if (eu.payload.type_value.wordPair()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = closedSet(eu.set.explicit) } };
                         break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));
                     },
                     else => return error.UnsupportedSignature,
                 };
-                if (ty.* == .error_scalar and ty.indirectLayout() != null) {
+                if (ty.* == .error_wide or (ty.* == .error_scalar and ty.indirectLayout() != null)) {
                     instance[index] = try named.inlineLocal(index, try s.indirectErrorArgument(arg, ty.*, depth + 1, ordinary));
                     continue;
                 }

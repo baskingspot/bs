@@ -32,6 +32,31 @@ test "stored wide error unions forward both words and remap failures" {
     , "start", 42);
 }
 
+test "typed generic error unions accept wide successes and remap failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(fail: bool) error{Bad}!i128 {
+        \\    if (fail) return error.Bad;
+        \\    return -0x123456789abcdef0_0123456789abcdef;
+        \\}
+        \\fn check(comptime T: type, a: T, b: T, c: T) u8 {
+        \\    const x = a catch return 1;
+        \\    const y = b catch return 2;
+        \\    if (x != y) return 3;
+        \\    if (c) |_| return 4 else |err| if (err != error.Bad) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(error{Absent, Bad}!i128, -0x123456789abcdef0_0123456789abcdef, read(false), read(true));
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn check(comptime T: type, x: T) u8 { return if (x) |_| 1 else |_| 2; }
+        \\export fn start() u8 { return check(error{Bad}!i128, error.Other); }
+    , "start"));
+}
+
 test "generic fallible extended float returns preserve both words and status" {
     var s = Session.init(gpa);
     defer s.deinit();
