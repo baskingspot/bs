@@ -239,6 +239,18 @@ test "a record field uses the nested layout of an imported factory alias across 
     try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
 }
 
+test "nested union payload follows a parent declaration across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Node = struct { const Index = ";
+    const tail =
+        \\; const Data = union { index: Index, byte: u8 }; };
+        \\export fn start() usize { return @sizeOf(Node.Data); }
+    ;
+    try tests.checkSource(&s, head ++ "u16" ++ tail, "start", 4);
+    try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 16);
+}
+
 test "mutable copy of an imported file record defers the slice element layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

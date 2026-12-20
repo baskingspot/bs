@@ -18481,7 +18481,12 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
         }
         const name = try p.declName(ty);
         const decl = switch (try names.lookup(&p.zir, &p.decls, ns, name)) {
-            .missing => return error.MissingMember,
+            .missing => blk: {
+                const scope = ns orelse return error.MissingMember;
+                ns = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, .decl(name)) orelse return error.MissingMember;
+                const index = try namespace.siblingDecl(&p.zir, ns, .decl(name)) orelse return error.MissingMember;
+                break :blk p.zir.getDeclaration(index);
+            },
             .sibling => |index| p.zir.getDeclaration(index),
             .file => |index| blk: {
                 ns = null;
