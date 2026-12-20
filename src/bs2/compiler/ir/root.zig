@@ -1095,6 +1095,7 @@ pub const Function = struct {
         // Matching the total rules out extra edges without a predecessor table.
         var edges: usize = 0;
         var joins: usize = 0;
+        var first_nested = f.blocks.len;
         var chain: Chain = .{};
         for (f.blocks, 0..) |block, index| {
             if (block.end < f.start(index) or block.end > f.values.len) return error.InvalidRef;
@@ -1122,17 +1123,13 @@ pub const Function = struct {
                     try f.validateTransfer(chain, index, r);
                     joins += 1;
                     // Only now have all joins in the guard been validated.
-                    const guard = f.values[f.start(r.target)].kind.loop_param.guard;
-                    if (guard >= index) return error.InvalidRef;
-                    try f.validatePath(r.target, guard);
-                    const exit = f.blocks[guard].exit;
-                    if (exit != .branch) return error.InvalidRef;
-                    // The body may return on some paths, but only the true
-                    // arm of the final comparison can reach the repeat.
-                    const body = exit.branch.yes;
-                    var owner = index;
-                    while (owner > body) owner = try f.parent(owner);
-                    if (owner != body) return error.InvalidRef;
+                    const loop = f.values[f.start(r.target)].kind.loop_param;
+                    if (loop.guard >= index) return error.InvalidRef;
+                    try f.validatePath(r.target, loop.guard);
+                    const exit = f.blocks[loop.guard].exit;
+                    if (exit != .branch or exit.branch.no != loop.back + 1) return error.InvalidRef;
+                    try f.validateBody(exit.branch.yes, index);
+                    if (f.blocks[loop.back].exit.repeat.target != r.target) first_nested = @min(first_nested, loop.entry);
                     edges += 1;
                 },
                 .branch => |b| {
@@ -1143,6 +1140,25 @@ pub const Function = struct {
             }
         }
         if (edges + 1 != f.blocks.len + joins or f.start(f.blocks.len) != f.values.len) return error.InvalidRef;
+
+        // A final outer repeat must also belong to the inner body. Only
+        // walk its parents once the intervening joins have been checked.
+        for (f.blocks[first_nested..]) |block| {
+            if (block.exit != .enter) continue;
+            const header = block.exit.enter.target;
+            const loop = f.values[block.end].kind.loop_param;
+            const target = f.blocks[loop.back].exit.repeat.target;
+            if (target == header) continue;
+            const outer = f.values[f.start(target)].kind.loop_param;
+            if (outer.guard >= header or outer.back <= loop.back) return error.InvalidRef;
+            try f.validateBody(f.blocks[loop.guard].exit.branch.yes, loop.back);
+        }
+    }
+
+    fn validateBody(f: Function, body: Ref, repeat: usize) !void {
+        var owner = repeat;
+        while (owner > body) owner = try f.parent(owner);
+        if (owner != body) return error.InvalidRef;
     }
 
     fn validateTransfer(f: Function, chain: Chain, index: usize, edge: LoopTransfer) !void {
@@ -1401,12 +1417,8 @@ pub const Function = struct {
                     if (back.repeat.target == index) {
                         if (back.repeat.len != entry.enter.len) return error.InvalidRef;
                     } else if (i == f.start(index)) {
-                        // The last arm transfers to an enclosing header. The
-                        // guard must skip exactly this body and another arm
-                        // must still supply this header's parameters.
+                        // Another arm must still supply this header's parameters.
                         if (back.repeat.target >= index or p.guard < index or p.guard >= p.back) return error.InvalidRef;
-                        const guard = f.blocks[p.guard].exit;
-                        if (guard != .branch or guard.branch.no != p.back + 1) return error.InvalidRef;
                         for (f.blocks[p.guard + 1 .. p.back]) |arm| {
                             if (arm.exit == .repeat and arm.exit.repeat.target == index) break;
                         } else return error.InvalidRef;
@@ -3396,6 +3408,47 @@ test "an early repeat must supply the full header from inside the body" {
     for (values[1..]) |*v| v.kind.loop_param.back = 4;
     blocks[1].exit.branch.no = 3;
     blocks[2].exit.branch.yes = 5;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "a final outer repeat must belong to the inner body" {
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 0 } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 8 } } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 3, .guard = 4, .back = 7 } } },
+        .{ .width = .byte, .kind = .{ .loop_param = .{ .entry = 3, .guard = 4, .back = 7 } } },
+    };
+    var blocks = [_]Block{
+        .{ .end = 1, .exit = .{ .enter = .carry(1, 0, 1) } },
+        branches(2, 1, .eq, 0, 2, 9),
+        branches(2, 1, .eq, 0, 3, 10),
+        .{ .end = 2, .exit = .{ .enter = .carry(4, 0, 2) } },
+        branches(4, 2, .eq, 0, 5, 8),
+        branches(4, 3, .eq, 0, 6, 7),
+        .{ .end = 4, .exit = .{ .repeat = .carry(4, 0, 2) } },
+        .{ .end = 4, .exit = .{ .repeat = .carry(1, 0, 1) } },
+        .{ .end = 4, .exit = .{ .repeat = .carry(1, 0, 1) } },
+        returns(4, 0),
+        returns(4, 0),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{ 0, 0 }, .blocks = &blocks, .result = .byte };
+    try f.validate();
+    values[3].kind.loop_param.guard = 5;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[3].kind.loop_param.guard = 4;
+    values[3].kind.loop_param.back = 6;
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[2].kind.loop_param.back = 6;
+    try testing.expectError(error.InvalidRef, f.validate());
+    for (values[2..]) |*v| v.kind.loop_param.back = 7;
+    const inner = blocks[6];
+    blocks[6] = blocks[7];
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[6] = inner;
+
+    // The outer repeat still reaches its own header from the true arm,
+    // but now bypasses the inner loop entirely.
+    std.mem.swap(Ref, &blocks[2].exit.branch.no, &blocks[5].exit.branch.no);
     try testing.expectError(error.InvalidRef, f.validate());
 }
 
