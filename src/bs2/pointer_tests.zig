@@ -16440,3 +16440,35 @@ test "an expanded scalar method lends its inline array but cannot publish its ad
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dst.* = 0; return @intFromPtr(e);" ++ tail, "run"));
     try tests.checkSource(&s, safe, "run", 42);
 }
+
+test "a checked array index cannot read the adjacent local pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Sink = struct { ptr: *anyopaque };
+        \\const State = struct {
+        \\    link: *usize,
+        \\    data: [4]usize,
+        \\    fn step(self: *State, out: Sink, i: usize) void {
+        \\        const dst: *usize = @ptrCast(@alignCast(out.ptr));
+    ;
+    const tail =
+        \\    }
+        \\};
+        \\fn run(out: Sink, i: usize) void {
+        \\    var x: usize = 19;
+        \\    var state: State = .{ .link = &x, .data = .{ 1, 42, 3, 4 } };
+        \\    state.step(out, i);
+        \\}
+        \\export fn start() usize {
+        \\    var n: usize = 0;
+        \\    run(.{ .ptr = &n }, 2);
+        \\    return n;
+        \\}
+    ;
+    const safe = head ++ "self.data[i] = self.data[i-1]; dst.* = self.data[i];" ++ tail;
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "self.data[i] = @intFromPtr(self); dst.* = self.data[i];" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "self.data[i] = 0; dst.* = @intFromPtr(self.link);" ++ tail, "start"));
+    try tests.checkSource(&s, safe, "start", 42);
+}

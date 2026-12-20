@@ -153,8 +153,9 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         }
         if (!back or !changed) break;
     } else return null;
+    var bound: ?Ref = null;
     for (f.values, 0..) |v, index| {
-        while (index >= f.blocks[bi].end) bi += 1;
+        while (index >= f.blocks[bi].end) : (bi += 1) bound = null;
         if (!returns[bi]) {
             if (v.kind == .call and v.kind.call.target != null) cb += 1;
             continue;
@@ -205,12 +206,31 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             .float_cast => |src| .{ .op = .move, .dst = i, .src = src, .offset = .any },
             .narrow => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any, .refinement = if (op.checked and op.bits <= 8) .checked_byte else .none },
             inline .narrow_signed, .unary, .shift => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
-            .bounds => |b| .{ .op = .move, .dst = i, .src = b.index },
+            .bounds => |b| blk: {
+                bound = i;
+                break :blk .{ .op = .move, .dst = i, .src = b.index };
+            },
             .poison => |op| .{ .op = .move, .dst = i, .src = op.dst },
             .binary => |op| blk: {
                 if (op.pointer_check == .distance) continue;
                 if (op.op != .add and op.op != .sub_wrap and op.op != .sub and op.op != .add_wrap and op.op != .bit_or and op.op != .bit_and and op.op != .xor) continue;
                 if (op.pointer_check != .offset and f.values[op.rhs].kind != .constant) try steps.append(scratch, .{ .op = .move, .dst = i, .src = op.rhs, .offset = .any });
+                // A checked index into a small array cannot touch adjacent
+                // fields. Keep every possible offset within insert's budget.
+                if (op.pointer_check == .offset and op.op == .add) if (bound) |check| {
+                    const b = f.values[check].kind.bounds;
+                    const len = f.values[b.len].kind;
+                    const scaled = f.values[op.rhs].kind;
+                    if (!b.inclusive and len == .constant and len.constant > 0 and len.constant <= 4 and
+                        scaled == .binary and scaled.binary.op == .mul and scaled.binary.lhs == b.index)
+                    {
+                        const size = f.values[scaled.binary.rhs].kind;
+                        if (size == .constant and size.constant <= 8) {
+                            for (0..len.constant) |k| try steps.append(scratch, .{ .op = .move, .dst = i, .src = op.lhs, .offset = .from(k * size.constant) });
+                            continue;
+                        }
+                    }
+                };
                 const offset: Offset = switch (op.op) {
                     .add, .add_wrap => .increment(f.values, op.rhs),
                     .sub, .sub_wrap => if (f.values[op.rhs].kind == .constant) .from(0 -% f.values[op.rhs].kind.constant) else .any,
