@@ -17844,6 +17844,7 @@ fn taggedTypeBinding(s: *Sema, file: *const Files.File, child: Inst.Index) !Loca
 // Stop before the member so the factory call runs in the alias target's file.
 fn memberFactory(s: *Sema, file: *const Files.File, container: ?names.Container, prefix: names.Path, binding: ?names.Binding) !?*const Program.Enclosing {
     var reached: std.ArrayList(Files.Namespace) = .empty;
+    var nested: ?[]const u8 = null;
     const root = blk: {
         if (binding) |b| switch (b) {
             .file => |index| break :blk file.declaration(index),
@@ -17857,6 +17858,21 @@ fn memberFactory(s: *Sema, file: *const Files.File, container: ?names.Container,
         var origin: Files.Origin = .empty;
         const imported = s.files.bindScoped(.scalar, s.arena, file, container, prefix, &reached, &origin) catch |err| switch (err) {
             error.MissingFile, error.OutOfMemory => return err,
+            error.ExpectedNamespace => {
+                // For Page.Row.size, follow Page's re-exports to the call before
+                // looking up Row in the resulting specialization.
+                if (prefix.fields.len == 0) return null;
+                var parent = prefix;
+                parent.fields = prefix.fields[0 .. prefix.fields.len - 1];
+                origin = .empty;
+                const target = s.files.memberTypeOrCall(s.arena, file, container, parent, &reached, &origin) catch |failure| switch (failure) {
+                    error.MissingFile, error.OutOfMemory => return failure,
+                    else => return null,
+                };
+                if (target != .call) return null;
+                nested = prefix.fields[parent.fields.len];
+                break :blk target.call.file.declaration(target.call.index);
+            },
             else => return null,
         };
         break :blk imported.file.declaration(imported.index orelse return null);
@@ -17869,6 +17885,13 @@ fn memberFactory(s: *Sema, file: *const Files.File, container: ?names.Container,
     const ty = try s.fileTypeCall(root, call) orelse return null;
     if (ty != .factory) return null;
     try s.visit(reached.items);
+    if (nested) |name| {
+        const owner = ty.factory.factory_file.?;
+        const decl = try factoryMemberDecl(file, owner, ty.factory.factory.?, name);
+        const child = try Program.Factory.structDecl(&owner.program, decl, .probe) orelse return null;
+        const scope = try s.armScope(ty.factory, decl, child);
+        return scope;
+    }
     return ty.factory;
 }
 

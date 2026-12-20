@@ -5303,6 +5303,42 @@ test "a qualified factory alias calls a static method without a receiver" {
     try tests.checkSource(&s, source ++ "19); };", "start", 27);
 }
 
+test "nested array length follows a captured type's imported member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Page = @import("page.zig").Page;
+        \\export fn start() usize {
+        \\    const bytes: [Page.Row.size]u8 = undefined;
+        \\    return bytes.len;
+        \\}
+    };
+    const page: Session.Source = .{ .path = "page.zig", .bytes =
+        \\pub const Page = Make(@import("format.zig").Format);
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Format = T;
+        \\        pub const Row = struct {
+        \\            pub const size = 1 + 2 * Format.Cell.width;
+        \\        };
+        \\    };
+        \\}
+    };
+    const format: Session.Source = .{ .path = "format.zig", .bytes =
+        \\pub const Format = struct { pub const Cell = @import("cell.zig").Cell; };
+    };
+    const prefix =
+        \\fn CellType(comptime n: usize) type { return struct { pub const width = n; }; }
+        \\
+    ;
+    var cell: Session.Source = .{ .path = "cell.zig", .bytes = prefix ++ "pub const Cell = CellType(3);" };
+    try tests.checkFiles(&s, &.{ root, page, format, cell }, "start", 7);
+    cell.bytes = prefix ++ "pub const Cell = CellType(8);";
+    try tests.checkFiles(&s, &.{ root, page, format, cell }, "start", 17);
+    cell.bytes = "pub const Cell = struct { pub const height = 3; };";
+    try testing.expectError(error.MissingMember, s.compileFiles(&.{ root, page, format, cell }, "start"));
+}
+
 test "captured nested aliases preserve constants of same-layout specializations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
