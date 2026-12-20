@@ -35273,7 +35273,9 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     if (slot.ty.factory_layouts.len != 0 and slot.ty.factory_layouts[index] != null) return try slot.field(s, name, base);
                     const ty = slot.ty.fields.values()[index];
                     if (slot.ty.arrayPayload(ty)) return try slot.field(s, name, base);
-                    if (ty.toIndex()) |i| if (isTupleDecl(&slot.ty.file.program, i)) return try slot.field(s, name, base);
+                    const owner = &slot.ty.file.program;
+                    if (namespace.structIndex(&owner.zir, ty) != null and !isPacked(owner, ty)) return try slot.field(s, name, base);
+                    if (ty.toIndex()) |i| if (isTupleDecl(owner, i)) return try slot.field(s, name, base);
                 }
             }
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.readVariant(inst, obj, name);
@@ -46939,7 +46941,19 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     if (s.locals.contains(source) or p.tag(i) == .field_ptr_load or p.tag(i) == .field_ptr_named_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .@"try") {
         const value = blk: {
             // The load copies the union. Inferring its source would take the slot's address.
-            if (source != operand) if (s.locals.get(source)) |local| if (local == .union_slot) break :blk local;
+            if (source != operand) if (s.locals.get(source)) |local| {
+                if (local == .union_slot) break :blk local;
+                if (local == .union_value and local.union_value.payload.* == .record) if (local.union_value.address) |slot| {
+                    // A projected write changed the backing storage, not the initializer.
+                    // Copy the tag and payload without reading an unfilled array tail.
+                    if (slot.writable and !local.union_value.payload.record.ty.hasBorrow(.any)) {
+                        try slot.checkTagged(tagged);
+                        const dst = try s.fieldPtr(ptr, offset);
+                        if (ptr == s.return_ptr) try s.copyToFreshArray(dst, slot.ptr, tagged.layout.size) else try s.snapshotStorage(dst, slot.ptr, tagged.layout);
+                        return slot.borrows_local;
+                    }
+                };
+            };
             if (p.tag(i) == .call and !s.locals.contains(source) and tagged.factory == null)
                 break :blk try s.contextualCall(i, depth + 1, .{ .container_type = .{
                     .file = s.files.by_path.get(tagged.file).?,

@@ -7,6 +7,50 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returning a tagged record after passing its byte array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Id = union(enum) {
+        \\    empty, data: Data,
+        \\    const Data = struct { bytes: [32]u8, len: u8 };
+        \\};
+        \\fn fill(dst: []u8) []u8 { dst[1] = 40; return dst[0..2]; }
+        \\fn make() Id {
+        \\    var result: Id = .{ .data = undefined };
+        \\    const bytes = fill(&result.data.bytes);
+        \\    result.data.len = @intCast(bytes.len);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const id = make();
+        \\    return id.data.bytes[1] + id.data.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "returning a tagged record after filling its byte array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Id = union(enum) {
+        \\    empty, data: Data,
+        \\    const Data = struct { bytes: [32]u8, len: u8 };
+        \\};
+        \\fn make(bytes: []const u8) Id {
+        \\    var result: Id = .{ .data = .{ .bytes = undefined, .len = @intCast(bytes.len) } };
+        \\    @memcpy(result.data.bytes[0..bytes.len], bytes);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const id = make("a(");
+        \\    return id.data.bytes[1] + id.data.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "memcpy transfers pointer slots but cannot export a local pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
