@@ -10,6 +10,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "invalid projections distinguish the operand from the index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        .{ "*i32", "x[1]", "type '*i32' does not support indexing", "x[1]" },
+        .{ "bool", "x[0]", "type 'bool' does not support indexing", "x[0]" },
+        .{ "u32", "&x[0]", "type 'u32' does not support indexing", "x[0]" },
+        .{ "i32", "x.*", "cannot dereference non-pointer type 'i32'", "x.*" },
+        .{ "[*]i32", "x.*", "index syntax required for unknown-length pointer type '[*]i32'", "x.*" },
+        .{ "*anyopaque", "x.*", "cannot load opaque type 'anyopaque'", "x.*" },
+        .{ "[*]u8", "x[1.5]", "fractional component prevents float value '1.5' from coercion to type 'usize'", "1.5" },
+        .{ "[*]u8", "&x[false]", "expected type 'usize', found 'bool'", "false" },
+        .{ "[*]u8, bad: bool", "x[bad]", "expected type 'usize', found 'bool'", "bad" },
+        .{ "[*]u8, bad: f32", "x[bad]", "expected type 'usize', found 'f32'", "bad" },
+        .{ "[*]u8, bad: i32", "x[bad]", "expected type 'usize', found 'i32'", "bad" },
+    }) |case| {
+        const source = "export fn start(x: " ++ case[0] ++ ") void { _ = " ++ case[1] ++ "; }";
+        _ = try s.request("tmp.zig", null);
+        if (s.supply(source)) |_| return error.ExpectedDiagnostic else |err| switch (err) {
+            error.TypeMismatch, error.UnsupportedExpression, error.NarrowingReturn => {},
+            else => return err,
+        }
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqualStrings(case[3], source[d.span.start..d.span.end]);
+        if (comptime std.mem.startsWith(u8, case[3], "x[")) {
+            try testing.expectEqual(1, d.notes.len);
+            try testing.expectEqualStrings("operand must be an array, slice, tuple, or vector", d.notes[0].message);
+        } else if (comptime std.mem.endsWith(u8, case[0], "bad: i32")) {
+            try testing.expectEqual(1, d.notes.len);
+            try testing.expectEqualStrings("unsigned 64-bit int cannot represent all possible signed 32-bit values", d.notes[0].message);
+        } else {
+            try testing.expectEqual(0, d.notes.len);
+        }
+    }
+    try tests.checkSource(&s,
+        \\fn read(p: [*]const u8, i: u16) u8 { return p[i]; }
+        \\export fn start() u8 { const a = [_]u8{ 3, 39 }; const p = &a[0]; return p.* + read(&a, 1); }
+    , "start", 42);
+}
+
+test "invalid projections in a store blame the destination before the right hand side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        .{ "'a'.* = 1;", "'a'.*", "cannot dereference non-pointer type 'comptime_int'" },
+        .{ "var x: bool = undefined; x[0] = x[0];", "x[0]", "type 'bool' does not support indexing" },
+        .{ "var a = \"aoeu\"; var bad = false; a[bad] = a[bad]; _ = &bad;", "bad]", "expected type 'usize', found 'bool'" },
+    }) |case| {
+        const source = "export fn start() u8 { " ++ case[0] ++ " return 0; }";
+        try testing.expectError(error.TypeMismatch, s.compile(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(std.mem.indexOf(u8, source, case[1]).?, d.span.start);
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+    }
+}
+
 test "assignment diagnoses the immutable destination, not the binding of a writable view" {
     var s = Session.init(gpa);
     defer s.deinit();

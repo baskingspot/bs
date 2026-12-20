@@ -9,6 +9,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "payload checks locate the operator, capture condition or try operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { ";
+    inline for (.{
+        .{ "return true orelse 0;", "orelse", "optional", "bool" },
+        .{ "return false catch 0;", "catch", "error union", "bool" },
+        .{ "if (@as(usize, 5)) |_| {} return 0;", "@as", "optional", "usize" },
+        .{ "if (true) |_| {} else |_| {} return 0;", "true", "error union", "bool" },
+        .{ "while (true) |_| {} else |_| {} return 0;", "true", "error union", "bool" },
+        .{ "if (error.Foo) |_| {} else |_| {} return 0;", "error.Foo", "error union", "error{Foo}" },
+        .{ "try false; return 0;", "false", "error union", "bool" },
+    }) |case| {
+        const source = prefix ++ case[0] ++ " }";
+        try testing.expectError(error.TypeMismatch, s.compile(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(std.mem.indexOf(u8, source, case[1]).?, d.span.main);
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("expected " ++ case[2] ++ " type, found '" ++ case[3] ++ "'", d.reason.lowering);
+        if (std.mem.startsWith(u8, case[0], "try")) try testing.expectEqualStrings("consider omitting 'try'", d.notes[0].message);
+    }
+    try tests.checkSource(&s, prefix ++ "if (null) |_| {} if (false) { try false; } return null orelse 42; }", "start", 42);
+}
+
+test "a comptime try diagnostic survives the callee arena" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\comptime { check(); }
+        \\fn check() void { try read(); }
+        \\fn read() u8 { return 0; }
+        \\export fn start() u8 { return 0; }
+    , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected error union type, found 'u8'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("consider omitting 'try'", d.notes[0].message);
+    try testing.expectEqualStrings("called at comptime here", d.notes[1].message);
+    try testing.expectEqual(1, d.notes[1].location.line);
+}
+
 test "a named tagged union result distinguishes a record payload from absence" {
     var s = Session.init(gpa);
     defer s.deinit();

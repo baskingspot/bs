@@ -314,6 +314,69 @@ pub fn mutableStorage(tag: Inst.Tag) bool {
     return tag == .alloc_mut or tag == .resolve_inferred_alloc;
 }
 
+/// The test owns the source site even when several tests share a value.
+/// A storage address alone tells us nothing about its payload type.
+pub const PayloadTest = struct {
+    use: Use,
+    operand: Inst.Ref,
+    node: Ast.Node.Index,
+
+    pub const Use = enum {
+        optional,
+        error_union,
+        propagate,
+
+        pub const Found = enum { plain, optional, error_union };
+        pub const Mismatch = struct { expected: []const u8, note: ?[]const u8 };
+
+        pub fn mismatch(use: Use, found: Found) ?Mismatch {
+            if (use == .optional) return switch (found) {
+                .optional => null,
+                .plain, .error_union => .{ .expected = "optional", .note = if (found == .error_union) "consider using 'try', 'catch', or 'if'" else null },
+            };
+            if (found == .error_union) return null;
+            return .{ .expected = "error union", .note = if (use == .propagate) "consider omitting 'try'" else null };
+        }
+    };
+
+    pub fn read(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref) ?PayloadTest {
+        const i = condition.toIndex() orelse return null;
+        const inst = zir.instructions.get(@backingInt(i));
+        const use: Use = switch (inst.tag) {
+            .is_non_null, .is_non_null_ptr, .optional_payload_safe, .optional_payload_safe_ptr => .optional,
+            .is_non_err, .is_non_err_ptr => .error_union,
+            .@"try", .try_ptr => .propagate,
+            else => return null,
+        };
+        var operand = if (use == .propagate) zir.extraData(Inst.Try, inst.data.pl_node.payload_index).data.operand else inst.data.un_node.operand;
+        switch (inst.tag) {
+            .is_non_null_ptr, .optional_payload_safe_ptr, .is_non_err_ptr, .try_ptr => {
+                const ptr = zir.instructions.get(@backingInt(operand.toIndex() orelse return null));
+                if (ptr.tag != .ref) return null;
+                operand = ptr.data.un_tok.operand;
+            },
+            else => {},
+        }
+        const node = if (use == .propagate) tree.nodeData(inst.data.pl_node.src_node.toAbsolute(baseline)).node else inst.data.un_node.src_node.toAbsolute(baseline);
+        return .{ .use = use, .operand = operand, .node = node };
+    }
+};
+
+test "only propagation suggests removing try, only optional tests accept null" {
+    const Use = PayloadTest.Use;
+    try testing.expect(Use.optional.mismatch(.optional) == null);
+    try testing.expect(Use.optional.mismatch(.plain).?.note == null);
+    try testing.expectEqualStrings("consider using 'try', 'catch', or 'if'", Use.optional.mismatch(.error_union).?.note.?);
+    for ([_]Use{ .error_union, .propagate }) |use| {
+        try testing.expect(use.mismatch(.error_union) == null);
+        for ([_]Use.Found{ .plain, .optional }) |found| {
+            const failure = use.mismatch(found).?;
+            try testing.expectEqualStrings("error union", failure.expected);
+            try testing.expectEqual(use == .propagate, failure.note != null);
+        }
+    }
+}
+
 // Field receivers request a reference. AstGen wraps the error union in
 // a ref, but the call or saved value still owns the result storage.
 fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
