@@ -90,6 +90,35 @@ test "a projected constant capture preserves the local layout through a reflecte
     , "start", 50);
 }
 
+test "local context captures a factory self pointer and the argument tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn process(n: u8) u8 { return n; }
+        \\fn Box(T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        const Self = @This();
+        \\        fn read(self: *Self, f: anytype, args: Args(@TypeOf(f))) u8 {
+        \\            const Context = struct { box: *Self, args: @TypeOf(args) };
+        \\            const ctx: Context = .{ .box = self, .args = args };
+        \\            return ctx.box.n + ctx.args[0];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box(u8) = .{ .n = 35 };
+        \\    return box.read(process, .{7});
+        \\}
+    , "start", 42);
+}
+
 test "a nested method parameter resolves the outer record and its edited default" {
     var s = Session.init(gpa);
     defer s.deinit();

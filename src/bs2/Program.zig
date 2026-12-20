@@ -6444,7 +6444,11 @@ pub const Factory = struct {
         if (body.len == 3) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
-            if (f.parent) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), body[0])) |name| {
+            // A method-local struct captures declarations from the method's
+            // enclosing specialization, without being a nested factory.
+            const enclosing = if (f.origin == .local) f.origin.local.enclosing else null;
+            const declaring = f.parent orelse if (enclosing) |scope| scope.factory else null;
+            if (declaring) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), body[0])) |name| {
                 if (@TypeOf(resolver) != @TypeOf(null) and (ptr.passing == .many or ptr.passing == .mutable_many)) {
                     const child = try parent.memberStruct(p, name) orelse return error.UnsupportedSignature;
                     return .{ .many = .{ .elem = try resolver.packedChild(child), .passing = ptr.passing } };
@@ -6510,6 +6514,7 @@ pub const Factory = struct {
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
             .void_value => .void_value,
             .inferred => |ty| .{ .scalar = ty },
+            .tuple_layout => |tuple| .{ .record = tuple.record orelse return error.UnsupportedSignature },
             .type_arg => |ty| if (ty == .array and field.default_body == null) ty.array.asField() else error.UnsupportedSignature,
             .record_type => |ty| .{ .record = ty.record },
             .inferred_pointer => |ptr| blk: {
@@ -6791,7 +6796,7 @@ pub const Factory = struct {
         const slot = generic.captureSlot(p.zir, query[0]) orelse return null;
         const arg = try f.capture(p, slot);
         return switch (arg) {
-            .void_value, .inferred, .inferred_pointer => arg,
+            .void_value, .inferred, .inferred_pointer, .tuple_layout => arg,
             .inferred_array => |a| if (a.mode == .value and a.sentinel == null) .{ .type_arg = .{ .array = .{ .ty = a.ty, .sentinel = null } } } else error.UnsupportedSignature,
             .inferred_record => |r| if (r.passing == .value) .{ .record_type = r.ty } else error.UnsupportedSignature,
             .value_arg => |v| .{ .inferred = v.ty },

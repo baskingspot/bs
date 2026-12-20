@@ -40922,6 +40922,20 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     var value: Program.Factory = .init(.{ .local = .{ .prefix = prefix, .source = scope.source.? } }, owner, params, s.caller.instance);
     try s.freezeCaptures(&value);
     if (value.args.len == 0) return scope;
+    // @TypeOf(args) inside a field body captures the parameter itself.
+    // Preserve its reflected tuple schema, never the argument address.
+    var specialized: ?[]Program.Argument = null;
+    for (captures) |capture| {
+        const item = capture.unwrap();
+        if (item != .instruction) continue;
+        const local = s.locals.get(item.instruction.toRef()) orelse continue;
+        if (local != .tuple_storage) continue;
+        const record = local.tuple_storage.parameter orelse continue;
+        const index = std.mem.findScalar(Inst.Index, params, item.instruction) orelse continue;
+        if (specialized == null) specialized = try s.symbols.dupe(Program.Argument, value.args);
+        specialized.?[index] = .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
+    }
+    if (specialized) |args| value.args = args;
     // A method can capture a projected constant that the local record's
     // fields never use. Keep @This() bound to the declaring body's record.
     if (params.len == 0) for (value.args) |arg| {
@@ -45495,7 +45509,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     if (child.layout.size != 0) try s.poisonElement(try s.fieldPtr(ptr, offset + field.offset), .{ .record = child });
                     continue;
                 }
-                if (child.kind == .tuple) {
+                if (child.kind == .tuple and !s.locals.contains(init_field.operand)) {
                     const i = init_field.operand.toIndex() orelse return error.TypeMismatch;
                     if (p.tag(i) == .loop or p.tag(i) == .block) {
                         try ForField.init(s, init_field, try s.fieldPtr(ptr, offset + field.offset), child, depth + 1);
@@ -71398,7 +71412,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         const token = p.data(inst).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
         try s.recordMismatch(p.tree.tokenToSpan(token), ty, obj);
     }
-    if (obj == .tuple_storage and p.tag(inst) == .load and ty.kind == .tuple) {
+    if (obj == .tuple_storage and (p.tag(inst) == .load or obj.tuple_storage.parameter == ty) and ty.kind == .tuple) {
         const slots = obj.tuple_storage;
         if (!std.meta.eql(slots.layout, ty.layout)) return error.TypeMismatch;
         if (!TupleField.same(slots.fields, try s.parameterFields(ty))) return error.TypeMismatch;
@@ -77039,9 +77053,9 @@ const CallArguments = struct {
 };
 
 fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.UnionArg, depth: u32) !UnionSlot {
+    const operand: Local = if (ref == .null_value) .null_value else try s.unionOperand(call, ref, u.fields, depth);
     // A null address distinguishes absence from every possible union tag.
-    if (u.optional and ref == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
-    const operand = try s.unionOperand(call, ref, u.fields, depth);
+    if (u.optional and operand == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
     if (u.optional and operand == .optional_union_slot) {
         if (operand.optional_union_slot.ty != u.fields) return error.TypeMismatch;
         return operand.optional_union_slot;
@@ -79393,6 +79407,16 @@ const ArgumentBinding = struct {
         if (value == .optional_single) {
             if (value.optional_single.local_storage) frame.local.data = true;
             return named.inlineLocal(index, value);
+        }
+        if (!param.is_comptime and value == .optional_tagged) {
+            const call = value.optional_tagged;
+            const payload = try s.taggedCallValue(call);
+            const ty = try s.unionShapeOf(payload) orelse return error.UnsupportedSignature;
+            var slot = if (payload == .union_slot) payload.union_slot else try s.taggedSlot(ty, payload.tagged_field);
+            // The result buffer exists even on null. Only the returned
+            // address distinguishes a present payload from absence.
+            slot.ptr = call.value;
+            value = .{ .optional_union_slot = slot };
         }
         if (!param.is_comptime and value == .optional_union_slot) {
             if (value.optional_union_slot.borrows_local) frame.local.data = true;

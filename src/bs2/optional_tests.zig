@@ -6397,6 +6397,28 @@ test "expanded returns and breaks stop polling an optional slice" {
     try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 512 }, &mem));
 }
 
+test "an optional tagged union call peers with null through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { number: u8, stop };
+        \\fn get(present: bool) ?Item {
+        \\    if (present) return .{ .number = 40 };
+        \\    return null;
+        \\}
+        \\inline fn read(expected: anytype, actual: anytype) u8 {
+        \\    const T = @TypeOf(expected, actual);
+        \\    return value(T, expected, actual);
+        \\}
+        \\fn value(T: type, expected: T, item: T) u8 {
+        \\    if (expected != null) return 0;
+        \\    if (item) |v| return v.number;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return read(null, get(false)) + read(null, get(true)); }
+    , "start", 42);
+}
+
 test "breaking an optional tagged union loop skips the next poll" {
     var s = Session.init(gpa);
     defer s.deinit();
