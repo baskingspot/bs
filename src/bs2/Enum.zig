@@ -66,9 +66,12 @@ large_values: ?[]Number = null,
 // Separate lowerings may resolve one declaration twice. Reified enums can
 // share an instruction without sharing a type.
 pub fn sameType(a: *const Enum, b: *const Enum) bool {
-    if (a == b) return true;
+    return a == b or (std.meta.eql(a.key, b.key) and a.hasDeclarationIdentity());
+}
+
+pub fn hasDeclarationIdentity(a: *const Enum) bool {
     const p = &a.key.file.program;
-    if (!std.meta.eql(a.key, b.key) or p.tag(a.key.index) != .extended) return false;
+    if (p.tag(a.key.index) != .extended) return false;
     return switch (p.data(a.key.index).extended.opcode) {
         .enum_decl => true,
         // The generated tag's key does not encode the union's captures.

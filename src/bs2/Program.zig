@@ -6032,8 +6032,7 @@ pub const Argument = union(enum) {
             .enum_table => |x| b == .enum_table and x.param == b.enum_table.param and x.len == b.enum_table.len and std.mem.eql(u8, x.bytes, b.enum_table.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
-            .inline_enum => |e| b == .inline_enum and (e == b.inline_enum or (std.meta.eql(e.key, b.inline_enum.key) and
-                e.key.file.program.tag(e.key.index) == .extended and e.key.file.program.data(e.key.index).extended.opcode == .enum_decl)),
+            .inline_enum => |e| b == .inline_enum and e.sameType(b.inline_enum),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),
@@ -6077,8 +6076,7 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy, 0..) |*arg, i| if (arg.* == .inline_enum) {
             const e = arg.inline_enum;
-            const p = &e.key.file.program;
-            if (e.key.capture != null or e.large_values != null or p.tag(e.key.index) != .extended or p.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+            if (e.key.capture != null or e.large_values != null or !e.hasDeclarationIdentity()) return error.UnsupportedSignature;
             for (copy[0..i]) |prev| {
                 if (prev == .inline_enum and std.meta.eql(prev.inline_enum.key, e.key)) {
                     arg.* = prev;

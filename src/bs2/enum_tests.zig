@@ -1503,6 +1503,28 @@ test "noinline specializations preserve anonymous enum identity across edits" {
     try tests.checkSource(&s, prefix ++ "enum { no, yes }" ++ suffix, "start", 1);
 }
 
+test "noinline specializations keep reflected union tags distinct across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const A = union(enum) { off, on: usize };
+        \\const B = union(enum) {
+    ;
+    const suffix =
+        \\};
+        \\noinline fn choose(T: type, flag: bool) T { return if (flag) .on else .off; }
+        \\export fn start() u8 {
+        \\    const a = choose(@typeInfo(A).@"union".tag_type.?, true);
+        \\    const b = choose(@typeInfo(B).@"union".tag_type.?, true);
+        \\    if (@TypeOf(a) == @TypeOf(b)) return 2;
+        \\    if (@intFromEnum(a) != 1) return 3;
+        \\    return @intFromEnum(b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "on: usize, off" ++ suffix, "start", 0);
+    try tests.checkSource(&s, prefix ++ "off, on: usize" ++ suffix, "start", 1);
+}
+
 test "inline for specializes calls with typed enum array captures" {
     var s = Session.init(gpa);
     defer s.deinit();
