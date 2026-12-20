@@ -1824,7 +1824,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
-        if (context != null and f.default_body != null and ty == .record_pointer and ty.record_pointer.optional) {
+        if (context != null and f.default_body != null and ((ty == .record_pointer and ty.record_pointer.optional) or
+            (ty == .slice and ty.slice.optional) or ty == .optional_storage))
+        {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
         } else if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
@@ -6697,7 +6699,17 @@ pub const Factory = struct {
                 return .{ .slice = .{ .elem = .{ .record = arg.record_type.record }, .writable = !ptr.is_const, .alignment = alignment } };
             }
         }
+        if (body.len >= 3 and p.tag(body[body.len - 2]) == .optional_type) {
+            const steps = body[0 .. body.len - 2];
+            const child = steps[steps.len - 1];
+            if (p.tag(child) == .array_type and p.data(body[body.len - 2]).un_node.operand == child.toRef()) {
+                const array = try generic.fixedArray(p.zir, steps, child.toRef(), &.{}) orelse return error.UnsupportedSignature;
+                const payload = (try Signature.fixedArray(&.{}, p, array)).layout();
+                return .{ .optional_storage = .{ .layout = try payload.withPresence(true), .presence = payload.size } };
+            }
+        }
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
+            if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", null);
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit) return .{ .optional = .{ .zero_enum = arg.inline_enum } };

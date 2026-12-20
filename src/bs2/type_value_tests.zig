@@ -8366,6 +8366,30 @@ test "a sibling parameter layout resolves qualified and optional enum fields" {
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "generic method takes a nested settings record with a captured default" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\fn Page(comptime width: usize) type {
+        \\    return struct {
+        \\        pub const Settings = struct { label: ?[]const u8 = null, size: usize = width,
+    ;
+    const tail =
+        \\        };
+        \\        pub fn read(settings: Settings) usize {
+        \\            if (settings.label) |label| return label.len;
+        \\            return settings.size;
+        \\        }
+        \\    };
+        \\}
+        \\const Small = Page(17);
+        \\export fn start() usize { return Small.read(
+    ;
+    try tests.checkSource(&session, head ++ "border: ?[8]u8 = null," ++ tail ++ ".{}); }", "start", 17);
+    try tests.checkSource(&session, head ++ "border: ?[1]u16 = null," ++ tail ++ ".{ .label = \"abc\" }); }", "start", 3);
+    try testing.expectError(error.UnsupportedSignature, session.begin(head ++ "border: ?[8]u8 = 42," ++ tail ++ ".{}); }", "start"));
+}
+
 test "a sibling options parameter accepts a read-only slice of qualified records" {
     var session = Session.init(gpa);
     defer session.deinit();
