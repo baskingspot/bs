@@ -5035,6 +5035,24 @@ test "computed namespace types do not spend the calling function's branch quota"
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "export fn start() u8 { return comptime read(999); }", "start"));
 }
 
+test "a raised branch quota pays for repeated loop headers" {
+    const source =
+        \\fn count() u32 {
+        \\    var i: u32 = 0;
+        \\    while (i < 20000) : (i += 1) {}
+        \\    return i;
+        \\}
+        \\export fn start() u8 {
+    ;
+    const tail = "return if (comptime count() == 20000) 42 else 1; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // Zig charges the call once and each completed iteration once.
+    try tests.checkSource(&s, source ++ "@setEvalBranchQuota(20001);" ++ tail, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(source ++ "@setEvalBranchQuota(20000);" ++ tail, "start"));
+    try testing.expectEqual(20000, s.diagnostic.?.reason.branch_quota);
+}
+
 test "a declaration shares the backwards branch quota and can only raise it" {
     const helpers =
         \\fn count(n: u16) u16 {

@@ -689,9 +689,10 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     const ctx = parent.evaluation;
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
-    // Forward branches (including short-circuit predicates) consume fuel
-    // but not Zig's backwards-branch quota. Bound them independently.
-    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 32768, .branches = &ctx.budget.branches }, &graph.mem);
+    // Keep the forward-work limit independent of the source quota. Cap
+    // branch-paid entries too, even for @setEvalBranchQuota(maxInt(u32)).
+    const budget: ir.Budget = .{ .blocks = 32768, .branch_blocks = 32768, .branches = &ctx.budget.branches };
+    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, budget, &graph.mem);
     var fold: ir.Machine.Fold = .{ .arena = a };
     machine.fold = &fold;
     const bits = while (true) switch (machine.step() catch |err| {

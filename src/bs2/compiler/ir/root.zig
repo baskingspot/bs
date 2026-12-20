@@ -2001,7 +2001,10 @@ pub const Function = struct {
                     index = j.target;
                 },
                 .enter, .repeat => |j| {
-                    if (block.exit == .repeat and !j.exits) try budget.chargeBranch();
+                    if (block.exit == .repeat and !j.exits) {
+                        try budget.chargeBranch();
+                        budget.coverEntry();
+                    }
                     // Snapshot all sources before the header overwrites any of them.
                     for (f.arguments[j.start..][0..j.len], 0..) |ref, slot| incoming[slot] = scratch[ref];
                     index = j.target;
@@ -2013,12 +2016,23 @@ pub const Function = struct {
 
 pub const Budget = struct {
     blocks: usize,
+    /// How many callee entries and repeated headers the branch quota covers.
+    /// Replay callers that specify only blocks pay for every block as before.
+    branch_blocks: usize = 0,
     /// Entry is free. Only executed calls and source repeats count against
     /// this quota, shared across frames and evaluations in one declaration.
     branches: ?*Branches = null,
 
     fn chargeBranch(b: Budget) !void {
         if (b.branches) |counter| try counter.charge();
+    }
+
+    // Only an actual transfer enters a new block. Inline charges and
+    // memoized calls must not buy fuel for unrelated forward branches.
+    fn coverEntry(b: *Budget) void {
+        if (b.branches == null or b.branch_blocks == 0) return;
+        b.branch_blocks -= 1;
+        b.blocks += 1;
     }
 };
 
@@ -2185,6 +2199,7 @@ pub const Machine = struct {
 
     fn push(m: *Machine, id: Ref, body: Function, data: []const u64) !void {
         if (body.values.len > m.scratch.len - m.used) return error.NoSpaceLeft;
+        if (m.depth != 0) m.budget.coverEntry();
         body.clearAllocations(m.scratch[m.used..]);
         m.frames[m.depth] = Frame.init(id, body, data);
         m.frames[m.depth].owner = if (body.trace == .inherited and m.depth != 0) m.frames[m.depth - 1].owner else m.depth;
@@ -2741,6 +2756,15 @@ test "identical calls each charge the call and its repeats, independently of blo
     counter = .init(1000);
     try testing.expectError(error.BudgetExceeded, p.execute(1, &.{1}, &stack, &words, .{ .blocks = 3, .branches = &counter }, &mem));
     try testing.expectEqual(999, counter.left);
+
+    // Two calls with one repeat each visit 11 blocks. Exactly four entries
+    // can use branch fuel, even if there is more to spare.
+    counter = .init(4);
+    try testing.expectEqual(0, try p.execute(0, &.{1}, &stack, &words, .{ .blocks = 7, .branch_blocks = 4, .branches = &counter }, &mem));
+    try testing.expectEqual(0, counter.left);
+    counter = .init(1000);
+    try testing.expectError(error.BudgetExceeded, p.execute(0, &.{1}, &stack, &words, .{ .blocks = 7, .branch_blocks = 3, .branches = &counter }, &mem));
+    try testing.expectError(error.BudgetExceeded, p.execute(0, &.{1}, &stack, &words, .{ .blocks = 6, .branch_blocks = 1000, .branches = &counter }, &mem));
 }
 
 test "direct calls bind by site across skipped arms and propagate unused traps" {
