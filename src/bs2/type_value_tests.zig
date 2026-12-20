@@ -289,6 +289,33 @@ test "non-type argument identifies the record and the parameter" {
     , "root.zig:3:26: error: expected type 'type', found 'root.Box'\nroot.zig:1:13: note: struct declared here\nroot.zig:2:21: note: parameter type declared here\n");
 }
 
+test "runtime pointers to comptime-only values fail at the load" {
+    try expectUnionDiagnostic(
+        \\export fn read(raw: *anyopaque) void {
+        \\    const p: *type = @ptrCast(raw);
+        \\    _ = p.*;
+        \\}
+    , "root.zig:3:10: error: cannot load comptime-only type 'type'\nroot.zig:3:9: note: pointer of type '*type' is runtime-known\n");
+    try expectUnionDiagnostic(
+        \\export fn read(raw: *const u8) void {
+        \\    const number: *const comptime_int = @ptrCast(raw);
+        \\    _ = number.*;
+        \\}
+    , "root.zig:3:15: error: cannot load comptime-only type 'comptime_int'\nroot.zig:3:9: note: pointer of type '*const comptime_int' is runtime-known\n");
+}
+
+test "runtime pointers to comptime-only values preserve their address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn address(raw: *anyopaque) usize {
+        \\    const p: *type = @ptrCast(raw);
+        \\    return @intFromPtr(p);
+        \\}
+        \\export fn start() usize { return address(@ptrFromInt(37)); }
+    , "start", 37);
+}
+
 test "runtime field loads distinguish optional functions from function pointers" {
     try expectUnionDiagnostic(
         \\const Hooks = struct { run: ?fn (u8) void };

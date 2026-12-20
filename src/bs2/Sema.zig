@@ -1519,7 +1519,7 @@ const Local = union(enum) {
     runtime_inline: *const FunctionType,
     runtime_generic,
     function_slot: FunctionPointer,
-    runtime_comptime_ptr: struct { child: Inst.Ref, writable: bool },
+    runtime_comptime_ptr: struct { ptr: ir.Ref, child: Inst.Ref, writable: bool },
     incomplete_pointer: struct {
         ptr: ir.Ref,
         identity: ?*const Inst.Data,
@@ -28166,11 +28166,20 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
                 if (try ptr.recordToManyPointer(s, source)) |value| return value;
-                if (source == .incomplete_pointer) {
-                    if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
-                        if (ty.passing.isSlice() or (ty.passing.isMany() and ty.elem == .u8_type))
-                            return s.pointerCast(ref, .{ .elem = try types.element(ty.elem), .passing = ty.passing }, source, ptr.flags);
+                if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
+                    // Literal views keep their comptime storage across the cast.
+                    if (source != .literal_view and (ty.passing == .writable or ty.passing == .read_only) and Program.generic.comptimeOnly(p.zir, ty.elem)) {
+                        const addr = try FieldAddress.fromLocal(source);
+                        const writable = ty.passing == .writable;
+                        if (writable and !addr.writable and !ptr.flags.const_cast) return error.TypeMismatch;
+                        if (addr.is_volatile and !ptr.flags.volatile_cast) return error.TypeMismatch;
+                        if (addr.allow_zero) try s.rejectAddress(.eq, addr.ptr);
+                        return .{ .runtime_comptime_ptr = .{ .ptr = addr.ptr, .child = ty.elem, .writable = writable } };
                     }
+                    if (source == .incomplete_pointer and (ty.passing.isSlice() or (ty.passing.isMany() and ty.elem == .u8_type)))
+                        return s.pointerCast(ref, .{ .elem = try types.element(ty.elem), .passing = ty.passing }, source, ptr.flags);
+                }
+                if (source == .incomplete_pointer) {
                     if (try types.singlePointer(ptr.dest, depth)) |one| if (source.incomplete_pointer.base == null) {
                         if (one.child.toIndex() == null or p.tag(one.child.toIndex().?) == .array_type)
                             return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
@@ -32212,6 +32221,12 @@ fn invalidArrayDeref(s: *Sema, node: Ast.Node.Index, len: u64, elem: Program.Ele
     return s.typeDiagnostic(node, "cannot dereference non-pointer type '[{d}]{s}'", .{ len, name }, &.{});
 }
 
+fn comptimeLoadFailure(s: *Sema, node: Ast.Node.Index, ptr_span: Ast.Span, ty: []const u8, writable: bool) anyerror {
+    s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = try s.arena.print("cannot load comptime-only type '{s}'", .{ty}) });
+    try s.addNote(&s.diagnostic.?, s.file, ptr_span, try s.arena.print("pointer of type '*{s}{s}' is runtime-known", .{ if (writable) "" else "const ", ty }));
+    return error.TypeMismatch;
+}
+
 fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err: anyerror) anyerror {
     if (s.diagnostic != null or s.failed_decl != null) return err;
     const p = &s.file.program;
@@ -32248,6 +32263,7 @@ fn invalidProjection(s: *Sema, i: Inst.Index, ref: Inst.Ref, value: ?Local, err:
             };
         };
         if (operand) |v| switch (v) {
+            .runtime_comptime_ptr => |ptr| return s.comptimeLoadFailure(node, p.tree.nodeToSpan(p.tree.nodeData(node).node), try s.typeNameBytes(ptr.child, 0), ptr.writable),
             .slice_ptr => |ptr| {
                 if (ptr.is_c) return err;
                 const name = s.typeSpelling(.{ .pointer = ptr.info() catch return err }) catch return err;
@@ -50486,9 +50502,7 @@ const PointerLayout = struct {
             if (file != s.file or s.knownInt(.typed(usize_type, ptr)) != null) return error.UnsupportedExpression;
             const node = expression_site.instruction(p.zir, s.baseline, access) orelse return error.TypeMismatch;
             const ty = try s.arena.print("{s}{s}", .{ if (optional) "?" else "", try s.typeNameBytes(child, 0) });
-            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.arena.print("cannot load comptime-only type '{s}'", .{ty}) });
-            try s.addNote(&s.diagnostic.?, s.file, p.tree.tokenToSpan(p.tree.nodeMainToken(node) + 1), try s.arena.print("pointer of type '*{s}{s}' is runtime-known", .{ if (writable) "" else "const ", ty }));
-            return error.TypeMismatch;
+            return s.comptimeLoadFailure(node, p.tree.tokenToSpan(p.tree.nodeMainToken(node) + 1), ty, writable);
         }
 
         fn optionalRecord(f: Field, s: *Sema) !Program.Record.FieldType {
@@ -79509,8 +79523,8 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
     const child = extra.data.elem_type;
     const alignment = if (ty.flags.has_align) try s.explicitAlignment(p.zir.refSlice(extra.end, 1)[0]) else null;
     if (Program.generic.comptimeOnly(p.zir, child)) {
-        _ = try s.addressFromInt(op, if (alignment) |a| a.toByteUnits() else 1, depth, ty.flags.is_allowzero);
-        return .{ .runtime_comptime_ptr = .{ .child = child, .writable = ty.flags.is_mutable } };
+        const ptr = try s.addressFromInt(op, if (alignment) |a| a.toByteUnits() else 1, depth, ty.flags.is_allowzero);
+        return .{ .runtime_comptime_ptr = .{ .ptr = ptr, .child = child, .writable = ty.flags.is_mutable } };
     }
     if (try pointer.decode(&p.zir, child)) |ptr| {
         const elem = try Program.Element.sliceType(ptr);
@@ -84818,6 +84832,7 @@ fn pointerInteger(s: *Sema, value: Local) !Operand {
         .optional_single => |ptr| if (!ptr.ty.tagged()) ptr.ptr else return error.TypeMismatch,
         .record => |r| if (r.borrow != .none) r.ptr else return error.TypeMismatch,
         .incomplete_pointer => |ptr| ptr.ptr,
+        .runtime_comptime_ptr => |ptr| ptr.ptr,
         .function_pointer, .optional_callback => |fp| fp.ptr,
         .empty_tuple_ptr => |ptr| ptr,
         .slice_ptr => |ptr| ptr.ptr,
