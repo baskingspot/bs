@@ -2159,6 +2159,23 @@ test "a scalar read reaches the imported struct's tests without resolving its fi
     }
 }
 
+test "discarding a namespace alias to an imported generic checks only its prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{"selected"});
+    try testing.expectEqualStrings("lib.zig", (try s.supply(
+        \\const api = struct { pub const Make = @import("lib.zig").create; };
+        \\test { _ = api.Make; }
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub fn create(comptime T: type) type { @compileError(@typeName(T)); }
+        \\test "selected" {}
+    ));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("lib.test.selected", selected[1].name);
+}
+
 test "discarding a public alias discovers the defining struct's tests on replay" {
     const owners =
         \\const A = struct { test {} };

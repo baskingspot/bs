@@ -1106,13 +1106,19 @@ fn typeBody(files: *Files, scratch: Allocator, p: *const Program, init: []const 
 
 // A member such as `const mulShift = mulShift64` can forward a call to
 // file scope only if the name does not refer to a sibling instead.
-fn fileAlias(p: *const Program, owner: Inst.Index, decl: Program.Decl) !?[]const u8 {
+fn fileAlias(p: *const Program, owner: Inst.Index, decl: Program.Decl, fields: [][]const u8) !?names.Path {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
+    if (body.len > 2 and p.tag(body[0]) == .import) {
+        const ref = try p.result(body);
+        try checkAlias(p, body[0 .. body.len - 1], ref);
+        const path = try names.read(&p.zir, ref, null, fields);
+        return path;
+    }
     if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
     const name = try p.declName(body[0].toRef());
     if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
-    return name;
+    return .decl(name);
 }
 
 pub fn checkAlias(p: *const Program, steps: []const Inst.Index, ref: Inst.Ref) !void {
@@ -1506,9 +1512,9 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                         // A factory may follow a re-exported import, but its
                         // final index must belong to the defining file.
                         if (kind == .factory) return error.ExpectedNamespace;
-                        if (kind == .call) if (try fileAlias(p, i, found)) |alias| {
-                            start = .{ .decl = alias };
-                            rest += 1;
+                        if (kind == .call) if (try fileAlias(p, i, found, &fields)) |alias| {
+                            start = alias.start;
+                            rest = fields.len - alias.fields.len;
                             origin.* = Origin.path(.{ .file = file, .node = found.src_node }, origins[rest..]);
                             continue :aliases;
                         };
