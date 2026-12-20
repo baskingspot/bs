@@ -72675,6 +72675,7 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
         return .{ .record = words };
     }
     if (value == .type_value) return .{ .type_value = value.type_value };
+    if (value == .enum_literal) return .{ .bytes = value.enum_literal };
     if (value == .void_value or value == .null_value) return .{ .bits = 0 };
     if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
     if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
@@ -72831,6 +72832,7 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
         return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(output), .frozen = output } };
     }
     if (fixed == .type_value) return .{ .type_value = fixed.type_value };
+    if (field.ty.is(.enum_literal_type)) return .{ .enum_literal = fixed.bytes };
     if (field.ty == .tuple_enum) return s.enumConstantValue(field.ty.tuple_enum, decode(field.ty.tuple_enum.tag, @intCast(fixed.bits)));
     if (fixed == .bytes and field.ty == .array) {
         const a = field.ty.array.ty;
@@ -73026,6 +73028,7 @@ fn inferFields(s: *Sema, elements: []const Local, parent: ?*Sema) !?[]const Tupl
                 };
                 continue;
             },
+            .enum_literal => .{ .ref = .enum_literal_type },
             .enum_value => |e| {
                 const owner = parent orelse return null;
                 field.* = .{ .ty = .{ .tuple_enum = try owner.resultEnum(e.ty) } };
@@ -79323,7 +79326,11 @@ const ArgumentBinding = struct {
             const ptr = try s.optionalSingleValue(ty, arg, depth + 1);
             if (ptr.local_storage) frame.local.data = true;
             break :blk try named.inlineLocal(index, .{ .optional_single = ptr });
-        } else if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg.is(.enum_literal_type)) blk: {
+        } else if (!param.optional and switch (param.ty) {
+            .parameter => |slot| instance[slot] == .type_arg and instance[slot].type_arg.is(.enum_literal_type),
+            .type_of => |slot| instance[slot] == .inline_local and named.inline_locals[slot].* == .enum_literal,
+            else => false,
+        }) blk: {
             const value = try s.inferArgument(i, arg, depth + 1);
             if (value != .enum_literal) return error.TypeMismatch;
             break :blk try named.inlineLocal(index, value);
@@ -79685,7 +79692,9 @@ const ArgumentBinding = struct {
             return .fixed;
         }
         if (value == .anonymous and value.anonymous.inferred) {
-            if (value.anonymous.ty.fields == null) return error.UnsupportedSignature;
+            // Enum identities belong to the frame that consumes the fields.
+            if (value.anonymous.ty.fields == null)
+                value.anonymous.ty.fields = try s.inferFields(value.anonymous.values, s) orelse return error.UnsupportedSignature;
             var remaining: usize = 4096;
             _ = try s.checkTuple(value.anonymous.values, param.is_comptime, frame, &remaining, 0);
             return named.inlineLocal(index, value);
@@ -86067,6 +86076,7 @@ const ReflectedList = union(enum) {
                 const field = t.fields[index];
                 if (t.attrs) return .{ .tuple_attrs = field };
                 if (field.ty == .nested_struct) return .{ .struct_type = field.ty.nested_struct.* };
+                if (field.ty == .tuple_enum) return .{ .enum_type = field.ty.tuple_enum };
                 if (field.ty == .tuple_error_set) return .{ .error_set = field.ty.tuple_error_set };
                 if (NominalType.fromTuple(s.files, field.ty)) |nominal| return .{ .nominal_type = nominal };
                 return .{ .type_value = field.ty };

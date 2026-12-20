@@ -728,7 +728,7 @@ pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
 
 pub fn comptimeOnly(zir: Zir, ref: Inst.Ref) bool {
     return switch (ref) {
-        .type_type, .comptime_int_type, .comptime_float_type, .null_type, .undefined_type => true,
+        .type_type, .comptime_int_type, .comptime_float_type, .enum_literal_type, .null_type, .undefined_type => true,
         else => singletonType(zir, ref.toIndex() orelse return false) != null,
     };
 }

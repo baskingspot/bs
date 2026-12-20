@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dependent enum literal arguments compare their names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: anytype, b: @TypeOf(a)) bool { return a == b; }
+        \\export fn start() u8 {
+        \\    if (same(.hot, .cold)) return 1;
+        \\    return if (same(.@"hot tea", .@"hot tea")) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "anonymous argument keeps enum literal and named enum distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { @"hot tea", cold };
+        \\fn names(x: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(x)).@"struct";
+        \\    const fields = info.field_types;
+        \\    if (fields[0] != @TypeOf(.cold) or fields[1] != Kind) return 0;
+        \\    if (info.field_attrs[0].default_value_ptr) |ptr| {
+        \\        const default: *const fields[0] = @ptrCast(@alignCast(ptr));
+        \\        return @tagName(default.*).len * 10 + @tagName(x.b).len;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() usize { return names(.{ .a = .@"hot tea", .b = Kind.cold }); }
+    , "start", 74);
+}
+
 test "dependent slice output through a generic pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
