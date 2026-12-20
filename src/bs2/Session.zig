@@ -1874,7 +1874,11 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         return null;
     }
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, &s.diagnostic);
-    var scratch = std.heap.ArenaAllocator.init(s.gpa);
+    // Start short-lived arenas on the stack. Larger bodies spill to the
+    // session allocator and reuse that capacity across the remaining units.
+    var buffer: [16384]u8 = undefined;
+    var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
+    var scratch = std.heap.ArenaAllocator.init(backing.allocator());
     defer scratch.deinit();
     while (try d.snapshot.prepare(s, &d.queue.?, &scratch, emission)) |needed| {
         if (needed.kind == .bytes) return needed.path;
@@ -2000,7 +2004,9 @@ pub fn mayPerformIo(s: *const Session) bool {
 pub fn generate(s: *Session) !void {
     if (s.state != .building) return;
     errdefer s.cancel();
-    var worker = std.heap.ArenaAllocator.init(s.gpa);
+    var buffer: [16384]u8 = undefined;
+    var backing = std.heap.BufferFirstAllocator.init(&buffer, s.gpa);
+    var worker = std.heap.ArenaAllocator.init(backing.allocator());
     defer worker.deinit();
     // Unlike jobs returned by next, inline jobs cannot outlive pending IR.
     while (s.jobs.next(s.state.building.units.values())) |ready| {
