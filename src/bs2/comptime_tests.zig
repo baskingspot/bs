@@ -11,6 +11,32 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime scalar arithmetic evaluates a labeled block operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const size = comptime longest: {
+        \\        var n: usize = 0;
+        \\        for (0..5) |i| n = @max(n, i * 3);
+        \\        break :longest n;
+        \\    } + 1;
+        \\    return size;
+        \\}
+    , "start", 13);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\var runtime: usize = 12;
+        \\export fn start() usize {
+        \\    const size = comptime b: {
+        \\        var n: usize = 0;
+        \\        n = runtime;
+        \\        break :b n;
+        \\    } + 1;
+        \\    return size;
+        \\}
+    , "start"));
+}
+
 test "comptime loop passes varying array pointers to anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -94915,7 +94915,7 @@ fn scopedValueBlock(s: *Sema, i: Inst.Index, statements: []const Ast.Node.Index,
     if (s.body_result) |result| return try s.valueBlock(i, statements, result, depth) orelse error.UnsupportedExpression;
     // Inside a comptime wrapper AstGen omits the debug bindings that
     // ordinary statement lowering uses to match declarations.
-    if (s.evaluation.depth == 0 or (s.value_block == null and s.caller.decl.kind != .@"const")) return error.UnsupportedExpression;
+    if (s.evaluation.depth == 0) return error.UnsupportedExpression;
     const p = &s.file.program;
     const body = p.blockBody(i);
     if (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break" or
@@ -95100,6 +95100,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             // Earlier effects and the assignment must share the arm's scope.
             if (!iteration.assignment(p.tree, effect)) return error.UnsupportedExpression;
             const value = try s.scopedValueBlock(i, all, depth);
+            if (s.body_result == null and value == .integer) return value;
             if (value == .enum_value or (value == .record and value.record.borrow == .none)) return value;
             return error.UnsupportedBody;
         }
