@@ -29,6 +29,25 @@ test "mutable copies of a file record constant are independent" {
     , "start", 42);
 }
 
+test "an inferred constant from an imported constructor passes by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const pair = lib.Pair.init(17, 25);
+        \\fn sum(p: lib.Pair) u8 { return p.a + p.b; }
+        \\export fn start() u8 { return sum(pair); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Pair = struct {
+        \\    a: u8, b: u8,
+        \\    pub fn init(a: u8, b: u8) Pair { return .{ .a = a, .b = b }; }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "a typed constant calls a constructor on a factory alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

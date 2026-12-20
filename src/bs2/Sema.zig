@@ -60157,10 +60157,11 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
 
 fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     const p = &s.file.program;
-    if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
-    const found = try s.caller.lookup(try p.declName(ref));
+    const name = p.declName(ref) catch return null;
+    const found = try s.caller.lookup(name);
     if (found != .file) return null;
     const decl = p.decls.values()[found.file];
+    if (decl.type_body != null and p.tag(ref.toIndex().?) == .decl_val) return null;
     if (decl.type_body != null) if (decl.value_body) |body| {
         if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .block) {
             var walk: ScalarWalk = .{};
@@ -76698,7 +76699,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
             break :blk try s.factoryLiteral(p, scope.factory.*, name, depth + 1);
         },
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
-        .decl_val => try s.rootLocal(inst),
+        .decl_val => try s.constructorReceiver(arg) orelse try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
         .optional_payload_safe, .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),
