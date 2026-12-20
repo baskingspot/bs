@@ -2340,7 +2340,7 @@ query_depth: u32,
 address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
-inline_parent: ?*const Sema = null,
+inline_parent: ?*Sema = null,
 // This belongs to one expansion, not the shared output buffer. A query or
 // sibling must not lend its callback identity to the next expansion.
 dispatch: Dispatch,
@@ -37425,6 +37425,18 @@ fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope
     if (file == s.file) {
         if (s.localMethodScope(inst)) |scope| return scope else |err| if (err != error.UnknownNamespace) return err;
     }
+    // A forwarded local type keeps the declaring frame's symbol and captures.
+    var frame = s.inline_parent;
+    while (frame) |parent| : (frame = parent.inline_parent) {
+        if (parent.file != file) continue;
+        for (parent.namespaces.items, 0..) |ns, ordinal| {
+            if (ns.owner != inst) continue;
+            const enclosing = try s.symbols.create(Program.Enclosing);
+            enclosing.* = try parent.localScope(ordinal);
+            enclosing.factory_file = file;
+            return .{ .factory = enclosing };
+        }
+    }
     var parts: [64][]const u8 = undefined;
     const scope = try namespace.containerPath(&file.program.zir, inst, &parts);
     return .{ .file_namespace = .{
@@ -43331,6 +43343,14 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 const method = try s.resolve(.decl(name), scope, &reached, &origin, null);
                 try s.visit(reached.items);
                 return .{ .function = .{ .returned = try s.fileCallback(method) } };
+            }
+            const decl = zir.getDeclaration(member);
+            if (decl.kind == .@"const" and decl.linkage == .normal and decl.type_body != null) {
+                if (ty.file != s.file and !decl.is_pub) return error.PrivateFunction;
+                var walk: ScalarWalk = .{};
+                const value = try s.resolveScalar(.{ .file = ty.file, .decl = decl, .index = null, .owner = ty.index }, &walk, 0);
+                try s.visit(walk.reached.items);
+                return s.scalarLocal(value);
             }
         };
     };

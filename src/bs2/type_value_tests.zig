@@ -5167,6 +5167,21 @@ test "a non-exhaustive enum still gives its union a closed set of payloads" {
     try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { a, c, _ };" ++ body, "start"));
 }
 
+test "generic reflection on a local declaration follows edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\inline fn check(comptime T: type, comptime name: []const u8) bool {
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct {
+    ;
+    const suffix = " }; return if (check(S, \"read\")) 42 else 7; }";
+    try tests.checkSource(&session, prefix ++ "pub fn read() void {}" ++ suffix, "start", 42);
+    try tests.checkSource(&session, prefix ++ "pub const read: u8 = 3;" ++ suffix, "start", 7);
+}
+
 test "generic union arguments retain declarations and fields" {
     var session = Session.init(gpa);
     defer session.deinit();
