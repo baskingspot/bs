@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const compile_log = @import("compile_log");
+const Budget = @import("comptime_budget");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Node = @import("frontend").Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
@@ -124,53 +125,10 @@ frame_parent: ?*Comptime = null,
 memo: std.array_hash_map.String(Memo) = .empty,
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
-receiver_wrappers: usize = 0,
-remaining: usize,
-lowering_limit: usize,
-quota: u32,
-branches_left: u32,
+budget: Budget = .{},
 reads_error_codes: bool,
 
-pub const default_quota = 1000;
-
-// A declaration gets a fresh branch counter, but shares exhaustion
-// controls with its requester. Restore only after successful analysis so
-// failures report the active declaration's quota.
-pub const Budget = struct { quota: u32, left: u32 };
-
-pub fn beginDeclaration(ctx: *Comptime, quota: u32) Budget {
-    const saved: Budget = .{ .quota = ctx.quota, .left = ctx.branches_left };
-    ctx.quota = quota;
-    ctx.branches_left = quota;
-    return saved;
-}
-
-pub fn restore(ctx: *Comptime, saved: Budget) void {
-    ctx.quota = saved.quota;
-    ctx.branches_left = saved.left;
-}
-
-// A file array's graph dies before the next array is lowered. Charge the
-// caller for the graph, and bound its contents separately. Nested graphs
-// still draw from the same pool so recursion cannot replenish it.
-const GraphBudget = struct { remaining: usize, limit: usize, wrappers: usize };
-
-pub fn beginArray(ctx: *Comptime) !?GraphBudget {
-    if (ctx.depth != 0) return null;
-    try ctx.chargeLowering();
-    const saved: GraphBudget = .{ .remaining = ctx.remaining, .limit = ctx.lowering_limit, .wrappers = ctx.receiver_wrappers };
-    ctx.lowering_limit = 1024;
-    ctx.remaining = ctx.lowering_limit;
-    ctx.receiver_wrappers = 0;
-    return saved;
-}
-
-pub fn endArray(ctx: *Comptime, saved: ?GraphBudget) void {
-    const budget = saved orelse return;
-    ctx.remaining = budget.remaining;
-    ctx.lowering_limit = budget.limit;
-    ctx.receiver_wrappers = budget.wrappers;
-}
+pub const default_quota = Budget.default_quota;
 
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     return .{
@@ -187,10 +145,6 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .overflow_sites = .empty,
         .frame_errors = .empty,
         .depth = 0,
-        .remaining = 1024,
-        .lowering_limit = 1024,
-        .quota = default_quota,
-        .branches_left = default_quota,
         .reads_error_codes = false,
     };
 }
@@ -536,24 +490,6 @@ pub const Expression = struct { node: Node, tuples: []const ?[]const Program.Tup
 pub const Request = union(enum) { expression: Expression, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 
-// Large explicit branch quotas often mean more distinct calls to lower.
-pub fn loweringLimit(ctx: *const Comptime) u32 {
-    return std.math.clamp(ctx.quota, 1024, 8192);
-}
-
-// Only grant the increase once, even across speculative quota restores.
-// Each graph can own virtual memory, so an unbounded quota cannot buy
-// unbounded graph construction.
-fn chargeLowering(ctx: *Comptime) !void {
-    if (ctx.remaining == 0) {
-        const limit = ctx.loweringLimit();
-        if (limit <= ctx.lowering_limit) return error.BudgetExceeded;
-        ctx.remaining = limit - ctx.lowering_limit;
-        ctx.lowering_limit = limit;
-    }
-    ctx.remaining -= 1;
-}
-
 // Evaluations nest strictly. Pop an empty arena for each live graph and
 // return it on unwind, including when lowering fails or needs another file.
 fn takeArena(ctx: *Comptime, local: *std.heap.ArenaAllocator) *std.heap.ArenaAllocator {
@@ -583,7 +519,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     };
     const values = s.values.items;
     if (values.len > max_values) return error.BudgetExceeded;
-    try ctx.chargeLowering();
+    try ctx.budget.chargeLowering();
     for (values) |v| switch (v.kind) {
         .parameter => return error.RuntimeArgument,
         .loop_param => |p| if (p.back == 0) return error.RuntimeArgument,
@@ -602,8 +538,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     // queued queries and branch charges; both runs spend lowering fuel.
     var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
     graph.mem.seals = &graph.seals;
-    const quota = ctx.quota;
-    const left = ctx.branches_left;
+    const branches = ctx.budget.branches;
     const checked = ctx.checked_namespaces;
     ctx.checked_namespaces = try checked.clone(ctx.scratch);
     const templates = ctx.templates.items.len;
@@ -622,8 +557,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const wrapper = try graph.bind(s, body);
     const run = try execute(a, &graph, s, wrapper, null);
     // Keep the active quota on failure for the diagnostic.
-    ctx.quota = quota;
-    ctx.branches_left = left;
+    ctx.budget.restore(branches);
     return run.bits;
 }
 
@@ -697,7 +631,7 @@ const Memo = struct {
     }
 
     fn save(ctx: *Comptime, pending: Pending, bits: u64, result: Result) !void {
-        if (pending.quota != ctx.quota or pending.log != ctx.log.text.items.len) return;
+        if (pending.quota != ctx.budget.branches.quota or pending.log != ctx.log.text.items.len) return;
         var words: ?[]RecordOutput.Word = null;
         if (result == .record) {
             const out = result.record;
@@ -708,7 +642,7 @@ const Memo = struct {
                 w.bytes = try ctx.scratch.dupe(u8, bytes);
             };
         }
-        try ctx.memo.put(ctx.scratch, try ctx.scratch.dupe(u8, pending.key), .{ .bits = if (words == null) bits else 0, .words = words, .branches = pending.left - ctx.branches_left });
+        try ctx.memo.put(ctx.scratch, try ctx.scratch.dupe(u8, pending.key), .{ .bits = if (words == null) bits else 0, .words = words, .branches = pending.left - ctx.budget.branches.left });
     }
 };
 
@@ -718,7 +652,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     // Forward branches (including short-circuit predicates) consume fuel
     // but not Zig's backwards-branch quota. Bound them independently.
-    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 32768, .branches_left = &ctx.branches_left, .quota = &ctx.quota }, &graph.mem);
+    var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 32768, .branches = &ctx.budget.branches }, &graph.mem);
     machine.folded = true;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
@@ -802,13 +736,13 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 const exit = body.blocks[0].exit;
                 const final = requirement != null and body.blocks.len == 1 and call.site + 1 == body.values.len and exit == .ret and exit.ret == call.site;
                 const record = final and graph.outputs.result == .record;
-                const key = try Memo.key(a, decl, call.arguments, record, ctx.quota) orelse break :memo;
+                const key = try Memo.key(a, decl, call.arguments, record, ctx.budget.branches.quota) orelse break :memo;
                 defer if (!final) a.free(key);
                 if (ctx.memo.get(key)) |hit| {
                     // The machine has already charged the call. Run normally
                     // near exhaustion to diagnose the exact failing branch.
-                    if ((hit.words != null) != record or hit.branches > ctx.branches_left) break :memo;
-                    ctx.branches_left -= hit.branches;
+                    if ((hit.words != null) != record or hit.branches > ctx.budget.branches.left) break :memo;
+                    ctx.budget.branches.left -= hit.branches;
                     if (!record) {
                         try machine.returnWord(hit.bits);
                         continue;
@@ -819,7 +753,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 if (!final or ctx.memo.count() >= 1024) break :memo;
                 const output = graph.outputs.result;
                 if (!record and (output != .direct or output.direct != .word or output.direct.word != .scalar or output.direct.word.scalar != .integer)) break :memo;
-                graph.pending = .{ .key = key, .left = ctx.branches_left, .quota = ctx.quota, .log = ctx.log.text.items.len };
+                graph.pending = .{ .key = key, .left = ctx.budget.branches.left, .quota = ctx.budget.branches.quota, .log = ctx.log.text.items.len };
             }
             const words = graph.shared.get(target) orelse call.arguments;
             const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = words });
@@ -1163,12 +1097,9 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
-        // A constant record array gets one synthetic wrapper per element.
-        // Bound those separately so a constructor can use the full call quota.
         if (request == .wrapper and g.file_initializer != null) {
-            if (ctx.receiver_wrappers >= ctx.loweringLimit()) return error.BudgetExceeded;
-            ctx.receiver_wrappers += 1;
-        } else try ctx.chargeLowering();
+            try ctx.budget.chargeWrapper();
+        } else try ctx.budget.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         sema.factory_constants = &g.factory_constants;
         const body = (switch (request) {

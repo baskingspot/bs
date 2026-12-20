@@ -619,7 +619,7 @@ const Snapshot = struct {
             _ = temporary.reset(.retain_capacity);
             s.files.reads_output_mode = false;
             var evaluation = queue.startEvaluation(scratch, a);
-            ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, f.quota);
+            evaluation.budget.branches.raise(f.quota);
             var sema = Sema.init(scratch, a, &s.files, f.decl, &evaluation);
             _ = sema.analyze(null) catch |err| {
                 if (try session.collectFailure(queue, &sema, err)) break;
@@ -813,7 +813,7 @@ const Snapshot = struct {
             }
             var evaluation = queue.startEvaluation(scratch, a);
             evaluation.spares = &graphs;
-            ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, quota);
+            evaluation.budget.branches.raise(quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
             var lowered: ir.Function = undefined;

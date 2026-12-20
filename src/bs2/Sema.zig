@@ -2685,7 +2685,7 @@ pub fn visit(s: *Sema, target: Target) !void {
 
 // Namespace reads share the dependency log, but only calls expand a body.
 fn recordExpansion(s: *Sema, order: u32, reached: Target) !void {
-    if (s.expansions >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
+    if (s.expansions >= s.evaluation.budget.loweringLimit()) return error.BudgetExceeded;
     try s.evaluations.append(s.arena, .{ .order = order, .reached = reached });
     s.expansions += 1;
 }
@@ -5710,9 +5710,9 @@ fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, 
     if (file.zir.getFnInfo(func).ret_ty_ref != .type_type) return null;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
-    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+    const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
     const value = try child.lowerCall(idx, depth + 1);
-    s.evaluation.restore(saved);
+    s.evaluation.budget.restore(saved);
     return value;
 }
 
@@ -5877,12 +5877,12 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
             member.enclosing = e;
             break :blk_owner member;
         };
-        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
         const value = parent.evaluate(owner, root, node) catch |err| {
             s.diagnostic = parent.diagnostic;
             return err;
         };
-        s.evaluation.restore(saved);
+        s.evaluation.budget.restore(saved);
         if (value.result != .aggregate) return error.TypeMismatch;
         const result = value.result.aggregate;
         // Freeze the whole initializer once, but emit only the requested field in each branch.
@@ -6091,11 +6091,10 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
     const value = blk: {
-        const graph_budget = try s.evaluation.beginArray();
-        defer s.evaluation.endArray(graph_budget);
-        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const saved = try s.evaluation.budget.beginArray(s.evaluation.depth);
+        errdefer s.evaluation.budget.endArray(saved, .failure);
         const result = try s.evaluate(bound, root, node);
-        s.evaluation.restore(saved);
+        s.evaluation.budget.endArray(saved, .success);
         break :blk result;
     };
     const array: Program.Array = switch (value.result) {
@@ -7616,7 +7615,7 @@ fn raiseQuota(s: *Sema, ref: Inst.Ref, delayed: bool) !void {
     const requested = std.math.cast(u32, n) orelse return error.OutOfRange;
     if (delayed) {
         _ = try s.add(.{ .width = .byte, .kind = .{ .comptime_quota = requested } });
-    } else ir.raiseQuota(&s.evaluation.quota, &s.evaluation.branches_left, requested);
+    } else s.evaluation.budget.branches.raise(requested);
 }
 
 // Code generation can stay strict, but optimized division may trap and
@@ -12626,12 +12625,12 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     null;
                 if (key) |name| if (s.factory_constants.?.get(name)) |cached| break :blk cached;
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
-                const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+                const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
                 const evaluated = s.evaluate(owner, root, node) catch |err| switch (err) {
                     error.UnsupportedBody => return error.UnsupportedExpression,
                     else => return err,
                 };
-                s.evaluation.restore(saved);
+                s.evaluation.budget.restore(saved);
                 if (enum_ty) |ty| {
                     if (evaluated.result != .enumeration or evaluated.result.enumeration.optional or !ty.sameType(evaluated.result.enumeration.ty)) {
                         const expected = try s.containerName(ty.key.file, ty.key.index);
@@ -16339,7 +16338,7 @@ fn evaluateExpression(s: *Sema, owner: Files.Decl, root: Inst.Index, request: Co
         // that site for failureDiagnostic instead of blaming the wrapper.
         if (err == error.Uninitialized and s.failed_expr != null) return err;
         if (s.diagnostic == null and s.reason == null) switch (err) {
-            error.BranchQuotaExceeded => s.report(file, file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota }),
+            error.BranchQuotaExceeded => s.report(file, file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.budget.branches.quota }),
             error.UnexpectedRemainder => s.report(file, file.program.tree.nodeToSpan(node), .unexpected_remainder),
             error.RuntimeArgument, error.ComptimeExtern, error.Overflow, error.DivisionByZero, error.ReachedUnreachable, error.OutOfBounds, error.OutOfRange, error.DepthExceeded, error.BudgetExceeded, error.Exhausted, error.NoSpaceLeft, error.Uninitialized => s.report(file, file.program.tree.nodeToSpan(node), .{ .comptime_failure = err }),
             else => {},
@@ -49481,9 +49480,9 @@ const PointerLayout = struct {
         var signature = try Program.Signature.init(s.arena, instance.len, .plain_void, instance);
         // Field types and namespace constants are independent evaluations.
         // Leave the failing budget in place for the diagnostic.
-        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
         const result = try s.expand(owner, info, &signature, &named, &.{}, kind, &.{}, null, null, false, false);
-        s.evaluation.restore(saved);
+        s.evaluation.budget.restore(saved);
         return result;
     }
 
@@ -57173,13 +57172,12 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
 }
 
 fn chargeBranch(s: *Sema, inst: Inst.Index) !void {
-    if (s.evaluation.branches_left == 0) {
+    s.evaluation.budget.branches.charge() catch |err| {
         const p = &s.file.program;
         const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-        s.report(s.file, p.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota });
-        return error.BranchQuotaExceeded;
-    }
-    s.evaluation.branches_left -= 1;
+        s.report(s.file, p.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.budget.branches.quota });
+        return err;
+    };
 }
 
 fn loopOwner(s: *Sema, base: Inst.Ref) ?*RecordValue {
@@ -65270,11 +65268,11 @@ const ClosedCall = struct {
 fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const key = ClosedCall.key(s, i) orelse return s.contextualCall(i, depth, .{});
     const ctx = s.evaluation;
-    const before = ctx.branches_left;
+    const before = ctx.budget.branches.left;
     if (s.closed_calls.get(key)) |hit| {
         // Let ordinary evaluation diagnose the exact branch that runs out.
         if (before < hit.branches) return s.contextualCall(i, depth, .{});
-        ctx.branches_left -= hit.branches;
+        ctx.budget.branches.left -= hit.branches;
         return switch (hit.value) {
             .word => |v| .{ .float = try s.add(.{ .width = v.width, .kind = .{ .constant = v.bits } }) },
             .extended => |v| .{ .extended_float = v },
@@ -65283,14 +65281,14 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (s.closed_calls.count() >= 32) return s.contextualCall(i, depth, .{});
 
-    const quota = ctx.quota;
+    const quota = ctx.budget.branches.quota;
     const start = s.values.items.len;
     const blocks = s.blocks.items.len;
     const visits = s.evaluations.items.len;
     const result = try s.contextualCall(i, depth, .{});
     // The first evaluation retains its ordered dependencies and prevents
     // replay. A constant return alone doesn't rule out a store or a call.
-    if (ctx.quota != quota or s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
+    if (ctx.budget.branches.quota != quota or s.evaluations.items.len == visits or s.blocks.items.len != blocks) return result;
     for (s.values.items[start..]) |v| if (v.kind != .constant) return result;
     const value: ClosedCall.Value = switch (result) {
         .float => |ref| blk: {
@@ -65302,7 +65300,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .integer => |v| if (v == .literal) .{ .integer = v.literal } else return result,
         else => return result,
     };
-    try s.closed_calls.put(s.arena, key, .{ .value = value, .branches = before - ctx.branches_left });
+    try s.closed_calls.put(s.arena, key, .{ .value = value, .branches = before - ctx.budget.branches.left });
     return result;
 }
 
@@ -70383,12 +70381,12 @@ fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.
         child.inline_depth = s.inline_depth + 1;
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
-        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
         const value = child.lowerCall(call, 0) catch |err| {
             s.diagnostic = child.diagnostic;
             return err;
         };
-        s.evaluation.restore(saved);
+        s.evaluation.budget.restore(saved);
         if (value != .factory) return error.ExpectedNamespace;
         try s.projected_factories.put(s.arena, index, value.factory);
         break :blk value.factory;
@@ -70524,8 +70522,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
     // An ordinary runtime specialization owns its body quota even when
     // bs2 expands it here. Explicit inline and comptime calls share it.
-    const budget = if (pending.runtime_call) s.evaluation.beginDeclaration(if (pending.instance.len == 0) Comptime.default_quota else s.evaluation.quota) else null;
-    const left = s.evaluation.branches_left;
+    const budget = if (pending.runtime_call) s.evaluation.budget.beginDeclaration(if (pending.instance.len == 0) Comptime.default_quota else s.evaluation.budget.branches.quota) else null;
+    const left = s.evaluation.budget.branches.left;
     var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
         if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and err == error.TypeMismatch)) and s.diagnostic != null) {
             const p = &s.file.program;
@@ -70539,8 +70537,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         return err;
     };
-    if (budget) |saved| s.evaluation.restore(saved);
-    if (pending.field_type_key) |key| if (expanded == .type_value and left == s.evaluation.branches_left) {
+    if (budget) |saved| s.evaluation.budget.restore(saved);
+    if (pending.field_type_key) |key| if (expanded == .type_value and left == s.evaluation.budget.branches.left) {
         try s.field_types.put(s.arena, key, expanded.type_value);
     };
     if (pending.kind == .type_value and expanded == .layout_factory) {
@@ -73869,7 +73867,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .inferred_source = null,
             .assigned_from = null,
             .function_address = false,
-            .instance_quota = if (spec != null) s.evaluation.quota else 0,
+            .instance_quota = if (spec != null) s.evaluation.budget.branches.quota else 0,
             .check_retention = if (reads != null) null else result_borrow.check,
             .recovered_inputs = result_borrow.recovered_inputs,
             .static_inputs = call_borrow.staticInputs(s.values.items, frame.words(), s.bindings.items),
@@ -74003,7 +74001,7 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
     // caller's arguments or capture order. Only the names escape.
     const scratch = s.evaluation.scratch;
     var evaluation = Comptime.init(s.evaluation.gpa, scratch, s.symbols);
-    if (decl.instance.len != 0) ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, s.evaluation.quota);
+    if (decl.instance.len != 0) evaluation.budget.branches.raise(s.evaluation.budget.branches.quota);
     evaluation.frame_parent = s.evaluation;
     var child = init(scratch, s.symbols, s.files, decl, &evaluation);
     var inferred: ErrorNames = .empty;

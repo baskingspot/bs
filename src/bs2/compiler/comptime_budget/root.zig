@@ -1,0 +1,199 @@
+//! Declarations own branch charges. Lowerings survive declaration restores
+//! because even speculative execution can leave graphs in the caller's arena.
+const std = @import("std");
+const Budget = @This();
+
+pub const default_quota = 1000;
+const initial_limit = 1024;
+
+branches: Branches = .init(default_quota),
+graph: Graph = .{},
+
+pub const Branches = struct {
+    quota: u32,
+    left: u32,
+
+    pub fn init(quota: u32) Branches {
+        return .{ .quota = quota, .left = quota };
+    }
+
+    pub fn raise(b: *Branches, requested: u32) void {
+        if (requested <= b.quota) return;
+        b.left += requested - b.quota;
+        b.quota = requested;
+    }
+
+    pub fn charge(b: *Branches) !void {
+        if (b.left == 0) return error.BranchQuotaExceeded;
+        b.left -= 1;
+    }
+};
+
+const Graph = struct {
+    remaining: usize = initial_limit,
+    limit: usize = initial_limit,
+    wrappers: usize = 0,
+};
+
+pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
+    const saved = b.branches;
+    b.branches = .init(quota);
+    return saved;
+}
+
+/// Restore only on success. Diagnostics need the failing declaration's quota.
+pub fn restore(b: *Budget, saved: Branches) void {
+    b.branches = saved;
+}
+
+const Array = struct { branches: Branches, graph: ?Graph };
+
+/// A file array's graph dies before the next array. Charge the caller once
+/// before saving its pool. Nested evaluations cannot replenish the pool.
+pub fn beginArray(b: *Budget, depth: usize) !Array {
+    const graph = if (depth == 0) blk: {
+        try b.chargeLowering();
+        const saved = b.graph;
+        b.graph = .{};
+        break :blk saved;
+    } else null;
+    return .{ .branches = b.beginDeclaration(default_quota), .graph = graph };
+}
+
+pub fn endArray(b: *Budget, saved: Array, outcome: enum { success, failure }) void {
+    if (saved.graph) |graph| b.graph = graph;
+    if (outcome == .success) b.restore(saved.branches);
+}
+
+pub fn loweringLimit(b: *const Budget) u32 {
+    return std.math.clamp(b.branches.quota, initial_limit, 8192);
+}
+
+/// Grant only the increase, once, even across speculative quota restores.
+pub fn chargeLowering(b: *Budget) !void {
+    if (b.graph.remaining == 0) {
+        const limit = b.loweringLimit();
+        if (limit <= b.graph.limit) return error.BudgetExceeded;
+        b.graph.remaining = limit - b.graph.limit;
+        b.graph.limit = limit;
+    }
+    b.graph.remaining -= 1;
+}
+
+// Synthetic record wrappers must leave the full call budget to constructors.
+pub fn chargeWrapper(b: *Budget) !void {
+    if (b.graph.wrappers >= b.loweringLimit()) return error.BudgetExceeded;
+    b.graph.wrappers += 1;
+}
+
+// Count work done, not fuel left. A grant lasts until the graph dies, but
+// wrappers always use the current declaration's ceiling.
+const Model = struct {
+    quota: u32 = 1000,
+    spent: u32 = 0,
+    lowered: usize = 0,
+    granted: usize = 1024,
+    wrappers: usize = 0,
+
+    fn ceiling(m: Model) usize {
+        return @min(8192, @max(1024, m.quota));
+    }
+
+    fn check(m: Model, b: Budget) !void {
+        try std.testing.expectEqual(m.quota, b.branches.quota);
+        try std.testing.expectEqual(m.quota - m.spent, b.branches.left);
+        try std.testing.expectEqual(m.ceiling(), b.loweringLimit());
+        try std.testing.expectEqual(m.granted, b.graph.limit);
+        try std.testing.expectEqual(m.granted - m.lowered, b.graph.remaining);
+        try std.testing.expectEqual(m.wrappers, b.graph.wrappers);
+    }
+
+    fn work(m: *Model, b: *Budget, count: usize) !void {
+        for (0..count) |_| {
+            if (m.spent < m.quota) {
+                try b.branches.charge();
+                m.spent += 1;
+            } else try std.testing.expectError(error.BranchQuotaExceeded, b.branches.charge());
+            if (m.wrappers < m.ceiling()) {
+                try b.chargeWrapper();
+                m.wrappers += 1;
+            } else try std.testing.expectError(error.BudgetExceeded, b.chargeWrapper());
+            if (m.lowered < @max(m.granted, m.ceiling())) {
+                try b.chargeLowering();
+                m.lowered += 1;
+                if (m.lowered > m.granted) m.granted = m.ceiling();
+            } else try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+            try m.check(b.*);
+        }
+    }
+};
+
+test "array unwind keeps the failing quota and releases only a top-level graph" {
+    for ([_]usize{ 0, 1, 7 }) |depth| {
+        for ([_]usize{ 3, 1023, 1024 }) |prefix| {
+            for ([_]bool{ false, true }) |success| {
+                var b: Budget = .{};
+                var caller: Model = .{};
+                try caller.work(&b, prefix);
+                b.branches.raise(1026);
+                caller.quota = 1026;
+                const saved = try b.beginArray(depth);
+                var child: Model = .{};
+                if (depth == 0) {
+                    caller.lowered += 1;
+                    if (prefix == 1024) caller.granted = 1026;
+                } else {
+                    child.lowered = prefix;
+                    child.wrappers = prefix;
+                }
+                try child.check(b);
+                try child.work(&b, @min(2, 1024 - child.lowered));
+                b.branches.raise(1031);
+                child.quota = 1031;
+                try child.work(&b, if (success) 3 else 1032);
+                b.endArray(saved, if (success) .success else .failure);
+                var after = if (depth == 0) caller else child;
+                after.quota = if (success) caller.quota else child.quota;
+                after.spent = if (success) caller.spent else child.spent;
+                try after.check(b);
+                try after.work(&b, 2);
+            }
+        }
+    }
+}
+
+test "nested restores cannot refund lowerings or grant the same increase twice" {
+    for ([_]u32{ 1023, 1024, 1025, 1028, 8191, 8192, 8193, std.math.maxInt(u32) }) |requested| {
+        var b: Budget = .{};
+        var m: Model = .{};
+        try m.work(&b, 1024);
+        try std.testing.expectError(error.BudgetExceeded, b.beginArray(0));
+        try m.check(b);
+        const outer = b.beginDeclaration(2);
+        m.quota = 2;
+        m.spent = 0;
+        try m.work(&b, 3);
+        const inner = b.beginDeclaration(1000);
+        m.quota = 1000;
+        m.spent = 0;
+        try m.work(&b, 1);
+        b.branches.raise(requested);
+        b.branches.raise(5);
+        m.quota = requested;
+        try m.work(&b, 1);
+        b.restore(inner);
+        m.quota = 2;
+        m.spent = 2;
+        try m.check(b);
+        try m.work(&b, 1);
+        b.restore(outer);
+        m.quota = 1000;
+        m.spent = 1000;
+        try m.check(b);
+        b.branches.raise(requested);
+        m.quota = requested;
+        try m.work(&b, m.ceiling() - 1000 + 1);
+        try std.testing.expectError(error.BudgetExceeded, b.beginArray(0));
+        try m.check(b);
+    }
+}

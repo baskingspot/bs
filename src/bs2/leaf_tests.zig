@@ -5,6 +5,7 @@ pub const import_path = @import("common/import_path/root.zig");
 pub const source = @import("common/source/root.zig");
 pub const target = @import("common/target/root.zig");
 pub const bit_cast = @import("compiler/bit_cast/root.zig");
+pub const comptime_budget = @import("compiler/comptime_budget/root.zig");
 pub const error_sets = @import("compiler/error_sets/root.zig");
 pub const extern_type = @import("compiler/extern_type/root.zig");
 pub const field_parent = @import("compiler/field_parent/root.zig");

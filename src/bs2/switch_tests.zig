@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing = std.testing;
 
+const Branches = @import("comptime_budget").Branches;
 const ir = @import("ir");
 const memory = @import("memory");
 
@@ -3996,14 +3997,14 @@ test "tagged switch replaces the payload on same-tag edges and changes type on e
     const graph = try tests.prepareGraph(&s, "run", &constants);
     for (0..256) |input| {
         var mem = constants;
-        var budget: u32 = @intCast(input / 3 + 1);
-        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 1024, .branches_left = &budget }, &mem);
+        var budget: Branches = .init(@intCast(input / 3 + 1));
+        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 1024, .branches = &budget }, &mem);
         try testing.expectEqual(256 + input % 3 + 10 * (input / 3), actual);
-        try testing.expectEqual(0, budget);
+        try testing.expectEqual(0, budget.left);
     }
     var mem = constants;
-    var budget: u32 = 5;
-    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{17}, &frames, &scratch, .{ .blocks = 1024, .branches_left = &budget }, &mem));
+    var budget: Branches = .init(5);
+    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{17}, &frames, &scratch, .{ .blocks = 1024, .branches = &budget }, &mem));
 }
 
 test "tagged switch pointer captures follow the replacement allocation" {
@@ -4135,14 +4136,14 @@ test "switch loop evaluates only taken operands and charges only redispatches" {
         const repeats = halves + decrements;
         const steps = halves + 11 * decrements + @as(u32, @intFromBool(n >= 3));
         var mem = constants;
-        var budget = 1 + repeats * 2; // One call per operand, one back edge per continue.
-        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 128, .branches_left = &budget }, &mem);
+        var budget: Branches = .init(1 + repeats * 2); // One call per operand, one back edge per continue.
+        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 128, .branches = &budget }, &mem);
         try testing.expectEqual(steps * 100 + 1 + repeats, actual);
-        try testing.expectEqual(0, budget);
+        try testing.expectEqual(0, budget.left);
     }
     var mem = constants;
-    var budget: u32 = 2;
-    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{10}, &frames, &scratch, .{ .blocks = 128, .branches_left = &budget }, &mem));
+    var budget: Branches = .init(2);
+    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{10}, &frames, &scratch, .{ .blocks = 128, .branches = &budget }, &mem));
 }
 
 test "switch loop redispatches the new operand and carries only taken writes across edits" {

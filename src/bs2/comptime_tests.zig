@@ -3957,8 +3957,8 @@ fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     var evaluation = Comptime.init(gpa, a, a);
     var sema = Sema.init(a, a, &files, start, &evaluation);
     _ = try sema.analyze(null);
-    try testing.expectEqual(expected, evaluation.lowering_limit - evaluation.remaining);
-    try testing.expectEqual(branches, evaluation.quota - evaluation.branches_left);
+    try testing.expectEqual(expected, evaluation.budget.graph.limit - evaluation.budget.graph.remaining);
+    try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
 }
 
 test "closed tuple calls distinguish integer slots and charge nested branches on reuse" {
@@ -4047,14 +4047,14 @@ test "integer vector lanes share wrapper graphs but pay for every source call" {
     const start = file.declaration(file.program.decls.getIndex("start").?);
     for (2..4) |remaining| {
         var evaluation = Comptime.init(gpa, a, a);
-        evaluation.remaining = remaining;
+        evaluation.budget.graph.remaining = remaining;
         var sema = Sema.init(a, a, &files, start, &evaluation);
         if (remaining == 2) {
             try testing.expectError(error.BudgetExceeded, sema.analyze(null));
         } else {
             _ = try sema.analyze(null);
-            try testing.expectEqual(0, evaluation.remaining);
-            try testing.expectEqual(evaluation.quota - 6, evaluation.branches_left);
+            try testing.expectEqual(0, evaluation.budget.graph.remaining);
+            try testing.expectEqual(evaluation.budget.branches.quota - 6, evaluation.budget.branches.left);
             const lanes = sema.bindings.items[0].decl.instance[1].vector_arg.lanes;
             for (lanes, [_]u8{ 24, 48, 0xf8, 47, 0xf8, 24 }) |lane, expected| {
                 try testing.expectEqual(expected, lane.small);
@@ -4063,17 +4063,17 @@ test "integer vector lanes share wrapper graphs but pay for every source call" {
     }
     // A larger branch quota grants only the additional lowerings, once.
     var evaluation = Comptime.init(gpa, a, a);
-    evaluation.remaining = 0;
-    evaluation.quota = 1027;
+    evaluation.budget.graph.remaining = 0;
+    evaluation.budget.branches.raise(1027);
     var raised = Sema.init(a, a, &files, start, &evaluation);
     _ = try raised.analyze(null);
-    try testing.expectEqual(0, evaluation.remaining);
+    try testing.expectEqual(0, evaluation.budget.graph.remaining);
     var repeated = Sema.init(a, a, &files, start, &evaluation);
     try testing.expectError(error.BudgetExceeded, repeated.analyze(null));
-    evaluation.quota = std.math.maxInt(u32);
+    evaluation.budget.branches.raise(std.math.maxInt(u32));
     var capped = Sema.init(a, a, &files, start, &evaluation);
     _ = try capped.analyze(null);
-    try testing.expectEqual(8192 - 1027 - 3, evaluation.remaining);
+    try testing.expectEqual(8192 - 1027 - 3, evaluation.budget.graph.remaining);
 }
 
 test "inferred integer repeats and calls spend the same quota in source order" {
@@ -4122,14 +4122,14 @@ test "inferred integer repeats and calls spend the same quota in source order" {
         const file = files.by_path.get(Files.root).?;
         const start = file.declaration(file.program.decls.getIndex("start").?);
         var evaluation = Comptime.init(gpa, a, a);
-        evaluation.branches_left -= prefix;
+        evaluation.budget.branches.left -= prefix;
         var sema = Sema.init(a, a, &files, start, &evaluation);
         if (spent > limit) {
             try testing.expectError(error.BranchQuotaExceeded, sema.analyze(null));
             try testing.expectEqual(limit, (try sema.failureDiagnostic(error.BranchQuotaExceeded)).?.reason.branch_quota);
         } else {
             _ = try sema.analyze(null);
-            try testing.expectEqual(limit - spent, evaluation.branches_left);
+            try testing.expectEqual(limit - spent, evaluation.budget.branches.left);
         }
     };
 }

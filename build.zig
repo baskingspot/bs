@@ -212,7 +212,10 @@ pub fn build(b: *std.Build) void {
     bs2.import_table.get("expression_site").?.addImport("iteration", bs2.import_table.get("iteration").?);
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
+    const comptime_budget = domains.add("compiler/comptime_budget");
+    bs2.addImport("comptime_budget", comptime_budget);
     const ir = domains.add("compiler/ir");
+    ir.addImport("comptime_budget", comptime_budget);
     ir.addImport("word_math", word_math);
     ir.addImport("half", domains.add("compiler/half"));
     ir.addImport("types", types);

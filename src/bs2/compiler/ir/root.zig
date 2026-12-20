@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
+const Branches = @import("comptime_budget").Branches;
 const binary16 = @import("half");
 const memory = @import("memory");
 const Int = @import("types").Int;
@@ -1873,8 +1874,8 @@ pub const Function = struct {
                         break :blk 0;
                     },
                     .comptime_quota => |requested| blk: {
-                        const quota = budget.quota orelse return error.UnsupportedExecution;
-                        raiseQuota(quota, budget.branches_left orelse return error.UnsupportedExecution, requested);
+                        const counter = budget.branches orelse return error.UnsupportedExecution;
+                        counter.raise(requested);
                         break :blk 0;
                     },
                     .call => |call| {
@@ -1997,23 +1998,14 @@ pub const Function = struct {
     }
 };
 
-pub fn raiseQuota(quota: *u32, left: *u32, requested: u32) void {
-    if (requested <= quota.*) return;
-    left.* += requested - quota.*;
-    quota.* = requested;
-}
-
 pub const Budget = struct {
     blocks: usize,
     /// Entry is free. Only executed calls and source repeats count against
     /// this quota, shared across frames and evaluations in one declaration.
-    branches_left: ?*u32 = null,
-    quota: ?*u32 = null,
+    branches: ?*Branches = null,
 
     fn chargeBranch(b: Budget) !void {
-        const left = b.branches_left orelse return;
-        if (left.* == 0) return error.BranchQuotaExceeded;
-        left.* -= 1;
+        if (b.branches) |counter| try counter.charge();
     }
 };
 
@@ -2658,9 +2650,9 @@ test "direct calls match a triangular sum at exact stack and block limits" {
         const fuel = 3 * n + 2;
         const expected = 0 -% @as(u8, @truncate(n * (n + 1) / 2));
         // One recursive call and one subtraction call per nonzero argument.
-        var left: u32 = @intCast(2 * n);
-        try testing.expectEqual(expected, try replay.execute(&args, frames, scratch, .{ .blocks = fuel, .branches_left = &left }, &mem));
-        try testing.expectEqual(0, left);
+        var counter: Branches = .init(@intCast(2 * n));
+        try testing.expectEqual(expected, try replay.execute(&args, frames, scratch, .{ .blocks = fuel, .branches = &counter }, &mem));
+        try testing.expectEqual(0, counter.left);
         try testing.expectError(error.BudgetExceeded, replay.execute(&args, frames, scratch, .{ .blocks = fuel - 1 }, &mem));
         try testing.expectError(error.DepthExceeded, replay.execute(&args, frames[0..n], scratch, .{ .blocks = fuel }, &mem));
         try testing.expectError(error.NoSpaceLeft, replay.execute(&args, frames, scratch[0 .. scratch.len - 1], .{ .blocks = fuel }, &mem));
@@ -2701,18 +2693,18 @@ test "identical calls each charge the call and its repeats, independently of blo
     var mem = memory.Memory.init(&.{});
     var stack: [2]Frame = undefined;
     var words: [7]u64 = undefined;
-    var left: u32 = 1000;
-    const limit: Budget = .{ .blocks = 2007, .branches_left = &left };
+    var counter: Branches = .init(1000);
+    const limit: Budget = .{ .blocks = 2007, .branches = &counter };
     try testing.expectEqual(0, try p.execute(0, &.{499}, &stack, &words, limit, &mem));
-    try testing.expectEqual(0, left);
+    try testing.expectEqual(0, counter.left);
     try testing.expectEqual(0, try p.execute(1, &.{0}, &stack, &words, limit, &mem));
     try testing.expectError(error.BranchQuotaExceeded, p.execute(0, &.{0}, &stack, &words, limit, &mem));
-    left = 1000;
+    counter = .init(1000);
     try testing.expectError(error.BranchQuotaExceeded, p.execute(0, &.{500}, &stack, &words, limit, &mem));
-    try testing.expectEqual(0, left);
-    left = 1000;
-    try testing.expectError(error.BudgetExceeded, p.execute(1, &.{1}, &stack, &words, .{ .blocks = 3, .branches_left = &left }, &mem));
-    try testing.expectEqual(999, left);
+    try testing.expectEqual(0, counter.left);
+    counter = .init(1000);
+    try testing.expectError(error.BudgetExceeded, p.execute(1, &.{1}, &stack, &words, .{ .blocks = 3, .branches = &counter }, &mem));
+    try testing.expectEqual(999, counter.left);
 }
 
 test "direct calls bind by site across skipped arms and propagate unused traps" {
@@ -3403,8 +3395,8 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
     var mem = memory.Memory.init(&.{});
     var stack: [2]Frame = undefined;
     var words: [10]u64 = undefined;
-    var left: u32 = 4;
-    var m = try Machine.init(8, f, &.{}, &.{}, &stack, &words, .{ .blocks = 21, .branches_left = &left }, &mem);
+    var counter: Branches = .init(4);
+    var m = try Machine.init(8, f, &.{}, &.{}, &stack, &words, .{ .blocks = 21, .branches = &counter }, &mem);
     for ([_]u64{ 2, 1 }) |n| {
         const call = (try m.step()).call;
         try testing.expectEqual(8, call.caller);
@@ -3413,7 +3405,7 @@ test "loop guard rejoins both short circuits and skips calls and division at zer
         try m.enter(3, identity, &.{});
     }
     try testing.expectEqual(0, (try m.step()).done);
-    try testing.expectEqual(0, left);
+    try testing.expectEqual(0, counter.left);
 
     for ([_]Ref{ 0, 1, 2, 4, 6, 8, 9, 0xffffffff }) |bad| {
         values[3].kind.loop_param.guard = bad;
