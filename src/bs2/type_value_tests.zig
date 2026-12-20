@@ -8193,6 +8193,39 @@ test "temporary union method receives the selected tag and runtime payload" {
     , "start", 39);
 }
 
+test "unionInit in a nested callback keeps the captured tag and fallible result together" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\fn Select(U: type) type {
+        \\    return struct {
+        \\        const Field = enum { number, done };
+        \\        fn run(comptime field: Field, f: anytype, n: u8) u8 {
+        \\            const Context = struct {
+        \\                fn start(x: u8) u8 {
+        \\                    const result = f(x);
+        \\                    const elem = @unionInit(U, @tagName(field), result);
+        \\                    if (elem == .done) { const done = elem.done; done catch return 2; return 3; }
+        \\                    const number = elem.number;
+        \\                    return number catch 4;
+        \\                }
+        \\            };
+        \\            return Context.start(n);
+        \\        }
+        \\    };
+        \\}
+        \\fn finish(n: u8) error{Closed}!void { if (n == 0) return error.Closed; }
+        \\fn count(n: u8) error{Bad}!u8 { if (n == 0) return error.Bad; return n; }
+        \\fn other(n: u8) error{Other}!u8 { if (n == 0) return error.Other; return n; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { done: error{Closed}!void, number: error{Bad}!u8 };
+        \\    const S = Select(U);
+    ;
+    try tests.checkSource(&session, source ++ "return S.run(.done, finish, 0) + S.run(.done, finish, 1) + S.run(.number, count, 33) + S.run(.number, count, 0); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(source ++ "return S.run(.number, finish, 1); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(source ++ "return S.run(.number, other, 1); }", "start"));
+}
+
 test "unionInit gives a struct literal the selected payload type" {
     var session = Session.init(gpa);
     defer session.deinit();

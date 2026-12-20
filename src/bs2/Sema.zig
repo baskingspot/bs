@@ -32209,6 +32209,15 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
 }
 
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    const p = &s.file.program;
+    // The enclosing specialization already checked the enum argument. Its
+    // declaration may be out of scope here, and its ordinal need not be U's.
+    if (p.data(i).un_node.operand.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+        if (s.caller.enclosing) |scope| if (scope.factory) |factory| {
+            const arg = factory.capture(p, slot) catch null;
+            if (arg) |a| if (a == .enum_arg) return s.inlineString(.{ .literal = a.enum_arg });
+        };
+    };
     const value = s.tagOperand(i, depth) catch |err| {
         if (err != error.Uninitialized or s.failed_expr != null or s.diagnostic != null) return err;
         const tree = &s.file.program.tree;
@@ -41110,7 +41119,7 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     const factory = try s.symbols.create(Program.Factory);
     factory.* = value;
     if (s.caller.enclosing) |outer| if (outer.factory != null) for (captures) |capture| {
-        if (capture.unwrap() != .decl_val) continue;
+        if (capture.unwrap() != .decl_val and capture.unwrap() != .nested) continue;
         const parent = try s.symbols.create(Program.Enclosing);
         parent.* = outer;
         factory.origin.local.enclosing = parent;
@@ -41199,7 +41208,20 @@ fn unionInitField(s: *Sema, i: Inst.Index, depth: u32) !struct { ty: *const Unio
     const p = &s.file.program;
     const data = p.zir.extraData(Inst.UnionInit, p.data(i).pl_node.payload_index).data;
     const name = try s.stringArgument(data.field_name, depth + 1);
-    const ty = try s.localUnion(data.union_type) orelse return s.invalidUnionType(i, data.union_type, name, depth);
+    const ty = try s.localUnion(data.union_type) orelse blk: {
+        const ref = try p.typeOperand(data.union_type);
+        if (ref.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+            const scope = s.caller.enclosing orelse return error.UnsupportedCapture;
+            const factory = scope.factory orelse return error.UnsupportedCapture;
+            const capture = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+            const arg = if (capture == .nested and factory.origin == .local) outer: {
+                const parent = factory.origin.local.enclosing orelse return error.UnsupportedCapture;
+                break :outer try parent.factory.?.capture(p, capture.nested);
+            } else try factory.capture(p, slot);
+            if (arg == .inline_union) break :blk try s.namedUnion(arg.inline_union.file, arg.inline_union.index);
+        };
+        return s.invalidUnionType(i, data.union_type, name, depth);
+    };
     // unionInit applies the field coercion itself. Keep explicit casts.
     var operand = data.init;
     if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
@@ -41227,6 +41249,14 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     if (p.tag(i) == .union_init) {
         const literal = try s.unionInitField(i, depth);
         if (declared) |dest| if (try s.localUnion(dest) != literal.ty) return error.TypeMismatch;
+        if (literal.ty.fields.get(literal.field.name)) |field| if (field.toIndex()) |idx| {
+            if (literal.ty.file.program.tag(idx) == .error_union_type) {
+                const tagged = (try s.unionSliceElement(literal.ty)).union_storage.tagged orelse return error.UnsupportedUnionType;
+                const ptr = try s.stackSpace(tagged.layout);
+                const local = try s.initVariantField(ptr, 0, tagged, literal.field, null, depth, null);
+                return .{ .tagged_field = .{ .ptr = ptr, .ty = tagged, .borrows_local = local } };
+            }
+        };
         return s.unionLiteral(i, literal.ty, &.{literal.field}, null, depth);
     }
     if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(i, p.data(i).un_node.operand, declared, depth);
@@ -45431,6 +45461,16 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
             };
             // clearVariant already wrote success. Use the callback's ranked
             // status codes so a reader in another file sees the same errors.
+            if (s.locals.get(item.operand)) |value| if (value == .fallible) {
+                const result: Program.Result = if (eu.void_payload)
+                    .{ .error_void = dest.errors() }
+                else
+                    .{ .error_scalar = .{ .errors = dest.errors(), .payload = .{ .integer = eu.integer orelse return error.TypeMismatch } } };
+                const call = (try s.convertUnion(.{ .ty = result }, item.operand, depth + 1, null)).fallible;
+                try dest.storeStatus(s, try s.errorStatus(call));
+                if (eu.integer) |int| try dest.storeValue(s, .typed(int, try s.unpackPayload(call.value, Program.storageWidth(int))));
+                return false;
+            };
             const value = try s.infer(item.operand, depth + 1, null);
             if (value == .error_literal or value == .captured_error or value == .error_identity) {
                 try dest.storeStatus(s, try s.failureCode(value, dest.errors(), .implicit));
@@ -83118,6 +83158,7 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
         // Resolve a pure tag name here so storageView can prove its bytes are static.
         for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
             .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .enum_literal, .tag_name, .dbg_stmt => {},
+            .extended => if (Program.generic.captureSlot(p.zir, step) == null) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
         return s.stringView(try p.result(body), depth + 1);
