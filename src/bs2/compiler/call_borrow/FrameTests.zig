@@ -1180,14 +1180,18 @@ test "a caller's last local survives both field widening and memory exhaustion" 
     }, &.{0}, 3);
     // The last store always wins. Either a widened destination or an
     // initial read of any field keeps the 257 writes within the budget.
+    // A large displacement now has a lower bound. Use a bitwise operation
+    // to lose the offset entirely without changing the actual address.
     for ([_]u32{ 32768, 0, 0 }, [_]u32{ 0, 0, 32768 }) |offset, first| {
-        var values: [fields * 2 + 3]ir.Value = undefined;
+        var values: [fields * 2 + 5]ir.Value = undefined;
         values[0] = .{ .width = .qword, .kind = .{ .parameter = 0 } };
         values[1] = .{ .width = .qword, .kind = .{ .alloc = .{ .size = offset + 8, .alignment = 8 } } };
+        values[2] = .{ .width = .qword, .kind = .{ .constant = 0 } };
+        values[3] = .{ .width = .qword, .kind = .{ .binary = .{ .op = .bit_or, .lhs = if (offset != 0) 1 else 0, .rhs = 2 } } };
         for (0..fields) |i| {
-            const load = 2 + 2 * i;
-            values[load] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = if (i == 0) first else @intCast(i * 8) } } };
-            values[load + 1] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = offset, .value = @intCast(load) } } };
+            const load = 4 + 2 * i;
+            values[load] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = if (i == 0 and first != 0) 3 else 0, .offset = if (i == 0) first else @intCast(i * 8) } } };
+            values[load + 1] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = if (offset != 0) 3 else 1, .offset = offset, .value = @intCast(load) } } };
         }
         values[values.len - 1] = .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = offset } } };
         const leaf = try analyze(a, &values, &.{}, values.len - 1);
@@ -1362,6 +1366,10 @@ test "a large copy keeps neighboring pointers separate" {
     try checkCopy(880, 872, 872);
     try checkCopy(880, 7, 15);
     try checkCopy(880, 7, 14);
+    try checkCopy(32776, 32768, 32760);
+    try checkCopy(32776, 32768, 32761);
+    try checkCopy(131072, 98304, 8);
+    try checkCopy(131072, 98304, 98304);
     try checkCopy(std.math.maxInt(u32), 0, 0);
 }
 

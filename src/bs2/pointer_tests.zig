@@ -20782,3 +20782,36 @@ test "a generic float output slot takes its first value through a fallible call"
         try tests.checkSource(&s, head ++ "export fn start() u8 { return @intFromFloat(read(" ++ ty ++ ", 0) catch return 1); }", "start", 1);
     }
 }
+
+test "a large record keeps a late stack pointer separate from a published field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Box = struct {
+        \\    first: *usize,
+        \\    padding: [4096]usize,
+        \\    last: *usize,
+        \\    fn save(self: *Box) error{Empty}!void {
+        \\        if (self.last.* == 0) return error.Empty;
+        \\        saved = @intFromPtr(self.
+    ;
+    const tail =
+        \\);
+        \\    }
+        \\};
+        \\var global: usize = 40;
+        \\var saved: usize = 0;
+        \\export fn start() usize {
+        \\    var n: usize = 2;
+        \\    var box = Box{ .first = &global, .padding = undefined, .last = &n };
+        \\    const result = box.save();
+        \\    if (saved != @intFromPtr(&global)) return 0;
+        \\    result catch return 1;
+        \\    return global + n;
+        \\}
+    ;
+    const image = try s.compile(head ++ "first" ++ tail, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "last" ++ tail, "start"));
+}

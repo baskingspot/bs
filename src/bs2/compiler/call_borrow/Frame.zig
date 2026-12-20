@@ -74,8 +74,14 @@ const Offset = enum(u32) {
     _,
 
     fn from(n: u64) Offset {
+        // Large record offsets still exclude fields before them.
+        if (n > std.math.maxInt(i16) and n <= std.math.maxInt(u32)) return atLeast(n);
         const small = std.math.cast(i16, @as(i64, @bitCast(n))) orelse return .any;
         return @fromBackingInt(@intCast(@as(u16, @bitCast(small))));
+    }
+
+    fn atLeast(n: u64) Offset {
+        return @fromBackingInt(@backingInt(Offset.forward) + @min(n, 65535));
     }
 
     fn residue(a: Offset) i32 {
@@ -97,8 +103,8 @@ const Offset = enum(u32) {
         const sum = a.residue() + b.residue();
         if (step == 0) return from(@bitCast(@as(i64, sum)));
         if (a.forwardOnly() or b.forwardOnly()) {
-            if (@backingInt(a) >= 0x20000 or @backingInt(b) >= 0x20000 or sum < 0 or sum > 65535) return .any;
-            return @fromBackingInt(@intCast(0x10000 + sum));
+            if (@backingInt(a) >= 0x20000 or @backingInt(b) >= 0x20000 or sum < 0) return .any;
+            return atLeast(@intCast(sum));
         }
         if (step <= 8) return .any;
         const bias: u32 = @intCast(@mod(sum, @as(i32, @intCast(step))));
@@ -1316,8 +1322,13 @@ const Scan = struct {
     }
 
     fn copyOffset(start: Offset, field: Offset, bytes: u32) ?Offset {
-        if (start == .any or field == .any or start.forwardOnly() or field.forwardOnly()) return .any;
         const delta = field.residue() - start.residue();
+        if (start.forwardOnly() and @backingInt(field) < 0x10000 and delta < -7) return null;
+        if (field.forwardOnly() and @backingInt(start) < 0x10000) {
+            if (delta >= bytes) return null;
+            return .atLeast(@min(@max(delta, 0), bytes -| 8));
+        }
+        if (start == .any or field == .any or start.forwardOnly() or field.forwardOnly()) return .forward;
         const stride: i32 = @intCast(start.stride(field));
         // A pointer may start up to seven bytes before the copied span.
         const first = if (stride == 0) delta else @mod(delta + 7, stride) - 7;
@@ -1351,7 +1362,7 @@ const Scan = struct {
             const words = (step.bytes - 1) / 8 + 1;
             const widen = words > max_paths;
             for (0..if (widen) 1 else words) |i| {
-                const off: Offset = if (widen) .any else .from(@min(i * 8, step.bytes -| 8));
+                const off: Offset = if (widen) .forward else .from(@min(i * 8, step.bytes -| 8));
                 s.inputs.clearRetainingCapacity();
                 try s.read(&s.inputs, p.shift(off), false);
                 for (s.values[step.dst].items) |to| for (s.inputs.items) |from| {
