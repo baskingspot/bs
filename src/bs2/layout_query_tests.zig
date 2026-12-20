@@ -4717,6 +4717,32 @@ test "layout queries bind generic types, aliases and unevaluated expressions" {
         try check(&s, source, expected);
     }
 }
+
+test "factory array layout follows a CPU-selected import's named record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const builtin = @import(\"builtin\"); const enabled = builtin.cpu.has(.x86, .";
+    const tail =
+        \\);
+        \\const api = if (builtin.cpu.arch == .x86_64 and enabled) @import("wide.zig") else @import("small.zig");
+        \\export fn start() usize { return api.size(); }
+    ;
+    const body =
+        \\fn Row(comptime n: usize) type { return struct { cells: [n + 1]Cell }; }
+        \\pub fn size() usize { return @sizeOf(Row(2)); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "avx" ++ tail },
+        .{ .path = "small.zig", .bytes = "const Cell = struct { x: u16 };" ++ body },
+        .{ .path = "wide.zig", .bytes = "const Cell = struct { x: u32 align(16) };" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[0].bytes = head ++ "sse2" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[2].bytes = "const Cell = u32;" ++ body;
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
 test "factory array defaults fit the receiver element type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

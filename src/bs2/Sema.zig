@@ -21128,6 +21128,7 @@ pub const NamedParams = struct {
             }
             if (i != null and p.tag(i.?) == .decl_val and try names.lookup(&p.zir, &p.decls, walk.container, try p.declName(array.elem_type)) == .file) {
                 if (try params.packedElement(array.elem_type)) |packed_elem| break :blk packed_elem;
+                if (try params.fileRecord(array.elem_type, .value)) |record| break :blk .{ .record = record };
             }
             if (i != null and p.tag(i.?) == .array_type) break :blk try query.element(array.elem_type);
             const element_type = try query.resolveType(array.elem_type, 0);
