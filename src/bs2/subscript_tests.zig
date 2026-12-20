@@ -162,6 +162,24 @@ test "tuple borrows a returned record slice from its enclosing namespace" {
     , "start", 42);
 }
 
+test "comptime field name indexing reads the relocated bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const data = blk: {
+        \\    var result: [2]u8 = undefined;
+        \\    const ti = @typeInfo(E);
+        \\    for (&result, 0..) |*elem, i| {
+        \\        elem.* = ti.@"enum".field_names[i][0];
+        \\    }
+        \\    break :blk result[1];
+        \\};
+        \\export fn start() u8 { return data; }
+    ;
+    try tests.checkSource(&s, "const E = enum { one, two };" ++ body, "start", 't');
+    try tests.checkSource(&s, "const E = enum { one, six };" ++ body, "start", 's');
+}
+
 test "reflected field names support checked dynamic indexing across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

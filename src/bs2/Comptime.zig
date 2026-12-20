@@ -1020,6 +1020,15 @@ const Graph = struct {
         return g.bind(&sema, body);
     }
 
+    // Patch only the interpreter's copy. The linker resolves the same
+    // self-references against the atom's final address at runtime.
+    fn relocate(g: *Graph, size: usize, offset: usize, address: u64) void {
+        const cells = g.mem.cells[g.mem.used - size .. g.mem.used];
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, address, .little);
+        for (cells[offset..][0..8], bytes) |*cell, byte| cell.value = byte;
+    }
+
     fn bind(g: *Graph, sema: *Sema, body: ir.Function) !ir.Program.Definition {
         const a = g.arena;
         const ctx = sema.evaluation;
@@ -1073,6 +1082,10 @@ const Graph = struct {
                     .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior)) blk: {
                         const ptr = try g.mem.input(literal.bytes, literal.alignment);
                         if (binding.sealed_array) |index| try g.seals.types.put(a, ptr, index);
+                        for (literal.slots) |slot| {
+                            if (slot.target != .interior) return error.UnsupportedBody;
+                            g.relocate(literal.bytes.len, slot.offset, ptr + slot.target.interior);
+                        }
                         break :blk ptr;
                     } else blk: {
                         // Opaque like globals: never read zero relocation placeholders.
@@ -1105,14 +1118,9 @@ const Graph = struct {
                         }
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         const base = try g.mem.input(input.bytes, input.alignment);
-                        // The linker resolves these self-references at runtime.
-                        // Patch only the interpreter's copy with its tagged base.
-                        const cells = g.mem.cells[g.mem.used - input.bytes.len .. g.mem.used];
                         for (input.pointers) |ptr| {
                             assert(ptr.encoding == .abs64 and std.mem.eql(u8, ptr.target, input.name));
-                            var bytes: [8]u8 = undefined;
-                            std.mem.writeInt(u64, &bytes, base + ptr.target_offset, .little);
-                            for (cells[ptr.offset..][0..8], bytes) |*cell, byte| cell.value = byte;
+                            g.relocate(input.bytes.len, ptr.offset, base + ptr.target_offset);
                         }
                         slot.value_ptr.* = base;
                         break :blk base;
