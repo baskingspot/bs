@@ -7121,7 +7121,8 @@ fn factoryArrayOperands(p: *const Program, expected: FixedArray, ref: Inst.Ref) 
     return array.init.operands;
 }
 
-pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, arena: Allocator, call: generic.Call) !?Factory {
+pub fn scalarFactory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
+    const p = &file.program;
     var site: generic.Site = .declaration;
     const spec = try callee.genericSignature(callee.decls.values()[index], arena, null, null, &site) orelse return null;
     const args = try arena.alloc(Argument, spec.params.len);
@@ -7131,6 +7132,10 @@ pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, ar
         if (!param.is_comptime or param.optional or param.ty != .ref) return error.UnsupportedSignature;
         const expr = call.argument(p.zir, pos);
         const ref = try p.result(expr);
+        if (param.isTypeArgument()) {
+            arg.* = try files.factoryType(arena, file, expr, ref, reached) orelse return null;
+            continue;
+        }
         if (Signature.namedComptime(callee, param)) {
             if (expr.len != 2 or expr[0].toRef() != ref or p.tag(expr[0]) != .decl_val) return null;
             const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return error.UnknownNamespace;
@@ -7236,8 +7241,8 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 arg.* = .{ .type_arg = .{ .pointer = try ptr.ty.resolve(try intType(ptr.ty.child), ptr.alignment) } };
                 continue;
             }
-            if (expr.len == 2 and ref == expr[0].toRef() and p.tag(expr[0]) == .decl_val) {
-                arg.* = .{ .record_type = try file.recordTypeArgument(try p.declName(ref)) orelse return null };
+            if (try files.factoryType(arena, file, expr, ref, reached)) |ty| {
+                arg.* = ty;
                 continue;
             }
             if (expr.len == 1 or (expr.len == 2 and ref == expr[0].toRef())) if (try pointer.decode(&p.zir, ref)) |ptr| {

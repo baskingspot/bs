@@ -14414,8 +14414,24 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
             const arg = try outer.capture(p, slot);
-            if (arg != .options) return error.UnsupportedCapture;
             const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (arg == .inline_struct) {
+                const owner = arg.inline_struct.declaration() orelse return error.UnsupportedCapture;
+                const target = &owner.file.program;
+                const member = try names.findMember(&target.zir, .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
+                const decl = target.zir.getDeclaration(member);
+                if (owner.file != file and !decl.is_pub) return error.PrivateFunction;
+                try target.checkDecl(decl);
+                const root = owner.inst == .main_struct_inst;
+                const scalar = try s.resolveScalar(.{
+                    .file = owner.file,
+                    .decl = decl,
+                    .index = if (root) target.decls.getIndex(name) else null,
+                    .owner = if (root) null else owner.inst,
+                }, walk, depth + 1);
+                return scalar;
+            }
+            if (arg != .options) return error.UnsupportedCapture;
             for (arg.options.fields) |item| {
                 if (!std.mem.eql(u8, item.name, name)) continue;
                 return switch (item.value) {

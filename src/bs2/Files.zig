@@ -960,6 +960,30 @@ fn resolveFactory(files: *Files, scratch: Allocator, caller: *const File, path: 
     return .{ .file = target.file, .value = value };
 }
 
+pub fn factoryType(files: *Files, scratch: Allocator, caller: *const File, expr: []const Inst.Index, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !?Program.Argument {
+    const p = &caller.program;
+    switch (p.tag(ref.toIndex() orelse return null)) {
+        .decl_val => {
+            if (expr.len != 2 or ref != expr[0].toRef()) return null;
+            if (try caller.recordTypeArgument(try p.declName(ref))) |ty| return .{ .record_type = ty };
+        },
+        .field_ptr_load, .import => {},
+        else => return null,
+    }
+    try checkAlias(p, expr[0 .. expr.len - 1], ref);
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&p.zir, ref, null, &fields);
+    var origin: Origin = .empty;
+    const ty = files.memberType(scratch, caller, null, path, reached, &origin) catch |err| switch (err) {
+        // A call in the alias needs Sema to preserve its specialization.
+        error.ExpectedNamespace => return null,
+        else => return err,
+    };
+    // A factory can read T's declarations without ever needing its layout.
+    const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return null;
+    return .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
+}
+
 pub fn factoryCallback(files: *Files, scratch: Allocator, caller: *const File, expr: []const Inst.Index, reached: *std.ArrayList(Namespace)) !*const Program.Argument.Callback {
     const p = &caller.program;
     const ref = try p.result(expr);
@@ -1344,7 +1368,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 var site: Origin = .empty;
                 const bound = try files.bind(.factory, scratch, file, .decl(call.name), reached, &site);
                 const callee = &bound.file.program;
-                if (try callee.scalarFactory(bound.index, p, scratch, call)) |factory| {
+                if (try callee.scalarFactory(bound.index, file, scratch, call, files, reached)) |factory| {
                     const member = try names.findMember(&callee.zir, .local, callee.zir.typeDecls(factory.owner), fields[rest]) orelse return error.MissingMember;
                     const found = callee.zir.getDeclaration(member);
                     if (bound.file != caller and !found.is_pub) return error.PrivateFunction;

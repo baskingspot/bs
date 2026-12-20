@@ -5,6 +5,40 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file factory aliases distinguish imported records with identical layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const lib = @import("lib.zig");
+        \\const A = Make(lib.types.First);
+        \\const B = Make(lib.types.Second);
+        \\fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        const width = T.count;
+        \\        fn read() u8 { return width; }
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    const buf: [A.width]u8 = undefined;
+        \\    return @as(u8, buf.len) + A.read() * 10 + B.read();
+        \\}
+    ;
+    const head = "pub const types = struct { pub const First = @import(\"a.zig\"); pub const Second = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "lib.zig", .bytes = head ++ "@import(\"b.zig\"); };" },
+        .{ .path = "a.zig", .bytes = "x: u8, pub const count = 3;" },
+        .{ .path = "b.zig", .bytes = "x: u8, pub const count = 9;" },
+    };
+    try tests.checkFiles(&s, &files, "answer", 42);
+    files[1].bytes = head ++ "@import(\"b.zig\").Missing; };";
+    try testing.expectError(error.UnknownFunction, s.beginFiles(&files, "answer"));
+    files[1].bytes = head ++ "@import(\"a.zig\"); };";
+    try tests.checkFiles(&s, &files, "answer", 36);
+    files[2].bytes = "x: u8, pub const count = 5;";
+    try tests.checkFiles(&s, &files, "answer", 60);
+}
+
 test "a nested factory alias passed to anytype captures its sibling type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
