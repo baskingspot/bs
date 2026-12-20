@@ -316,6 +316,26 @@ test "local method returns initialized bytes alongside an undefined array of typ
     , "start", 42);
 }
 
+test "a nested union alias resolves its qualified tag enum across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Tags = struct { const Op = enum(u8) { ";
+    const tail =
+        \\ }; };
+        \\const Context = struct {
+        \\    const Ops = struct { const Op = union(Tags.Op) { a: u32, b: u32 }; };
+        \\};
+        \\fn use(comptime T: type) u32 {
+        \\    const op = T{ .b = 42 };
+        \\    return op.b + @backingInt(@as(Tags.Op, op));
+        \\}
+        \\export fn start() u32 { const Op = Context.Ops.Op; return use(Op); }
+    ;
+    try tests.checkSource(&s, head ++ "a = 3, b = 19" ++ tail, "start", 61);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "b = 19, a = 3" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "a = 3, b = 28" ++ tail, "start", 70);
+}
+
 test "union scope keeps explicit tag in a payloadless method result" {
     var s = Session.init(gpa);
     defer s.deinit();

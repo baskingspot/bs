@@ -16427,9 +16427,13 @@ fn fileLiteral(s: *Sema, bound: Files.ScalarDecl, reached: Target) anyerror!?Loc
 fn taggedSibling(p: *const Program, member: Inst.Index) ?Inst.Index {
     const child = namespace.container(&p.zir, p.zir.getDeclaration(member)) orelse return null;
     if (p.data(child).extended.opcode != .union_decl) return null;
+    return if (taggedUnionDecl(p, child)) child else null;
+}
+
+fn taggedUnionDecl(p: *const Program, child: Inst.Index) bool {
     return switch (p.zir.getUnionDecl(child).kind) {
-        .tagged_enum, .tagged_enum_explicit, .tagged_explicit => child,
-        else => null,
+        .tagged_enum, .tagged_enum_explicit, .tagged_explicit => true,
+        else => false,
     };
 }
 
@@ -17206,7 +17210,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
         if (bound.decl.kind == .@"const" and bound.decl.type_body == null and body.len == 2 and
             ref == body[0].toRef() and owner.tag(body[0]) == .extended and owner.data(body[0]).extended.opcode == .union_decl and
-            owner.zir.getUnionDecl(body[0]).kind == .tagged_enum and !bound.isTypeInfo())
+            taggedUnionDecl(owner, body[0]) and !bound.isTypeInfo())
         {
             try s.visit(walk.reached.items);
             return s.taggedTypeBinding(bound.file, body[0]);
@@ -17285,7 +17289,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     }
                     if (def.union_name != null and !def.is_info) {
                         const child = def.extended().?;
-                        if (def.file.program.zir.getUnionDecl(child).kind == .tagged_enum) {
+                        if (taggedUnionDecl(&def.file.program, child)) {
                             try s.visit(reached.items);
                             return s.taggedTypeBinding(def.file, child);
                         }
@@ -25288,6 +25292,17 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
     } else if (decl.tag == .explicit) {
         const ref = try s.unionPayloadType(file, i, decl.tag.explicit);
         const tag = ref.toIndex();
+        if (tag != null and p.tag(tag.?) == .field_ptr_load) {
+            // A qualified tag can belong to another file. Check the declaration
+            // before building its type, since the path could name this union.
+            var fields: [names.max_fields][]const u8 = undefined;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const def = try s.typeDefinition(file, try names.read(&p.zir, ref, null, &fields), &reached);
+            if (def.enum_name == null) return error.UnsupportedUnionTag;
+            try s.visit(reached.items);
+            try ty.explicitTag(s, try s.fileEnum(def.file, def.extended().?, def.enum_name));
+            return ty;
+        }
         if (tag == null or p.tag(tag.?) != .extended or p.data(tag.?).extended.opcode != .enum_decl) {
             const name = s.typeSpelling(p.typeValue(ref)) catch return error.UnsupportedUnionTag;
             var buf: [2]Ast.Node.Index = undefined;
