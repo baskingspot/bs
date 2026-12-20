@@ -54797,11 +54797,25 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
 fn afterGuard(s: *Sema, split: ir.Ref) !void {
     if (s.inline_transfer) |exit| {
         if (exit.step) return error.UnsupportedCondition;
+        // When the arm ends in a break, earlier breaks to the same loop
+        // must join its final state before the guard's false edge starts.
+        var vars = exit.vars;
+        while (exit.loop.pending.getLastOrNull()) |arm| {
+            if (arm.split < split) break;
+            if (exit.loop.value != null or arm.split == split) return error.UnsupportedBody;
+            _ = exit.loop.pending.pop();
+            const incoming = s.variables;
+            defer s.variables = incoming;
+            vars.shrinkRetainingCapacity(incoming.count());
+            s.variables = vars;
+            const no = try s.endArm(s.blocks.items[arm.split].exit.branch.lhs);
+            try s.joinAssignments(arm.split, arm.yes, no, arm.vars, vars);
+        }
         const operand = exit.ref orelse s.blocks.items[split].exit.branch.lhs;
         // Reserve the transfer's own marker. A surrounding join can
         // distinguish this exit from a break to another destination.
         const taken = try s.add(.{ .width = .byte, .kind = .{ .constant = 1 } });
-        try exit.loop.pending.append(s.arena, .{ .split = split, .yes = try s.endArm(operand), .vars = exit.vars, .taken = taken });
+        try exit.loop.pending.append(s.arena, .{ .split = split, .yes = try s.endArm(operand), .vars = vars, .taken = taken });
         s.inline_transfer = null;
     }
     if (s.inline_result) |value| {

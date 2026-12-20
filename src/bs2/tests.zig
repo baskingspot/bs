@@ -4807,6 +4807,37 @@ test "inline ranges rebind captures and locals, carrying only outer effects" {
     }
 }
 
+test "nested breaks to the same inline for join before the next iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn search(n: usize, early: bool) usize {
+        \\    var sum: usize = 0;
+        \\    inline for (0..2) |i| {
+        \\        sum += 1;
+        \\        if (n == i) {
+        \\            if (early) {
+        \\                sum += 10;
+        \\                break;
+        \\            }
+        \\            var extra: usize = 19;
+        \\            extra += 1;
+        \\            sum += extra;
+        \\            break;
+        \\        }
+        \\    } else {
+        \\        sum += 30;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() usize {
+        \\    if (search(0, true) != 11 or search(1, false) != 22) return 0;
+        \\    if (search(0, false) != 21 or search(1, true) != 12) return 1;
+        \\    return search(2, true);
+        \\}
+    , "start", 32);
+}
+
 test "inline for runs the else block only on exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
