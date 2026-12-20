@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional union fallback keeps the declared tag and type across edits" {
+    const head =
+        \\pub const Label = union(enum) {
+        \\    plain: []const u8, quoted: []const u8,
+        \\    pub const default: Label = .{
+    ;
+    const tail =
+        \\    };
+        \\};
+        \\pub const Card = struct { title: ?Label };
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\fn score(c: api.Card) usize {
+        \\    const v: api.Label = c.title orelse .default;
+        \\    return switch (v) { .plain => |x| x.len, .quoted => |x| x[0] };
+        \\}
+        \\export fn start() usize {
+        \\    if (score(.{ .title = .{ .plain = "hello" } }) != 5) return 99;
+        \\    return score(.{ .title = null });
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = head ++ ".quoted = \"abc\"" ++ tail },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 'a');
+    files[1].bytes = head ++ ".quoted = \"xyz\"" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 'x');
+    files[1].bytes = head ++ ".plain = \"xyz\"" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 3);
+    files[1].bytes = head ++ ".plain = \"\"" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[1].bytes = head ++ ".plain = \"\" }; }; pub const Card = struct { title: ?Other }; const Other = union(enum) { plain: []const u8, quoted: []const u8 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "orelse return guards borrowed record pointers in initializer order" {
     var s = Session.init(gpa);
     defer s.deinit();

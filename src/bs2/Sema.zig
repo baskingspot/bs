@@ -32073,7 +32073,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (enumeration) |ty| return s.enumValue(i, ty, try s.infer(cast.operand, depth + 1, null));
             if (try s.localUnion(cast.dest_type)) |u| {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                if (value == .union_value and value.union_value.ty == u) return value;
+                if (UnionType.of(value) == u) return value;
                 if (value == .tagged_field and value.tagged_field.ty.declaredBy(u.file.path, u.owner)) return value;
                 return s.unionFromTag(u, value, depth + 1, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
             }
@@ -32257,6 +32257,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             if (binding == .union_type) {
                 const dest = s.nominalIdentity(binding) orelse return error.TypeMismatch;
                 const value = try s.infer(cast.operand, depth + 1, null);
+                if (UnionType.of(value) == binding.union_type) return value;
                 if (value != .tagged_field or !value.tagged_field.ty.declaredBy(dest.file.path, dest.index)) return error.TypeMismatch;
                 return value;
             }
@@ -59713,11 +59714,14 @@ const PointerLayout = struct {
     const ConstantUnion = struct {
         ty: *const UnionType,
         active: usize,
-        payload: ScalarValue,
+        payload: union(enum) { scalar: ScalarValue, bytes: []const u8 },
 
         fn local(value: ConstantUnion, s: *Sema) !Local {
             const payload = try s.arena.create(Local);
-            payload.* = try s.scalarLocal(value.payload);
+            payload.* = switch (value.payload) {
+                .scalar => |scalar| try s.scalarLocal(scalar),
+                .bytes => |bytes| try s.comptimeBytes(bytes),
+            };
             return .{ .union_value = .{ .ty = value.ty, .active = value.active, .payload = payload } };
         }
     };
@@ -59767,10 +59771,16 @@ const PointerLayout = struct {
             if (literal.fields.len != 1) return error.TypeMismatch;
             const field = literal.fields[0];
             const index = ty.fields.getIndex(field.name) orelse return error.MissingMember;
+            if (try pointer.decode(&ty.file.program.zir, ty.fields.values()[index])) |ptr| {
+                if (ptr.passing != .slice or ptr.elem != .u8_type) return error.TypeMismatch;
+                const str = field.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(str) != .str) return error.TypeMismatch;
+                return .{ .ty = ty, .active = index, .payload = .{ .bytes = p.data(str).str.get(p.zir) } };
+            }
             const scalar = try Program.Scalar.fromRef(ty.fields.values()[index]);
             break :blk .{ index, try s.scalarInitializer(source.file, field.operand, scalar, walk, level + 1, source.decl.src_node) };
         };
-        return .{ .ty = ty, .active = active, .payload = payload };
+        return .{ .ty = ty, .active = active, .payload = .{ .scalar = payload } };
     }
 
     // A switch prong's payload is represented by the switch instruction itself.
@@ -59790,7 +59800,8 @@ const PointerLayout = struct {
         if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
         if (sel.capture == .by_val) {
             if (sel.whole_union or sel.capture_items.len > 1) return error.UnsupportedExpression;
-            walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = value.payload };
+            if (value.payload != .scalar) return error.UnsupportedExpression;
+            walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = value.payload.scalar };
         }
         if (try p.breakTarget(sel.body[sel.body.len - 1]) != root) return error.UnsupportedExpression;
         return sel.body;
