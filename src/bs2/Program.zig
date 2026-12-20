@@ -1288,6 +1288,10 @@ fn capturedPointerField(p: *const Program, owner: Inst.Index, f: aggregate.Field
     return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.flags.is_mutable, .is_volatile = ptr.flags.is_volatile } };
 }
 
+pub fn undefinedDefault(p: *const Program, body: []const Inst.Index) !bool {
+    return body.len == 1 and try p.result(body) == .undef;
+}
+
 pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
@@ -1531,11 +1535,13 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
-            if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
-            const ref = body[body.len - 2];
-            if (p.tag(ref) != .decl_ref or try p.result(body) != ref.toRef()) return null;
-            // The default reads a sibling constant whose bytes can change without a layout edit.
-            observe_source = true;
+            if (ty != .many or !try p.undefinedDefault(body)) {
+                if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
+                const ref = body[body.len - 2];
+                if (p.tag(ref) != .decl_ref or try p.result(body) != ref.toRef()) return null;
+                // The default reads a sibling constant whose bytes can change without a layout edit.
+                observe_source = true;
+            }
         }
         if (f.fixed and ty != .scalar and ty != .array and ty != .record and ty != .callback) return null;
         if (f.fixed and ty == .array) observe_source = true;
@@ -8862,6 +8868,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     {
         const i = info.ret_ty_body[0];
         if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
+            if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.parentSelf(i.toRef())) |r| return .{ .record = r };
             const arg = try c.factory.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };

@@ -8966,6 +8966,39 @@ test "returned nested view methods keep the producing factory's specialization" 
     , "start", 42);
 }
 
+test "a nested view returns its enclosing specialization across equal-layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Owner = @This();
+        \\        bytes: [*]u8 = undefined,
+        \\        n: u8,
+        \\        const View = struct {
+        \\            value: u8,
+        \\            fn restore(self: View) Owner { return .{ .n = self.value }; }
+        \\        };
+        \\        fn view(n: u8) View { return .{ .value = n }; }
+        \\        fn read(self: Owner) u8 { return self.n + @sizeOf(T); }
+        \\    };
+        \\}
+        \\const A = Box(u16);
+        \\const B = Box(
+    ;
+    const tail =
+        \\ = A.view(12).restore();
+        \\    const b = B.view(20).restore();
+        \\    return a.read() + b.read();
+        \\}
+    ;
+    const middle = ");\nexport fn start() u8 {\n    const a";
+    try tests.checkSource(&s, head ++ "u64" ++ middle ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "u32" ++ middle ++ tail, "start", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u32" ++ middle ++ ": B" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "u32" ++ middle ++ ": A" ++ tail, "start", 38);
+}
+
 test "factory result pointers retain captured integer and record types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

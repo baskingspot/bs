@@ -15833,6 +15833,16 @@ const NamedParams = struct {
         return Program.generic.capturedName(z.*, namespace.captures(z, e.owner), ref.toIndex() orelse return null);
     }
 
+    pub fn parentSelf(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+        const name = params.parentName(ref) orelse return null;
+        const parent = params.enclosing.?.factory_parent.?;
+        const f = parent.factory orelse return null;
+        const p = &params.file.program;
+        const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(parent.owner), name) orelse return null;
+        if (!try p.isThisAlias(member)) return null;
+        return try params.sema.factoryLayout(parent);
+    }
+
     pub fn namedComptimeType(params: *const NamedParams, ref: Inst.Ref) !union(enum) { source_location, value: NamedType } {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -37507,8 +37517,8 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (!overridden) initialized += 1;
             continue;
         }
-        if (field.ty == .many and field.default_body != null and field.default_body.?.len == 1 and
-            try s.files.by_path.get(record.file).?.program.result(field.default_body.?) == .undef)
+        if (field.ty == .many and field.default_body != null and
+            try s.files.by_path.get(record.file).?.program.undefinedDefault(field.default_body.?))
         {
             if (overridden) continue;
             try s.storeScalar(ptr, offset + field.offset, .{ .integer = usize_type }, .undef, depth);
