@@ -5651,6 +5651,24 @@ test "temporary union method receives the selected tag and runtime payload" {
     , "start", 39);
 }
 
+test "unionInit gives a struct literal the selected payload type" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union(enum) { none, bad: Detail };
+        \\const Detail = struct { index: usize, bytes: []const u8 };
+        \\fn make(comptime id: anytype, index: usize, bytes: []const u8) U {
+        \\    return @unionInit(U, @tagName(id), .{ .index = index, .bytes = bytes });
+        \\}
+        \\export fn start() u8 {
+        \\    const u = make(.bad, 513, "az");
+        \\    if (u.bad.index != 513) return 1;
+        \\    const v = @unionInit(U, "bad", .{ .bytes = u.bad.bytes, .index = 1 });
+        \\    return v.bad.bytes[v.bad.index];
+        \\}
+    , "start", 'z');
+}
+
 test "unionInit resolves slice payloads across runtime and comptime calls" {
     var session = Session.init(gpa);
     defer session.deinit();

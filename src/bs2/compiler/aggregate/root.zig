@@ -104,7 +104,8 @@ pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: 
 pub const InitField = struct {
     name: []const u8,
     operand: Inst.Ref,
-    /// AstGen supplies either struct_init_field_type or struct_init_field_ptr.
+    /// AstGen supplies struct_init_field_type or struct_init_field_ptr.
+    /// For @unionInit, Sema keeps the union_init site that supplies the field type.
     result_location: Inst.Ref,
 };
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };

@@ -19955,7 +19955,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             }
             if (p.tag(i) == .struct_init and !s.locals.contains(operand)) {
                 const literal = try s.readStruct(p, i);
-                if (literal.ty.toIndex()) |t| if (p.tag(t) == .struct_init_field_type)
+                if (isUnionFieldType(p, items[0], literal.ty))
                     break :init try s.recordInit(.{ .record = record }, literal.fields, stores, depth + 1);
             }
             break :init .{ .record = try s.recordOperand(operand, record, depth + 1) };
@@ -20023,7 +20023,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             break :blk try components.record(&p.zir, initializer, try s.arena.alloc(aggregate.InitField, count));
         } else blk: {
             const literal = try s.readStruct(p, initializer);
-            if (p.tag(initializer) != .struct_init_empty_result and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) {
+            if (p.tag(initializer) != .struct_init_empty_result and !isUnionFieldType(p, items[0], literal.ty)) {
                 const target = try Program.generic.castTarget(p.zir, literal.ty);
                 const actual = if (target.toIndex() != null and p.tag(target.toIndex().?) == .elem_ptr_load) reflected: {
                     const value = try s.lowerSubscript(target.toIndex().?, depth + 1);
@@ -33380,23 +33380,39 @@ fn invalidUnionType(s: *Sema, i: Inst.Index, ref: Inst.Ref, name: []const u8, de
     return error.TypeMismatch;
 }
 
+fn unionInitField(s: *Sema, i: Inst.Index, depth: u32) !struct { ty: *const UnionType, field: aggregate.InitField } {
+    const p = &s.file.program;
+    const data = p.zir.extraData(Inst.UnionInit, p.data(i).pl_node.payload_index).data;
+    const name = try s.stringArgument(data.field_name, depth + 1);
+    const ty = try s.localUnion(data.union_type) orelse return s.invalidUnionType(i, data.union_type, name, depth);
+    // unionInit applies the field coercion itself. Keep explicit casts.
+    var operand = data.init;
+    if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+        if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .field_type_ref) {
+            operand = cast.operand;
+        };
+    };
+    return .{ .ty = ty, .field = .{ .name = name, .operand = operand, .result_location = i.toRef() } };
+}
+
+fn isUnionFieldType(p: *const Program, item: aggregate.InitField, ref: Inst.Ref) bool {
+    const t = ref.toIndexAllowNone() orelse return false;
+    if (p.tag(t) == .struct_init_field_type) return true;
+    // Only AstGen's implicit field type shares the @unionInit node. An
+    // explicit @FieldType must still pass the ordinary record type check.
+    const site = item.result_location.toIndexAllowNone() orelse return false;
+    return p.tag(t) == .field_type_ref and p.tag(site) == .union_init and
+        p.data(t).pl_node.src_node == p.data(site).pl_node.src_node;
+}
+
 fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     if (p.tag(i) == .union_init) {
-        const data = p.zir.extraData(Inst.UnionInit, p.data(i).pl_node.payload_index).data;
-        const name = try s.stringArgument(data.field_name, depth + 1);
-        const fields = try s.localUnion(data.union_type) orelse return s.invalidUnionType(i, data.union_type, name, depth);
-        if (declared) |dest| if (try s.localUnion(dest) != fields) return error.TypeMismatch;
-        // unionInit applies the field coercion itself. Keep explicit casts.
-        var operand = data.init;
-        if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
-            const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
-            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .field_type_ref) {
-                operand = cast.operand;
-            };
-        };
-        return s.unionLiteral(i, fields, &.{.{ .name = name, .operand = operand, .result_location = .none }}, null, depth);
+        const literal = try s.unionInitField(i, depth);
+        if (declared) |dest| if (try s.localUnion(dest) != literal.ty) return error.TypeMismatch;
+        return s.unionLiteral(i, literal.ty, &.{literal.field}, null, depth);
     }
     if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(i, p.data(i).un_node.operand, declared, depth);
     if (p.tag(i) == .struct_init) return s.structLiteral(i, try s.readStruct(p, i), declared, null, depth);
@@ -36627,6 +36643,11 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         try s.copyVariant(try s.fieldPtr(ptr, offset), try s.fieldPtr(src.ptr, src.offset), tagged.layout);
         return src.borrows_local;
     }
+    if (p.tag(i) == .union_init) {
+        const literal = try s.unionInitField(i, depth);
+        if (!tagged.declaredBy(literal.ty.file.path, literal.ty.owner)) return error.TypeMismatch;
+        return s.initVariantField(ptr, offset, tagged, literal.field, stores, depth, layout);
+    }
     var fields: [1]aggregate.InitField = undefined;
     const items = if (p.tag(i) == .decl_literal or p.tag(i) == .enum_literal) blk: {
         const name = try literalName(p, operand);
@@ -36712,6 +36733,16 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     const ty = try s.variantType(tagged, index);
     switch (ty) {
         .record => |r| {
+            payload: {
+                const site = item.result_location.toIndexAllowNone() orelse break :payload;
+                if (p.tag(site) != .union_init or s.locals.contains(item.operand)) break :payload;
+                const i = item.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty) break :payload;
+                const literal = try s.readStruct(p, i);
+                if (!isUnionFieldType(p, item, literal.ty)) break :payload;
+                if (r.publishesBorrow() and (ptr != s.return_ptr or !tagged.has_slice or !r.readOnlyBytes())) return error.UnsupportedUnionType;
+                return s.initRecord(ptr, base, r, literal.fields, stores, depth + 1);
+            }
             if (tagged.variants[index].resolved == null and r.publishesBorrow()) {
                 // Only a fresh result slot can receive a storage-only record directly.
                 // Keep the call's borrow even when the record lacks field codecs.
