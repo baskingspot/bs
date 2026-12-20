@@ -36,6 +36,18 @@ test "comptime array writes feed an extended float vector" {
     , "start", 42);
 }
 
+test "dependent vector parameter supplies the return type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(comptime n: comptime_int, x: @Vector(n, f64)) @TypeOf(x) { return x + x; }
+        \\export fn start() u8 {
+        \\    const x: @Vector(7, f64) = .{1,2,3,4,5,6,7};
+        \\    return @intFromFloat(twice(7, x)[6]);
+        \\}
+    , "start", 14);
+}
+
 test "vector diagnostics identify the offending type or operand" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

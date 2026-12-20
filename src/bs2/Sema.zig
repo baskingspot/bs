@@ -71280,10 +71280,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             named.vector_result = v;
             break :result .vector;
         }
-        if (g.result == .type_of and instance[g.result.type_of] == .inferred_vector) {
-            named.vector_result = instance[g.result.type_of].inferred_vector;
-            inline_only = true;
-            break :result .inline_vector;
+        if (g.result == .type_of) {
+            const index = g.result.type_of;
+            if (instance[index] == .inferred_vector or sig.vector_lens[index] != 0) {
+                named.vector_result = if (instance[index] == .inferred_vector)
+                    instance[index].inferred_vector
+                else
+                    (try vectorTypeValue(sig.vector_lens[index], sig.scalars[index])).vector;
+                inline_only = true;
+                break :result .inline_vector;
+            }
         }
         if (g.result == .parameter) {
             const t = instance[g.result.parameter];
