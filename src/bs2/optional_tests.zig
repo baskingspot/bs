@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for distinguishes a null break from an empty fallback slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(n: u8, fallback: []const u8) ?[]const u8 {
+        \\    return inline for (0..2) |i| {
+        \\        if (n == i) break null;
+        \\    } else fallback;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(1, "x") != null) return 1;
+        \\    const some = choose(2, "") orelse return 2;
+        \\    if (some.len != 0) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime integer range errors distinguish the wrapper from its payload" {
     var s = Session.init(gpa);
     defer s.deinit();
