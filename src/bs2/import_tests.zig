@@ -422,6 +422,21 @@ test "an imported factory method rebinds its caller-local record across successi
     }
 }
 
+test "builtin zig_version_string passes the pinned release as a byte slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try helpers.checkSource(&s,
+        \\const builtin = @import("builtin");
+        \\fn check(bytes: []const u8) u8 {
+        \\    const expected = "0.17.1";
+        \\    if (bytes.len != expected.len) return 0;
+        \\    for (bytes, 0..) |byte, i| if (byte != expected[i]) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(builtin.zig_version_string); }
+    , "start", 42);
+}
+
 test "builtin zig_version calls the imported record method at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

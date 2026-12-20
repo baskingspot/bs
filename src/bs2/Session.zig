@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
+const builtin = @import("builtin");
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
@@ -49,10 +50,11 @@ pub const library = import_path.library;
 // Bind the pinned release through the program's std so its type and
 // methods have the same identity as in an ordinary imported declaration.
 const builtin_source = blk: {
-    const v = @import("builtin").zig_version;
+    const v = builtin.zig_version;
     break :blk std.fmt.comptimePrint(
         \\pub const zig_version: @import("std").SemanticVersion = .{{ .major = {d}, .minor = {d}, .patch = {d} }};
-    , .{ v.major, v.minor, v.patch });
+        \\pub const zig_version_string = "{s}";
+    , .{ v.major, v.minor, v.patch, builtin.zig_version_string });
 };
 
 pub const TestSelection = union(enum) {

@@ -1305,7 +1305,8 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             scope = null;
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"
-            else if (std.mem.eql(u8, literal, "builtin") and rest < fields.len and std.mem.eql(u8, fields[rest], "zig_version"))
+            else if (std.mem.eql(u8, literal, "builtin") and rest < fields.len and
+                (std.mem.eql(u8, fields[rest], "zig_version") or std.mem.eql(u8, fields[rest], "zig_version_string")))
                 import_path.builtin
             else if (std.mem.eql(u8, literal, "root"))
                 // File zero owns test discovery, but the runner owns the root namespace.
