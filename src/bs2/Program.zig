@@ -8863,7 +8863,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     else
         info.ret_ty_ref;
     if (decl.linkage == .@"extern" or (decl.linkage == .@"export" and !info.inferred_error_set and
-        result_ref.toIndex() != null and p.tag(result_ref.toIndex().?) == .decl_val))
+        result_ref.toIndexAllowNone() != null and p.tag(result_ref.toIndex().?) == .decl_val))
     {
         if (result_ref == .void_type) return .plain_void;
         const elem = p.externType(result_ref, .value) catch |err| {

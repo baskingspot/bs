@@ -185,9 +185,12 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     const analysis = revision.analyze(Host{ .process = init }, &session, command);
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
-        if (session.diagnostic) |diag| {
-            const d = try revision.resolvePaths(diag);
-            try d.write(errors);
+        if (session.diagnostic != null) {
+            var i: usize = 0;
+            while (session.diagnosticAt(i)) |diag| : (i += 1) {
+                const d = try revision.resolvePaths(diag);
+                try d.write(errors);
+            }
         } else if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
         } else if (session.failed_decl) |decl| {
@@ -319,6 +322,7 @@ const Revision = struct {
     fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
         if (r.root.len == 0) return host.linkInputs(r, &command.build_lib);
         const basename = Dir.path.basename(r.root);
+        session.collect_export_errors = command == .build_obj;
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| tests: {
                 if (std.mem.eql(u8, basename, "std.zig")) {
@@ -453,22 +457,25 @@ const Revision = struct {
     fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
-        if (session.diagnostic) |diag| {
-            const d = try r.resolvePaths(diag);
-            var text: Io.Writer.Allocating = .init(r.arena);
-            try d.writeMessage(&text.writer);
-            const src_path = try wip.addString(d.file);
-            const notes = try r.arena.alloc(std.zig.ErrorBundle.ErrorMessage, d.notes.len);
-            for (notes, d.notes) |*dest, note| dest.* = .{
-                .msg = try wip.addString(note.message),
-                .src_loc = try wip.addSourceLocation(sourceLocation(if (note.file) |file| try wip.addString(file) else src_path, note)),
-            };
-            try wip.addRootErrorMessageWithNotes(.{
-                // Only the final newline belongs to writeMessage, not @compileError.
-                .msg = try wip.addString(std.mem.cutSuffix(u8, text.written(), "\n").?),
-                .notes_len = @intCast(notes.len),
-                .src_loc = try wip.addSourceLocation(sourceLocation(src_path, d)),
-            }, notes);
+        if (session.diagnostic != null) {
+            var i: usize = 0;
+            while (session.diagnosticAt(i)) |diag| : (i += 1) {
+                const d = try r.resolvePaths(diag);
+                var text: Io.Writer.Allocating = .init(r.arena);
+                try d.writeMessage(&text.writer);
+                const src_path = try wip.addString(d.file);
+                const notes = try r.arena.alloc(std.zig.ErrorBundle.ErrorMessage, d.notes.len);
+                for (notes, d.notes) |*dest, note| dest.* = .{
+                    .msg = try wip.addString(note.message),
+                    .src_loc = try wip.addSourceLocation(sourceLocation(if (note.file) |file| try wip.addString(file) else src_path, note)),
+                };
+                try wip.addRootErrorMessageWithNotes(.{
+                    // Only the final newline belongs to writeMessage, not @compileError.
+                    .msg = try wip.addString(std.mem.cutSuffix(u8, text.written(), "\n").?),
+                    .notes_len = @intCast(notes.len),
+                    .src_loc = try wip.addSourceLocation(sourceLocation(src_path, d)),
+                }, notes);
+            }
         } else if (err == error.CCompilationFailed and r.cc_errors.written().len != 0) {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
         } else if (r.linkHint(err)) |hint| {
@@ -581,12 +588,13 @@ test "listener retries publication after an edit, independent of earlier diagnos
         const Self = @This();
 
         leaf: ?[]const u8,
+        root: []const u8 = "pub fn main() u8 { return @import(\"lib.zig\").leaf(); }",
         full: bool = false,
         attempted: ?Digest = null,
 
         fn readSource(h: *Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
             if (std.mem.eql(u8, path, "src/app.zig")) {
-                return gpa.dupeSentinel(u8, "pub fn main() u8 { return @import(\"lib.zig\").leaf(); }", 0);
+                return gpa.dupeSentinel(u8, h.root, 0);
             }
             try testing.expectEqualStrings("src/lib.zig", path);
             return gpa.dupeSentinel(u8, h.leaf orelse return error.FileNotFound, 0);
@@ -683,6 +691,28 @@ test "listener retries publication after an edit, independent of earlier diagnos
     try testing.expect(!std.mem.eql(u8, &first, &failed));
     try testing.expectEqual(failed, retry);
     try testing.expectEqual(first, reverted);
+
+    // A failed object update must leave the previous executable intact.
+    const object = try cli.parse(args.allocator(), &.{ "build-obj", "src/app.zig", "--listen=-", "--cache-dir", "cache" });
+    var revision: Revision = .init(args.allocator(), object.build_obj.root);
+    var host: Replay = .{ .leaf = null, .root =
+        \\const bad = @compileError("apple");
+        \\export fn first() u8 { return bad; }
+        \\export fn good() u8 { return 7; }
+        \\export fn duplicate() u8 { return bad; }
+        \\export fn second() u8 { return 256; }
+    };
+    const result = try revision.update(&host, &session, object);
+    try testing.expect(result.artifact == null and host.attempted == null);
+    try testing.expect(session.state == .idle and session.committed.?.output == .implicit);
+    session.cancel(); // The bundle belongs to the revision.
+    const errors = result.errors;
+    try testing.expectEqual(2, errors.errorMessageCount());
+    for (errors.getMessages(), [_][]const u8{ "apple", "type 'u8' cannot represent integer value '256'" }, [_]u32{ 0, 4 }) |index, message, line| {
+        const err = errors.getErrorMessage(index);
+        try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
+        try testing.expectEqual(line, errors.getSourceLocation(err.src_loc).line);
+    }
 }
 
 test "check-only replies replace watches across failed updates and hash bytes after NUL" {

@@ -68,6 +68,9 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
+/// Object drivers may request up to 16 distinct sites in export order.
+collect_export_errors: bool = false,
+extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Optional caller storage for the declaration under analysis when no
 /// precise span exists. An empty or short buffer leaves failed_decl null.
 /// The result borrows this buffer until the next request or cancellation.
@@ -548,6 +551,34 @@ const Snapshot = struct {
         return file.declaration(file.program.decls.getIndex("start").?);
     }
 
+    // The object has already failed. Check only pending exports against the
+    // files in hand, without following demands or publishing any more units.
+    fn remainingExports(s: *Snapshot, session: *Session, pending: []const Work, temporary: *std.heap.ArenaAllocator) !void {
+        errdefer session.clearDiagnostic();
+        const a = s.arena.allocator();
+        const scratch = temporary.allocator();
+        for (pending) |work| {
+            const f = work.function;
+            if (f.decl.decl.linkage != .@"export") continue;
+            _ = temporary.reset(.retain_capacity);
+            s.files.reads_output_mode = false;
+            var evaluation = Comptime.init(session.gpa, scratch, a);
+            ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, f.quota);
+            var sema = Sema.init(scratch, a, &s.files, f.decl, &evaluation);
+            _ = sema.analyze(null) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                if (err == error.MissingFile) {
+                    s.files.missing = null;
+                    continue;
+                }
+                const d = sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse continue);
+                try session.appendDiagnostic(d);
+                if (1 + session.extra_diagnostics.items.len == 16) break;
+                continue;
+            };
+        }
+    }
+
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator, emission: Emission) !?Files.Need {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
@@ -711,7 +742,11 @@ const Snapshot = struct {
                         return s.files.missing.?;
                     }
                     if (err == error.UnsupportedTest) sema.reason = .unsupported_test;
+                    if (err == error.OutOfMemory) return err;
                     try session.saveFailure(&sema, err);
+                    if (session.collect_export_errors and s.output == .object and queue.selection == null and
+                        decl.linkage == .@"export" and session.diagnostic != null)
+                        try s.remainingExports(session, queue.work.values()[i + 1 ..], temporary);
                     return err;
                 };
             }
@@ -1976,8 +2011,27 @@ fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
     s.diagnostic = try borrowed.clone(s.gpa);
 }
 
+/// Borrows the primary and subsequent diagnostics for the same lifetime.
+pub fn diagnosticAt(s: *const Session, i: usize) ?Diagnostic {
+    if (i == 0) return s.diagnostic;
+    if (i > s.extra_diagnostics.items.len) return null;
+    return s.extra_diagnostics.items[i - 1];
+}
+
+fn appendDiagnostic(s: *Session, d: Diagnostic) !void {
+    // Several exports can fail at the same site in a shared dependency.
+    var i: usize = 0;
+    while (s.diagnosticAt(i)) |previous| : (i += 1) {
+        if (std.meta.eql(previous.location, d.location) and std.mem.eql(u8, previous.file, d.file)) return;
+    }
+    try s.extra_diagnostics.ensureUnusedCapacity(s.gpa, 1);
+    s.extra_diagnostics.appendAssumeCapacity(try d.clone(s.gpa));
+}
+
 fn clearDiagnostic(s: *Session) void {
     s.failed_decl = null;
+    for (s.extra_diagnostics.items) |extra| extra.deinit(s.gpa);
+    s.extra_diagnostics.clearAndFree(s.gpa);
     const d = s.diagnostic orelse return;
     d.deinit(s.gpa);
     s.diagnostic = null;

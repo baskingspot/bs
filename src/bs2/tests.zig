@@ -2595,6 +2595,85 @@ test "frontend errors and notes match Zig Debug even after releasing the input" 
     }
 }
 
+test "object diagnostics follow export order across a failed edit and revert" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const good = "export fn keep() u8 { return 7; }\n";
+    s.collect_export_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectEqual(null, try s.supplyAndGenerate(good));
+    const before = try s.finish();
+    defer gpa.free(before);
+
+    var source: Io.Writer.Allocating = .init(gpa);
+    defer source.deinit();
+    try source.writer.writeAll(good);
+    for (0..17) |i| try source.writer.print("export fn bad{d}() void {{ @compileError(\"bad{d}\"); }}\n", .{ i, i });
+    for ([_]usize{ 1, 16 }, [_]bool{ false, true }) |count, collect| {
+        s.collect_export_errors = collect;
+        _ = try s.request("obj.zig", null);
+        try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+        {
+            const bytes = try gpa.dupeSentinel(u8, source.written(), 0);
+            defer gpa.free(bytes);
+            try testing.expectError(error.ComptimeError, s.supply(bytes));
+        }
+        try testing.expect(s.state == .idle);
+        for (0..count) |i| {
+            const d = s.diagnosticAt(i).?;
+            try testing.expectEqual(i + 2, d.location.line);
+            var buf: [16]u8 = undefined;
+            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "bad{d}", .{i}), d.reason.lowering);
+        }
+        try testing.expect(s.diagnosticAt(count) == null);
+    }
+    _ = try s.request("obj.zig", null);
+    try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+    try testing.expectEqual(null, try s.supply(good));
+    try testing.expect(s.state == .relink);
+    const after = try s.finish();
+    defer gpa.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+}
+
+test "object diagnostics skip unavailable embeds and survive allocation failure atomically" {
+    const Scenario = struct {
+        fn run(a: Allocator) !void {
+            var s = Session.init(a);
+            defer s.deinit();
+            s.collect_export_errors = true;
+            _ = try s.request("obj.zig", null);
+            _ = s.supply(
+                \\export fn first() void { @compileError("first"); }
+                \\export fn lazy() usize { return @embedFile("data").len; }
+                \\export fn second(x: @Vector(4, u32)) @Vector(4, u32) { return -x; }
+                \\export fn third(x: [10]u8) void { _ = x; }
+            ) catch |err| {
+                try testing.expect(s.state == .idle);
+                if (err == error.OutOfMemory) {
+                    try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+                    return err;
+                }
+                try testing.expectEqual(error.ComptimeError, err);
+                try testing.expectEqual(1, s.diagnosticAt(0).?.location.line);
+                try testing.expectEqual(3, s.diagnosticAt(1).?.location.line);
+                try testing.expectEqual(4, s.diagnosticAt(2).?.location.line);
+                try testing.expectEqualStrings("arrays are not allowed as a parameter type", s.diagnosticAt(2).?.notes[0].message);
+                try testing.expect(s.diagnosticAt(3) == null);
+                s.cancel();
+                return testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+            };
+            return error.ExpectedDiagnostic;
+        }
+    };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{});
+}
+
 test "allocation failure cannot publish a partial frontend diagnostic" {
     const Scenario = struct {
         fn run(a: Allocator, source: [:0]const u8, expected: anyerror) !void {
