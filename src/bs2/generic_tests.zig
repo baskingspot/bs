@@ -16185,7 +16185,11 @@ test "generic nested slices check child alignment on both store and load" {
     defer s.deinit();
     const head =
         \\fn read(bytes: []align(16) u8) u8 { return bytes[0]; }
-        \\fn first(comptime T: type, rows: []const T) u8 { return read(rows[0]); }
+        \\fn first(comptime T: type, rows: []const T) u8 {
+        \\    const Child = @typeInfo(@TypeOf(rows)).pointer.child;
+        \\    if (Child != T) return 1;
+        \\    return read(rows[0]);
+        \\}
         \\export fn start() u8 {
         \\    var bytes: [1]u8
     ;

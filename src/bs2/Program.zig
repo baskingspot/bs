@@ -2644,6 +2644,16 @@ pub const Element = union(enum) {
             return .{ .child = .{ .integer = ptr.child }, .writable = !ptr.attrs.is_const, .alignment = ptr.attrs.alignment, .sentinel = ptr.sentinel, .optional = false };
         }
 
+        pub fn info(s: Slice) !pointer.Info {
+            if (s.optional or s.child != .integer) return error.UnsupportedSignature;
+            return .init(s.child.integer, .slice, .{
+                .is_const = !s.writable,
+                .is_volatile = false,
+                .allow_zero = false,
+                .alignment = s.alignment,
+            }, s.sentinel);
+        }
+
         pub fn sequenceType(s: Slice) Result.Slice {
             return .{ .elem = s.element(), .passing = .forSlice(!s.writable, s.sentinel != null), .alignment = s.alignment, .sentinel_bits = s.sentinel };
         }

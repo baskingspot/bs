@@ -65500,9 +65500,8 @@ const PointerPeer = struct {
             if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(addr.child orelse return error.UnsupportedSignature, addr.passing, null) };
         } else if (peer.elem == .slice) blk: {
-            const slice = peer.elem.slice;
-            if (peer.facts.len != null or slice.optional or slice.child != .integer) return error.UnsupportedSignature;
-            break :blk .{ .pointer = try pointer.Info.init(slice.child.integer, .slice, .{ .is_const = !slice.writable, .is_volatile = false, .allow_zero = false }, slice.sentinel) };
+            if (peer.facts.len != null) return error.UnsupportedSignature;
+            break :blk .{ .pointer = try peer.elem.slice.info() };
         } else blk: {
             if (peer.elem != .scalar or peer.elem.scalar == .optional) return error.UnsupportedSignature;
             if (peer.facts.len) |len| break :blk .{ .array = .{ .ty = .{ .len = len, .elem = peer.elem.scalar }, .sentinel = peer.facts.sentinel } };
@@ -81090,10 +81089,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (ty.layer == .slot) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .optional } };
                 if (ty.layer == .optional) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .payload } };
                 if (ty.elem == .record) return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(ty.elem.record.file).?, .ty = ty.elem.record } } };
-                const slice = ty.elem.slice;
-                if (slice.child != .integer) return error.UnsupportedSignature;
-                const ptr = try pointer.Info.init(slice.child.integer, .slice, .{ .is_const = !slice.writable, .is_volatile = false, .allow_zero = false }, slice.sentinel);
-                return .{ .type_value = .{ .pointer = ptr } };
+                return .{ .type_value = .{ .pointer = try ty.elem.slice.info() } };
             }
             if (ty.layer == .optional) return error.UnsupportedExpression;
             if (std.mem.eql(u8, name, "size")) return .{ .pointer_size = .one };
@@ -81178,7 +81174,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return switch (a.elem) {
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
-                .slice => |slice| .{ .type_value = .{ .pointer = try pointer.Info.init(slice.child.integer, .slice, .{ .is_const = !slice.writable, .is_volatile = false, .allow_zero = false }, slice.sentinel) } },
+                .slice => |slice| .{ .type_value = .{ .pointer = try slice.info() } },
                 else => unreachable,
             };
         }
