@@ -377,6 +377,32 @@ test "a method follows a sibling namespace alias through re-exports and edits" {
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
 }
 
+test "an imported constant calls its callback field without an implicit receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const Make = *const fn ([]const u8) Product;
+        \\const Table = struct { make: Make };
+        \\const Product = struct {
+        \\    n: usize,
+        \\    pub fn read(self: Product) u8 { return @intCast(self.n); }
+        \\};
+        \\fn count(bytes: []const u8) Product { return .{ .n = bytes.len }; }
+        \\fn twice(bytes: []const u8) Product { return .{ .n = 2 * bytes.len }; }
+        \\pub const table = Table{ .make =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const product = @import("api.zig").table.make("abcde");
+        \\export fn start() u8 { return product.read(); }
+        },
+        .{ .path = "api.zig", .bytes = api ++ " count };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 5);
+    files[1].bytes = api ++ " twice };";
+    try tests.checkFiles(&s, &files, "start", 10);
+}
+
 test "a selected record constant supplies a callback receiver without a local copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

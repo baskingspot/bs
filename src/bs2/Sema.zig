@@ -83724,6 +83724,16 @@ fn expectedTuple(s: *Sema, node: Ast.Node.Index, value: Local) anyerror {
     return s.typeDiagnostic(node, "expected a tuple, found '{s}'", .{try s.argumentTypeName(value)}, &.{});
 }
 
+fn recordCallback(s: *Sema, record: RecordValue, member: []const u8, base: Inst.Ref, i: Inst.Index) !?FunctionPointer {
+    for (record.ty.fields) |f| {
+        if (f.ty != .callback or !std.mem.eql(u8, f.name, member)) continue;
+        const value = try s.recordField(record, f, base, i.toRef());
+        if (value != .function_pointer) return error.ExpectedFunction;
+        return value.function_pointer;
+    }
+    return null;
+}
+
 // Resolve the callee before reserving the scratch for argument lowering.
 // Calls through a pointer can finish here without a direct declaration.
 fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, args: *CallOperands, storage: *CallStorage, resolved: *ResolvedCall) anyerror!?CallResult {
@@ -84063,12 +84073,9 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 try s.checkSliceMember(i, obj, member);
                 return error.UnsupportedExpression;
             }
-            for (obj.record.ty.fields) |f| {
-                if (f.ty != .callback or !std.mem.eql(u8, f.name, member)) continue;
-                const value = try s.recordField(obj.record, f, call.data.obj_ptr, i.toRef());
-                if (value != .function_pointer) return error.ExpectedFunction;
+            if (try s.recordCallback(obj.record, member, call.data.obj_ptr, i)) |fp| {
                 args.refs = try p.arguments(call.end, call.data.flags.args_len, buf);
-                const result = try s.indirectCall(value.function_pointer, i, args, depth, call_context);
+                const result = try s.indirectCall(fp, i, args, depth, call_context);
                 return result;
             }
             receiver = obj.record;
@@ -84289,11 +84296,17 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
             // A file receiver's initializer may have diagnosed its own call.
             if (s.diagnostic != null) return failure;
-            if (failure == error.UnknownFunction and p.tag(i) == .field_call and receiver != null and target.start == .decl) {
-                if (s.recordOwner(receiver.?.ty)) |owner| {
-                    try s.missingRecordMethod(i, owner, target.start.decl);
-                    return failure;
+            if (failure == error.UnknownFunction and p.tag(i) == .field_call and receiver != null) {
+                const call = p.zir.extraData(Inst.FieldCall, d.pl_node.payload_index).data;
+                const member = p.zir.nullTerminatedString(call.field_name_start);
+                // Imported constants acquire their receiver only during resolution.
+                if (target.fields.len != 0) {
+                    if (try s.recordCallback(receiver.?, member, call.obj_ptr, i)) |fp| return try s.indirectCall(fp, i, args, depth, call_context);
                 }
+                if (target.start == .decl) if (s.recordOwner(receiver.?.ty)) |owner| {
+                    try s.missingRecordMethod(i, owner, member);
+                    return failure;
+                };
             }
             if (failure == error.UnknownFunction and scope == .file_namespace and namespace_receiver != null and namespace_receiver.? == .incomplete_pointer) {
                 if (try s.pointerCallback(scope.file_namespace, namespace_receiver.?.incomplete_pointer.ptr, target.start.decl)) |fp| {
