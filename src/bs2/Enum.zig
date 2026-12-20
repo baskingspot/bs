@@ -9,10 +9,20 @@ const Int = @import("types").Int;
 const Number = @import("wide_literal").Number;
 
 const Files = @import("Files.zig");
+const Program = @import("Program.zig");
 
 const Enum = @This();
 
-pub const Key = struct { file: *const Files.File, index: Inst.Index, capture: ?Int };
+pub const Key = struct {
+    file: *const Files.File,
+    index: Inst.Index,
+    capture: ?union(enum) { integer: Int, scope: *const Program.Enclosing },
+
+    pub fn scope(key: Key) ?*const Program.Enclosing {
+        const captured = key.capture orelse return null;
+        return if (captured == .scope) captured.scope else null;
+    }
+};
 
 pub const Reification = struct {
     site: Key,

@@ -10010,7 +10010,17 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const i = info.ret_ty_body[0];
         if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.parentSelf(i.toRef())) |r| return .{ .record = r };
-            const arg = try c.factory.capture(p, slot);
+            const arg = blk: {
+                const f = c.factory;
+                if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (f.parent) |parent| {
+                    if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), i)) |name| {
+                        const alias = try resolver.factoryAliasArgument(parent, name);
+                        if (alias == .type_arg and alias.type_arg == .ref) return .{ .scalar = try alias.type_arg.scalar() };
+                        break :blk alias;
+                    }
+                };
+                break :blk try f.capture(p, slot);
+            };
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, false);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi and arg == .type_arg) if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
@@ -10929,9 +10939,12 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         };
         if (context) |c| if (c.factory.nominal == null) if (arg: {
             const f = c.factory;
-            // A nested union captures its own declaration by name, not by parameter slot.
-            if (@TypeOf(resolver) != @TypeOf(null) and f.parent != null and p.data(f.owner).extended.opcode == .union_decl and try f.isSelf(p, ref))
-                break :arg Argument{ .inline_union = .{ .file = resolver.file, .index = f.owner } };
+            // A nested container captures its own declaration by name, not by parameter slot.
+            if (@TypeOf(resolver) != @TypeOf(null) and f.parent != null) switch (p.data(f.owner).extended.opcode) {
+                .union_decl => if (try f.isSelf(p, ref)) break :arg Argument{ .inline_union = .{ .file = resolver.file, .index = f.owner } },
+                .enum_decl => if (try f.isSelf(p, ref)) break :arg Argument{ .inline_enum = try resolver.selfEnum(resolver.enclosing.?) },
+                else => {},
+            };
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and decl.linkage == .normal and param_body.len == 2 and ref == param_body[0].toRef()) {
                 if (f.parent) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), param_body[0])) |name|
                     break :arg Argument{ .type_arg = try resolver.factoryAlias(parent, name) };

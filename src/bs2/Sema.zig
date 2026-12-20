@@ -3221,16 +3221,18 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
             const decl = p.zir.getEnumDecl(field_owner.?);
             // A local enum can capture its enclosing function's integer type.
             // Copy the type, never the caller's IR refs, into this evaluation.
-            for (decl.captures) |capture| {
+            // Factory enums resolve nested captures through their own scope.
+            if (s.caller.enclosing.?.factory == null) for (decl.captures) |capture| {
                 if (capture.tag == .decl_ref) {
                     // fileEnum verified that the captured declaration owns
                     // this enum. Its members exist before the tag is known.
                     try s.registerLocal(.{ .name = p.zir.nullTerminatedString(capture.unwrap().decl_ref), .owner = field_owner.?, .decls = decl.decls, .captures = decl.captures });
                     continue;
                 }
+                if (capture.tag == .decl_val) continue;
                 const ref = capture.unwrap().instruction.toRef();
                 try s.locals.put(s.arena, ref, parent.locals.get(ref).?);
-            }
+            };
             if (decl.tag_type_body) |body| {
                 if (body[body.len - 1] == root) break :blk decl.arg_baseline_src_node;
                 // AstGen uses the enum declaration as the result location of a tag initializer.
@@ -4293,7 +4295,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             // @field captures its type operand by reference.
             if (capture == .decl_ref) {
                 try p.checkDecl(decl);
-                return .{ .enum_type = try s.factoryReifiedEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
+                return .{ .enum_type = try s.factoryEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
             }
             if (enclosing.factory) |f| if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
                 return .{ .record_type = .{ .record = record, .symbol = enclosing.prefix } };
@@ -19479,7 +19481,7 @@ const NamedParams = struct {
         const def: TypeDefinition = if (sibling) |index| blk: {
             const decl = p.zir.getDeclaration(index);
             try p.checkDecl(decl);
-            if (enclosing.?.factory != null) if (try s.factoryReifiedEnum(params.file, enclosing.?, decl)) |ty|
+            if (enclosing.?.factory != null) if (try s.factoryEnum(params.file, enclosing.?, decl)) |ty|
                 return .{ .value = .{ .enum_type = ty } };
             const child = namespace.container(&p.zir, decl) orelse return error.UnsupportedSignature;
             break :blk .{ .file = params.file, .ref = child.toRef() };
@@ -21445,7 +21447,8 @@ const NamedParams = struct {
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = tag } } else .{ .integer = tag } };
     }
 
-    fn selfEnum(params: *const NamedParams, scope: Program.Enclosing) !*const Enum {
+    pub fn selfEnum(params: *const NamedParams, scope: Program.Enclosing) !*const Enum {
+        if (scope.factory != null) if (params.sema.factory_enums.get(scope.prefix)) |ty| return ty;
         if (scope.source != null) return params.sema.fileEnum(params.file, scope.owner, null);
         return params.sema.observedEnum(params.file, scope.owner, scope.prefix[params.file.path.len + 1 ..]);
     }
@@ -22752,7 +22755,7 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
         decl.symbol = try s.symbols.print("{s}:{s}", .{ file.path, name });
         break :blk decl;
     } else if (file == s.file) s.caller else return error.UnsupportedEnum;
-    owner.enclosing = .{ .owner = key.index, .prefix = owner.symbol, .source = null, .factory = null };
+    owner.enclosing = if (key.scope()) |scope| scope.* else .{ .owner = key.index, .prefix = owner.symbol, .source = null, .factory = null };
     return s.evaluate(owner, body[body.len - 1], p.zir.getEnumDecl(key.index).src_node);
 }
 
@@ -22868,7 +22871,7 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     if (tag.bits() > 64) return error.UnsupportedEnum;
     const values = try s.reifiedTags(args.field_values, tag);
     if (empty and values.len != 0) return error.TypeMismatch;
-    const key: Enum.Key = .{ .file = s.file, .index = i, .capture = if (empty) null else tag };
+    const key: Enum.Key = .{ .file = s.file, .index = i, .capture = if (empty) null else .{ .integer = tag } };
     const input: Enum.Reification = .{ .site = key, .nonexhaustive = mode == .nonexhaustive, .labels = labels, .values = values };
     const pool = &s.evaluation.reified_enums;
     if (pool.get(input)) |ty| return ty;
@@ -22974,7 +22977,13 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, supplied_name: ?[]
         const t = local.type_value;
         break :blk if (t == .layout_int) t.layout_int else try t.integer();
     };
-    const key: Enum.Key = .{ .file = file, .index = i, .capture = capture };
+    return s.declaredEnum(.{ .file = file, .index = i, .capture = if (capture) |int| .{ .integer = int } else null }, supplied_name);
+}
+
+fn declaredEnum(s: *Sema, key: Enum.Key, supplied_name: ?[]const u8) anyerror!*const Enum {
+    const file = key.file;
+    const p = &file.program;
+    const i = key.index;
     if (s.resolved_enums.get(key)) |ty| return ty;
     // An expanded call shares this table, but not the comptime wrapper's
     // outer locals. Keep the signature's borrowed identity in the table.
@@ -24997,15 +25006,27 @@ fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_sets.Set {
     return set;
 }
 
-fn factoryReifiedEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl) !?*const Enum {
+fn factoryEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl) !?*const Enum {
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const p = &file.program;
     const root = (try p.result(decl.value_body.?)).toIndex() orelse return null;
-    if (p.tag(root) != .call and p.tag(root) != .field_call) return null;
+    const declared = p.tag(root) == .extended and p.data(root).extended.opcode == .enum_decl;
+    if (!declared and p.tag(root) != .call and p.tag(root) != .field_call) return null;
     // Each specialization owns its constant. Repeated parameter lookups in
     // this lowering share its evaluation and the original dependency reads.
     const key = try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(decl.name));
     if (s.factory_enums.get(key)) |ty| return ty;
+    if (declared) {
+        if (scope.factory == null or file != s.file) return null;
+        const parent = try s.arena.create(Program.Enclosing);
+        parent.* = scope;
+        const child = try s.armScope(parent, decl, root);
+        const info = p.zir.getEnumDecl(root);
+        try s.checkBackingBody(file, info.arg_baseline_src_node, info.tag_type_body);
+        const ty = try s.declaredEnum(.{ .file = file, .index = root, .capture = .{ .scope = child } }, null);
+        try s.factory_enums.put(s.arena, key, ty);
+        return ty;
+    }
     _ = try p.scalarBody(decl.value_body.?);
     const result = try s.scopedTypeCall(file, scope, decl, root, 0);
     const value = result orelse return null;
@@ -33199,6 +33220,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             }
             const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
             if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
+            if (obj == .enum_type) return try s.enumField(inst, obj.enum_type, name);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) {
@@ -39926,6 +39948,8 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
 fn nestedEnum(s: *Sema, ref: Inst.Ref) !?*const Enum {
     const child = try s.nestedContainer(ref, 0) orelse return null;
     if (s.file.program.data(child).extended.opcode != .enum_decl) return null;
+    if (s.caller.enclosing) |scope| if (scope.owner == child and scope.factory != null)
+        return s.factory_enums.get(scope.prefix) orelse error.UnsupportedEnum;
     const enumeration = try s.fileEnum(s.file, child, null);
     return enumeration;
 }
@@ -39968,6 +39992,7 @@ fn nestedContainer(s: *Sema, ref: Inst.Ref, depth: u32) !?Inst.Index {
 }
 
 fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
+    if (ty.key.scope()) |scope| return .{ .factory = scope };
     if (ty.name != null) return .{ .file_namespace = try ty.namespace(s.files) };
     return s.containerMethodScope(ty.key.file.path, ty.key.index);
 }
@@ -69768,7 +69793,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 if (try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), try p.declName(ref))) |index| {
                     const decl = p.zir.getDeclaration(index);
                     try p.checkDecl(decl);
-                    if (try s.factoryReifiedEnum(s.file, scope, decl)) |ty| try s.bindConst(ref, .{ .enum_type = ty });
+                    if (try s.factoryEnum(s.file, scope, decl)) |ty| try s.bindConst(ref, .{ .enum_type = ty });
                 }
             } else if (scope.source == null and p.tag(scope.owner) == .extended and p.data(scope.owner).extended.opcode == .enum_decl) {
                 var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };

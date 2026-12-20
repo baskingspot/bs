@@ -32,6 +32,37 @@ test "a nested method resolves qualified enum and error types through its parent
     , "start", 42);
 }
 
+test "nested method calls a sibling enum method with the factory's captured width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    const bits = if (T == u8) 4 else 8;
+        \\    return struct {
+        \\        const Delta = @Int(.signed, bits);
+        \\        const Code = enum(@Int(.unsigned, bits)) {
+        \\            mid = (1 << (bits - 1)) - 1,
+        \\            high = (1 << bits) - 2,
+        \\            _,
+        \\            fn number(self: Code) Delta {
+        \\                return @bitCast(@backingInt(self) -% @backingInt(Code.mid));
+        \\            }
+        \\        };
+        \\        const Entry = struct {
+        \\            offset: i32,
+        \\            fn limit(self: Entry) i32 { return self.offset + comptime Code.high.number(); }
+        \\        };
+        \\    };
+        \\}
+        \\fn limit(comptime T: type) i32 {
+        \\    const R = Table(T);
+        \\    const e: R.Entry = .{ .offset = 2 };
+        \\    return e.limit();
+        \\}
+        \\export fn start() i32 { return limit(u8) + limit(u16); }
+    , "start", 138);
+}
+
 test "an inferred tuple forwards a constant enum pointer through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();
