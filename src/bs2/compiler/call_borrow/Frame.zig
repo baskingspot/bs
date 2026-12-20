@@ -146,6 +146,19 @@ pub const StderrLoan = struct {
     success: Ref,
     after: ?Ref = null,
 
+    // An inline return runs its defers before carrying a flag through the
+    // loop header. The post-loop test cannot take the return arm on normal
+    // exhaustion unless some live transfer supplied a nonzero flag.
+    fn returnTest(scope: StderrLoan, f: ir.Function, exit: Ref) ?ir.Branch {
+        const end = f.blocks[exit].exit;
+        if (end != .branch) return null;
+        const b = end.branch;
+        if (b.op != .neq or f.values[b.rhs].kind != .constant or f.values[b.rhs].kind.constant != 0) return null;
+        const flag = f.values[b.lhs].kind;
+        if (flag != .loop_param or flag.loop_param.entry < scope.success or flag.loop_param.back + 1 != exit) return null;
+        return b;
+    }
+
     // Follow the actual success edge through loops, early returns and lowered
     // defers. An exit reachable without releasing this receiver defeats the loan.
     pub fn released(scope: StderrLoan, scratch: Allocator, f: ir.Function, bindings: anytype) !bool {
@@ -174,8 +187,22 @@ pub const StderrLoan = struct {
             switch (block.exit) {
                 .ret => return false,
                 .trap => {},
-                .branch => |b| try work.appendSlice(scratch, &.{ b.yes, b.no }),
-                inline .jump, .enter, .repeat => |j| try work.append(scratch, j.target),
+                .branch => |b| {
+                    if (scope.returnTest(f, i) == null) try work.append(scratch, b.yes);
+                    try work.append(scratch, b.no);
+                },
+                .jump => |j| try work.append(scratch, j.target),
+                .enter, .repeat => |j| {
+                    try work.append(scratch, j.target);
+                    // Follow the nonzero arm here, even if we already saw
+                    // the header via a zero-valued entry or back edge.
+                    const first = f.blocks[j.target - 1].end;
+                    const test_edge = scope.returnTest(f, f.values[first].kind.loop_param.back + 1) orelse continue;
+                    if (test_edge.lhs < first or test_edge.lhs - first >= j.len) continue;
+                    const src = f.arguments[j.start + (test_edge.lhs - first)];
+                    if (src == test_edge.lhs or (f.values[src].kind == .constant and f.values[src].kind.constant == 0)) continue;
+                    try work.append(scratch, test_edge.yes);
+                },
             }
         }
         return true;

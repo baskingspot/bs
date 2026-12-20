@@ -12462,6 +12462,16 @@ test "expanded stderr loan ends on every success path with the same receiver" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = expanded ++ "return lock.file_writer.buffer[1]; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    const loop = "for (lock.file_writer.buffer) |byte| { if (byte == 42) return byte; } ";
+    files[0].bytes = expanded ++ "defer io.unlockStderr(); " ++ loop ++ "return 0; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = expanded ++ loop ++ "io.unlockStderr(); return 0; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    const nested = "for (lock.file_writer.buffer) |_| { " ++ loop ++ "} ";
+    files[0].bytes = expanded ++ "defer io.unlockStderr(); " ++ nested ++ "return 0; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = expanded ++ nested ++ "io.unlockStderr(); return 0; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     inline for (.{
         "_ = other;",
         "defer other.unlockStderr();",
