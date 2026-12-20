@@ -13,6 +13,45 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "named comptime arrays specialize factory methods by contents and integer" {
+    const source =
+        \\const Pair = [2]u64;
+        \\const a = Pair{ 10, 0x100000003 };
+        \\const A = Make(a, 2);
+        \\const B = Make(b, 2);
+        \\const C = Make(a, 5);
+        \\const copy = Pair{ 10, 0x100000003 };
+        \\const D = Make(copy, 2);
+        \\fn Make(comptime pair: Pair, offset: comptime_int) type {
+        \\    return struct {
+        \\        pub fn read() u64 { return pair[1] + offset; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (A.read() != 0x100000005 or C.read() != 0x100000008) return 1;
+        \\    if (A != D or A == B or A == C) return 2;
+        \\    if (D.read() != A.read()) return 3;
+        \\    return @intCast(B.read());
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = source ++ "const b = Pair{ 10, 3 };";
+    const second = source ++ "const b = Pair{ 10, 7 };";
+    try tests.checkSource(&s, first, "start", 5);
+    // Equal arrays share one method, even under different declaration names.
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try tests.checkSource(&s, first, "start", 5);
+    try testing.expectEqual(4, s.committed.?.reused);
+    // The caller compares B's type, so only A.read and C.read survive the edit.
+    try tests.checkSource(&s, second, "start", 9);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = [2]u32; const b = Other{ 10, 7 };", "start"));
+    try tests.checkSource(&s, source ++ "const b = Pair{ 10, 0x100000003 };", "start", 2);
+    try tests.checkSource(&s, first, "start", 5);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "integer constructor takes the bit width of an inferred parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

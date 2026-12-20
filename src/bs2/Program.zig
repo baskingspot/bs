@@ -5272,6 +5272,7 @@ pub const Argument = union(enum) {
     record_slice: RecordSlice,
     // A T or present ?T with T an optional many pointer. The outer null is .singleton.
     many_payload: union(enum) { address: u64, literal: []const u8 },
+    array_arg: struct { ty: FixedArray, bytes: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     enum_table: struct { param: usize, len: usize, bytes: []const u8 },
     captured_enum: @FieldType(Option.Value, "tag"),
@@ -5438,6 +5439,7 @@ pub const Argument = union(enum) {
                 for (x.lanes, b.vector_arg.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
                 break :blk true;
             },
+            .array_arg => |x| b == .array_arg and std.meta.eql(x.ty, b.array_arg.ty) and std.mem.eql(u8, x.bytes, b.array_arg.bytes),
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_table => |x| b == .enum_table and x.param == b.enum_table.param and x.len == b.enum_table.len and std.mem.eql(u8, x.bytes, b.enum_table.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
@@ -5551,6 +5553,7 @@ pub const Argument = union(enum) {
             if (arg.* == .string) arg.string.base = try arena.dupe(u8, arg.string.base);
             if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .many_payload and arg.many_payload == .literal) arg.many_payload.literal = try arena.dupe(u8, arg.many_payload.literal);
+            if (arg.* == .array_arg) arg.array_arg.bytes = try arena.dupe(u8, arg.array_arg.bytes);
             if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
             if (arg.* == .captured_enum) {
                 arg.captured_enum.owner = try arena.dupe(u8, arg.captured_enum.owner);
@@ -6794,9 +6797,7 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
     return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
 }
 
-// Scalar projections never intern the returned type. Check the complete
-// array literal, retaining only its shape: reading its value must still fail.
-fn projectionArray(p: *const Program, expected: FixedArray, ref: Inst.Ref) !Argument {
+fn factoryArrayOperands(p: *const Program, expected: FixedArray, ref: Inst.Ref) ![]const Inst.Ref {
     const decl = p.decls.get(try p.declName(ref)) orelse return error.UnknownNamespace;
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.TypeMismatch;
     try p.checkDecl(decl);
@@ -6810,8 +6811,7 @@ fn projectionArray(p: *const Program, expected: FixedArray, ref: Inst.Ref) !Argu
         .decl_val, .validate_array_init_ty, .array_init_elem_type, .int, .negate, .array_init => {},
         else => return error.UnsupportedExpression,
     };
-    for (array.init.operands) |item| _ = try p.scalarOption(expected.elem, item);
-    return .{ .inferred_array = .{ .ty = expected, .mode = .value, .sentinel = null, .alignment = null, .allow_zero = false } };
+    return array.init.operands;
 }
 
 pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, arena: Allocator, call: generic.Call) !?Factory {
@@ -6828,7 +6828,9 @@ pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, ar
             if (expr.len != 2 or expr[0].toRef() != ref or p.tag(expr[0]) != .decl_val) return null;
             const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return error.UnknownNamespace;
             const array = try Signature.arrayAlias(callee, alias) orelse return error.UnsupportedSignature;
-            arg.* = try p.projectionArray(array, ref);
+            // Scalar projections check every element but never intern the returned type.
+            for (try p.factoryArrayOperands(array, ref)) |item| _ = try p.scalarOption(array.elem, item);
+            arg.* = .{ .inferred_array = .{ .ty = array, .mode = .value, .sentinel = null, .alignment = null, .allow_zero = false } };
             continue;
         }
         if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
@@ -6875,6 +6877,20 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             if (param.isEnumLiteralArgument() and p.tag(arm[0]) == .decl_val) {
                 const constant = p.decls.get(try p.declName(arm[0].toRef())) orelse return null;
                 arg.* = .{ .enum_arg = try p.constantEnumLiteral(constant) orelse return null };
+                continue;
+            }
+            if (p.tag(arm[0]) == .decl_val) {
+                if (param.optional or callee.tag(param.ty.ref.toIndex().?) != .decl_val) return null;
+                const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return null;
+                const array = try Signature.arrayAlias(callee, alias) orelse return null;
+                const operands = try p.factoryArrayOperands(array, arm[0].toRef());
+                const bytes = try arena.alloc(u8, array.layout().size);
+                const stride = array.elem.layout().size;
+                for (operands, 0..) |item, i| {
+                    if (item == .undef) return error.UnsupportedExpression;
+                    try constant_data.write(p, bytes[i * stride ..][0..stride], array.elem, item);
+                }
+                arg.* = .{ .array_arg = .{ .ty = array, .bytes = bytes } };
                 continue;
             }
             if (p.tag(arm[0]) != .decl_literal) return null;
@@ -8874,7 +8890,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
+            .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

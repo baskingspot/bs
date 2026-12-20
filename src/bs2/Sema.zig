@@ -4333,8 +4333,8 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             else
                 try s.inlineString(.{ .literal = str.view() }),
             .enum_table => |a| .{ .sequence = try s.enumTable(.{ .ty = f.args[a.param].inline_enum, .len = a.len, .bytes = a.bytes }) },
-            .vector_array_arg => |a| blk: {
-                const elem = a.ty.element();
+            inline .array_arg, .vector_array_arg => |a, tag| blk: {
+                const elem: Program.Element = if (tag == .array_arg) .{ .scalar = a.ty.elem } else a.ty.element();
                 const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
                 break :blk .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.ty.len }, usize_type), .array = true } };
             },
@@ -8100,7 +8100,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_enum => |ty| .{ .enum_type = ty },
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void => unreachable, // Only factory captures.
+            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -79744,7 +79744,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .factory_type, .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .vector => {},

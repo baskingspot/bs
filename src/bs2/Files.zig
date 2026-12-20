@@ -399,8 +399,8 @@ pub const Decl = struct {
                     try name.writer.print("*{d}:{d}:{s}{d}:{s}", .{ @intFromBool(field.writable), r.file.len, r.file, r.name.len, r.name });
                 };
             },
-            .vector_array_arg => |a| {
-                try writeType(&name.writer, .{ .vector_array = a.ty });
+            inline .array_arg, .vector_array_arg => |a, tag| {
+                try writeType(&name.writer, if (tag == .array_arg) .{ .array = .{ .ty = a.ty, .sentinel = null } } else .{ .vector_array = a.ty });
                 try name.writer.print("={x}:", .{a.bytes});
             },
             .enum_table => |a| try name.writer.print("e{d}:{d}:{x}:", .{ a.param, a.len, a.bytes }),
