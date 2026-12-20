@@ -10099,6 +10099,38 @@ test "a checked dispatch can consume a caller-backed message slice through an ex
     try tests.checkSource(&s, head ++ "dispatch(&b, h); b.bytes[0] -= 3;" ++ tail, "start", 39);
 }
 
+test "an expanded writer with a local handle rechecks escaping addresses" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Writer = struct {
+        \\    n: u8,
+        \\    inline fn send(w: *Writer, h: Handle, data: []const u8) void {
+        \\        put(w, h, data);
+        \\    }
+        \\};
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var w = Writer{ .n = 0 };
+        \\    var sink = Writer{ .n = 7 };
+        \\    var data = [_]u8{35};
+        \\    w.send(.{ .ctx = &sink }, &data);
+        \\    return w.n;
+        \\}
+        \\fn put(w: *Writer, h: Handle, data: []const u8) void {
+        \\    const src: *Writer = @ptrCast(@alignCast(h.ctx));
+        \\    w.n = src.n + data[0];
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    const escape = head ++ "saved = @intFromPtr(w); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded loop forwards bytes but cannot publish the writer through a handle" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };

@@ -440,12 +440,16 @@ pub const Request = union(enum) { expression: Node, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 
 // Large explicit branch quotas often mean more distinct calls to lower.
+pub fn loweringLimit(ctx: *const Comptime) u32 {
+    return std.math.clamp(ctx.quota, 1024, 8192);
+}
+
 // Only grant the increase once, even across speculative quota restores.
 // Each graph can own virtual memory, so an unbounded quota cannot buy
 // unbounded graph construction.
 fn chargeLowering(ctx: *Comptime) !void {
     if (ctx.remaining == 0) {
-        const limit = @min(ctx.quota, 4096);
+        const limit = ctx.loweringLimit();
         if (limit <= ctx.lowering_limit) return error.BudgetExceeded;
         ctx.remaining = limit - ctx.lowering_limit;
         ctx.lowering_limit = limit;

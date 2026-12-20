@@ -25618,11 +25618,8 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if (value == .tagged_field) value = try s.fieldDiscriminant(value);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
     if (value == .type_info) return s.inlineString(.{ .literal = @tagName(try typeId(value.type_info.*)) });
-    if (value == .union_value) {
-        const v = value.union_value;
-        const tag = v.ty.tag orelse return error.TypeMismatch;
-        return s.inlineString(.{ .literal = tag.fields.keys()[v.active] });
-    }
+    if (knownTag(value)) |tag| return s.inlineString(.{ .literal = tag.ty.fields.keys()[tag.index] });
+    if (value == .union_slot) value = try s.enumValue(i, value.union_slot.ty.tag orelse return error.TypeMismatch, value);
     const ty = enumOfValue(value) orelse return error.TypeMismatch;
     const fields = ty.fields;
     const tag = ty.tag;
@@ -58333,7 +58330,10 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .tagged_field => |v| if (v.writable) {
                 element.* = try s.snapshotVariant(v.ptr, v.offset, v.ty, v.borrows_local);
             },
-            .union_slot, .captured_error, .error_identity, .error_literal, .type_info => {},
+            .union_slot => |slot| if (slot.writable) {
+                element.* = try s.unionCopy(slot);
+            },
+            .captured_error, .error_identity, .error_literal, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
@@ -58413,7 +58413,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
-        .tagged_field => |v| {
+        inline .tagged_field, .union_slot => |v| {
             if (is_comptime) return error.RuntimeArgument;
             if (v.borrows_local) frame.local.data = true;
             needs_expansion = true;
@@ -60787,18 +60787,19 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
-    fn forwardsBytes(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, result: Program.Result) bool {
-        if (result != .plain_void and result != .error_void) return false;
-        if (a.records.items.len != 2 or proof.required.count() != 1) return false;
+    fn writerLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, result: Program.Result, has_receiver: bool) enum { none, bytes, frame } {
+        if (result != .plain_void and result != .error_void) return .none;
+        if (a.records.items.len != 2 or proof.required.count() != 1) return .none;
         const index: usize = @intFromBool(a.records.items[0].value_slot == null);
         const handle = a.records.items[index];
         const writer = a.records.items[1 - index];
-        const slot = handle.value_slot orelse return false;
-        if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return false;
-        if (!writer.owned or !writer.local_address or writer.local or !writer.writable or writer.temporary_slot != null) return false;
-        const ptr = a.inputs[writer.address_slot orelse return false];
-        if (s.values.items[ptr].kind != .alloc) return false;
-        return proof.forwardsBytes(a.inputs[slot], ptr);
+        const slot = handle.value_slot orelse return .none;
+        if (!proof.required.isSet(slot) or handle.writable or handle.ty == null) return .none;
+        if (!writer.owned or !writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
+        const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
+        if (s.values.items[ptr].kind != .alloc) return .none;
+        if (!writer.local and proof.forwardsBytes(a.inputs[slot], ptr)) return .bytes;
+        return if (handle.local) .frame else .none;
     }
 
     // The only short-lived inputs are whole allocations in this frame.
@@ -62072,7 +62073,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (delegated) {
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
-        } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result) and !frame.forwardsBytes(s, proof, sig.result)) {
+        } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) loan: {
+            switch (frame.writerLoan(s, proof, sig.result, pending.has_receiver)) {
+                .none => {},
+                .bytes => break :loan,
+                .frame => {
+                    // A local context may hold another local address until this
+                    // frame returns. Recheck both stack and incoming addresses
+                    // against the resolved calls, including on replay.
+                    s.retention.lent_inputs = .full;
+                    if (s.retention.check_frame == null) s.retention.check_frame = check.?;
+                    check = null;
+                    break :guarded;
+                },
+            }
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
             if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null)) {
@@ -64515,7 +64529,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         }
         // Like an inline call, the returned namespace depends on the whole
         // body. Rebuild it on each revision before replaying its methods.
-        if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
+        if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
         return .{ .factory = e };
     }
@@ -64597,7 +64611,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
-        if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
+        if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
         if (kind == .function and spec.?.result == .prototype and !returns_type_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;

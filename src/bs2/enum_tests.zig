@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tuple forwards a runtime union tag beside a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = union(enum) { a: u8, longer: u32 };
+        \\fn first(args: anytype) u8 {
+        \\    return @tagName(args[0])[0] + args[1][0];
+        \\}
+        \\fn read(flag: bool, bytes: []const u8) u8 {
+        \\    const tokens = [_]Token{ .{ .a = 5 }, .{ .longer = 15 } };
+        \\    const token = tokens[@intFromBool(flag)];
+        \\    return first(.{ token, bytes });
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(false, "!") != 'a' + '!') return 1;
+        \\    if (read(true, "!") != 'l' + '!') return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "anonymous enum defaults and overrides beside an optional enum" {
     var s = Session.init(gpa);
     defer s.deinit();
