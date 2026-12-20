@@ -69111,7 +69111,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (context.names != null and call.ty.fallible()) return .{ .fallible = call };
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.wrapper == .optional_union)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
-    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector or call.ty == .error_wide or call.ty == .error_tagged) return .{ .fallible = call };
+    if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_array or call.ty == .error_vector or call.ty == .error_wide or call.ty == .error_tagged) return .{ .fallible = call };
     if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
     if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
@@ -76114,7 +76114,7 @@ const ArgumentBinding = struct {
             // A full-width scalar also needs its result slot on the success edge.
             const indirect_scalar = (call.ty == .error_scalar or call.ty == .error_wide) and call.result_ptr != null;
             // An open set needs its identity beside the status, just as at a branch join.
-            if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_single or call.ty == .error_optional_single) and call.ty.errors() != null)) {
+            if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_array or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_single or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                 if (call.borrows_local) frame.local.data = true;
                 const saved = try s.arena.create(Local);
                 saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;

@@ -4162,13 +4162,19 @@ test "generic fallible results use the specialized slice, array and vector layou
         \\    return .{ 1, 2, 42 };
         \\}
         \\fn text(T: type) error{Bad}!T { return "abc"; }
+        \\fn get(result: anytype) u8 {
+        \\    if (result) |a| return a[2] else |err| return @intFromBool(err == error.Bad);
+        \\}
         \\export fn start() u8 {
         \\    const bytes = text([]const u8) catch return 1;
         \\    if (bytes.len != 3 or bytes[1] != 'b') return 2;
-        \\    const a = read([3]u8, false) catch return 3;
+        \\    const good = read([3]u8, false);
+        \\    const bad = read([3]u8, true);
+        \\    if (get(bad) != 1 or get(good) != 42) return 7;
+        \\    const a = good catch return 3;
         \\    const v = read(@Vector(3, u8), false) catch return 4;
         \\    if (a[1] != 2 or v[0] != 1) return 5;
-        \\    _ = read([3]u8, true) catch return v[2];
+        \\    _ = bad catch return v[2];
         \\    return 6;
         \\}
     , "start", 42);
