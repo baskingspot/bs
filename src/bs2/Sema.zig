@@ -60746,16 +60746,26 @@ const CallArguments = struct {
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
     fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, signature: ?*const Program.Signature) bool {
-        if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (s.in_loop or a.local.table or a.local.writable_table or a.local_scalar) return false;
         var accounted = a.records.items.len + 1;
+        var storage = false;
         if (signature) |sig| {
-            if (sig.count + 1 != a.layout.count) return false;
+            if (a.local.data or sig.count + 1 != a.layout.count) return false;
             for (0..sig.count) |i| {
                 if (sig.runtime(i) and sig.passing[i] == .value and sig.parameter(i).elem == .scalar) accounted += 1;
             }
+        } else if (a.local.data) {
+            // Expanded bodies share the caller's frame. Count both slice
+            // words only when the backing bytes belong to this frame.
+            var bytes = a.local_bytes.iterator(.{});
+            while (bytes.next()) |slot| {
+                if (s.values.items[a.inputs[slot]].kind != .alloc) return false;
+                accounted += 2;
+                storage = true;
+            }
+            if (!storage) return false;
         }
         if (accounted != a.layout.count) return false;
-        var storage = false;
         for (a.records.items) |arg| {
             if (arg.local or arg.ty == null or arg.temporary_slot != null) return false;
             if (arg.value_slot != null) continue;

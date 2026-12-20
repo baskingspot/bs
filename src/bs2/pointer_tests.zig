@@ -10463,6 +10463,36 @@ test "a returned handle cannot borrow inline storage after a helper edit" {
     }
 }
 
+test "an expanded constructor lends a local byte slice until a helper returns it" {
+    const source =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\export fn start() u8 {
+        \\    const r = wrap(.{ .ptr = null }) catch return 1;
+        \\    return r.bytes[1] + r.count;
+        \\}
+        \\fn wrap(h: Handle) error{Busy}!Result {
+        \\    var buf = [_]u8{ 7, 19 };
+        \\    return try init(h, &buf);
+        \\}
+        \\inline fn init(h: Handle, buf: []u8) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .bytes = view(buf), .count = buf[0] };
+        \\}
+        \\fn view(buf: []u8) []const u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "_ = buf; return \"AB\"; }", "start", 73);
+    const escape = source ++ "return buf; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "_ = buf; return \"AC\"; }", "start", 74);
+}
+
 test "an expanded borrow needs a closed call graph even after a helper edit" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };
