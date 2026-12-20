@@ -14649,7 +14649,18 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
     // expected type and stable storage, just as when copying the whole record.
     var depth: u32 = 0;
     var selection: ScalarWalk = .{};
-    const selected = if (bound.field) |name| blk: {
+    // A block with statements needs the record evaluator, not scalar arm selection.
+    const block = blk: {
+        const body = decl.value_body orelse return null;
+        const i = (try p.result(body)).toIndex() orelse break :blk null;
+        if (p.tag(i) != .block) break :blk null;
+        var buf: [2]Ast.Node.Index = undefined;
+        const node = p.data(i).pl_node.src_node.toAbsolute(decl.src_node);
+        if (p.tree.blockStatements(&buf, node) == null) break :blk null;
+        _ = try p.scalarBody(body);
+        break :blk i;
+    };
+    const selected = block orelse if (bound.field) |name| blk: {
         const i = (try s.selectedInitializer(bound, &selection, &depth)).toIndex() orelse return null;
         if (p.tag(i) == .struct_init) {
             const literal = try s.readStruct(p, i);
@@ -47846,6 +47857,11 @@ const PointerLayout = struct {
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const member, _ = try s.fieldElementType(file, ns.container, path, &reached);
             const p = &member.file.program;
+            if (member.ref.toIndex() == null) {
+                const int = Program.intType(member.ref) catch return null;
+                try s.visit(reached.items);
+                return .{ .scalar = .{ .integer = int } };
+            }
             const index = namespace.ownerIndex(&p.zir, member.ref) orelse return null;
             try s.visit(reached.items);
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
@@ -48052,6 +48068,9 @@ const PointerLayout = struct {
                     else => null,
                 };
                 if (elem) |e| switch (e) {
+                    .scalar => if (std.math.cast(u32, f.array_len)) |len| {
+                        ty = .{ .array = .{ .elem = e, .len = len } };
+                    },
                     // A layout-only field can hide any kind of borrow. Only
                     // classify the copy as plain when every field is known.
                     .record => |r| {
@@ -50951,6 +50970,13 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
     const found = try s.caller.lookup(try p.declName(ref));
     if (found != .file) return null;
+    const decl = p.decls.values()[found.file];
+    if (decl.type_body != null) if (decl.value_body) |body| {
+        if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .block) {
+            var walk: ScalarWalk = .{};
+            return s.recordConstant(.{ .file = s.file, .decl = decl, .index = found.file }, &walk);
+        };
+    };
     return s.callInitializer(s.file.declaration(found.file));
 }
 

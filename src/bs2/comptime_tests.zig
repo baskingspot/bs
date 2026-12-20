@@ -2758,6 +2758,29 @@ test "implicit comptime loop locals retain both words" {
     , "start", 11);
 }
 
+test "a constant block freezes array fields with named integer elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Word = usize;
+        \\const Table = struct { a: [6]Word, b: [6]u8 };
+        \\const table: Table = init: {
+        \\    var b: [6]u8 = @splat(0);
+        \\    var a: [6]Word = @splat(0);
+        \\    for (2..6) |i| {
+        \\        b[i] = @intCast(i + 3);
+        \\        a[i] = i * b[i];
+        \\    }
+        \\    break :init Table{ .a = a, .b = b };
+        \\};
+        \\fn pick(i: u8) usize {
+        \\    const copy = table;
+        \\    return table.a[i] + copy.b[i];
+        \\}
+        \\export fn start() usize { return pick(0) + pick(2) + pick(5); }
+    , "start", 63);
+}
+
 test "factory tables follow record captures and initializer edits" {
     var s = Session.init(gpa);
     defer s.deinit();
