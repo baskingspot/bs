@@ -802,7 +802,7 @@ fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
     for (body) |i| {
         const item = zir.instructions.get(@backingInt(i));
         switch (item.tag) {
-            .int, .int_type, .decl_literal, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .mul, .bit_size_of => {},
+            .int, .int_type, .decl_literal, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .sub, .mul, .bit_size_of => {},
             .decl_ref, .decl_val, .import, .enum_literal, .cmp_eq, .cmp_neq, .int_from_bool, .as_node, .block, .dbg_stmt, .switch_block => {},
             .extended => if (item.data.extended.opcode != .std_lang_value and item.data.extended.opcode != .closure_get) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
@@ -1127,7 +1127,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 } else try intOperands(zir, prefix[n..][0..1]);
             }
         },
-        .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
+        .field_ptr_load, .add, .sub, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             .block => {

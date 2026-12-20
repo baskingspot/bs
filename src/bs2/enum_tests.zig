@@ -9,6 +9,62 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method accepts an explicitly typed enum alias through a nested factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Inner(comptime E: type) type {
+        \\    return struct { pub const Value: type = E; };
+        \\}
+        \\fn Outer(comptime E: type) type {
+        \\    return struct {
+        \\        const I = Inner(E);
+        \\        const Key = I.Value;
+        \\        pub fn get(k: Key) u8 { return @backingInt(k); }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { a = 42, _ };
+        \\    const X = Outer(E);
+        \\    return X.get(.a);
+        \\}
+    , "start", 42);
+}
+
+test "integer widths allow subtraction in inline type lists" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const types = [_]type{ @Int(.signed, @bitSizeOf(i32) - 1), @Int(.unsigned, @bitSizeOf(u16) - 5) };
+        \\    var bits: u8 = 0;
+        \\    inline for (types) |T| bits += @bitSizeOf(T);
+        \\    return bits;
+        \\}
+    , "start", 42);
+}
+
+test "factory constant calls use the local enum specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) comptime_int { return @bitSizeOf(T); }
+        \\fn Index(comptime E: type) type {
+        \\    return struct {
+        \\        const Tag = @typeInfo(E).@"enum".tag_type;
+        \\        pub const bits: comptime_int = width(Tag) + 1;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = enum(u8) { a, _ };
+        \\    const B = enum(u32) { b, _ };
+        \\    const X = Index(A);
+        \\    const Y = Index(B);
+        \\    return X.bits + Y.bits;
+        \\}
+    , "start", 42);
+}
+
 const builder =
     \\fn Fields(comptime E: type, comptime T: type, comptime fallback: ?T) type {
     \\    const ptr: ?*const anyopaque = if (fallback) |v| @ptrCast(&v) else null;

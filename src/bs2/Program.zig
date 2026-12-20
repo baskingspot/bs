@@ -6446,9 +6446,15 @@ pub const Factory = struct {
         return f.capturedValueType(p, init_inst);
     }
 
+    pub fn canAliasType(p: *const Program, decl: Decl) !bool {
+        if (decl.kind != .@"const" or decl.linkage != .normal) return false;
+        const annotation = decl.type_body orelse return true;
+        return annotation.len == 1 and try p.result(annotation) == .type_type;
+    }
+
     pub fn memberInitializer(p: *const Program, idx: Inst.Index) !?Inst.Index {
         const decl = p.zir.getDeclaration(idx);
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+        if (!try canAliasType(p, decl)) return null;
         const body = decl.value_body orelse return null;
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         try p.checkDecl(decl);

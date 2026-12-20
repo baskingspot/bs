@@ -13356,17 +13356,22 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     const scope: Program.Enclosing = if (local)
                         try s.localScope(try s.localOrdinal(bound.owner.?))
                     else if (walk.factory(bound.file)) |factory|
-                        try s.factoryScope(bound.file, factory.*)
+                        try s.factoryMethodScope(bound.file, factory.*, root)
                     else
                         .{ .owner = bound.owner orelse return error.UnsupportedExpression, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(bound.owner.?) }), .factory = null, .source = null };
                     break :member .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
                 };
                 // Distinct call arguments can lower the same body repeatedly.
                 // A nonlocal namespace constant belongs to its declaration.
-                const key = if (enum_ty == null and s.factory_constants != null and owner.enclosing != null and (!local or owner.enclosing.?.factory != null))
-                    try owner.enclosing.?.memberSymbol(s.arena, p.zir.nullTerminatedString(bound.decl.name))
-                else
-                    null;
+                const key = cache: {
+                    if (enum_ty != null or s.factory_constants == null) break :cache null;
+                    const scope = owner.enclosing orelse break :cache null;
+                    // A borrowed prefix identifies the use site, not its specialization.
+                    if (scope.factory) |f| {
+                        if (borrowsScope(f)) break :cache null;
+                    } else if (local) break :cache null;
+                    break :cache try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(bound.decl.name));
+                };
                 if (key) |name| if (s.factory_constants.?.get(name)) |cached| break :blk cached;
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
                 const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
@@ -13596,10 +13601,12 @@ fn enumFieldCountOperand(p: *const Program, i: Inst.Index) ?Inst.Ref {
 fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32) !?ScalarValue {
     const outer = walk.factory(file) orelse return null;
     const p = &file.program;
-    if (enumFieldCountOperand(p, i)) |operand| {
+    const tag_type = Program.generic.typeInfoMember(p.zir, i, "enum", "tag_type");
+    if (tag_type orelse enumFieldCountOperand(p, i)) |operand| {
         const slot = Program.generic.captureSlot(p.zir, operand.toIndex() orelse return error.TypeMismatch) orelse return null;
         const arg = try outer.capture(p, slot);
         if (arg != .inline_enum) return error.TypeMismatch;
+        if (tag_type != null) return .{ .type_value = (try s.enumInfoField(arg.inline_enum, "tag_type")).type_value };
         return .{ .integer = .{ .number = arg.inline_enum.fields.count(), .ty = usize_type } };
     }
     // A captured record has a slot, not a lexical declaration path.
@@ -14050,13 +14057,13 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .decl_val, .field_ptr_load => {
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
-            if (p.tag(i) == .field_ptr_load) if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
             if (p.tag(i) == .field_ptr_load) string: {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
                 const member = p.zir.nullTerminatedString(field.field_name_start);
                 if (Program.generic.typeInfoMember(p.zir, i, "int", member)) |operand| {
                     return intInfoField(try s.scalarExpr(file, operand, walk, depth + 1, baseline), member);
                 }
+                if (try s.factoryProjection(file, i, walk, depth)) |value| return value;
                 if (!std.mem.eql(u8, member, "len")) break :string;
                 const name = p.declName(field.lhs) catch break :string;
                 const bound = try s.bindConstant(file, .decl(name), walk, null);
@@ -20101,7 +20108,7 @@ const NamedParams = struct {
 
     fn projectedArgument(params: *NamedParams, f: *const Program.Factory, decl: Program.Decl) !?Program.Argument {
         const p = &params.file.program;
-        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        if (!try Program.Factory.canAliasType(p, decl)) return null;
         const body = decl.value_body orelse return null;
         const rhs = try p.result(body);
         if (body.len != 3 or rhs != body[1].toRef() or p.tag(body[1]) != .field_ptr_load) return null;
@@ -20111,7 +20118,7 @@ const NamedParams = struct {
         const target = try s.nestedMember(params.file, rhs, &walk, 0) orelse return null;
         const q = &target.file.program;
         const alias = target.decl;
-        if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
+        if (!try Program.Factory.canAliasType(q, alias)) return null;
         const value = alias.value_body orelse return null;
         const arg: Program.Argument = if (value.len == 1)
             .{ .type_arg = q.typeValue(try q.result(value)) }
