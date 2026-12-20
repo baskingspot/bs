@@ -85801,9 +85801,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
     }
     // A captured type can be used only as a namespace. Defer its layout until needed.
     if (value == .factory) {
-        const scope = try s.symbols.create(Program.Enclosing);
-        scope.* = value.factory.*;
-        return .{ .factory_type = scope };
+        return .{ .factory_type = try s.freezeFactoryScope(value.factory) orelse return .fixed };
     }
     if (value == .error_union_type) return s.factoryUnionArg(value) catch |err| switch (err) {
         error.UnsupportedSignature => .fixed,
@@ -85983,6 +85981,15 @@ fn freezeNominal(s: *Sema, factory: *Program.Factory) !void {
     factory.args = try s.symbols.dupe(Program.Argument, &.{.{ .type_arg = .{ .ref = try Program.intRef(carrier) } }});
 }
 
+fn freezeFactoryScope(s: *Sema, e: *const Program.Enclosing) !?*const Program.Enclosing {
+    const factory = e.factory orelse return null;
+    if (e.factory_parent != null or factory.origin != .file or borrowsScope(factory)) return null;
+    // The factory lives in symbols, but the lookup can lend us its enclosing scope.
+    const scope = try s.symbols.create(Program.Enclosing);
+    scope.* = e.*;
+    return scope;
+}
+
 fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Program.Argument {
     const site = record.ty.site orelse return error.UnsupportedSignature;
     if (record.inferred or record.scope != null) return error.UnsupportedSignature;
@@ -85990,14 +85997,7 @@ fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Pro
     for (fields, record.values, 0..) |*field, value, index| {
         field.name = site.fieldName(index);
         field.value = switch (value) {
-            .factory => |e| blk: {
-                const factory = e.factory orelse return error.UnsupportedSignature;
-                if (e.factory_parent != null or factory.origin != .file or borrowsScope(factory)) return error.UnsupportedSignature;
-                // The factory lives in symbols, but the lookup can lend us its enclosing scope.
-                const scope = try s.symbols.create(Program.Enclosing);
-                scope.* = e.*;
-                break :blk .{ .factory_type = scope };
-            },
+            .factory => |e| .{ .factory_type = try s.freezeFactoryScope(e) orelse return error.UnsupportedSignature },
             .sequence => |seq| blk: {
                 if (seq.sentinel != null) return error.UnsupportedSignature;
                 break :blk .{ .bytes = try s.symbols.dupe(u8, try s.knownBytes(seq)) };

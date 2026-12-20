@@ -11,6 +11,24 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory record field captures a locally specialized type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Buffer(comptime n: usize) type { return struct { data: [n]u8 }; }
+        \\fn Page(comptime width: usize) type {
+        \\    const Storage = Buffer(width * 2);
+        \\    return struct {
+        \\        const Self = @This();
+        \\        buf: Storage,
+        \\        pub fn init() Self { return .{ .buf = .{ .data = @splat(5) } }; }
+        \\    };
+        \\}
+        \\const A = Page(3);
+        \\export fn start() usize { const a = A.init(); return a.buf.data.len + a.buf.data[5]; }
+    , "start", 11);
+}
+
 test "local array length reads a constant from a file factory alias" {
     var s = Session.init(gpa);
     defer s.deinit();
