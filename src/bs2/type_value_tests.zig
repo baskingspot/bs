@@ -7285,6 +7285,39 @@ test "constant union projections check every initializer and keep the selected v
     try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "(result catch unreachable).first.n; }", "start"));
 }
 
+test "a nested union switch captures a slice of its own records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = union(enum) {
+        \\    rows: []const Row,
+        \\    single: u8,
+        \\    const Row = struct { value: u8 };
+        \\};
+        \\const State = struct { table: Table, index: u8 };
+        \\const Pair = struct { left: State, right: State };
+        \\fn step(pair: *Pair, comptime side: enum { left, right }) void {
+        \\    switch (@field(pair, @tagName(side)).table) {
+        \\        .single => {},
+        \\        .rows => |rows| {
+        \\            const row = rows[@field(pair, @tagName(side)).index];
+        \\            @field(pair, @tagName(side)).index = row.value;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Table.Row{ .{ .value = 9 }, .{ .value = 35 } };
+        \\    var pair = Pair{
+        \\        .left = .{ .table = .{ .single = 2 }, .index = 7 },
+        \\        .right = .{ .table = .{ .rows = &rows }, .index = 1 },
+        \\    };
+        \\    step(&pair, .left);
+        \\    step(&pair, .right);
+        \\    return pair.left.index + pair.right.index;
+        \\}
+    , "start", 42);
+}
+
 test "a union pointee switch reads a pointer and borrows the active record in place" {
     const head =
         \\const Payload = struct {

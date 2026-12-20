@@ -84093,11 +84093,18 @@ fn variantPointerType(p: *const Program, ref: Inst.Ref) !?pointer.Type {
     return pointer.decode(&p.zir, ref);
 }
 
+fn variantElement(s: *Sema, file: *const Files.File, owner: Inst.Index, elem: Inst.Ref) !Program.Element {
+    if (elem.toIndex() == null) return .{ .scalar = try Program.Scalar.fromElementRef(elem) };
+    const q: LayoutQuery = .{ .sema = s, .file = file };
+    return q.globalPointee(elem, owner);
+}
+
 fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !?struct { ty: Program.Result.OptionalSingle, optional: bool, array_len: ?u32 = null } {
     const v = tagged.variants[index];
     if (!tagged.has_pointer or v.layout_only == null) return null;
     const file = s.files.by_path.get(tagged.file).?;
     const ptr = try variantPointerType(&file.program, v.ty) orelse return null;
+    if (ptr.passing == .slice) return null;
     if (!ptr.passing.isSingle()) return error.UnsupportedUnionType;
     if (ptr.elem.toIndex()) |i| if (file.program.tag(i) == .array_type) {
         if (file.program.tag(v.ty.toIndex().?) == .optional_type or ptr.passing != .read_only) return error.UnsupportedUnionType;
@@ -84110,11 +84117,7 @@ fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) 
             .array_len = child.array.ty.len,
         };
     };
-    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-    const child: Program.Element = if (ptr.elem.toIndex() == null)
-        .{ .scalar = try Program.Scalar.fromRef(ptr.elem) }
-    else
-        try params.scopedPointerIdentity(ptr.elem, .{ .owner = tagged.inst, .scope = .file });
+    const child = try s.variantElement(file, tagged.inst, ptr.elem);
     if (child == .scalar and child.scalar != .integer) return error.UnsupportedUnionType;
     if (child == .incomplete and ptr.passing.allowZero()) return error.UnsupportedUnionType;
     return .{ .ty = .{ .child = child, .passing = ptr.passing, .nested = false }, .optional = file.program.tag(v.ty.toIndex().?) == .optional_type };
@@ -84126,6 +84129,12 @@ fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Pr
     // needs the qualified record in its declaring file.
     if (v.resolved == null) if (v.ty.toIndex()) |i| {
         const file = s.files.by_path.get(tagged.file).?;
+        if (v.layout_only != null) if (try pointer.decode(&file.program.zir, v.ty)) |ptr| {
+            if (ptr.passing == .slice) {
+                const elem = try s.variantElement(file, tagged.inst, ptr.elem);
+                return .{ .slice = .{ .elem = try s.sliceElement(elem), .writable = false } };
+            }
+        };
         if (v.layout_only != null) if (namespace.structIndex(&file.program.zir, v.ty)) |inst| {
             const record = try s.unionRecord(file, tagged.inst, inst);
             if (!std.meta.eql(record.layout, v.layout_only.?)) return error.UnsupportedUnionType;
@@ -84248,6 +84257,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize, writer: Inst.Ref) !Local {
     if (payload == .slice and payload.slice.writable and (field.frozen != null or writer == .none)) return error.UnsupportedUnionType;
     if (payload == .sentinel_slice and (field.frozen != null or payload.sentinel_slice.optional or payload.sentinel_slice.end != .zero_byte)) return error.UnsupportedUnionType;
     if (field.frozen) |output| if (payload != .void_value) {
+        if (payload == .slice and !payload.slice.elem.same(.byte)) return error.UnsupportedUnionType;
         const word = output.wordAt(pos);
         if (word.bytes) |bytes| return s.comptimeBytes(bytes);
         return .typed(payload.scalar, try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } }));
