@@ -546,6 +546,8 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 continue;
             },
             .divmod, .client_request, .cpuid, .xcr0, .binary_dwords => continue,
+            // CPUID's other three registers carry hardware data just like EAX.
+            .packed_lane => |lane| if (f.values[i - lane].kind == .cpuid) continue else return null,
             else => return null,
         };
         try steps.append(scratch, next);

@@ -1,6 +1,9 @@
 const std = @import("std");
 const testing = std.testing;
 
+const call_borrow = @import("call_borrow");
+const ir = @import("ir");
+
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
@@ -1036,6 +1039,9 @@ test "asm cpuid selects inputs and assigns all four outputs by constraint" {
     const f = (try s.next(arena.allocator())).?.input;
     const scratch = try arena.allocator().alloc(u64, f.values.len);
     try testing.expectError(error.UnsupportedExecution, f.execute(&.{ 0, 1, 2, 3 }, &.{}, scratch, 10));
+    // Callers may lend their output array to this function.
+    const bindings: []const struct { call_ref: ?ir.Ref } = &.{};
+    try testing.expect(try call_borrow.Frame.analyze(arena.allocator(), arena.allocator(), f, bindings, &.{}) != null);
     if (!tests.native) return;
     const code = try x86.emit(arena.allocator(), f);
     try testing.expectEqual(0, code.rel32.len);
