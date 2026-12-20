@@ -11,6 +11,103 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "undefined consumers blame the call, tag operand or explicit discriminant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "\nexport fn start() u8 { return 7; }";
+    inline for (.{
+        "export fn start() u8 { @as(fn () void, undefined)",
+        "comptime { const tag: @EnumLiteral() = undefined; _ = @tagName(",
+        "const E = enum(u8) { a = 1, b = ",
+        "const E = union(enum(u8)) { a, b: u32 = ",
+    }, .{
+        "(); return 7; }",
+        "tag); }" ++ entry,
+        "undefined }; comptime { _ = E.a; }" ++ entry,
+        "undefined }; comptime { _ = E.a; }" ++ entry,
+    }) |prefix, suffix| {
+        try testing.expectError(error.Uninitialized, s.begin(prefix ++ suffix, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(prefix.len + 1, d.location.column);
+        try testing.expectEqualStrings("use of undefined value here causes illegal behavior", d.reason.lowering);
+    }
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 1, b = 7 };
+        \\const U = union(enum(u8)) { a, b: u32 = 5 };
+        \\fn ok() void {}
+        \\export fn start() u8 {
+        \\    ok();
+        \\    const tag: @EnumLiteral() = .abc;
+        \\    _ = @sizeOf(U);
+        \\    const len: u8 = @tagName(tag).len;
+        \\    return @backingInt(E.b) + len;
+        \\}
+    , "start", 10);
+}
+
+test "undefined shift operands and checked arithmetic identify the first offending operand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "comptime { const x: u8 = undefined; _ = ";
+    const tail = "; }\nexport fn start() u8 { return 7; }";
+    inline for (.{ "x << 0", "@shrExact(x, 0)", "@shlWithOverflow(x, 0)", "@as(u8, 1) >> x", "@divExact(x, 2)", "@as(u8, 1) + x" }) |expr| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ expr ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(head.len + std.mem.findScalarLast(u8, expr, 'x').? + 1, d.location.column);
+        try testing.expectEqualStrings("use of undefined value here causes illegal behavior", d.reason.lowering);
+    }
+    try tests.checkSource(&s, "comptime { const x: u8 = 4; _ = @shlWithOverflow(x, 0); _ = @divExact(x, 2)" ++ tail, "start", 7);
+}
+
+test "undefined vector operands report the earliest lane and its side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "comptime { const x: @Vector(2, u8) = .{ 1, undefined }; _ = ";
+    const tail = "; }\nexport fn start() u8 { return 7; }";
+    inline for (.{ "x + x", "x << @Vector(2, u3){ 0, 1 }", "x + @Vector(2, u8){ undefined, 1 }" }, .{ 0, 0, 18 }, .{ "1", "1", "0" }) |expr, offset, lane| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ expr ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(head.len + offset + 1, d.location.column);
+        try testing.expectEqualStrings("use of undefined value here causes illegal behavior", d.reason.lowering);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqualStrings("when computing vector element at index '" ++ lane ++ "'", d.notes[0].message);
+    }
+    try tests.checkSource(&s, "comptime { const x: @Vector(2, u8) = .{ 1, 0xaa }; _ = x << @Vector(2, u3){ 0, 1 }" ++ tail, "start", 7);
+}
+
+test "undefined float division depends on float mode" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "comptime { const x: f32 = undefined; @setFloatMode(.";
+    const tail = "); _ = x / 2.0; }\nexport fn start() u8 { return 7; }";
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "optimized" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "strict" ++ tail, "start", 7);
+}
+
+test "undefined total arithmetic preserves the type and evaluates the peer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\comptime {
+        \\    const x: u8 = undefined;
+        \\    const y: f32 = undefined;
+        \\    const z: u500 = undefined;
+        \\    const w: f80 = undefined;
+        \\    @compileLog(x *% 0, @as(u16, 9) *| x, y + 1.0, 3.0 * y, z +% 1, w - 1, x <<| 2, @as(u8, 9) *% 3);
+        \\    @compileLog(~x, @bitReverse(x), @byteSwap(x), x ^ 1, x & x, x | x, @as(u1, @truncate(x)), -y, @bitReverse(@as(u8, 1)));
+        \\}
+    ));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectStringEndsWith(text.written(),
+        \\@as(u8, undefined), @as(u16, undefined), @as(f32, undefined), @as(f32, undefined), @as(u500, undefined), @as(f80, undefined), @as(u8, undefined), @as(u8, 27)
+        \\@as(u8, undefined), @as(u8, undefined), @as(u8, undefined), @as(u8, undefined), @as(u8, undefined), @as(u8, undefined), @as(u1, undefined), @as(f32, undefined), @as(u8, 128)
+        \\
+    );
+}
+
 test "comptime byte views of integer temporaries survive the next evaluation" {
     var s = Session.init(gpa);
     defer s.deinit();

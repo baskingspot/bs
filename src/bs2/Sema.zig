@@ -2312,6 +2312,7 @@ observed_position: bool,
 panic_use: PanicUse,
 runtime_safety: bool,
 naked_ops: ?*std.ArrayList(ir.Naked) = null,
+float_mode: std.lang.FloatMode = .strict,
 test_name: ?[]const u8,
 reason: ?Reason,
 baseline: Ast.Node.Index,
@@ -3257,6 +3258,8 @@ fn checkTargetBuiltin(s: *Sema, ext: Inst.Extended.InstData) !void {
 }
 
 fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
+    const mode = s.float_mode;
+    defer s.float_mode = mode;
     var flat: std.ArrayList(Ast.Node.Index) = .empty;
     const statements = if (try s.flattenBlocks(nodes, &flat, depth)) flat.items else nodes;
     const p = &s.file.program;
@@ -3297,7 +3300,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             .extended => {
                 const ext = p.data(i).extended;
                 try s.checkTargetBuiltin(ext);
-                if (ext.opcode != .breakpoint) continue;
+                if (ext.opcode != .breakpoint and ext.opcode != .set_float_mode) continue;
             },
             .validate_destructure, .@"export", .trap, .panic => {},
             .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove, .atomic_store => {},
@@ -3591,6 +3594,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (try s.statementIf(block, stmt, null, depth)) return true;
             },
             .compile_error, .@"unreachable", .trap, .panic, .extended => {
+                if (p.tag(i) == .extended and p.data(i).extended.opcode == .set_float_mode) {
+                    try s.setFloatMode(i, stmt);
+                    continue;
+                }
                 if (p.tag(i) == .panic) try s.endPanic(i) else try s.blockFailure(i);
                 return true;
             },
@@ -6996,6 +7003,24 @@ fn raiseQuota(s: *Sema, ref: Inst.Ref, delayed: bool) !void {
     } else ir.raiseQuota(&s.evaluation.quota, &s.evaluation.branches_left, requested);
 }
 
+// Code generation can stay strict, but optimized division may trap and
+// therefore cannot propagate undefined operands like IEEE division.
+fn setFloatMode(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    const data = p.zir.extraData(Inst.UnNode, p.data(inst).extended.operand).data;
+    if (data.node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
+    const name = literalName(p, data.operand) catch blk: {
+        var scratch: [3][]const u8 = undefined;
+        const path = names.read(&p.zir, data.operand, null, &scratch) catch return error.UnsupportedBody;
+        if (path.fields.len != 3 or !p.stdNamespace(path.start) or
+            !(std.mem.eql(u8, path.fields[0], "builtin") or std.mem.eql(u8, path.fields[0], "lang")) or
+            !std.mem.eql(u8, path.fields[1], "FloatMode")) return error.TypeMismatch;
+        if (path.start == .decl) try s.reads.append(s.arena, Program.Read.declSource(p, p.decls.getIndex(path.start.decl).?));
+        break :blk path.fields[2];
+    };
+    s.float_mode = std.meta.stringToEnum(std.lang.FloatMode, name) orelse return error.MissingMember;
+}
+
 // Zig 0.17 allows repeated settings in one block. Validate every operand,
 // but keep Debug checks even where a violation would be undefined behavior.
 fn checkRuntimeSafety(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
@@ -7468,20 +7493,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
                 if (ext.opcode == .set_float_mode) {
-                    const data = p.zir.extraData(Inst.UnNode, ext.operand).data;
-                    if (store != null or count >= statements.len or data.node.toAbsolute(s.baseline) != statements[count]) return unsupported;
-                    // Optimized mode permits relaxed arithmetic but does not
-                    // require it. Keep strict IEEE operations in both modes.
-                    const name = literalName(p, data.operand) catch blk: {
-                        var scratch: [3][]const u8 = undefined;
-                        const path = names.read(&p.zir, data.operand, null, &scratch) catch return unsupported;
-                        if (path.fields.len != 3 or !p.stdNamespace(path.start) or
-                            !(std.mem.eql(u8, path.fields[0], "builtin") or std.mem.eql(u8, path.fields[0], "lang")) or
-                            !std.mem.eql(u8, path.fields[1], "FloatMode")) return error.TypeMismatch;
-                        if (path.start == .decl) try s.reads.append(s.arena, Program.Read.declSource(p, p.decls.getIndex(path.start.decl).?));
-                        break :blk path.fields[2];
-                    };
-                    _ = std.meta.stringToEnum(std.lang.FloatMode, name) orelse return error.MissingMember;
+                    if (store != null or count >= statements.len) return unsupported;
+                    try s.setFloatMode(inst, statements[count]);
                     count += 1;
                     continue;
                 }
@@ -14666,9 +14679,30 @@ fn bindingValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
     return s.infer(ref, depth, null);
 }
 
+fn undefinedUse(s: *Sema, file: *const Files.File, span: Ast.Span) error{Uninitialized} {
+    s.report(file, span, .{ .lowering = "use of undefined value here causes illegal behavior" });
+    return error.Uninitialized;
+}
+
 fn undefinedType(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Program.TypeValue {
     const value = try s.undefinedValue(ref, depth) orelse return null;
     return if (value == .undef) value.undef else error.TypeMismatch;
+}
+
+fn floatPropagatesUndefined(s: *const Sema, tag: Inst.Tag) bool {
+    return switch (tag) {
+        .add, .sub, .mul => true,
+        .div, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => s.float_mode == .strict,
+        else => false,
+    };
+}
+
+fn undefinedInt(ty: Program.TypeValue) !Int {
+    return if (ty == .layout_int) ty.layout_int else ty.integer();
+}
+
+fn concreteFloat(ty: Program.TypeValue) bool {
+    return ty == .ref and (ty.extendedFloat() or Program.floatWidth(ty.ref) != null);
 }
 
 fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
@@ -14715,20 +14749,69 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         try BitCastType.checkAt(.{ .integer = target }, s, s.file, s.baseline, i, .{ .integer = from });
         return .{ .undef = try scalarTypeValue(.{ .integer = target }) };
     }
-    if (p.tag(i) == .addwrap or p.tag(i) == .subwrap or p.tag(i) == .add_sat or p.tag(i) == .sub_sat) {
+    const tag = p.tag(i);
+    if (tag == .negate or tag == .bit_not or tag == .bit_reverse or tag == .byte_swap) {
+        const ty = try s.undefinedType(p.data(i).un_node.operand, depth + 1) orelse return null;
+        if (tag == .negate) return if (concreteFloat(ty)) .{ .undef = ty } else null;
+        const int = undefinedInt(ty) catch return null;
+        if (tag == .byte_swap and int.bits() % 8 != 0) return error.UnsupportedExpression;
+        return .{ .undef = ty };
+    }
+    if (tag == .truncate) {
+        const cast = p.storeOperands(i);
+        const source = try s.undefinedType(cast.rhs, depth + 1) orelse return null;
+        const from = try undefinedInt(source);
+        const target = try s.boundType(cast.lhs);
+        const to = try undefinedInt(target);
+        if (to.bits() == 0) return null;
+        if (from.signedness() != to.signedness()) return error.UnsupportedTruncate;
+        return .{ .undef = target };
+    }
+    if (s.floatPropagatesUndefined(tag)) {
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const left = try s.undefinedType(bin.lhs, depth + 1);
+        const right = try s.undefinedType(bin.rhs, depth + 1);
+        const ty = left orelse right orelse return null;
+        if (!concreteFloat(ty)) return null;
+        const other = if (left != null and right != null) right.? else blk: {
+            const peer = try s.bindingValue(if (left == null) bin.lhs else bin.rhs, depth + 1);
+            if (peer == .undefined_value) return .{ .undef = ty };
+            if (peer == .float) break :blk Program.TypeValue{ .ref = floatRef(s.values.items[peer.float].width) };
+            if (peer == .extended_float) break :blk Program.TypeValue{ .ref = peer.extended_float.ref() };
+            _ = try floatLiteral(peer);
+            return .{ .undef = ty };
+        };
+        if (!concreteFloat(other)) return error.TypeMismatch;
+        if (ty.extendedFloat() or other.extendedFloat()) return .{ .undef = .{ .ref = extendedPeer(ty.ref, other.ref) } };
+        return .{ .undef = .{ .ref = floatRef(widerFloat(Program.floatWidth(ty.ref).?, Program.floatWidth(other.ref).?)) } };
+    }
+    if (tag == .addwrap or tag == .subwrap or tag == .mulwrap or tag == .add_sat or tag == .sub_sat or tag == .mul_sat or tag == .xor or tag == .shl_sat or tag == .bit_and or tag == .bit_or) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const left = try s.undefinedType(bin.lhs, depth + 1);
         const right = try s.undefinedType(bin.rhs, depth + 1);
         if (left == null and right == null) return null;
-        var ty = try (left orelse right.?).integer();
+        // With one defined operand, AND and OR can determine some bits.
+        if ((tag == .bit_and or tag == .bit_or) and (left == null or right == null)) return null;
+        var ty = try undefinedInt(left orelse right.?);
         if (left != null and right != null) {
-            ty = try ty.peer(try right.?.integer());
+            const rhs = try undefinedInt(right.?);
+            if (tag != .shl_sat) ty = try ty.peer(rhs);
         } else {
             const other = try s.bindingValue(if (left == null) bin.lhs else bin.rhs, depth + 1);
-            if (other != .integer) return error.TypeMismatch;
-            switch (other.integer) {
-                .literal => |n| if (!ty.fits(n)) return error.OutOfRange,
-                .value => |v| ty = if (left == null) try v.ty.peer(ty) else try ty.peer(v.ty),
+            if (literalNumber(other)) |n| {
+                if (tag == .shl_sat) {
+                    if (left == null) return .{ .undef = .{ .ref = .comptime_int_type } };
+                } else if (!n.fits(ty)) return error.OutOfRange;
+            } else if (other != .undefined_value) {
+                const peer = switch (other) {
+                    .integer => other.integer.value.ty,
+                    .wide => other.wide.ty,
+                    .wide_int => other.wide_int.ty,
+                    else => multiwordType(other) orelse return error.TypeMismatch,
+                };
+                if (tag == .shl_sat) {
+                    if (left == null) ty = peer;
+                } else ty = if (left == null) try peer.peer(ty) else try ty.peer(peer);
             }
         }
         return .{ .undef = try scalarTypeValue(.{ .integer = ty }) };
@@ -14786,7 +14869,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (source == null and binding == .function_pointer_type) return .{ .undef_callback = binding.function_pointer_type };
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
-    if (source == null and (target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
+    if (source == null and (target.extendedFloat() or target.is(.enum_literal_type) or target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
         // *T to *[1]T changes the type without reading the address.
@@ -19356,7 +19439,10 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
 fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Number {
     const p = &ty.key.file.program;
     const literal = enum_decl.result(&p.zir, body) catch null;
-    if (literal) |ref| return .{ .small = try p.integer(ref) };
+    if (literal) |ref| {
+        if (ref == .undef) return s.undefinedUse(ty.key.file, enum_decl.fieldSpan(&p.tree, p.zir.getEnumDecl(ty.key.index).src_node, ty.fields.count(), .value));
+        return .{ .small = try p.integer(ref) };
+    }
     const value = s.enumBody(ty.key, ty.name, body) catch |err| {
         if (s.reason != null or (err != error.DepthExceeded and !LayoutLoop.candidate(err))) return err;
         if (s.diagnostic) |d| if (d.reason != .comptime_failure or d.reason.comptime_failure != error.DepthExceeded) return err;
@@ -20226,6 +20312,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         try ty.addField(s, field.name, payload);
         if (generated) |e| {
             const number: ?Literal = if (field.value) |ref| blk: {
+                if (ref == .undef) return s.undefinedUse(file, enum_decl.fieldSpan(&p.tree, union_decl_info.src_node, e.fields.count(), .value));
                 if (ref.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| break :blk (try s.unionCapture(file, i, slot)).value;
                 break :blk try p.integer(ref);
             } else null;
@@ -23054,6 +23141,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             if (bin.lhs == .undef or bin.rhs == .undef) return s.undefinedArithmetic(i, bin, depth);
+            switch (tag) {
+                .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => try s.checkUndefinedLanes(p.data(i).pl_node.src_node, tag, bin.lhs, bin.rhs),
+                else => {},
+            }
             const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 0, err);
             const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
             return s.binaryValue(i, tag, lhs, rhs) catch |err| switch (err) {
@@ -23141,10 +23232,12 @@ fn undefinedArithmetic(s: *Sema, i: Inst.Index, bin: Inst.Bin, depth: u32) anyer
             },
             else => {},
         },
-        .float, .float_literal => switch (tag) {
-            .add, .sub, .mul, .div, .div_floor, .div_ceil, .div_trunc, .mod, .rem => return .{ .undef = .{ .ref = if (peer == .float) floatRef(s.values.items[peer.float].width) else .comptime_float_type } },
-            .div_exact => {},
-            else => return error.TypeMismatch,
+        .float, .float_literal => {
+            if (s.floatPropagatesUndefined(tag)) return .{ .undef = .{ .ref = if (peer == .float) floatRef(s.values.items[peer.float].width) else .comptime_float_type } };
+            switch (tag) {
+                .div, .div_exact, .div_floor, .div_ceil, .div_trunc, .mod_rem, .mod, .rem => {},
+                else => return error.TypeMismatch,
+            }
         },
         else => return error.UnsupportedExpression,
     }
@@ -27145,7 +27238,13 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
 }
 
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
-    var value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
+    const data = s.file.program.data(i).un_node;
+    var value = s.infer(data.operand, depth + 1, null) catch |err| {
+        if (err != error.Uninitialized or s.failed_expr != null or s.diagnostic != null) return err;
+        const tree = &s.file.program.tree;
+        const operand = unaryOperand(tree, data.src_node.toAbsolute(s.baseline)) orelse return err;
+        return s.undefinedUse(s.file, tree.nodeToSpan(operand));
+    };
     if (value == .tagged_field) value = try s.fieldDiscriminant(value);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
     if (value == .type_info) return s.inlineString(.{ .literal = @tagName(try typeId(value.type_info.*)) });
@@ -33635,6 +33734,7 @@ fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
 fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
+    if (ref == .enum_literal_type) return .{ .enum_literal = try literalName(p, i.toRef()) };
     if (try s.errorSetType(ref)) |set| {
         s.reason = .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found '@EnumLiteral()'", .{try s.errorSetName(set)}) };
         return error.TypeMismatch;
@@ -34418,6 +34518,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             if (try s.literalVector(ty)) |v| {
                 try query.checkInit(node, .{ .vector = v.len }, operands.len);
+                const dest = aggregate.Stores.destination(&p.zir, i);
+                if (p.tag(dest.toIndex().?) == .alloc and std.mem.findScalar(Inst.Ref, operands, .undef) != null)
+                    try s.const_arrays.put(s.arena, dest, operands);
                 return try s.vectorLiteral(v, operands, 0);
             }
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
@@ -39978,6 +40081,7 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
         else => return null,
     };
     const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
+    if (tag == .shl) try s.checkShiftDefined(bin.node, bin.lhs, bin.rhs, depth);
     const left = try s.unaryInput(bin.lhs, depth + 1);
     if (left == .indirect_vector or left == .vector_arg) {
         const value = try s.indirectOverflow(tag, try s.runtimeVector(left), try s.unaryInput(bin.rhs, depth + 1));
@@ -54828,6 +54932,8 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
 fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
     const safety = s.runtime_safety;
     defer s.runtime_safety = safety;
+    const mode = s.float_mode;
+    defer s.float_mode = mode;
     const outer = s.trace_targets;
     const scope = s.trace_scope;
     defer s.trace_scope = scope;
@@ -65838,6 +65944,9 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     };
     const forced = action == .expand;
     if (direct_callee) |ref| {
+        if (try s.undefinedValue(ref, depth + 1)) |callee| {
+            if (callee == .undef_function or callee == .undef_callback) return s.undefinedUse(s.file, p.tree.nodeToSpan(node));
+        }
         if (try s.localCallee(ref, depth)) |value| {
             switch (value) {
                 .extern_function, .function_pointer => |fp| {
@@ -74689,10 +74798,58 @@ fn shiftOperandType(s: *Sema, ref: Inst.Ref, value: Local) !Program.TypeValue {
     return try s.projectionOperand(ref, value) orelse error.TypeMismatch;
 }
 
+// Inspect the initializer, never the Debug fill pattern: 0xaa is also
+// a legitimate integer. Zig visits lanes first, then left before right.
+fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst.Ref, rhs: Inst.Ref) !void {
+    const p = &s.file.program;
+    var first: ?struct { lane: usize, side: usize } = null;
+    for ([_]Inst.Ref{ lhs, rhs }, 0..) |ref, side| {
+        const i = ref.toIndex() orelse continue;
+        const literal = switch (p.tag(i)) {
+            .array_init => try aggregate.arrayInit(&p.zir, i),
+            .load => blk: {
+                const ptr = p.data(i).un_node.operand.toIndex() orelse continue;
+                if (p.tag(ptr) != .make_ptr_const) continue;
+                const dest = p.data(ptr).un_node.operand;
+                const refs = s.const_arrays.get(dest) orelse continue;
+                break :blk aggregate.ArrayInit{ .ty = p.data(dest.toIndex().?).un_node.operand, .operands = refs };
+            },
+            else => continue,
+        };
+        const lane = std.mem.findScalar(Inst.Ref, literal.operands, .undef) orelse continue;
+        if (first != null and first.?.lane <= lane) continue;
+        const v = try s.literalVector(literal.ty) orelse continue;
+        if (v.len != literal.operands.len) continue;
+        const child = v.lane.child();
+        if (concreteFloat(child)) {
+            if (s.floatPropagatesUndefined(tag)) continue;
+        } else if ((undefinedInt(child) catch continue).bits() == 0) continue;
+        first = .{ .lane = lane, .side = side };
+    }
+    const failure = first orelse return;
+    const operands = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
+    const span = p.tree.nodeToSpan(operands[failure.side]);
+    const err = s.undefinedUse(s.file, span);
+    try s.vectorElementNote(s.file, span, failure.lane);
+    return err;
+}
+
+fn checkShiftDefined(s: *Sema, node: Ast.Node.Offset, lhs: Inst.Ref, rhs: Inst.Ref, depth: u32) !void {
+    const p = &s.file.program;
+    const count = shiftOperand(p, rhs);
+    try s.checkUndefinedLanes(node, .shl, lhs, count);
+    for ([_]Inst.Ref{ lhs, count }, 0..) |ref, side| {
+        if (ref != .undef and try s.undefinedValue(ref, depth + 1) == null) continue;
+        const operands = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
+        return s.undefinedUse(s.file, p.tree.nodeToSpan(operands[side]));
+    }
+}
+
 fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const tag = p.tag(i);
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+    if (tag != .shl_sat) try s.checkShiftDefined(p.data(i).pl_node.src_node, bin.lhs, bin.rhs, depth);
     const lhs = try s.unaryInput(bin.lhs, depth + 1);
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     errdefer s.shiftFailure(s.file, node);
