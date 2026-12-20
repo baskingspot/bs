@@ -22704,6 +22704,13 @@ pub const NamedParams = struct {
         return s.resolvedType(params.file, path, params.call, def, reached);
     }
 
+    pub fn comptimeMemberInteger(params: *NamedParams, param: Program.generic.Parameter) anyerror!?Program.TypeValue {
+        if (!param.is_comptime or param.optional or param.ty != .ref) return null;
+        const f = (params.enclosing orelse return null).factory orelse return null;
+        if (params.file.program.tag(param.ty.ref.toIndex() orelse return null) != .decl_val) return null;
+        return params.memberSignatureType(f, param.ty.ref, .integer);
+    }
+
     pub fn memberInteger(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!?Int {
         const ty = try params.memberSignatureType(f, ref, .integer) orelse return null;
         return ty.wordPair() orelse try ty.integer();
@@ -84558,6 +84565,10 @@ const ArgumentBinding = struct {
             value.union_arg.self_owner = owner;
             break :blk value;
         } else if (Program.Signature.namedComptime(callee, param) or (param.is_comptime and param.ty == .ref and named.parentName(param.ty.ref) != null)) blk: {
+            if (try named.comptimeMemberInteger(param)) |ty| {
+                if (ty == .layout_int) break :blk try s.integerArgument(arg, depth + 1, ty.layout_int);
+                break :blk null;
+            }
             const resolved = try named.namedComptimeType(param.ty.ref);
             if (resolved == .source_location) {
                 const value = try s.inferArgument(i, arg, depth + 1);

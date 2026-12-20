@@ -8749,6 +8749,10 @@ pub const Signature = struct {
         }
         if (arg == .wide_int or (arg == .spill and arg.spill.ty != null)) {
             const ty = if (arg == .wide_int) arg.wide_int.ty else arg.spill.ty.?;
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.comptimeMemberInteger(param)) |member| {
+                if (member != .layout_int or member.layout_int != ty) return error.UnsupportedSignature;
+                return;
+            };
             if (sig.wideInt(p, param) != ty) return error.UnsupportedSignature;
             return;
         }
@@ -9159,6 +9163,7 @@ pub const Signature = struct {
             return resolver.tagMemberParameter(sig, index, param.ty.tag_member);
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.comptimeMemberInteger(param)) |ty| break :blk .{ .integer = try ty.integer() };
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| {
                 if (p.tag(i) == .optional_type) {
                     const child = try p.resolveType(.{ .ref = p.data(i).un_node.operand }, sig);

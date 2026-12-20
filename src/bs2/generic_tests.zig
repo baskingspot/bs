@@ -22088,6 +22088,26 @@ test "factory aliases project a type from a parameter record" {
     try tests.checkFiles(&s, &files, "start", 40);
 }
 
+test "factory method parameter uses an integer alias sized by a parameter record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { bits: comptime_int };
+        \\fn Packet(comptime opts: Options) type {
+        \\    return struct {
+        \\        const Word = @Int(.unsigned, opts.bits);
+        \\        fn read(comptime value: Word) u8 { return @truncate(value); }
+        \\    };
+        \\}
+        \\const P = Packet(.{ .bits = 16 });
+        \\const Q = Packet(.{ .bits = 160 });
+        \\export fn start() u8 {
+        \\    if (Q.read(0x8000000000000000000000000000000000000007) != 7) return 1;
+        \\    return P.read(298);
+        \\}
+    , "start", 42);
+}
+
 test "factory methods call a namespace captured from a parameter record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
