@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
 const aggregate = @import("aggregate");
+const asm_operand = @import("asm_operand");
 const assignment_join = @import("assignment_join");
 const AtomData = @import("atom").Data;
 const SymbolOptions = AtomData.Export;
@@ -53,7 +54,6 @@ const ScalarPeers = @import("scalar_peers").Peers;
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
-const asm_operand = @import("asm_operand");
 const syscall_asm = @import("syscall_asm");
 const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
@@ -12037,7 +12037,8 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         }
     };
     const target = try s.nestedMember(file, i.toRef(), walk, depth) orelse return null;
-    return try s.factoryScalar(target.file, &target.factory, target.decl, walk, depth);
+    const scalar = try s.factoryScalar(target.file, &target.factory, target.decl, walk, depth);
+    return scalar;
 }
 
 fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Factory, decl: Program.Decl, walk: *ScalarWalk, depth: u32) !ScalarValue {
@@ -27783,7 +27784,8 @@ fn fileExtern(s: *Sema, index: usize, depth: u32) !?Local {
     const i = builtinExtern(p, p.result(body) catch return null) orelse return null;
     try p.checkDecl(decl);
     try s.reads.append(s.arena, .declSource(p, index));
-    return try s.externAddress(i, depth, decl.src_node);
+    const address = try s.externAddress(i, depth, decl.src_node);
+    return address;
 }
 
 fn externAddress(s: *Sema, i: Inst.Index, depth: u32, owner: ?Ast.Node.Index) !Local {
@@ -46714,14 +46716,16 @@ const PointerLayout = struct {
                 const info = try typeFactoryInfo(s, callee, target.index);
                 const inner = try tailCall(callee, info);
                 if (inner.count == 2) return null;
-                return try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
+                const forwarded_layout = try forwardedLayout(s, target.file.declaration(target.index), info, inner, element.?, destination, reached);
+                return forwarded_layout;
             };
             // Direct scalar factories use factoryRecord's capture-aware layout.
             if (element != null and element.? != .inline_struct) return null;
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             for (instance) |arg| if (arg == .type_arg and arg.type_arg == .single_pointer) {
                 if (output != .direct) return error.UnsupportedSignature;
-                return try scratchLayout(s, ns, &factory, reached);
+                const scratch = try scratchLayout(s, ns, &factory, reached);
+                return scratch;
             };
             const enclosing = try s.factoryScope(target.file, factory);
             if (output == .member) {
@@ -46738,7 +46742,8 @@ const PointerLayout = struct {
                 const sibling = try siblingLayout(s, ns, enclosing, output.sibling, reached);
                 return sibling;
             }
-            return try specializedFields(s, ns, enclosing.factory.?, destination, reached);
+            const specialized = try specializedFields(s, ns, enclosing.factory.?, destination, reached);
+            return specialized;
         }
         var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = null };
         if (options) |argument| {
@@ -57352,7 +57357,7 @@ fn directResultType(s: *const Sema, i: Inst.Index) ?Inst.Ref {
 fn literalTupleName(s: *Sema, i: Inst.Index) !?[]const u8 {
     const p = &s.file.program;
     const fields = (try aggregate.arrayInit(&p.zir, i)).operands;
-    var out: std.Io.Writer.Allocating = .init(s.arena);
+    var out: Io.Writer.Allocating = .init(s.arena);
     try out.writer.writeAll("struct { ");
     for (fields, 0..) |ref, index| {
         const field = ref.toIndex() orelse return null;
@@ -61612,7 +61617,8 @@ fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
     const r = NominalType.fromTuple(s.files, ty).?;
     const p = &r.file.program;
     if (p.tag(r.index) != .extended or p.data(r.index).extended.opcode != .enum_decl) return null;
-    return try s.fileEnum(r.file, r.index, null);
+    const enumeration = try s.fileEnum(r.file, r.index, null);
+    return enumeration;
 }
 
 fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
@@ -77615,7 +77621,8 @@ fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swit
         var slot: OptionalSingle = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
         plan.value = .{ .pointer = &slot };
         if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
-        return try s.loadOptionalSingle(slot);
+        const loaded = try s.loadOptionalSingle(slot);
+        return loaded;
     };
     // Join the break operand alongside the locals written on that same edge.
     var word: LoopValue = .{ .depth = depth, .arg_type = expected };

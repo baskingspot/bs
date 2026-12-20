@@ -5308,7 +5308,7 @@ pub fn signatureMember(p: *const Program, scope: names.Container, ref: Inst.Ref)
     return member;
 }
 
-const PrototypeForm = enum { bare, optional };
+pub const PrototypeForm = enum { bare, optional };
 
 pub fn prototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing, comptime form: PrototypeForm) !?generic.Prototype {
     const scope = (enclosing orelse return null).container();

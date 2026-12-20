@@ -1,10 +1,12 @@
 //! Static checks for memory builtins. A many pointer's backing allocation
 //! is a bound, not a transfer length.
+
 const std = @import("std");
 const testing = std.testing;
+
 const Int = @import("root.zig").Int;
 
-const Operand = @This();
+const Self = @This();
 kind: Kind,
 writable: bool,
 len: ?u64 = null,
@@ -24,15 +26,15 @@ pub const Elements = union(enum) {
     integers: struct { to: Int, from: Int },
 };
 
-fn indexable(op: Operand) bool {
+fn indexable(op: Self) bool {
     return op.kind != .single and op.kind != .array_value;
 }
 
-fn unbounded(op: Operand) bool {
+fn unbounded(op: Self) bool {
     return op.kind == .many or op.kind == .c;
 }
 
-pub fn check(dest: Operand, op: Op, source: ?Operand, elements: Elements) ?Issue {
+pub fn check(dest: Self, op: Op, source: ?Self, elements: Elements) ?Issue {
     if (!dest.indexable()) return .invalid_dest;
     if (op != .memset) if (source) |src| {
         if (!src.indexable()) return .invalid_src;
@@ -55,7 +57,7 @@ pub fn check(dest: Operand, op: Op, source: ?Operand, elements: Elements) ?Issue
 
 test "memcpy static overlap agrees with the intersection of occupied elements" {
     for (0..7) |n| for (0..7) |a| for (0..7) |b| {
-        const dst: Operand = .{ .kind = .array, .writable = true, .len = n, .base = 1, .start = a };
+        const dst: Self = .{ .kind = .array, .writable = true, .len = n, .base = 1, .start = a };
         var src = dst;
         src.start = b;
         src.writable = false;
@@ -72,7 +74,7 @@ test "memcpy static overlap agrees with the intersection of occupied elements" {
 }
 
 test "zero-bit copies still check lengths and compatible integer names still alias" {
-    const dst: Operand = .{ .kind = .array, .writable = true, .len = 2, .base = 0 };
+    const dst: Self = .{ .kind = .array, .writable = true, .len = 2, .base = 0 };
     var src = dst;
     try testing.expectEqual(null, dst.check(.memcpy, src, .zero_bit));
     try testing.expectEqual(Issue.element, dst.check(.memcpy, src, .distinct));
@@ -87,7 +89,7 @@ test "memory checks distinguish absent and dynamic lengths and reject widening c
     const word = try Int.init(.unsigned, 16);
     const widen: Elements = .{ .integers = .{ .to = word, .from = byte } };
     const narrow: Elements = .{ .integers = .{ .to = byte, .from = word } };
-    const bytes: Operand = .{ .kind = .many, .writable = true };
+    const bytes: Self = .{ .kind = .many, .writable = true };
     var view = bytes;
     view.kind = .slice;
     try testing.expectEqual(Issue.no_length, bytes.check(.memset, null, .same));
