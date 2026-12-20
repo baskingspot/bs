@@ -251,6 +251,27 @@ test "nested union payload follows a parent declaration across edits" {
     try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 16);
 }
 
+test "inline union layout follows a qualified enum's backing type locally and through imports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Token = struct { pub const Tag = enum(";
+    const tail =
+        \\) { a, b }; };
+        \\pub const Entry = struct {
+        \\    extra: union { none: void, expected: Token.Tag, offset: u8 } = .{ .none = {} },
+        \\    token: u32,
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); export fn start() usize { return @sizeOf(lib.Entry); }" },
+        .{ .path = "lib.zig", .bytes = head ++ "u16" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = head ++ "u64" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+    try tests.checkSource(&s, head ++ "u16" ++ tail ++ "export fn start() usize { return @sizeOf(Entry); }", "start", 8);
+}
+
 test "mutable copy of an imported file record defers the slice element layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

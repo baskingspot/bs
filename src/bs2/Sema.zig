@@ -750,6 +750,13 @@ const UnionType = struct {
             break :blk .direct(root.file, root.ref);
         };
         if (ty.kind == .@"extern") try checkExternField(&def.file.program, def.ref);
+        if (namespace.containerIndex(&def.file.program.zir, def.ref)) |child| {
+            if (def.file.program.data(child).extended.opcode == .enum_decl) {
+                const e = try s.fileEnum(def.file, child, null);
+                try s.visit(reached.items);
+                return .{ .tag = .{ .file = def.file.path, .name = path.fields[path.fields.len - 1], .ty = e.tag, .inst = child } };
+            }
+        }
         if (ty.kind == .tagged and def.ref.toIndex() == null) {
             const scalar = try unionScalar(&def.file.program, def.ref);
             try s.visit(reached.items);
@@ -780,7 +787,7 @@ const UnionType = struct {
 
     // Payload instructions belong to the declaration, initializer instructions to the caller.
     fn aggregatePayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
-        if (try ty.qualifiedPayload(s, ref)) |member| return member;
+        if (try ty.qualifiedPayload(s, ref)) |member| return if (member == .tag) error.UnsupportedUnionType else member;
         const p = &ty.file.program;
         // A factory layout alone cannot prove the lifetime of a borrowed field.
         if (ty.factory_layouts.len != 0) if (ref.toIndex()) |i| {
@@ -9638,6 +9645,7 @@ const LayoutQuery = struct {
                 if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
                 if (try ty.qualifiedPayload(q.sema, ref)) |member| break :blk switch (member) {
                     .scalar => |scalar| scalar.layout(),
+                    .tag => |tag| q.integerShape(tag.ty.bits()).layout,
                     .tagged => |tagged| tagged.layout,
                     .record => |record| record.layout,
                     else => unreachable,
@@ -9734,6 +9742,7 @@ const LayoutQuery = struct {
             }
             if (alignedSlice(p, i)) return true;
             if (mode == .global) continue;
+            if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl and p.zir.getUnionDecl(i).kind == .auto) return true;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
             var parts: [names.max_fields][]const u8 = undefined;
             const path = names.read(&p.zir, i.toRef(), null, &parts) catch continue;
@@ -42036,6 +42045,9 @@ const PointerLayout = struct {
             try checkFactory(&p.zir, inst);
             return enumStorage(s, try s.fileEnum(file, inst, null), null, field);
         };
+        if (ref.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .union_decl) {
+            return unionField(s, file, inst, null, field, depth, reached);
+        };
         if (namespace.structIndex(&p.zir, child)) |inst| {
             return recordFieldStorage(s, .{
                 .file = s.files.by_path.getIndex(file.path).?,
@@ -42177,14 +42189,7 @@ const PointerLayout = struct {
                     const e = try s.fileEnum(member.file, index, name);
                     return enumStorage(s, e, name, field);
                 },
-                .union_decl => {
-                    if (member.file.program.zir.getUnionDecl(index).kind == .auto) {
-                        const shape = try s.unionStorage(try s.namedUnion(member.file, index));
-                        if (field) |f| try f.unionStorage(s, member.file, index, shape);
-                        return shape.layout;
-                    }
-                    return unionField(s, member.file, index, member.prefix orelse return error.UnsupportedSignature, field, depth, reached);
-                },
+                .union_decl => return unionField(s, member.file, index, member.prefix, field, depth, reached),
                 else => return error.UnsupportedSignature,
             }
         } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
@@ -42432,8 +42437,11 @@ const PointerLayout = struct {
         return nested.layout;
     }
 
-    fn unionField(s: *Sema, file: *const Files.File, owner: Inst.Index, name: []const u8, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
-        const shape = try taggedStorage(s, file, owner, name, if (field) |f| &f.value else null, depth, reached);
+    fn unionField(s: *Sema, file: *const Files.File, owner: Inst.Index, name: ?[]const u8, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const shape = if (file.program.zir.getUnionDecl(owner).kind == .auto)
+            try s.unionStorage(try s.namedUnion(file, owner))
+        else
+            try taggedStorage(s, file, owner, name orelse return error.UnsupportedSignature, if (field) |f| &f.value else null, depth, reached);
         if (field) |f| try f.unionStorage(s, file, owner, shape);
         return shape.layout;
     }
