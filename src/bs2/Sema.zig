@@ -11521,6 +11521,11 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
         }
         break Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null;
     } else return error.ExpressionTooDeep;
+    // Field layout already bound every argument, including mixed type and
+    // value captures. Project members from that exact specialization.
+    if (outer.members.get(name)) |record| if (record.factory) |factory| {
+        return .{ .file = s.files.by_path.get(record.file).?, .factory = factory.* };
+    };
     if (call.count != 1) return null;
     const body = call.argument(p.zir, 0);
     if (body.len != 2 or try Program.generic.operand(p.zir, call.inst, body[1]) != body[0].toRef()) return null;
@@ -16693,10 +16698,8 @@ const NamedParams = struct {
         return .{ .enum_type = enumeration };
     }
 
-    fn projectedEnum(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) !?*const Enum {
+    fn projectedArgument(params: *NamedParams, f: *const Program.Factory, decl: Program.Decl) !?Program.Argument {
         const p = &params.file.program;
-        const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return null;
-        const decl = p.zir.getDeclaration(member);
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
         const body = decl.value_body orelse return null;
         const rhs = try p.result(body);
@@ -16709,12 +16712,14 @@ const NamedParams = struct {
         const alias = target.decl;
         if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
         const value = alias.value_body orelse return null;
-        if (value.len != 2 or try q.result(value) != value[0].toRef()) return null;
-        const slot = Program.generic.captureSlot(q.zir, value[0]) orelse return null;
-        const arg = try target.factory.capture(q, slot);
-        if (arg != .inline_enum) return null;
+        const arg: Program.Argument = if (value.len == 1)
+            .{ .type_arg = q.typeValue(try q.result(value)) }
+        else if (value.len == 2 and try q.result(value) == value[0].toRef())
+            try target.factory.capture(q, Program.generic.captureSlot(q.zir, value[0]) orelse return null)
+        else
+            return null;
         if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
-        return arg.inline_enum;
+        return arg;
     }
 
     pub fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
@@ -16749,7 +16754,9 @@ const NamedParams = struct {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
                 if (try params.memberInteger(f, ref)) |ty| return .{ .integer = ty };
                 if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
-                if (borrowsEnum(f.args)) if (try params.projectedEnum(f, ref)) |ty| return .{ .enum_type = ty };
+                if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
+                    if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+                };
             };
             if (scope.factory == null and p.tag(i) == .decl_val) {
                 if (scope.source == null and nestedUnionSelf(p, scope, try p.declName(ref)))
@@ -16846,10 +16853,23 @@ const NamedParams = struct {
         const member = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(member);
         const body = decl.value_body orelse return null;
-        const result = (try p.result(body)).toIndex() orelse return null;
+        const rhs = try p.result(body);
+        const result = rhs.toIndex() orelse {
+            if (role == .array or body.len != 1 or decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+            _ = Program.intType(rhs) catch return null;
+            try p.checkDecl(decl);
+            return p.typeValue(rhs);
+        };
         switch (p.tag(result)) {
             .reify_int => if (role == .array) return null,
             .array_type => if (role == .integer) return null,
+            .field_ptr_load => {
+                if (role == .array) return null;
+                const arg = try params.projectedArgument(f, decl) orelse return null;
+                if (arg != .type_arg) return null;
+                _ = arg.type_arg.integer() catch return null;
+                return arg.type_arg;
+            },
             else => return null,
         }
         var walk: ScalarWalk = .specialization(params.file, f);

@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method result follows a sibling factory's type member across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Outer(comptime T: type, comptime n: u8) type {
+        \\    return struct {
+        \\        child: Child,
+        \\        const Child = Inner(T, n);
+        \\        const Size = Child.Size;
+        \\        fn count(self: @This()) Size { return self.child.count(); }
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    const outer: Outer(u8, 9) = .{ .child = .{ .x = 33 } };
+        \\    return outer.count();
+        \\}
+        \\fn Inner(comptime T: type, comptime n: u8) type {
+        \\    return struct {
+        \\        x: T,
+    ;
+    try tests.checkSource(&s, source ++ "const Size = T; fn count(self: @This()) Size { return self.x + n; } }; }", "answer", 42);
+    try tests.checkSource(&s, source ++ "const Size = u8; fn count(self: @This()) Size { return self.x - n; } }; }", "answer", 24);
+}
+
 test "method result dispatch follows the returned factory across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
