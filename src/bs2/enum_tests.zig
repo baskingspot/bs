@@ -37,6 +37,53 @@ test "enum methods use sibling namespace constants as switch bounds" {
     , "start", 42);
 }
 
+test "an imported enum namespaces a union tagged by the enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    var v: lib.Kind.Value = .init(.data);
+        \\    v.data += 2;
+        \\    return v.data;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Kind = enum {
+        \\    empty, data,
+        \\    pub const Value = union(Kind) {
+        \\        empty: void, data: u8,
+        \\        pub fn init(k: Kind) Value {
+        \\            return switch (k) { .empty => .empty, .data => .{ .data = 37 } };
+        \\        }
+        \\    };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 39);
+}
+
+test "a tagged payload lays out a re-exported factory record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Tag = enum { empty, data };
+        \\const Value = union(Tag) { empty: void, data: struct { item: api.Word } };
+        \\fn make() Value { return .empty; }
+        \\export fn start() u8 { const v = make(); return @sizeOf(@TypeOf(v)); }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Word = @import(\"box.zig\").Word;" },
+        .{ .path = "box.zig", .bytes =
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\pub const Word = Box(u32);
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a nested method resolves qualified enum and error types through its parent namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

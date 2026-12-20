@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fallible record result contains a nested array of packed values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = packed struct(u16) { n: u15, flag: bool };
+        \\const Table = struct { inner: struct { entries: [3]Entry, count: u8 } };
+        \\fn make() !Table {
+        \\    var t: Table = undefined;
+        \\    t.inner.count = 17;
+        \\    return t;
+        \\}
+        \\export fn start() u8 { const t = make() catch return 0; return t.inner.count; }
+    , "start", 17);
+}
+
+test "a mutable local packed value can start from a conditional" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(b: bool) u8 {
+        \\    const Op = packed struct {
+        \\        n: u7, flag: bool,
+        \\        pub const yes: @This() = .{ .n = 6, .flag = true };
+        \\        pub const no: @This() = .{ .n = 18, .flag = false };
+        \\    };
+        \\    var op: Op = if (b) .yes else .no;
+        \\    op.n += 1;
+        \\    return op.n;
+        \\}
+        \\export fn start() u8 { return read(true) + read(false); }
+    , "start", 26);
+}
+
 test "inferred tuple arguments preserve packed fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

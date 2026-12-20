@@ -834,10 +834,6 @@ const UnionType = struct {
         try ty.note(s, &s.diagnostic.?);
     }
 
-    fn fileNamespace(ty: *const UnionType, files: *const Files) !Files.Namespace {
-        return .init(files.by_path.getIndex(ty.file.path).?, ty.owner, try fileContainerName(ty.file, ty.owner));
-    }
-
     fn addField(ty: *UnionType, s: *Sema, name: []const u8, payload: Inst.Ref) !void {
         if (ty.kind == .@"extern" and try ty.qualifiedPayload(s, payload) == null) try checkExternField(&ty.file.program, payload);
         if (payload.toIndex()) |i| switch (ty.file.program.tag(i)) {
@@ -34806,6 +34802,10 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             }
             return null;
         }
+        if (store.rhs != .undef and operand.toIndex() != null) if (try s.localPackedType(operand)) |record| {
+            try s.bindPacked(store.lhs, record, try s.packedRecordOperand(record, store.rhs));
+            return null;
+        };
         const bound = switch (local) {
             .type_value => |ty| ty,
             .optional_pointer_type => |ptr| optional: {
@@ -34813,10 +34813,6 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
                 break :optional ptr.runtimeType() orelse return error.UnsupportedSignature;
             },
             else => return error.TypeMismatch,
-        };
-        if (store.rhs != .undef and operand.toIndex() != null) if (try s.localPackedType(operand)) |record| {
-            try s.bindPacked(store.lhs, record, try s.packedRecordOperand(record, store.rhs));
-            return null;
         };
         if (bound.is(.void_type)) {
             const address = try s.zeroScalarAddress(.void_value, true, null);
@@ -39032,6 +39028,19 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
         const value = try s.unionFromTag(variants, .{ .enum_literal = name }, depth, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         return value;
     }
+    if (p.tag(target) == .elem_type) if (try s.localPackedType(ref)) |record| {
+        if (record.def.file != s.file or record.specialization != null) return error.UnsupportedExpression;
+        const owner = record.def.ref.toIndex().?;
+        const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse return error.MissingMember;
+        const decl = try s.checkedMember(member);
+        if (decl.kind != .@"const" or !try p.isThisBody(decl.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
+        const body = decl.value_body orelse return error.TypeMismatch;
+        const literal = try s.readStruct(p, (try p.result(body)).toIndex() orelse return error.TypeMismatch);
+        if (literal.ty != member.toRef()) return error.TypeMismatch;
+        var walk: ScalarWalk = .{};
+        const result = try s.packedConstant(.{ .file = s.file, .owner = owner, .index = null, .decl = decl }, record.def, .{ .fields = literal.fields }, &walk);
+        return result;
+    };
     var fields: [names.max_fields][]const u8 = undefined;
     if (names.read(&p.zir, ref, name, &fields) catch null) |path| {
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -40922,6 +40931,12 @@ fn enumField(s: *Sema, site: Inst.Index, ty: *const Enum, name: []const u8) !Loc
     if (owner != s.file and !decl.is_pub) return error.PrivateFunction;
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+    if (namespace.container(&p.zir, decl)) |child| {
+        if (p.data(child).extended.opcode == .union_decl) {
+            try s.visit(&.{});
+            return .{ .union_type = try s.namedUnion(owner, child) };
+        }
+    }
     const tag = if (decl.type_body) |body| typed: {
         s.checkMemberType(ty, try p.scalarBody(body)) catch |err| switch (err) {
             error.TypeMismatch => break :typed false,
@@ -51801,6 +51816,7 @@ const PointerLayout = struct {
                         const tagged = u.tagged.?;
                         ty.array_storage.copy = if (tagged.read_only_bytes) .byte_views else if (!tagged.has_slice) .plain else .unsupported;
                     },
+                    .packed_record => ty.array_storage.copy = .plain,
                     else => unreachable,
                 };
             }
@@ -52583,16 +52599,23 @@ const PointerLayout = struct {
             }
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-            if (field) |dest| if (bound.decl.value_body) |body| {
+            if (bound.field == null and bound.receiver == null and bound.decl.kind == .@"const" and
+                bound.decl.type_body == null and bound.decl.linkage == .normal)
+            {
+                const body = bound.decl.value_body orelse return err;
                 const source = &bound.file.program;
-                if (bound.field == null and bound.receiver == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal and
-                    body.len >= 2 and source.tag(body[body.len - 2]) == .field_call and try source.result(body) == body[body.len - 2].toRef())
-                {
+                if (bound.index != null) if (try s.files.bindFactoryAlias(s.arena, bound.file, body, reached)) |alias| {
+                    try source.checkDecl(bound.decl);
+                    const record = try s.factoryLayout(try s.boundFactoryScope(alias));
+                    if (field) |f| f.value = .{ .record = record };
+                    return record.layout;
+                };
+                if (field) |dest| if (body.len >= 2 and source.tag(body[body.len - 2]) == .field_call and try source.result(body) == body[body.len - 2].toRef()) {
                     try source.checkDecl(bound.decl);
                     const alias_scope: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
                     if (try specializedLayout(s, bound.file, alias_scope, bound.decl.src_node, body, body[body.len - 2], .{ .direct = dest }, reached)) |layout| return layout;
-                }
-            };
+                };
+            }
             return try reflectedTag(s, bound, false, field) orelse return err;
         };
         if (def.initializer != null and try reifiesUnion(&def.file.program, def.ref.toIndex().?)) {
@@ -76927,7 +76950,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else if (record != null and record.?.factory.?.origin == .file and record.?.factory.?.parent == null) {
                 scope = try s.constantMethodScope(record.?);
             } else if (try s.localUnion(field.lhs)) |u| {
-                scope = .{ .file_namespace = try u.fileNamespace(s.files) };
+                scope = try s.containerMethodScope(u.file.path, u.owner);
             } else {
                 const elem = field.lhs.toIndex() orelse return error.UnsupportedExpression;
                 if (p.tag(elem) != .elem_type) return error.UnsupportedExpression;
@@ -76962,7 +76985,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
                     const dest = try p.typeOperand(p.data(alloc).un_node.operand);
                     if (try s.localUnion(dest)) |u| {
-                        scope = .{ .file_namespace = try u.fileNamespace(s.files) };
+                        scope = try s.containerMethodScope(u.file.path, u.owner);
                     } else if (try s.contextRecordType(dest) orelse try s.tryImportRecord(dest)) |r| {
                         if (!r.fileOwned() and (r.factory != null or !std.mem.eql(u8, r.file, s.file.path))) return error.UnsupportedExpression;
                         scope = if (r.fileOwned()) .{ .file_record = try s.observeRecord(r) } else .{ .local = try s.localOrdinal(r.inst) };
@@ -76970,7 +76993,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         const owner = s.locals.get(dest) orelse return error.UnsupportedExpression;
                         scope = switch (owner) {
                             .factory => |factory| .{ .factory = factory },
-                            .union_type => |u| .{ .file_namespace = try u.fileNamespace(s.files) },
+                            .union_type => |u| try s.containerMethodScope(u.file.path, u.owner),
                             else => return error.TypeMismatch,
                         };
                     }
@@ -92679,6 +92702,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const b = try s.extendedOperand(target, try s.conditionalOperand(else_ref, depth + 1, null, null));
         const pair = try s.mergePair(split, yes, try s.endArm(b.lo), .{ a.lo, a.hi }, .{ b.lo, b.hi });
         return pairLocal(target, a.ty, pair[0], pair[1]);
+    }
+    if (arm_value == .packed_value) {
+        const a = arm_value.packed_value;
+        const yes = try s.endArm(a.ref);
+        try second.beginElse(s, split);
+        const no = try s.endArm(try s.packedRecordOperand(a.ty, s.armOperand(else_ref)));
+        return .{ .packed_value = .{ .ty = a.ty, .ref = try s.merge(split, yes, no, Program.storageWidth(a.ty.carrier)) } };
     }
     if (arm_value == .boolean or arm_value == .optional or arm_value == .float) {
         const ty, const ref = try s.localWord(arm_value);
