@@ -6913,6 +6913,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var erased: std.bit_set.Static(Program.max_parameters) = .empty;
     var check_unused = false;
     var check_bytes = false;
+    var check_array = false;
     var scalar_records: call_borrow.Inputs = .empty;
     var scalar_types: [ir.max_arguments]*const Program.Record = undefined;
     var byte_records: call_borrow.Inputs = .empty;
@@ -7014,6 +7015,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             }
         }
         if (ty.passing.isSlice() and ty.elem.same(.byte)) check_bytes = true;
+        if (ty.passing == .array_value) check_array = true;
         if (ty.passing == .slice or (s.typed_record_inputs.isSet(slot) and ty.passing.isSingle())) loans.set(slot);
         const local: Local = if (info.signature.error_params.isSet(index))
             .{ .error_identity = try s.parameter(slot, .qword) }
@@ -7152,7 +7154,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         if (result == .record and s.return_ptr == 2 and info.signature.count == 1 and info.signature.passing[0].isSlice())
             s.retention.returns_storage = call_borrow.returnsStorage(input);
         const check_record = check_unused and (result == .optional_single or result == .optional_tagged or result == .error_scalar or result == .error_slice or (result == .error_record and result.error_record.payload.hasBorrow(.record_address)));
-        if (check_record or (check_bytes and (result == .error_slice or result == .error_record)) or s.retention.scratch_output != null)
+        if ((check_array and result == .slice) or check_record or (check_bytes and (result == .error_slice or result == .error_record)) or s.retention.scratch_output != null)
             s.retention.read_addresses = call_borrow.readAddresses(input);
         if (result == .record and s.return_ptr == 1) s.retention.handle_table = call_borrow.Handles.tableBinding(input);
         if (result == .record and s.return_ptr != null) s.retention.receiver_table = call_borrow.Receiver.table(input, s.return_ptr.?);
@@ -69321,6 +69323,25 @@ const CallArguments = struct {
         return a.read_only_bytes;
     }
 
+    // A by-value array travels by address. A slice may outlive the call
+    // if only the caller's buffer can supply its backing storage.
+    fn arrayCopyReads(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature) !?call_borrow.Inputs {
+        var layout: Program.CallLayout = .empty;
+        var reads: call_borrow.Inputs = .empty;
+        for (0..sig.count) |index| {
+            if (!sig.runtime(index)) continue;
+            if (sig.callbacks.isSet(index) or sig.named_params.isSet(index)) return null;
+            const span = try sig.place(&layout, index);
+            const ty = sig.parameter(index);
+            if (span.len != 1 or !ty.passing.isArray() or (ty.elem != .scalar and ty.elem != .enumeration)) return null;
+            const kind = s.values.items[a.inputs[span.start]].kind;
+            if (kind == .parameter) continue;
+            if (ty.passing != .array_value or kind != .alloc) return null;
+            reads.set(span.start);
+        }
+        return if (reads.count() != 0) reads else null;
+    }
+
     // Only the descriptor array is private. A parameter (including a
     // by-value record) predates it. Prove the callee reads each temporary
     // address without publishing it, even through an erased parameter.
@@ -73256,6 +73277,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const copy_reads = if (can_check_reads and result_borrow.local and sig.result == .error_slice and
         output.result_ptr != null and output.result_ptr == s.return_ptr)
         frame.byteCopyReads(s)
+    else if (can_check_reads and result_borrow.local and sig.result == .slice and slice_sources == null)
+        try frame.arrayCopyReads(s, &sig)
     else
         null;
     const writer_handle = if (direct and !s.in_loop and destinations.count() != 0 and sig.result == .error_void) frame.writerHandle() else null;

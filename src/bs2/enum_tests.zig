@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a slice forwarded through a record borrows the output buffer, not a copied enum array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Node = struct { const Index = enum(u32) { a = 9, b = 42, _ }; };
+        \\fn view(comptime n: usize, buffer: *[n]Node.Index, src: [n]Node.Index) []const Node.Index {
+        \\    buffer[0] = src[0];
+    ;
+    const suffix =
+        \\}
+        \\const Result = struct { data: []const Node.Index };
+        \\fn wrap(r: Result) Result { return r; }
+        \\fn run(buf: *[1]Node.Index) Result {
+        \\    const a = view(1, buf, .{.b});
+        \\    return wrap(.{ .data = a });
+        \\}
+        \\export fn start() u32 {
+        \\    var buf: [1]Node.Index = undefined;
+        \\    return @intFromEnum(run(&buf).data[0]);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "return buffer[0..];" ++ suffix, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "return src[0..];" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "return buffer[0..];" ++ suffix, "start", 42);
+}
+
 test "nested enum index count specializes a sibling field factory" {
     var s = Session.init(gpa);
     defer s.deinit();
