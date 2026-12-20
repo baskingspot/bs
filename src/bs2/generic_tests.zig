@@ -898,7 +898,7 @@ test "a file alias specializes an imported factory on an anonymous struct" {
     ;
     const tail =
         \\ });
-        \\fn count(slice: Root.List.Slice) usize { return slice.len; }
+        \\fn count(slice: Root.List.Slice) usize { return slice.total(); }
         \\export fn start() usize {
         \\    var list = Root.List{};
         \\    return count(list.add(.{ .tag = 4, .start = 30 }));
@@ -910,7 +910,16 @@ test "a file alias specializes an imported factory on an anonymous struct" {
         \\pub fn List(comptime T: type) type {
         \\    return struct {
         \\        len: usize = 0,
-        \\        pub const Slice = struct { len: usize };
+        \\        const layout = blk: {
+        \\            const info = @typeInfo(T).@"struct";
+        \\            var sizes: [2]usize = undefined;
+        \\            for (info.field_types, 0..) |F, i| sizes[i] = @sizeOf(F);
+        \\            break :blk .{ .sizes = sizes };
+        \\        };
+        \\        pub const Slice = struct {
+        \\            len: usize,
+        \\            pub fn total(self: Slice) usize { return self.len + layout.sizes[1]; }
+        \\        };
         \\        pub fn add(self: *@This(), item: T) Slice {
         \\            self.len += @sizeOf(T);
         \\            return .{ .len = self.len + item.tag + item.start };
@@ -919,9 +928,9 @@ test "a file alias specializes an imported factory on an anonymous struct" {
         \\}
         },
     };
-    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "start", 46);
     files[0].bytes = head ++ " u16" ++ tail;
-    try tests.checkFiles(&s, &files, "start", 38);
+    try tests.checkFiles(&s, &files, "start", 40);
 }
 
 test "an imported factory alias binds integer arguments in the declaring file" {

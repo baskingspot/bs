@@ -5234,9 +5234,16 @@ fn anonymousVariable(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
 fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
     const p = &s.file.program;
     const base = field.lhs.toIndex() orelse return null;
-    if (p.tag(base) != .decl_ref) return null;
-    const base_name = try p.declName(field.lhs);
-    const binding = try s.caller.lookup(base_name);
+    var scope = s.caller.enclosing;
+    const base_name = if (Program.generic.captureSlot(p.zir, base)) |slot| blk: {
+        const nested = scope orelse return null;
+        const parent = nested.factory_parent orelse return null;
+        const capture = namespace.captures(&p.zir, nested.owner)[slot].unwrap();
+        if (capture != .decl_ref) return null;
+        scope = parent.*;
+        break :blk p.zir.nullTerminatedString(capture.decl_ref);
+    } else if (p.tag(base) == .decl_ref) try p.declName(field.lhs) else return null;
+    const binding = try names.lookup(&p.zir, &p.decls, if (scope) |e| e.container() else null, base_name);
     const decl = switch (binding) {
         .file => |index| p.decls.values()[index],
         .sibling => |index| p.zir.getDeclaration(index),
@@ -5254,7 +5261,7 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
         try p.checkDecl(decl);
         const node = p.data(root).pl_node.src_node.toAbsolute(decl.src_node);
         const owner = if (binding == .file) s.file.declaration(binding.file) else blk_owner: {
-            const e = s.caller.enclosing.?;
+            const e = scope.?;
             var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, base_name }));
             member.enclosing = e;
             break :blk_owner member;
