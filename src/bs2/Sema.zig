@@ -21327,7 +21327,7 @@ const NamedParams = struct {
                 } };
             }
             if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
-            if (ptr.child == .tuple_record and ptr.sentinel == null) {
+            if ((ptr.child == .tuple_record or ptr.child == .pointer) and ptr.sentinel == null) {
                 for (params.record_slices) |entry| {
                     const src = entry orelse continue;
                     if (!std.meta.eql(try aggregateChild(src.elem), ptr.child)) continue;
@@ -35174,7 +35174,16 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
     return child;
 }
 
+fn aggregateSliceElement(elem: Program.Element) bool {
+    return switch (elem) {
+        .record, .union_storage, .enumeration => true,
+        .slice => |child| !child.optional and child.child == .integer,
+        else => false,
+    };
+}
+
 fn aggregateChild(elem: Program.Element) !Program.TypeValue {
+    if (elem == .slice) return .{ .pointer = try elem.slice.info() };
     if (elem == .enumeration) {
         const e = elem.enumeration;
         if (e.key.capture != null or e.key.file.program.tag(e.key.index) != .extended or
@@ -66461,7 +66470,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 }
                 return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.facts.size(), attrs, peer.facts.sentinel));
             }
-            if ((peer.elem == .record or peer.elem == .union_storage or peer.elem == .enumeration) and !peer.facts.optional and peer.facts.sentinel == null) {
+            if (aggregateSliceElement(peer.elem) and !peer.facts.optional and peer.facts.sentinel == null) {
                 return aggregatePointerType(peer.elem, peer.facts.size(), peer.facts.len, .{
                     .is_const = !peer.facts.writable,
                     .is_volatile = false,
@@ -75253,12 +75262,7 @@ const ArgumentBinding = struct {
             if (InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address)) {
                 return named.inlineArray(index, arg, value, frame);
             }
-            const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
-            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or (seq.elem == .scalar and seq.elem.scalar == .optional_context))) {
-                try s.includeSequence(frame, arg, seq);
-                return named.inlineLocal(index, value);
-            }
-            if ((seq.elem == .record or seq.elem == .union_storage or seq.elem == .enumeration) and !seq.array_ptr and !seq.array) {
+            if (aggregateSliceElement(seq.elem) and !seq.array_ptr and !seq.array) {
                 // Expansion borrows the typed slice. It does not
                 // reconstruct elements from untyped storage.
                 if (seq.recordLiteral(s)) return named.inlineLocal(index, value);
@@ -75273,6 +75277,11 @@ const ArgumentBinding = struct {
                 named.record_slices[index] = slice;
                 op.inferred = .{ .sequence = seq };
                 return .fixed;
+            }
+            const optional_many = seq.elem == .address and seq.elem.address.optional and seq.elem.address.passing.isMany();
+            if (!seq.array and !seq.array_ptr and (seq.elem == .slice or optional_many or (seq.elem == .scalar and seq.elem.scalar == .optional_context))) {
+                try s.includeSequence(frame, arg, seq);
+                return named.inlineLocal(index, value);
             }
             op.inferred = .{ .sequence = seq };
             if (seq.array or seq.array_ptr) return .{ .inferred_array = try seq.arrayInfo(s) };

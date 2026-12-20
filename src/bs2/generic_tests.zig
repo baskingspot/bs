@@ -16161,6 +16161,34 @@ test "qualified field factories forward the enclosing record argument" {
     }, "start", 4);
 }
 
+test "anytype nested slices preserve their child through computed optional results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn View(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn same(comptime P: type) type { return P; }
+        \\fn view(x: anytype) ?same(View(@TypeOf(x))) {
+        \\    if (@sizeOf(@typeInfo(@TypeOf(x)).pointer.child) != 16) return null;
+        \\    return x;
+        \\}
+        \\fn read(x: []align(16) u8) u8 { return x[0]; }
+        \\fn run(comptime T: type, bytes: T) u8 {
+        \\    var rows: [1]T = .{bytes};
+        \\    const table: []T = &rows;
+        \\    const out = view(table) orelse return 1;
+        \\    return read(out[0]);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [1]u8 align(16) = .{42};
+        \\    return run(
+    ;
+    try tests.checkSource(&s, source ++ "[]align(16) u8, &bytes); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[]align(8) u8, &bytes); }", "start"));
+}
+
 test "a factory slice alias keeps the alignment of its slice elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
