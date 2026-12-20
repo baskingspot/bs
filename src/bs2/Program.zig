@@ -4286,7 +4286,7 @@ pub const Parameter = struct {
     fn shape(param: Parameter) CallLayout.Shape {
         if (param.passing == .value and param.elem == .record and param.elem.record.layout.size == 0) return .erased;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.zeroBit()) return .erased;
-        if (param.passing == .array_value and (param.elem.layout().size == 0 or
+        if (param.passing == .array_value and !param.tagged_optional and (param.elem.layout().size == 0 or
             (param.array_len == 0 and param.sentinel_bits == null))) return .erased;
         if (param.tagged_optional and param.passing.isSlice()) return .tagged_slice;
         if (param.wideInteger() != null or param.tagged_optional) return .wide;
@@ -8418,6 +8418,12 @@ pub const Signature = struct {
         sig.passing[index] = if (mode == .read_only) .const_array else .mutable_array;
     }
 
+    fn optionalArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
+        try sig.fixedArrayParameter(index, p, array, resolver);
+        if (sig.nested_arrays.isSet(index)) return error.UnsupportedSignature;
+        sig.optional_pointers.set(index);
+    }
+
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
         const count = try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
@@ -8972,6 +8978,7 @@ pub const Signature = struct {
         if (param.ty == .array) {
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             const array = param.ty.array;
+            if (param.optional) return sig.optionalArrayParameter(index, p, array, resolver);
             if (array.computed) |root| {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const len = try resolver.resultDimension(decl, root, sig.instance[0..index]);
@@ -10067,7 +10074,7 @@ pub const Signature = struct {
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
-            .tagged_optional = false,
+            .tagged_optional = sig.passing[index] == .array_value and sig.optional_pointers.isSet(index),
             .array_len = info.array_len,
             .alignment = sig.alignments[index],
             .sentinel_bits = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
@@ -12102,15 +12109,19 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         var alias_pointer: ?Result = null;
         if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = try p.typeOperand(p.data(i).un_node.operand);
-            // Strip the optional and the final break. The pointer uses one
-            // address word; the signature owns the bound and element identity.
+            // An optional pointer uses a nullable address. A by-value snapshot
+            // carries a separate tag, even when the array has no elements.
             if (@TypeOf(resolver) != @TypeOf(null) and param_body.len >= 2) if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 2], child, &.{})) |array| {
-                if (array.mode == .value) return error.UnsupportedSignature;
-                if (try p.resultRecord(array.elem, resolver, context)) |record| {
-                    const count = try Signature.arrayDimension(&.{}, p, array, resolver);
-                    try sig.recordArrayPointer(index, record, count, array.mode, resolver);
-                } else try sig.fixedArrayParameter(index, p, array, resolver);
-                sig.optional_pointers.set(index);
+                if (array.mode == .value) {
+                    if (c_abi) return error.UnsupportedSignature;
+                    try sig.optionalArrayParameter(index, p, array, resolver);
+                } else {
+                    if (try p.resultRecord(array.elem, resolver, context)) |record| {
+                        const count = try Signature.arrayDimension(&.{}, p, array, resolver);
+                        try sig.recordArrayPointer(index, record, count, array.mode, resolver);
+                    } else try sig.fixedArrayParameter(index, p, array, resolver);
+                    sig.optional_pointers.set(index);
+                }
                 if (ty.data.name == .empty) sig.discarded.set(index);
                 _ = try sig.place(&layout, index);
                 continue;

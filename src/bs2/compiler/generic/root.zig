@@ -286,12 +286,15 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     if (child.tag == .int_type or (inst.tag == .param and (child.tag == .decl_val or (child.tag == .ptr_type and child.data.ptr_type.size == .slice))))
                         break :blk .{ .ref = body[1].toRef() };
                 }
-                if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
+                const array_payload = body.len >= 3 and tags[@backingInt(body[body.len - 3])] == .array_type;
+                if ((inst.tag == .param_comptime or array_payload) and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
-                    if (ty != .prototype and ty != .callback and ty != .parameter and !(ty == .slice and ty.slice.isString())) {
+                    if (inst.tag == .param) {
+                        if (ty != .array or ty.array.mode != .value) return error.UnsupportedSignature;
+                    } else if (ty != .prototype and ty != .callback and ty != .parameter and !(ty == .slice and ty.slice.isString())) {
                         if (ty != .ref) return error.UnsupportedSignature;
                         const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
                         if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;

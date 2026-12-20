@@ -218,7 +218,7 @@ const Descriptor = struct {
 const BackingArray = struct { ptr: ir.Ref, extent: subscript.Extent };
 const Sequence = struct {
     allow_zero: bool = false,
-    // Only ?[]allowzero parameters lack a null address niche.
+    // Optional allowzero slices and array value arguments carry an explicit tag.
     present: ?ir.Ref = null,
     elem: Program.Element,
     ptr: ir.Ref,
@@ -2260,6 +2260,14 @@ const Local = union(enum) {
             return .{ .optional_slice = seq };
         }
         return .{ .optional_single = .{ .ty = ty.singleType(), .ptr = ptr, .present = extra } };
+    }
+
+    fn optionalArrayParameter(ty: Program.Parameter, ptr: ir.Ref, len: ir.Ref, present: ir.Ref) Local {
+        return .{ .optional_array = .{
+            .ty = .none,
+            .payload = .{ .elem = ty.elem, .ptr = ptr, .len = len, .array = true },
+            .present = present,
+        } };
     }
 
     fn sequenceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref, shared: bool) Local {
@@ -8439,6 +8447,8 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             .{ .va_list = try s.parameter(slot, .qword) }
         else if (info.signature.optional_records.isSet(index))
             .{ .optional_record = .{ .ty = ty.elem.record, .ptr = try s.parameter(slot, .qword) } }
+        else if (ty.passing == .array_value and ty.tagged_optional)
+            .optionalArrayParameter(ty, try s.parameter(slot, .qword), undefined, try s.parameter(slot + 1, .byte))
         else if (info.signature.optional_pointers.isSet(index) and !ty.passing.isArray())
             .optionalParameter(ty, param, try s.parameter(slot, .qword), if (span.len >= 2) try s.parameter(slot + 1, .qword) else null, if (span.len == 3) try s.parameter(slot + 2, .qword) else null)
         else if (ty.passing == .minimal)
@@ -8548,7 +8558,12 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
             const local = s.locals.getPtr(param.toRef()).?;
-            local.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
+            const len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
+            if (local.* == .optional_array) {
+                local.optional_array.payload.len = len;
+                continue;
+            }
+            local.sequence.len = len;
             if (info.signature.optional_pointers.isSet(index)) {
                 const seq = local.sequence;
                 local.* = .{ .optional_slice = seq };
@@ -81721,7 +81736,13 @@ const CallArguments = struct {
             if (local == null and src.local_storage) a.local.data = true;
             a.inputs[slot] = src.ptr;
         } else if (sig.optional_pointers.isSet(index) and !erased_record) {
-            if (ty.passing.isArray() and arg == .null_value) {
+            if (ty.passing == .array_value) {
+                const seq = try s.arrayOperand(op.call, arg, ty.elem, ty.array_len, null, depth + 1);
+                if (try seq.fixedLen(s) != ty.array_len) return error.TypeMismatch;
+                try s.includeSequence(a, arg, seq);
+                a.inputs[slot] = seq.ptr;
+                a.inputs[slot + 1] = seq.present orelse try s.coerce(.{ .literal = 1 }, byte);
+            } else if (ty.passing.isArray() and arg == .null_value) {
                 a.inputs[slot] = try s.coerce(.{ .literal = 0 }, usize_type);
             } else if (ty.passing.isSlice() or ty.passing.isArray()) {
                 const seq = try s.optionalSliceValue(ty.sequenceType(), arg, depth + 1);
@@ -88076,6 +88097,10 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
         if (ty.passing.isSlice() or ty.passing.isArray()) {
             const fixed = ty.passing.isArray();
             const len = if (fixed) try child.coerce(.{ .literal = ty.array_len }, usize_type) else inputs[slot + 1];
+            if (ty.passing == .array_value and ty.tagged_optional) {
+                try child.locals.put(child.arena, param.toRef(), .optionalArrayParameter(ty, inputs[slot], len, inputs[slot + 1]));
+                continue;
+            }
             const seq: Local = .sequenceParameter(ty, param, inputs[slot], len, sig.sharedTable(index));
             try child.locals.put(child.arena, param.toRef(), if (sig.optional_pointers.isSet(index)) .{ .optional_slice = seq.sequence } else seq);
             continue;
@@ -89734,6 +89759,17 @@ test "enum slices crossing lowerings match by declaration" {
 }
 
 fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, len: usize, sentinel: ?u64, depth: u32) !Sequence {
+    const seq = try s.arrayOperand(call, arg, elem, len, sentinel, depth);
+    if (seq.present != null) return error.TypeMismatch;
+    return seq;
+}
+
+fn arrayOperand(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, len: usize, sentinel: ?u64, depth: u32) !Sequence {
+    if (arg == .null_value) {
+        var seq = try s.arrayStorage(elem, len, null);
+        seq.present = try s.coerce(.{ .literal = 0 }, byte);
+        return seq;
+    }
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (isAddress(p, i)) return error.TypeMismatch;
@@ -89776,6 +89812,12 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         .struct_init_empty_result => try s.initArray(.literal(elem, &.{}, sentinel), null, depth),
         else => try s.localAt(arg, depth) orelse return error.TypeMismatch,
     };
+    if (value == .optional_array) {
+        var seq = value.optional_array.payload;
+        if (!seq.elem.same(elem)) return error.TypeMismatch;
+        seq.present = value.optional_array.present;
+        return seq;
+    }
     if (value == .undefined_value and sentinel == null) return s.arrayStorage(elem, len, null);
     if (value == .record and value.record.ty.kind == .tuple and (elem == .enumeration or elem == .scalar)) {
         const tuple = value.record.ty;

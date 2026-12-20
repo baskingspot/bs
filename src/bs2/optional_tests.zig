@@ -5484,6 +5484,34 @@ test "optional array fields capture in a specialized nested record" {
     , "start", 17);
 }
 
+test "nested methods forward optional fixed byte arrays by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime size: usize) type {
+        \\    return struct {
+        \\        const width = size;
+        \\        pub const Row = struct {
+        \\            base: u8,
+        \\            pub fn make() Row { return .{ .base = 5 }; }
+        \\            fn read(comptime n: usize, data: ?[n]u8) u8 {
+        \\                if (data) |bytes| return bytes[2];
+        \\                return 12;
+        \\            }
+        \\            pub fn forward(self: Row, data: ?[width]u8) u8 {
+        \\                return self.base + read(width, data);
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const Small = Page(3);
+        \\export fn start() u8 {
+        \\    const row = Small.Row.make();
+        \\    return row.forward(null) + row.forward(.{ 1, 2, 20 });
+        \\}
+    , "start", 42);
+}
+
 test "optional arrays snapshot the payload and keep writes on the taken path" {
     var s = Session.init(gpa);
     defer s.deinit();
