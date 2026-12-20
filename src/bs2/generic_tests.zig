@@ -4846,6 +4846,35 @@ test "a factory checks visibility at each selector of an imported type" {
     try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
 }
 
+test "factory constant blocks infer the record from a mutable local across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime Writer: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: [2]u8,
+        \\        pub const initial = init: {
+        \\            var b: Self = undefined;
+        \\            Writer.fill(&b.data);
+        \\            break :init b;
+        \\        };
+        \\    };
+        \\}
+        \\const B = Box(Ops);
+        \\export fn start() u8 {
+        \\    const b = B.initial;
+        \\    return b.data[0] + b.data[1];
+        \\}
+        \\const Ops = struct {
+        \\    fn fill(out: *[2]u8) void {
+        \\        out[0] = 3;
+        \\        out[1] =
+    ;
+    try tests.checkSource(&s, source ++ " 39; } };", "start", 42);
+    try tests.checkSource(&s, source ++ " 16; } };", "start", 19);
+}
+
 test "factory constant blocks mutate local arrays before returning a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

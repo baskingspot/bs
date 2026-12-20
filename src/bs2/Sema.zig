@@ -42701,6 +42701,18 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
     return value;
 }
 
+// A labeled block can supply its own type through `break :label local`.
+fn blockLocalType(p: *const Program, init_inst: Inst.Index) ?Inst.Ref {
+    if (p.tag(init_inst) != .block) return null;
+    const body = p.blockBody(init_inst);
+    if (body.len == 0) return null;
+    const load = (p.result(body) catch return null).toIndex() orelse return null;
+    if (p.tag(load) != .load) return null;
+    const ptr = p.data(load).un_node.operand.toIndex() orelse return null;
+    if (p.tag(ptr) != .alloc_comptime_mut) return null;
+    return p.data(ptr).un_node.operand;
+}
+
 fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: []const u8, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const factory = e.factory.?;
@@ -42718,7 +42730,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
         if (annotation.len != 2 or try owner.result(annotation) != annotation[0].toRef()) return error.TypeMismatch;
         if (direct) |literal| if (literal.ty != index.toRef() and !try factory.isSelf(owner, literal.ty)) return error.TypeMismatch;
         break :blk annotation[0].toRef();
-    } else (direct orelse return error.UnsupportedExpression).ty;
+    } else if (direct) |literal| literal.ty else blockLocalType(owner, init_inst) orelse return error.UnsupportedExpression;
     const root: Files.Decl = .{ .file = file, .decl = decl, .symbol = e.prefix, .enclosing = e, .instance = &.{} };
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = e, .call = &reached };
@@ -93873,8 +93885,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                 return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
             },
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
-            .block, .call => if (decl.type_body) |annotation| {
-                if (try f.isSelf(owner, try owner.result(annotation))) return s.factoryLiteral(&s.file.program, scope, name, 0);
+            .block, .call => {
+                const result_type = if (decl.type_body) |annotation| try owner.result(annotation) else blockLocalType(owner, init_inst);
+                if (result_type) |ty| if (try f.isSelf(owner, ty)) return s.factoryLiteral(&s.file.program, scope, name, 0);
             },
             else => {},
         };
