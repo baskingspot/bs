@@ -67896,7 +67896,13 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (binding == .incomplete_pointer) return s.incompleteRecordAddress(binding.incomplete_pointer, elem, writable, optional, alignment);
         if (binding == .record) return s.borrowedAddress(binding, elem, writable, alignment);
     };
-    if (p.tag(address) == .optional_payload_unsafe or p.tag(address) == .call or p.tag(address) == .field_call or (p.tag(address) == .extended and p.data(address).extended.opcode == .field_parent_ptr) or (cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional)) {
+    const pointer_expr = switch (p.tag(address)) {
+        .optional_payload_unsafe, .call, .field_call => true,
+        .block => !s.locals.contains(arg),
+        .extended => p.data(address).extended.opcode == .field_parent_ptr,
+        else => cursor != null and cursor.?.passing.isSingle() and !cursor.?.optional,
+    };
+    if (pointer_expr) {
         const value = s.locals.get(arg) orelse blk: {
             if (p.tag(address) == .call) {
                 const call = p.zir.extraData(Inst.Call, p.data(address).pl_node.payload_index).data;

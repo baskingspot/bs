@@ -62,6 +62,29 @@ test "mutable orelse break bypasses the payload loop on null" {
     , "start", 10);
 }
 
+test "orelse in a union initializer preserves record pointer identity and constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Model = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Kind = union(enum) { empty, explicit:
+    ;
+    const tail =
+        \\};
+        \\const Box = struct { kind: Kind = .empty };
+        \\fn choose(p: ?*const Model) u8 {
+        \\    var b: Box = .{};
+        \\    b.kind = .{ .explicit = p orelse return 2 };
+        \\    return b.kind.explicit.n;
+        \\}
+        \\export fn answer() u8 { const m: Model = .{ .n = 40 }; return choose(&m) + choose(null); }
+    ;
+    try tests.checkSource(&s, head ++ "*const Model" ++ tail, "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*Model" ++ tail, "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const Other" ++ tail, "answer"));
+}
+
 test "optional record field stores a caught payload without publishing local bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
