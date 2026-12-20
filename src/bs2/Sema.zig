@@ -32,6 +32,10 @@ const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
 const function_coercion = @import("function_coercion");
 const import_path = @import("import_path");
+const integer_ir = @import("integer_ir");
+const Operand = integer_ir.Operand;
+const Typed = integer_ir.Typed;
+pub const decode = integer_ir.decode;
 const ir = @import("ir");
 const iteration = @import("iteration");
 const namespace = @import("local_namespace");
@@ -469,7 +473,6 @@ const Cursor = struct {
 };
 const byte = ir.Width.byte.integer();
 const usize_type = Int.usize;
-const Typed = struct { ref: ir.Ref, ty: Int, address: ?ir.Ref = null };
 const ErrorLocal = struct {
     ty: Program.Result,
     payload_ptr: ?ir.Ref = null,
@@ -595,14 +598,6 @@ const Variable = struct {
 // Joins emit transfers in declaration order. Hash bucket order changes
 // when an edit before the function renumbers its ZIR instructions.
 const Variables = std.array_hash_map.Auto(Inst.Ref, Variable);
-const Operand = union(enum) {
-    literal: Literal,
-    value: Typed,
-
-    fn typed(ty: Int, ref: ir.Ref) Operand {
-        return .{ .value = .{ .ty = ty, .ref = ref } };
-    }
-};
 const NumericInfo = struct {
     bits: u16,
     signedness: ?std.lang.Signedness,
@@ -56367,28 +56362,30 @@ fn debugLine(s: *const Sema) ?u32 {
     return s.inline_line orelse (s.location.line - 1 - s.caller.decl.src_line);
 }
 
-fn add(s: *Sema, value: ir.Value) !ir.Ref {
-    const ref = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.values.append(s.arena, value);
-    s.values.items[ref].line = s.debugLine();
-    return ref;
+fn emitter(s: *Sema) ir.Emitter {
+    return .{ .values = &s.values, .arena = s.arena, .line = s.debugLine() };
 }
 
-pub fn decode(ty: Int, n: u64) i128 {
-    return if (ty.signedness() == .signed) Program.storageWidth(ty).signedValue(n) else n;
+fn add(s: *Sema, value: ir.Value) !ir.Ref {
+    return s.emitter().add(value);
+}
+
+fn outOfRange(n: Literal, to: Int) Reason {
+    return .{ .out_of_range = .{ .value = n, .bits = to.bits(), .signed = to.signedness() == .signed, .name = std.enums.tagName(Int, to) } };
 }
 
 fn checkRange(s: *Sema, n: Literal, to: Int) !void {
     if (!to.fits(n)) {
-        s.reason = .{ .out_of_range = .{ .value = n, .bits = to.bits(), .signed = to.signedness() == .signed, .name = std.enums.tagName(Int, to) } };
+        s.reason = outOfRange(n, to);
         return error.OutOfRange;
     }
 }
 
 fn constant(s: *Sema, n: Literal, to: Int) !ir.Value {
-    try s.checkRange(n, to);
-    const width = Program.storageWidth(to);
-    return .{ .width = width, .kind = .{ .constant = @intCast(n & width.mask()) } };
+    return integer_ir.constant(n, to) catch |err| {
+        s.reason = outOfRange(n, to);
+        return err;
+    };
 }
 
 fn narrowing(from: Int, to: Int) Reason {
@@ -56396,16 +56393,23 @@ fn narrowing(from: Int, to: Int) Reason {
 }
 
 fn coerce(s: *Sema, operand: Operand, to: Int) !ir.Ref {
-    if (operand == .value and operand.value.ty == to) return operand.value.ref;
-    if (s.knownInt(operand)) |n| return s.add(try s.constant(n, to));
-    const from = operand.value.ty;
-    if (!from.canCoerceTo(to)) {
-        s.reason = narrowing(from, to);
-        return error.NarrowingReturn;
-    }
-    const ref = operand.value.ref;
-    if (Program.storageWidth(from) == Program.storageWidth(to)) return ref;
-    return s.add(.{ .width = Program.storageWidth(to), .kind = if (from.signedness() == .signed) .{ .widen_signed = ref } else .{ .widen = ref } });
+    return s.convertInt(operand, to, .coerce);
+}
+
+fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
+    const guarded = s.evaluation.depth != 0 and s.blocks.items.len != 0;
+    return s.convertInt(input, to, if (!checked) .truncate else if (guarded) .guarded else .checked);
+}
+
+fn convertInt(s: *Sema, input: Operand, to: Int, mode: integer_ir.Conversion) !ir.Ref {
+    return integer_ir.convert(s.emitter(), input, to, mode) catch |err| {
+        s.reason = switch (err) {
+            error.NarrowingReturn => narrowing(input.value.ty, to),
+            error.OutOfRange => outOfRange(s.knownInt(input).?, to),
+            else => return err,
+        };
+        return err;
+    };
 }
 
 fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Operand {
@@ -56593,70 +56597,15 @@ fn comptimeInteger(s: *const Sema, local: Local) !Number {
 }
 
 fn knownInt(s: *const Sema, input: Operand) ?Literal {
-    return switch (input) {
-        .literal => |n| n,
-        // A call or checked cast has already emitted its effects. Its u0
-        // result is known regardless of the instruction that produced it.
-        .value => |v| if (v.ty == Program.zero_bit) 0 else switch (s.values.items[v.ref].kind) {
-            .constant => |n| decode(v.ty, n),
-            else => null,
-        },
-    };
+    return input.known(s.values.items);
 }
 
-// Signed scalars fill their carrier with sign bits. Reversal already puts
-// the logical sign bit at the top; a change of signedness must align it first.
-fn restorePadding(s: *Sema, ty: Int, ref: ir.Ref, position: enum { high, low }) !ir.Ref {
-    if (ty.bits() == @backingInt(Program.storageWidth(ty))) return ref;
-    const right: ir.Shift = if (ty.signedness() == .signed) .right_signed else .right;
-    const high = if (position == .high) ref else try s.shiftPadding(ty, ref, .left);
-    return s.shiftPadding(ty, high, right);
+fn restorePadding(s: *Sema, ty: Int, ref: ir.Ref, position: integer_ir.Position) !ir.Ref {
+    return integer_ir.restorePadding(s.emitter(), ty, ref, position);
 }
 
 fn shiftPadding(s: *Sema, ty: Int, ref: ir.Ref, op: ir.Shift) !ir.Ref {
-    const width = Program.storageWidth(ty);
-    const padding = @backingInt(width) - ty.bits();
-    const input = s.values.items[ref].kind;
-    if (input == .constant) {
-        return s.add(.{ .width = width, .kind = .{ .constant = try op.eval(width, input.constant, padding) } });
-    }
-    const count = try s.add(try s.constant(padding, byte));
-    return s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = ref, .count = count } } });
-}
-
-fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
-    const width = Program.storageWidth(to);
-    if (!checked) {
-        if (to == Program.zero_bit) return s.add(try s.constant(0, to));
-        if (input == .value and input.value.ty.signedness() != to.signedness()) return error.UnsupportedTruncate;
-    }
-    const bits: u8 = @intCast(to.bits());
-    if (s.knownInt(input)) |n| {
-        if (!checked) {
-            const low = try s.add(.{ .width = width, .kind = .{ .constant = @intCast(n & ir.lowMask(bits)) } });
-            return if (to.signedness() == .signed) s.restorePadding(to, low, .low) else low;
-        }
-        // A memory-dependent guard may return before this cast. Let the
-        // interpreter check a failing narrowing only on the path taken.
-        if (input == .literal or s.evaluation.depth == 0 or s.blocks.items.len == 0 or to.fits(n)) return s.add(try s.constant(n, to));
-    }
-    const from = input.value.ty;
-    if (from.canCoerceTo(to)) return s.coerce(input, to);
-    const ref = input.value.ref;
-    if (checked and to.signedness() == .signed) {
-        if (from.signedness() == .signed) return s.add(.{ .width = width, .kind = .{ .narrow_signed = .{ .operand = ref, .bits = bits } } });
-        // Only the magnitude bits may be set, even when both carriers match.
-        const magnitude = try Int.init(.unsigned, bits - 1);
-        const low = try s.add(.{ .width = Program.storageWidth(magnitude), .kind = .{ .narrow = .{ .operand = ref, .bits = bits - 1, .checked = true } } });
-        return s.coerce(.typed(magnitude, low), to);
-    }
-    if (from.bits() <= to.bits()) {
-        const positive = try s.add(.{ .width = Program.storageWidth(from), .kind = .{ .nonnegative = ref } });
-        if (Program.storageWidth(from) == width) return positive;
-        return s.add(.{ .width = width, .kind = .{ .widen = positive } });
-    }
-    const low = try s.add(.{ .width = width, .kind = .{ .narrow = .{ .operand = ref, .bits = bits, .checked = checked } } });
-    return if (to.signedness() == .signed) s.restorePadding(to, low, .low) else low;
+    return integer_ir.shiftPadding(s.emitter(), ty, ref, op);
 }
 
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {

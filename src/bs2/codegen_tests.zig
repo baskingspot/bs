@@ -9,6 +9,7 @@ pub const atomic_rules = @import("compiler/atomic_rules/root.zig");
 pub const call_borrow = @import("compiler/call_borrow/root.zig");
 pub const call_layout = @import("compiler/call_layout/root.zig");
 pub const float_coercion = @import("compiler/float_coercion/root.zig");
+pub const integer_ir = @import("compiler/integer_ir/root.zig");
 pub const scalar_peers = @import("compiler/scalar_peers/root.zig");
 pub const cc = @import("interop/cc/root.zig");
 pub const dwarf = @import("link/dwarf/root.zig");

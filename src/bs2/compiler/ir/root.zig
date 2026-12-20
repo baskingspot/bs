@@ -868,6 +868,21 @@ pub const Value = struct {
     },
 };
 
+/// Append definitions for one source location. The caller owns the list
+/// and discards the unfinished function on failure. Only indices survive add.
+pub const Emitter = struct {
+    values: *std.ArrayList(Value),
+    arena: Allocator,
+    line: ?u32,
+
+    pub fn add(e: Emitter, value: Value) !Ref {
+        const ref = std.math.cast(Ref, e.values.items.len) orelse return error.FunctionTooLarge;
+        try e.values.append(e.arena, value);
+        e.values.items[ref].line = e.line;
+        return ref;
+    }
+};
+
 /// One observed call for execution without a symbol table.
 pub const Call = struct { target: ?u64 = null, arguments: []const u64, result: u64 };
 
