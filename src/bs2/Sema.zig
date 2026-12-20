@@ -47566,13 +47566,22 @@ fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
 
 fn storeCapturedUnion(s: *Sema, ptr: ir.Ref, tagged: *const Program.Record.Tagged, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
     if (tagged.mayBorrowPointer()) {
-        // Expansion already checked and copied the active record. Only its
-        // borrows can escape, even when other alternatives contain pointers.
+        // Expansion snapshots by-value arguments. A slot carries a borrow
+        // for the whole union; a known variant carries it on the payload.
         const value = s.locals.get(rhs) orelse return error.UnsupportedBody;
-        if (value != .union_value or tagged.factory != null or tagged.captured) return error.UnsupportedBody;
-        const u = value.union_value;
-        if (!u.runtime_parameter or u.address != null or u.payload.* != .record or u.payload.record.borrows_local) return error.UnsupportedBody;
-        try s.storeUnion(try u.destination(s, tagged, ptr), value);
+        if (tagged.factory != null or tagged.captured) return error.UnsupportedBody;
+        const dest = switch (value) {
+            .union_slot => |slot| blk: {
+                if (slot.writable or slot.tagged == null or !slot.tagged.?.sameType(tagged)) return error.UnsupportedBody;
+                break :blk try s.taggedSlot(slot.ty, .{ .ptr = ptr, .ty = tagged, .borrows_local = false });
+            },
+            .union_value => |u| blk: {
+                if (!u.runtime_parameter or u.address != null or u.payload.* != .record or u.payload.record.borrows_local) return error.UnsupportedBody;
+                break :blk try u.destination(s, tagged, ptr);
+            },
+            else => return error.UnsupportedBody,
+        };
+        try s.storeUnion(dest, value);
     } else if (try s.initVariant(ptr, 0, tagged, rhs, stores, 0, null)) return error.UnsupportedBody;
     if (tagged.has_slice or tagged.mayBorrowPointer()) s.retention.stores_descriptor = true;
 }
