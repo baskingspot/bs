@@ -8,6 +8,54 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reified field arrays freeze optional defaults before the next iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const std = @import("std");
+        \\fn Box(comptime Fields: type) type {
+        \\    return struct {
+        \\        const Values = blk: {
+        \\            var names: [3][]const u8 = undefined;
+        \\            var types: [3]type = undefined;
+        \\            var attrs: [3]std.lang.Type.Struct.FieldAttributes = undefined;
+        \\            const info = @typeInfo(Fields).@"struct";
+        \\            for (info.field_names, info.field_types, &names, &types, &attrs) |name, T, *n, *t, *a| {
+        \\                n.* = name;
+        \\                t.* = ?T;
+        \\                const d: ?
+    ;
+    const tail =
+        \\ = null;
+        \\                a.* = .{ .default_value_ptr = &d };
+        \\            }
+        \\            break :blk @Struct(.auto, null, &names, &types, &attrs);
+        \\        };
+        \\        pub fn read(v: Values) u64 {
+        \\            if (v.x != null or v.y == null) return 1;
+        \\            return v.z orelse 42;
+        \\        }
+        \\    };
+        \\}
+        \\export fn probe() u64 {
+        \\    const B = Box(struct { x: i32, y: bool, z: u64 });
+        \\    return B.read(.{ .y = true });
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "T" ++ tail },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { default_value_ptr: ?*const anyopaque = null }; };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "probe", 42);
+    files[0].bytes = head ++ "u16" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "probe"));
+}
+
 test "factory method parameter resolves a reified sibling block in its specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

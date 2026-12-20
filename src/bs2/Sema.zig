@@ -39825,6 +39825,13 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
             }
         }
         const child = try p.typeOperand(array.elem_type);
+        if (s.type_result and array.sentinel == .none and try s.isFieldAttrs(child, "Struct")) {
+            const len = try query.length(array.len, 0);
+            if (len > Comptime.max_values) return error.NoSpaceLeft;
+            const attrs = try s.arena.alloc(?InlineArray.Attributes, len);
+            @memset(attrs, null);
+            return .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .attrs = attrs } } };
+        }
         if (array.sentinel == .none) if (child.toIndex()) |elem| if (p.tag(elem) == .field_ptr_load or p.tag(elem) == .decl_val) {
             // Computed record aliases still need the ordinary array resolver.
             const nominal = s.nominalLocal(child) catch |err| switch (err) {
@@ -52195,6 +52202,25 @@ const InlineArray = struct {
         optional_record: *const Program.Record,
         value: Program.TypeValue,
     };
+    const Attributes = struct {
+        default: ?struct { ty: Program.Payload, bits: u64 } = null,
+
+        fn init(s: *Sema, fields: []const aggregate.InitField) !Attributes {
+            if (fields.len == 0) return .{};
+            if (fields.len != 1 or !std.mem.eql(u8, fields[0].name, "default_value_ptr")) return error.UnsupportedSignature;
+            const ptr = fields[0].operand;
+            if (ptr == .null_value) return .{};
+            // Freeze the immutable pointee while the iteration still owns it.
+            // A mutable address could change before @Struct consumes the array.
+            const p = &s.file.program;
+            if (p.tag(ptr.toIndex() orelse return error.TypeMismatch) != .ref) return error.UnsupportedExpression;
+            const value = try s.infer(referenceBase(p, ptr), 0, null);
+            if (value != .optional) return error.UnsupportedExpression;
+            const bits = try s.optionalBits(value.optional);
+            if (bits != null and value.optional.status != null) return error.UnsupportedExpression;
+            return .{ .default = .{ .ty = value.optional.ty, .bits = if (bits) |n| n << 8 else 1 } };
+        }
+    };
     runtime_depth: u32,
     slice: bool = false,
     writable: bool = true,
@@ -52203,6 +52229,7 @@ const InlineArray = struct {
         extended: struct { ty: Inst.Ref, values: []?u128 },
         names: []?[]const u8,
         types: []?Type,
+        attrs: []?Attributes,
         numbers: []Number,
         records: Records,
         tags: struct { elem: Inst.Ref, values: []?Tag },
@@ -52291,7 +52318,7 @@ const InlineArray = struct {
             inline .records, .tuples, .tags, .scalars, .extended => |items| items.values.len,
             .numbers => |items| items.len,
             .names => |items| items.len,
-            .types => |items| items.len,
+            inline .types, .attrs => |items| items.len,
         };
     }
 
@@ -53658,8 +53685,15 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
     };
     if (p.tag(inst) == .validate_ptr_struct_init) {
         if (try s.inlineElement(dest)) |elem| {
-            if (!elem.array.writable or elem.array.slots != .records) return error.TypeMismatch;
+            if (!elem.array.writable) return error.TypeMismatch;
             if (s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
+            if (elem.array.slots == .attrs) {
+                var buf: [3]aggregate.InitField = undefined;
+                const fields = try stores.record(&p.zir, inst, &buf);
+                elem.array.slots.attrs[elem.index] = try InlineArray.Attributes.init(s, fields);
+                return;
+            }
+            if (elem.array.slots != .records) return error.TypeMismatch;
             const rows = elem.array.slots.records;
             const fields = try s.arena.alloc(aggregate.InitField, rows.owner.schema().field_names.len);
             try rows.write(s, elem.index, try s.typeRecord(&rows.owner.file.program, rows.owner.inst, try stores.record(&p.zir, inst, fields), 0));
@@ -60850,7 +60884,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (!elem.array.writable) return error.TypeMismatch;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
-                .tuples => return error.UnsupportedExpression,
+                .tuples, .attrs => return error.UnsupportedExpression,
                 .tags => |tags| {
                     const ty = s.locals.get(tags.elem) orelse return error.UnsupportedExpression;
                     const item = try s.infer(store.rhs, 0, null);
@@ -88756,20 +88790,29 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
     if (try p.typeOperand(args.field_names) == .undef) return s.undefinedConstructorArg(args.node, 2);
     const labels = try s.structLabels(args.field_names);
     if (try p.typeOperand(args.field_types) == .undef) return s.undefinedConstructorArg(args.node, 3);
-    const types = try s.structOperands(args.field_types, .types, labels.len);
-    if (std.mem.findScalar(Inst.Ref, types, .undef) != null) return s.undefinedConstructorArg(args.node, 3);
+    const type_array = s.inlineArrayOperand(args.field_types);
+    const types = if (type_array == null) try s.structOperands(args.field_types, .types, labels.len) else null;
+    if (types) |refs| if (std.mem.findScalar(Inst.Ref, refs, .undef) != null) return s.undefinedConstructorArg(args.node, 3);
     if (try p.typeOperand(args.field_attrs) == .undef) return s.undefinedConstructorArg(args.node, 4);
-    const attrs = try s.structOperands(args.field_attrs, .attrs, labels.len);
-    if (types.len != labels.len or attrs.len != labels.len) return error.ArrayLengthMismatch;
+    const attr_array = s.inlineArrayOperand(args.field_attrs);
+    const attrs = if (attr_array == null) try s.structOperands(args.field_attrs, .attrs, labels.len) else null;
+    if (type_array) |a| if (a.slots != .types or layout != .auto) return error.UnsupportedSignature;
+    if (attr_array) |a| if (a.slots != .attrs) return error.TypeMismatch;
+    if (labels.len != (if (types) |refs| refs.len else type_array.?.len()) or
+        labels.len != (if (attrs) |refs| refs.len else attr_array.?.len())) return error.ArrayLengthMismatch;
     const info = try s.symbols.create(Reified);
     const fields = try s.symbols.alloc(Reified.Field, labels.len);
     const members = try s.symbols.alloc(Program.Record.Field, labels.len);
     const layouts = try s.arena.alloc(Layout, labels.len);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var bits: u32 = 0;
-    for (fields, labels, types, attrs, members, layouts) |*field, name, ty, attr, *member, *slot| {
+    for (fields, labels, members, layouts, 0..) |*field, name, *member, *slot, index| {
         if (std.mem.findScalar(u8, name, 0) != null or (try seen.getOrPut(s.arena, name)).found_existing) return error.TypeMismatch;
-        const binding = try s.typeBinding(ty);
+        const binding: Local = if (types) |refs| try s.typeBinding(refs[index]) else switch (type_array.?.slots.types[index] orelse return error.Uninitialized) {
+            .value => |t| .{ .type_value = t },
+            .operand => |op| if (op.scope == null) try s.typeBinding(op.ref) else return error.UnsupportedSignature,
+            .optional_record => return error.UnsupportedSignature,
+        };
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },
             .record_type => |t| if (layout == .auto) .{ .record = t.record } else return error.UnsupportedSignature,
@@ -88796,12 +88839,22 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .type_fields => |a| .{ .type_fields = a },
         };
         if (runtime == .scalar and runtime.scalar == .optional) return error.UnsupportedSignature;
-        if (layout == .@"extern") try checkExternField(p, ty);
+        if (layout == .@"extern") try checkExternField(p, types.?[index]);
         var buf: [3]aggregate.InitField = undefined;
-        if (attr == .undef) return s.undefinedConstructorArg(args.node, 4);
+        const attributes: []const aggregate.InitField = if (attrs) |refs| blk: {
+            if (refs[index] == .undef) return s.undefinedConstructorArg(args.node, 4);
+            break :blk try attributeFields(p, refs[index], &buf);
+        } else blk: {
+            const item = attr_array.?.slots.attrs[index] orelse return error.Uninitialized;
+            if (item.default) |d| {
+                if (runtime != .optional or !std.meta.eql(d.ty, runtime.optional)) return error.TypeMismatch;
+                field.default = d.bits;
+            }
+            break :blk &.{};
+        };
         var fixed = false;
         var alignment: ?Inst.Ref = null;
-        for (try attributeFields(p, attr, &buf)) |a| {
+        for (attributes) |a| {
             if (std.mem.eql(u8, a.name, "align")) {
                 if (a.operand == .null_value) continue;
                 alignment = a.operand;
