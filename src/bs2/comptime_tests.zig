@@ -4223,11 +4223,11 @@ test "computed namespace types do not spend the calling function's branch quota"
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
-        \\fn Shift(comptime T: type) type { return T; }
+        \\const Types = struct { fn Shift(comptime T: type) type { return T; } };
         \\const S = struct {
-        \\    const ShiftInt = Shift(u6);
-        \\    fn run(n: usize) u8 {
-        \\        const shift: ShiftInt = @intCast(n);
+        \\    const ShiftInt = Types.Shift(u6);
+        \\    fn run(n: ShiftInt) u8 {
+        \\        const shift: ShiftInt = n;
         \\        return shift;
         \\    }
         \\};

@@ -5693,7 +5693,9 @@ fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, 
     if (file.zir.getFnInfo(func).ret_ty_ref != .type_type) return null;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
+    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
     const value = try child.lowerCall(idx, depth + 1);
+    s.evaluation.restore(saved);
     return value;
 }
 
@@ -23137,9 +23139,7 @@ fn factoryReifiedEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosin
     const key = try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(decl.name));
     if (s.factory_enums.get(key)) |ty| return ty;
     _ = try p.scalarBody(decl.value_body.?);
-    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
     const result = try s.scopedTypeCall(file, scope, decl, root, 0);
-    s.evaluation.restore(saved);
     const value = result orelse return null;
     if (value != .enum_type) return null;
     try s.factory_enums.put(s.arena, key, value.enum_type);
