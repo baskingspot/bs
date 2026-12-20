@@ -886,10 +886,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .enum_decl => return p.enumField("", inst),
         .struct_decl => {
             if (try p.packedRecordField(f, inst)) |ty| return ty;
-            if (@TypeOf(resolver) != @TypeOf(null) and parent != null and p.zir.getStructDecl(inst).captures.len != 0) {
+            if (@TypeOf(resolver) != @TypeOf(null) and p.zir.getStructDecl(inst).captures.len != 0) {
                 var nested = resolver.*;
-                nested.enclosing.?.parent = parent.?.owner;
-                nested.enclosing.?.owner = container;
+                nested.enclosing = parent orelse .{ .owner = container, .source = null, .prefix = prefix, .factory = null };
+                if (parent) |scope| {
+                    nested.enclosing.?.parent = scope.owner;
+                    nested.enclosing.?.owner = container;
+                }
                 return .{ .record = try p.makeRecord(arena, "", inst, null, &nested) orelse return error.UnsupportedSignature };
             }
             return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature };
@@ -912,6 +915,15 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         },
         .closure_get => {
             const capture = p.zir.getStructDecl(container).captures[p.data(inst).extended.small].unwrap();
+            if (anonymous and capture == .decl_val) if (parent) |scope| {
+                const decls = p.zir.typeDecls(scope.owner);
+                const name = p.zir.nullTerminatedString(capture.decl_val);
+                if (try names.findMember(&p.zir, .checked, decls, name)) |member| {
+                    const decl = try p.nestedAlias(.checked, decls, p.zir.getDeclaration(member), null);
+                    if (namespace.container(&p.zir, decl)) |child| if (p.data(child).extended.opcode == .enum_decl)
+                        return p.enumField("", child);
+                }
+            };
             if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl and p.zir.getUnionDecl(capture.instruction).kind == .@"extern")
                 return .{ .tagged = try p.unionField("", capture.instruction) };
             if (capture == .instruction and f.default_body == null) {
@@ -1468,7 +1480,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         container.layout == .auto and p == &resolver.sema.file.program;
     const local_types = for (container.captures) |capture| {
         const item = capture.unwrap();
-        if (item == .decl_val and @TypeOf(resolver) != @TypeOf(null) and container.name_strategy == .parent) continue;
+        if (item == .decl_val and @TypeOf(resolver) != @TypeOf(null) and (container.name_strategy == .parent or (container.name_strategy == .anon and parent != null))) continue;
         if (item == .decl_ref and parent != null and namespace.declaringName(&p.zir, p.zir.typeDecls(parent.?.owner), value) == item.decl_ref) continue;
         // An inline union payload can refer to the outer declaration in a
         // default. Resolve that capture when evaluating the default, not here.

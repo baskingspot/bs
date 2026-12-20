@@ -1684,7 +1684,7 @@ const Local = union(enum) {
     empty_struct_attrs,
     default_ptr: TupleField,
     comptime_default_payload: TupleField,
-    record_fields: struct { owner: Program.StructFields.Declaration, factory: ?*const Program.Factory, attrs: bool },
+    record_fields: struct { owner: Program.StructFields.Declaration, record: ?*const Program.Record, attrs: bool },
     record_attrs: RecordAttributes,
     optional_literal_string: ?[]const u8,
     numeric_info: NumericInfo,
@@ -28100,13 +28100,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 var member = ty.fields[index];
                 if (member.fixed) return error.UnsupportedBody;
                 if (s.evaluation.depth != 0 and obj.record.opaqueView()) return .{ .symbolic_field = .{ .base = obj.record.ptr, .ty = ty, .index = index } };
-                if (member.ty == .tag) return .{ .enum_slot = .{
-                    .ty = try s.fieldEnum(ty, member.ty),
-                    .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
-                    .numeric_field = true,
-                    .writable = obj.record.writable(field.lhs),
-                    .alignment = ty.fieldPointer(obj.record.field_alignment, member),
-                } };
+                if (member.ty == .tag) return s.memberAddress(obj.record, member, field.lhs);
                 if (try s.nominalCell(obj.record, member, field.lhs)) |cell| {
                     if (cell.packed_type) |record| return .{ .packed_ptr = .{
                         .carrier = record.carrier,
@@ -47260,6 +47254,13 @@ fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, name: []const u8, auto: bool)
 }
 
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    if (member.ty == .tag) return .{ .enum_slot = .{
+        .ty = try s.fieldEnum(record.ty, member.ty),
+        .ptr = try s.fieldPtr(record.ptr, member.offset),
+        .numeric_field = true,
+        .writable = record.writable(base),
+        .alignment = record.ty.fieldPointer(record.field_alignment, member),
+    } };
     const ptr = try s.memberPtr(record.ptr, member.offset, member.name, record.ty.kind == .auto);
     if (member.ty == .record_pointer and member.ty.record_pointer.optional) {
         const link = member.ty.record_pointer;
@@ -47353,14 +47354,27 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (p.tag(i) == .field_ptr_named and obj == .record) {
         const ty = obj.record.ty;
         const member = ty.fields[try ty.fieldIndex(name)];
+        const base = referenceBase(p, field.object);
         if (member.ty == .optional and !member.fixed) return .{ .optional_slot = .{
             .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
             .ty = member.ty.optional,
-            .writable = obj.record.writable(referenceBase(p, field.object)),
+            .writable = obj.record.writable(base),
             .alignment = member.alignment,
         } };
-        if (member.ty == .array) return s.recordField(obj.record, member, referenceBase(p, field.object), i.toRef());
-        if (member.ty == .record and !member.fixed) return s.memberAddress(obj.record, member, referenceBase(p, field.object));
+        if (!member.fixed and member.ty == .slice) {
+            const slice = member.ty.slice;
+            if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;
+            return .{ .descriptor = .{
+                .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                .child = .{ .child = .{ .integer = slice.elem.scalar.integer }, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment },
+                .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, 8, member.alignment),
+                .writable = obj.record.writable(base),
+                .ownership = .field,
+                .local_storage = obj.record.borrow == .none or obj.record.local_projection or obj.record.borrows_local,
+            } };
+        }
+        if (member.ty == .array) return s.recordField(obj.record, member, base, i.toRef());
+        if (!member.fixed and (member.ty == .record or member.ty == .tag or member.ty == .scalar)) return s.memberAddress(obj.record, member, base);
     }
     return s.loadLocalMember(i, field.object, obj, name);
 }
@@ -70508,14 +70522,18 @@ fn namedRecordArgument(s: *Sema, ns: Files.Namespace, record: *const Program.Rec
     return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
 }
 
+fn boundRecordType(arg: Program.Argument) ?Program.Argument.RecordType {
+    return switch (arg) {
+        .record_type => arg.record_type,
+        .inferred_record, .record_pointer_type => |ptr| ptr.ty,
+        else => null,
+    };
+}
+
 fn forwardedRecord(s: *const Sema, elem: Program.Element) ?Program.Argument.RecordType {
     // A forwarded local belongs to the original caller's namespace list.
     for (s.caller.instance) |arg| {
-        const ty = switch (arg) {
-            .record_type => arg.record_type,
-            .inferred_record, .record_pointer_type => |ptr| ptr.ty,
-            else => continue,
-        };
+        const ty = boundRecordType(arg) orelse continue;
         switch (elem) {
             .record => |record| if (ty.record == record) return ty,
             .incomplete => |id| if (s.identifiesRecord(id orelse return null, ty.record)) return ty,
@@ -70595,8 +70613,7 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
                 }
             }
             for (current.caller.instance) |arg| {
-                if (arg != .record_type) continue;
-                const parent = arg.record_type;
+                const parent = boundRecordType(arg) orelse continue;
                 for (parent.record.fields, 0..) |field, index| {
                     const child = switch (field.ty) {
                         .record => |r| r,
@@ -85455,7 +85472,7 @@ const ReflectedList = union(enum) {
                 return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
             },
             .record_fields => |r| {
-                const attrs: RecordAttributes = .{ .owner = r.owner, .index = index, .factory = r.factory };
+                const attrs: RecordAttributes = .{ .owner = r.owner, .index = index, .record = r.record, .factory = if (r.record) |record| record.factory else null };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
             },
             .union_fields => |u| return if (u.attrs) .{ .union_attrs = if (u.info.alignments.len == 0) null else u.info.alignments[index] } else s.unionFieldType(u.info, index),
@@ -85678,6 +85695,7 @@ fn defaultAddress(s: *Sema, field: TupleField) !ir.Ref {
 const RecordAttributes = struct {
     owner: Program.StructFields.Declaration,
     index: usize,
+    record: ?*const Program.Record = null,
     factory: ?*const Program.Factory = null,
 
     fn field(a: RecordAttributes) frontend.Zir.UnwrappedStructDecl.FieldIterator.Field {
@@ -85738,8 +85756,18 @@ const RecordAttributes = struct {
     }
 
     fn fieldType(a: RecordAttributes, s: *Sema) !Local {
-        if (try a.capturedType(s)) |ty| return ty;
+        // An anonymous field can capture a declaration of the enclosing
+        // record. Its layout already resolved that name in the right scope.
         const p = &a.owner.file.program;
+        if (a.record) |record| if (a.factory == null) {
+            const ty = record.fields[a.index].ty;
+            const inst = a.field().type_body[0];
+            if (ty == .record and ty.record.inst == inst and namespace.structIndex(&p.zir, inst.toRef()) != null and p.zir.getStructDecl(inst).captures.len != 0)
+                return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };
+            if (ty == .tag and Program.generic.captureSlot(p.zir, inst) != null)
+                return .{ .enum_type = try s.fieldEnum(record, ty) };
+        };
+        if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
         if (try optionalSchema(a.owner.file, a.owner.inst, ref)) |schema| return .{ .type_value = schema };
         if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) {
@@ -85768,20 +85796,30 @@ const RecordAttributes = struct {
         const expected = try a.fieldType(s);
         const p = &a.owner.file.program;
         const body = a.field().default_body;
-        if (expected == .nominal_type and body == null) {
-            const t = expected.nominal_type;
+        if (s.nominalIdentity(expected)) |t| {
             if (!std.meta.eql(t, s.nominalIdentity(binding) orelse return error.TypeMismatch)) return error.TypeMismatch;
             if (t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .enum_decl) {
                 const e = try s.fileEnum(t.file, t.index, null);
-                return .{ .inline_optional = try s.optionalEnum(s.baseline, e, null) };
+                const tag = try e.runtimeTag();
+                const bits = if (body) |initializer| blk: {
+                    var walk: ScalarWalk = .{};
+                    const ref = try p.scalarBody(try p.invariantBody(initializer));
+                    const value = try s.tagInitializer(a.owner.file, e, ref, &walk, a.owner.inst);
+                    try s.visit(walk.reached.items);
+                    break :blk (try s.constant(value, tag)).kind.constant;
+                } else null;
+                return .{ .inline_optional = try s.constantOptionalTag(e, bits) };
             }
+            if (body != null) return error.UnsupportedSignature;
             if (t.isTaggedUnion()) {
                 const u = try s.namedUnion(t.file, t.index);
                 return .{ .inline_optional = .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) } };
             }
-            const d = t.structDeclaration() orelse return error.UnsupportedSignature;
-            var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
-            const record = try params.declaredRecord(d);
+            const record = recordIdentity(expected) orelse blk: {
+                const d = t.structDeclaration() orelse return error.UnsupportedSignature;
+                var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
+                break :blk try params.declaredRecord(d);
+            };
             return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
         }
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
@@ -85885,7 +85923,7 @@ fn structInfoList(s: *Sema, info: Program.StructFields, name: []const u8) !Local
     }
     const attrs = std.mem.eql(u8, name, "field_attrs");
     if (!attrs and !std.mem.eql(u8, name, "field_types")) return error.UnsupportedExpression;
-    if (info.declaration()) |d| return .{ .record_fields = .{ .owner = d, .factory = if (info == .record) info.record.ty.factory else null, .attrs = attrs } };
+    if (info.declaration()) |d| return .{ .record_fields = .{ .owner = d, .record = if (info == .record) info.record.ty else null, .attrs = attrs } };
     if (info == .reified) return .{ .reified_fields = .{ .fields = info.reified.fields, .attrs = attrs } };
     const fields = if (info == .tuple) info.tuple.fields else info.anonymous.fields;
     return .{ .tuple_fields = .{ .fields = fields orelse return error.UnsupportedExpression, .attrs = attrs } };

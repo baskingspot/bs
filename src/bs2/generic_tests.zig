@@ -22,6 +22,93 @@ test "generic array helper forwards a sentinel array without iterating its senti
     , "start", 27);
 }
 
+test "generic error result keeps the enclosing local enum in an anonymous field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(pair: anytype) void { pair.x = .a; }
+        \\fn fill(out: anytype) void { set(&@field(out, "pair")); }
+        \\fn make(T: type, yes: bool) error{Bad}!T {
+        \\    const Pair = @typeInfo(T).@"struct".field_types[0];
+        \\    const Mode = @typeInfo(Pair).@"struct".field_types[1];
+        \\    if (@typeInfo(Mode).@"enum".field_names.len != 3) return error.Bad;
+        \\    if (!yes) return error.Bad;
+        \\    var value: T = .{ .pair = .{} };
+        \\    fill(&value);
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    const Config = struct {
+        \\        const Mode = enum { a, b, c };
+        \\        pair: struct { x: Mode = .c, y: Mode = .b },
+        \\    };
+        \\    const value = make(Config, true) catch return 1;
+        \\    return if (value.pair.x == .a and value.pair.y == .b) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "forwarded anytype record field addresses keep their pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(out: anytype) void {
+        \\    if (@TypeOf(out.*) == []const u8) {
+        \\        out.* = "ok";
+        \\    } else if (@TypeOf(out.*) == bool) {
+        \\        out.* = true;
+        \\    } else out.* = .b;
+        \\}
+        \\fn update(T: type, value: *T) void {
+        \\    inline for (@typeInfo(T).@"struct".field_names) |name| write(&@field(value, name));
+        \\}
+        \\export fn start() u8 {
+        \\    const Config = struct { mode: enum { a, b }, other: enum { b, a }, text: []const u8, flag: bool };
+        \\    var value: Config = .{ .mode = .a, .other = .a, .text = "", .flag = false };
+        \\    update(Config, &value);
+        \\    if (value.text.len != 2 or !value.flag) return 1;
+        \\    return if (value.mode == .b and value.other == .b) 42 else 3;
+        \\}
+    , "start", 42);
+}
+
+test "reflected enum defaults preserve absence and the declared tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(T: type) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0])) |_| return 1;
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1])) |v| {
+        \\        return if (v == .b) 42 else 2;
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    const Config = struct { mode: enum { a, b }, other: enum(u8) { a, b = 17 } = .b };
+        \\    return read(Config);
+        \\}
+    , "start", 42);
+}
+
+test "inline type switch groups bind the selected field list" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(T: type) u8 {
+        \\    switch (@typeInfo(T)) {
+        \\        inline .@"struct", .@"enum" => |info| return info.field_names.len,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct { x: u8, y: u8 };
+        \\    const E = enum { a, b, c, d };
+        \\    return count(E) * 10 + count(S);
+        \\}
+    , "start", 42);
+}
+
 test "generic pointer parameters preserve nonbuiltin integer widths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
