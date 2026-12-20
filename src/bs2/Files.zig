@@ -1098,7 +1098,7 @@ fn fileAlias(p: *const Program, owner: Inst.Index, decl: Program.Decl) !?[]const
     return name;
 }
 
-fn checkAlias(p: *const Program, steps: []const Inst.Index, ref: Inst.Ref) !void {
+pub fn checkAlias(p: *const Program, steps: []const Inst.Index, ref: Inst.Ref) !void {
     for (steps) |i| switch (p.tag(i)) {
         .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
         else => return error.ExpectedNamespace,

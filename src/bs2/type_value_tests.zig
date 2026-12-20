@@ -11,6 +11,28 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous factory arguments select explicit and default namespace types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { name: []const u8, enabled: bool = false, size: u8 };
+        \\fn Make(comptime c: Config) type {
+        \\    return struct { pub const size = c.size; };
+        \\}
+        \\const Catalog = struct {
+        \\    pub const Small = Make(.{ .name = "small", .enabled = true, .size = 7 });
+        \\    pub const Big = Make(.{ .size = 35, .name = "big" });
+        \\};
+        \\const Options = struct { Item: type = Catalog.Big, offset: u8 };
+        \\fn Wrap(comptime opts: Options) type { return opts.Item; }
+        \\export fn start() u8 {
+        \\    const A = Wrap(.{ .Item = Catalog.Small, .offset = 1 });
+        \\    const B = Wrap(.{ .offset = 2 });
+        \\    return A.size * 10 + B.size;
+        \\}
+    , "start", 105);
+}
+
 test "a specialized type serves as a factory namespace argument" {
     var s = Session.init(gpa);
     defer s.deinit();

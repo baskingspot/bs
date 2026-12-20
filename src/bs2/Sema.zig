@@ -83756,7 +83756,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 continue;
             }
             if (param.ty == .ref and !param.optional) if (callee.comptimeRecordOwner(param.ty.ref, decl.enclosing)) |owner| {
-                const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                const value = if (op.value) |v| v.* else if (try s.argumentFields(i, arg)) |fields|
+                    try s.typeRecord(callee, owner, fields, depth + 1)
+                else
+                    try s.inferArgument(i, arg, depth + 1);
                 const expected: Program.StructFields.Declaration = .{ .file = decl.file, .inst = owner };
                 if (value != .anonymous or !std.meta.eql(value.anonymous.ty.site, expected)) return error.TypeMismatch;
                 instance[index] = try named.inlineLocal(index, value);
@@ -88330,7 +88333,13 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             value.* = numberLocal(try p.integerLiteral(s.arena, try p.result(field.default_body.?)));
             continue;
         }
-        const ref = input orelse return error.MissingMember;
+        const ref = input orelse blk: {
+            const body = field.default_body orelse return error.MissingMember;
+            if (field.ty != .type_type or p != &s.file.program or scope != null) return error.UnsupportedDeclaration;
+            const ty = try p.result(body);
+            try Files.checkAlias(p, body[0 .. body.len - 1], ty);
+            break :blk ty;
+        };
         if (scope) |e| {
             if (field.align_body != null) return error.UnsupportedDeclaration;
             if (field.type_body.len == 3) {
@@ -88425,7 +88434,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
         }
         const ty = try s.bindingValue(ref, depth + 1);
         switch (ty) {
-            .type_value, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            .type_value, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set, .factory => {},
             else => return error.TypeMismatch,
         }
         if (optional) {
