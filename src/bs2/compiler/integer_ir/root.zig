@@ -39,7 +39,8 @@ pub const Operand = union(enum) {
 pub fn commonType(lhs: Operand, rhs: Operand) !?Int {
     if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
     if (rhs == .literal) return lhs.value.ty;
-    return try lhs.value.ty.peer(rhs.value.ty);
+    const peer = try lhs.value.ty.peer(rhs.value.ty);
+    return peer;
 }
 
 const Predicate = std.math.CompareOperator;

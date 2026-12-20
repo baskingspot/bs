@@ -67,7 +67,8 @@ const Unary = @import("types").Unary;
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
-const Number = @import("wide_literal").Number;
+const wide_literal = @import("wide_literal");
+const Number = wide_literal.Number;
 const zon = @import("zon_values");
 
 const BitCastType = @import("BitCast.zig").BitCastType;
@@ -82748,7 +82749,7 @@ const UnionDispatch = struct {
 };
 
 const WideDispatch = struct {
-    const Range = @import("wide_literal").SwitchRange;
+    const Range = wide_literal.SwitchRange;
     seen: []Range,
     used: usize = 0,
     record: ?PackedType = null,
