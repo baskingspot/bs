@@ -9292,18 +9292,8 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
     }
     if (count == 0 or prefix.len < 3) return null;
     const last = prefix[prefix.len - 1];
-    const call: generic.Call = switch (p.tag(last)) {
-        .call => try generic.directCall(p.zir, prefix, last.toRef(), &.{}),
-        .field_call => blk: {
-            const field = p.zir.extraData(Inst.FieldCall, p.data(last).pl_node.payload_index);
-            if (p.tag(prefix[prefix.len - 2]) != .dbg_stmt or field.data.obj_ptr != prefix[prefix.len - 3].toRef() or p.tag(prefix[0]) != .decl_ref) return error.UnsupportedSignature;
-            for (prefix[1 .. prefix.len - 2], 0..) |step, i| {
-                if (p.tag(step) != .field_ptr or p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data.lhs != prefix[i].toRef()) return error.UnsupportedSignature;
-            }
-            break :blk .{ .name = p.zir.nullTerminatedString(field.data.field_name_start), .inst = last, .start = field.end, .count = field.data.flags.args_len, .params = &.{} };
-        },
-        else => return null,
-    };
+    if (p.tag(last) != .call and p.tag(last) != .field_call) return null;
+    const call = try generic.factoryCall(p.zir, prefix, last.toRef());
     const ty = try resolver.computedResult(decl, call, &.{});
     if (ty != .record) return error.UnsupportedSignature;
     if (count == 1) return .{ .single = .init(.{ .record = ty.record }, levels[0]) };
