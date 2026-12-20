@@ -162,6 +162,31 @@ test "constant record table constructors charge one branch per call" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ tests.repeat(row, 1000) ++ tail, "start"));
 }
 
+test "comptime store follows the executed pointer and both suspended calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var state: u8 = 9;
+        \\fn write(dst: *u8) void { dst.* = 42; }
+        \\fn run() void { write(&state); }
+        \\
+    ;
+    const runtime = source ++ "export fn start() u8 { run(); return state; }";
+    try tests.checkSource(&s, runtime, "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(source ++ "export fn start() u8 { comptime run(); return state; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("unable to evaluate comptime expression", d.reason.lowering);
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(33, d.location.column);
+    try testing.expectEqual(4, d.notes.len);
+    try testing.expectEqualStrings("operation is runtime due to this operand", d.notes[0].message);
+    try testing.expectEqual(30, d.notes[0].location.column);
+    try testing.expectEqual(3, d.notes[1].location.line);
+    try testing.expectEqual(36, d.notes[2].location.column);
+    try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", d.notes[3].message);
+    try tests.checkSource(&s, runtime, "start", 42);
+}
+
 test "comptime return diagnostics follow the reached call and runtime argument" {
     var s = Session.init(gpa);
     defer s.deinit();

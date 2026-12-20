@@ -2387,6 +2387,7 @@ widened_result: bool,
 reflected_list_result: bool,
 folded_return: ?*?Inst.Ref = null,
 folded_record_owner: ?Inst.Index = null,
+local_type_node: ?Ast.Node.Index = null,
 value_block: ?Inst.Index = null,
 value_base: usize,
 catch_label: ?*CatchLabel = null,
@@ -2419,7 +2420,7 @@ values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 failures: std.ArrayList(DeferredError),
-indirect_sites: std.ArrayList(struct { ref: ir.Ref, location: Failure }) = .empty,
+instruction_sites: std.ArrayList(struct { ref: ir.Ref, location: Failure }) = .empty,
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
@@ -2539,16 +2540,6 @@ fn statementFailure(s: *Sema, stmt: Ast.Node.Index) void {
 }
 
 fn localTypeFailure(s: *Sema, local: Ast.full.VarDecl, err: anyerror) anyerror {
-    if (err == error.RuntimeArgument and s.diagnostic != null) {
-        const ty = local.ast.type_node.unwrap() orelse return err;
-        const tree = s.file.program.tree;
-        var buf: [1]Ast.Node.Index = undefined;
-        if (tree.fullCall(&buf, ty) != null) {
-            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "called at comptime from here");
-            try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "types must be comptime-known");
-        }
-        return err;
-    }
     if (err != error.UnsupportedSignature or s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return err;
     const tree = &s.file.program.tree;
     const init_node = local.ast.init_node.unwrap().?;
@@ -3637,6 +3628,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (p.tag(i) != .validate_const) return error.UnsupportedBody;
                 const ref = p.data(i).un_node.operand;
                 const init_node = local.ast.init_node.unwrap().?;
+                if (try s.runtimeBinding(ref, init_node)) return error.RuntimeArgument;
                 if (try s.bindComptimeFailure(ref)) continue;
                 if (s.comptime_argument) if (ref.toIndex()) |value| if (p.tag(value) == .as_node) {
                     if (try s.immutableSplat(ref, depth)) |seq| {
@@ -6486,6 +6478,19 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         }
         return err;
     } else null;
+    if (storage) |g| if (owner == null and g.ty == .record and g.storage == .direct) {
+        if (g.operand.toIndex()) |literal| if (p.tag(literal) == .struct_init) {
+            const fields = try s.readStruct(p, literal);
+            for (fields.fields) |item| {
+                if (!try runtimeDeclValue(bound, item.operand)) continue;
+                const node = p.data(literal).pl_node.src_node.toAbsolute(decl.src_node);
+                const field = expression_site.instruction(p.zir, decl.src_node, item.result_location) orelse continue;
+                try s.runtimeOperation(bound.file, node, p.tree.tokenToSpan(p.tree.firstToken(field) - 2));
+                try s.comptimeReason(bound, node);
+                return error.RuntimeArgument;
+            }
+        };
+    };
     return .{
         .decl = bound,
         .dependency = .{
@@ -9287,10 +9292,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             else => return unsupported,
         };
         errdefer if (std.mem.eql(u8, p.data(inst).str_op.getStr(p.zir), p.tree.tokenSlice(local.ast.mut_token + 1))) s.statementFailure(stmt);
+        const previous_type = s.local_type_node;
+        defer s.local_type_node = previous_type;
+        s.local_type_node = local.ast.type_node.unwrap();
         const init_node = local.ast.init_node.unwrap().?;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(init_node))).?;
         errdefer s.scalarDiagnostic(init_node);
         const ref = p.data(inst).str_op.operand;
+        if (p.tag(inst) == .dbg_var_val and try s.runtimeBinding(ref, init_node)) return error.RuntimeArgument;
         if (p.tag(inst) == .dbg_var_ptr) {
             const ptr = ref.toIndex() orelse return unsupported;
             if (s.naked_ops != null and local.comptime_token == null and p.tree.tokenTag(local.ast.mut_token) == .keyword_var)
@@ -14899,6 +14908,24 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         if (bound.field != null) return null;
         const body = decl.value_body orelse return null;
         const initializer = (try p.result(body)).toIndex() orelse return null;
+        // An unannotated call can infer a record too. Resolve its declared
+        // result before choosing the scalar evaluator, which cannot freeze it.
+        if (bound.index) |index| if (p.tag(initializer) == .call) {
+            const call = p.zir.extraData(Inst.Call, p.data(initializer).pl_node.payload_index).data;
+            const func_decl = p.decls.get(p.declName(call.callee) catch return null) orelse return null;
+            if (p.tree.nodeTag(func_decl.src_node) != .fn_decl) return null;
+            const func = (try p.result(func_decl.value_body.?)).toIndex() orelse return null;
+            if (!Program.generic.isRegular(p.zir, func)) return null;
+            const info = p.zir.getFnInfo(func);
+            if (info.ret_ty_body.len == 0 or info.inferred_error_set) return null;
+            const ret = try p.result(info.ret_ty_body);
+            const record = p.decls.get(p.declName(ret) catch return null) orelse return null;
+            const owner = p.recordDecl(record) catch return null;
+            if (p.hasComptimeField(owner)) return null;
+            _ = try p.scalarBody(body);
+            try s.visit(walk.reached.items);
+            return try s.constructedRecord(bound.file.declaration(index), initializer);
+        };
         if (bound.index) |index| if (p.tag(initializer) == .block or p.tag(initializer) == .field_call) {
             var selection: ScalarWalk = .{};
             const selected = if (p.tag(initializer) == .block) blk: {
@@ -15803,6 +15830,13 @@ fn discardArm(s: *Sema, operand: Inst.Ref, site: ?Ast.Node.Index) !bool {
     const p = &s.file.program;
     var ref = operand;
     if (ref.toIndex()) |i| {
+        // A redundant comptime scope does not force a discarded value.
+        if (s.evaluation.depth != 0 and p.tag(i) == .block_comptime) {
+            const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+            const body = p.zir.bodySlice(block.end, block.data.body_len);
+            if (block.data.reason == .comptime_keyword and body.len == 2 and p.tag(body[1]) == .break_inline and
+                p.data(body[1]).@"break".operand == body[0].toRef() and try runtimeDeclValue(s.caller, body[0].toRef())) return false;
+        }
         if (p.tag(i) == .ref) {
             ref = p.data(i).un_tok.operand;
             // The pointer is discarded, not the already evaluated error union.
@@ -15851,9 +15885,27 @@ fn discardedLayoutFailure(s: *Sema, ty: Inst.Ref, err: anyerror) anyerror {
     return err;
 }
 
+fn runtimeBinding(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index) !bool {
+    if (s.evaluation.depth == 0 or !try runtimeDeclValue(s.caller, ref)) return false;
+    s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = "unable to resolve comptime value" });
+    return true;
+}
+
+fn runtimeDeclValue(owner: Files.Decl, ref: Inst.Ref) !bool {
+    const p = &owner.file.program;
+    if (p.tag(ref.toIndex() orelse return false) != .decl_val) return false;
+    return switch (try owner.lookup(try p.declName(ref))) {
+        .file => |idx| p.decls.values()[idx].kind == .@"var",
+        .sibling => |idx| p.zir.getDeclaration(idx).kind == .@"var",
+        .missing => false,
+    };
+}
+
 fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     const p = &s.file.program;
     const zir = &p.zir;
+    // Discarding a declaration does not demand its runtime contents.
+    if (s.evaluation.depth != 0 and try runtimeDeclValue(s.caller, ref)) return;
     // A discarded file constant may fold to an alias without binding storage.
     if (ref.toIndex()) |i| if (p.tag(i) == .decl_val and s.caller.enclosing == null and s.file == s.caller.file) {
         if (p.decls.get(try p.declName(ref))) |decl| try s.checkConstantPlacement(s.file, decl);
@@ -16998,6 +17050,17 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            if (body.len == 2 and body[0].toRef() == result and try runtimeDeclValue(s.caller, result)) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "unable to resolve comptime value" });
+                try s.comptimeReason(s.caller, node);
+                return error.RuntimeArgument;
+            }
+            if (body.len == 3 and body[1].toRef() == result and p.tag(body[0]) == .decl_ref and p.tag(body[1]) == .field_ptr_load) {
+                const field = p.zir.extraData(Inst.Field, p.data(body[1]).pl_node.payload_index).data;
+                if (field.lhs == body[0].toRef() and std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len"))
+                    if (try s.comptimeArrayLen(field.lhs)) |len| return len;
+            }
             if (result.toIndex()) |root| if (p.tag(root) == .array_init) rows: {
                 const literal = try p.arrayInit(root);
                 const ty = literal.ty.toIndex() orelse break :rows;
@@ -37752,6 +37815,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         },
         .call, .field_call, .builtin_call => {
             const target = type_ref.toIndex() orelse return null;
+            if (p.comptimeRecordOwner(type_ref, s.caller.enclosing)) |owner| {
+                return try s.foldedRecordCall(i, owner, 0);
+            }
             if (try s.isArrayType(target)) {
                 if (s.locals.contains(rhs)) return error.UnsupportedBody;
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
@@ -53979,14 +54045,23 @@ fn inferredGlobalField(s: *Sema, dest: Inst.Ref) !?TupleField {
     return if (fields[0].fixed != null) fields[0] else null;
 }
 
+fn runtimeOperation(s: *Sema, file: *const Files.File, node: Ast.Node.Index, operand: Ast.Span) !void {
+    s.report(file, file.program.tree.nodeToSpan(node), .{ .lowering = "unable to evaluate comptime expression" });
+    try s.addNote(&s.diagnostic.?, file, operand, "operation is runtime due to this operand");
+}
+
+pub fn runtimeStore(s: *Sema, site: Failure) !void {
+    const tree = site.file.program.tree;
+    try s.runtimeOperation(site.file, site.node, tree.nodeToSpan(tree.nodeData(site.node).node_and_node[0]));
+}
+
 fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Program.Result, depth: u32) !bool {
     // A scalar local has no address evaluation to reorder across the call.
     // Only its success edge reaches assign.
     const p = &s.file.program;
     const tag = p.tree.nodeTag(node);
-    if (s.type_result and s.evaluation.depth != 0 and tag != .assign and mutableGlobal(p, store.lhs)) {
-        s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "unable to evaluate comptime expression" });
-        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[0]), "operation is runtime due to this operand");
+    if (s.folded_return != null and s.evaluation.depth != 0 and mutableGlobal(p, store.lhs)) {
+        try s.runtimeStore(.{ .file = s.file, .node = node });
         return error.RuntimeArgument;
     }
     if (tag == .assign) if (try s.inferredGlobalField(store.lhs)) |field| {
@@ -54041,7 +54116,13 @@ fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Prog
             if (try s.capturedCatch(rhs, bin.rhs, result, depth, .inplace)) return true;
         }
     }
+    const start = s.values.items.len;
     try s.assign(store, null);
+    if (s.evaluation.depth != 0 and s.query_depth == 0) {
+        for (s.values.items[start..], start..) |v, index| if (v.kind == .store) {
+            try s.instruction_sites.append(s.arena, .{ .ref = @intCast(index), .location = .{ .file = s.file, .node = node } });
+        };
+    }
     return false;
 }
 
@@ -59640,6 +59721,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const edge = split.edge;
     if (edge == .runtime and s.folded_return != null) {
+        s.report(s.file, p.tree.nodeToSpan(branch_ast.ast.cond_expr), .{ .lowering = "unable to resolve comptime value" });
         for ([_][]const Inst.Index{ cond.yes, cond.no }) |body| {
             if (body.len != 0 and p.tag(body[body.len - 1]) == .ret_node) return error.RuntimeReturn;
         }
@@ -64796,6 +64878,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     const blocks = s.blocks.items.len;
     const arguments = s.arguments.items.len;
     const bindings = s.bindings.items.len;
+    const sites = s.instruction_sites.items.len;
+    defer s.instruction_sites.shrinkRetainingCapacity(sites);
     defer s.values.shrinkRetainingCapacity(values);
     defer s.blocks.shrinkRetainingCapacity(blocks);
     defer s.arguments.shrinkRetainingCapacity(arguments);
@@ -71655,7 +71739,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     }
     const saved = try s.callTrace(call, args, sig.result);
     const raw = try s.callValue(callee.ptr, sig, &frame);
-    if (s.evaluation.depth != 0 and s.query_depth == 0) try s.indirect_sites.append(s.arena, .{
+    if (s.evaluation.depth != 0 and s.query_depth == 0) try s.instruction_sites.append(s.arena, .{
         .ref = raw,
         .location = .{ .file = s.file, .node = s.file.program.data(call).pl_node.src_node.toAbsolute(s.baseline) },
     });
@@ -71844,6 +71928,26 @@ const PendingExpansion = struct {
     instance: []const Program.Argument,
     skip: u8,
     argument_start: usize,
+
+    fn explainFold(pending: *const PendingExpansion, s: *Sema, i: Inst.Index) !void {
+        const p = &s.file.program;
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const span = p.tree.nodeToSpan(node);
+        try s.addNote(&s.diagnostic.?, s.file, span, "called at comptime from here");
+        if (s.local_type_node == node) return s.addNote(&s.diagnostic.?, s.file, span, "types must be comptime-known");
+        if (s.evaluation.depth != 0) return;
+        const decl = pending.decl;
+        const callee = &decl.file.program;
+        const info = pending.info;
+        const result = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try callee.result(info.ret_ty_body);
+        const reason = if (result == .type_type) null else blk: {
+            const owner = callee.comptimeRecordOwner(result, decl.enclosing) orelse return;
+            break :blk try ComptimeField.resolve(s, decl.file, owner) orelse return;
+        };
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = callee.tree.fullFnProto(&buf, decl.decl.src_node) orelse return;
+        try s.returnTypeReason(span, decl.file, proto.ast.return_type.unwrap() orelse return, reason, false);
+    }
 };
 
 const CallStorage = struct {
@@ -71915,7 +72019,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // The inline call owns the return join, even across files. Keep
         // the condition in the callee and the primary span in the caller.
         const failure = if (err == error.RuntimeReturn) failure: {
-            if (!pending.inline_result or s.evaluation.depth != 0) return error.RuntimeArgument;
+            if (!pending.inline_result or s.evaluation.depth != 0) break :failure error.RuntimeArgument;
             const ty: []const u8 = switch (pending.kind) {
                 .literal => "comptime_int",
                 .float_literal => "comptime_float",
@@ -71927,7 +72031,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
             break :failure s.runtimePeer(node, stmt.file, branch_ast.ast.cond_expr, ty);
         } else err;
-        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and (failure == error.TypeMismatch or failure == error.NarrowingReturn or failure == error.ArgumentCount))) and s.diagnostic != null) {
+        const runtime_failure = failure == error.RuntimeArgument or failure == error.ComptimeExtern;
+        if (runtime_failure and s.diagnostic != null and (pending.kind == .type_value or pending.kind == .comptime_record) and !pending.inline_result) {
+            try pending.explainFold(s, i);
+        }
+        const trace_inline = runtime_failure or failure == error.TypeMismatch or failure == error.NarrowingReturn or failure == error.ArgumentCount;
+        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and trace_inline)) and s.diagnostic != null) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
@@ -73794,30 +73903,27 @@ fn fieldLengthFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Inde
 const ComptimeField = struct {
     name: []const u8,
     span: Ast.Span,
+    parents: []const Ast.Span = &.{},
     prototype: ?[]const u8,
 
-    const Capture = struct { param: Inst.Index, prototype: []const u8, name: []const u8 };
-
-    fn resolve(s: *Sema, file: *const Files.File, owner: Inst.Index, capture: ?Capture) !?ComptimeField {
+    fn resolve(s: *Sema, file: *const Files.File, owner: Inst.Index) !?ComptimeField {
         const p = &file.program;
-        const decl = p.zir.getStructDecl(owner);
-        var fields = decl.iterateFields();
-        while (fields.next()) |field| {
-            if (field.is_comptime) continue;
-            const ty = p.result(field.type_body) catch continue;
-            if (capture) |c| {
-                const slot = Program.generic.captureSlot(p.zir, ty.toIndex() orelse continue) orelse continue;
-                const captured = decl.captures[slot].unwrap();
-                if (captured != .instruction or captured.instruction != c.param) continue;
-            } else if (ty != .type_type and LayoutQuery.prototypeInst(p, ty) == null) continue;
-            const node = fieldTypeNode(&p.tree, decl.src_node, field.idx);
-            return .{
-                .name = if (capture) |c| c.name else s.containerName(file, owner) catch |err| return if (err == error.OutOfMemory) err else null,
-                .span = p.tree.nodeToSpan(node),
-                .prototype = if (capture) |c| c.prototype else if (ty == .type_type) null else p.tree.getNodeSource(node),
-            };
+        var path: Program.FieldPath = undefined;
+        const len = p.comptimeFieldPath(owner, &path);
+        if (len == 0) return null;
+        const leaf = path[len - 1];
+        if (leaf.ty != .type_type and LayoutQuery.prototypeInst(p, leaf.ty) == null) return null;
+        const parents = try s.arena.alloc(Ast.Span, len - 1);
+        for (parents, path[0..parents.len]) |*span, field| {
+            span.* = p.tree.nodeToSpan(fieldTypeNode(&p.tree, p.zir.getStructDecl(field.owner).src_node, field.index));
         }
-        return null;
+        const node = fieldTypeNode(&p.tree, p.zir.getStructDecl(leaf.owner).src_node, leaf.index);
+        return .{
+            .name = s.containerName(file, owner) catch |err| return if (err == error.OutOfMemory) err else null,
+            .span = p.tree.nodeToSpan(node),
+            .parents = parents,
+            .prototype = if (leaf.ty == .type_type) null else p.tree.getNodeSource(node),
+        };
     }
 
     fn instantiated(s: *Sema, file: *const Files.File, call: Program.generic.Call, args: []const Inst.Ref) !?ComptimeField {
@@ -73834,14 +73940,25 @@ const ComptimeField = struct {
         const owner = p.returnedOwner(info) orelse return null;
         if (info.total_params_len != 1) return null;
         const spelling = s.prototypeName(arg.toIndex().?, 0) catch |err| return if (err == error.OutOfMemory) err else null;
-        return ComptimeField.resolve(s, file, owner, .{
-            .param = info.param_body[0],
-            .prototype = spelling,
-            .name = try s.arena.print("{s}.{s}({s})", .{ try file.typePrefix(s.arena), call.name, spelling }),
-        });
+        const record = p.zir.getStructDecl(owner);
+        var fields = record.iterateFields();
+        while (fields.next()) |field| {
+            if (field.is_comptime) continue;
+            const ty_ref = p.result(field.type_body) catch continue;
+            const slot = Program.generic.captureSlot(p.zir, ty_ref.toIndex() orelse continue) orelse continue;
+            const captured = record.captures[slot].unwrap();
+            if (captured != .instruction or captured.instruction != info.param_body[0]) continue;
+            return .{
+                .span = p.tree.nodeToSpan(fieldTypeNode(&p.tree, record.src_node, field.idx)),
+                .prototype = spelling,
+                .name = try s.arena.print("{s}.{s}({s})", .{ try file.typePrefix(s.arena), call.name, spelling }),
+            };
+        }
+        return null;
     }
 
     fn notes(field: ComptimeField, s: *Sema, file: *const Files.File) !void {
+        for (field.parents) |span| try s.addNote(&s.diagnostic.?, file, span, "struct requires comptime because of this field");
         try s.addNote(&s.diagnostic.?, file, field.span, "struct requires comptime because of this field");
         const message = if (field.prototype) |name| try s.evaluation.scratch.print("use '*const {s}' for a function pointer type", .{name}) else "types are not available at runtime";
         try s.addNote(&s.diagnostic.?, file, field.span, message);
@@ -73918,14 +74035,18 @@ fn explainComptimeCall(s: *Sema, i: Inst.Index, decl: Files.Decl, args: *const C
     } else return;
     const reason = if (factory) |f| try ComptimeField.instantiated(s, decl.file, f, args.refs) orelse return else if (result == .type_type) null else blk: {
         const record = p.decls.get(p.declName(result) catch return) orelse return;
-        break :blk try ComptimeField.resolve(s, decl.file, p.recordDecl(record) catch return, null) orelse return;
+        break :blk try ComptimeField.resolve(s, decl.file, p.recordDecl(record) catch return) orelse return;
     };
-    const what = if (factory != null) "generic function instantiated with" else "function with";
-    const message = try s.evaluation.scratch.print("call to {s} comptime-only return type '{s}' is evaluated at comptime", .{ what, if (reason) |r| r.name else "type" });
     s.report(s.file, caller.tree.nodeToSpan(arg), .{ .lowering = "unable to resolve comptime value" });
+    try s.returnTypeReason(span, decl.file, ret, reason, factory != null);
+}
+
+fn returnTypeReason(s: *Sema, span: Ast.Span, file: *const Files.File, ret: Ast.Node.Index, reason: ?ComptimeField, generic: bool) !void {
+    const what = if (generic) "generic function instantiated with" else "function with";
+    const message = try s.evaluation.scratch.print("call to {s} comptime-only return type '{s}' is evaluated at comptime", .{ what, if (reason) |r| r.name else "type" });
     try s.addNote(&s.diagnostic.?, s.file, span, message);
-    try s.addNote(&s.diagnostic.?, decl.file, p.tree.nodeToSpan(ret), "return type declared here");
-    if (reason) |r| return r.notes(s, decl.file);
+    try s.addNote(&s.diagnostic.?, file, file.program.tree.nodeToSpan(ret), "return type declared here");
+    if (reason) |r| return r.notes(s, file);
     try s.addNote(&s.diagnostic.?, s.file, span, "types are not available at runtime");
 }
 
@@ -74582,6 +74703,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else sig.specialize(callee, decl.decl, param, index, &named) catch |err| {
                 if (err == error.MissingMember and instance[index] == .enum_arg) try s.enumDiagnostic(i, "enum has no member named '{s}'", .{instance[index].enum_arg});
                 if (err != error.UnsupportedSignature) return err;
+                if (param.is_comptime and g.result == .ref) try s.explainComptimeCall(i, decl, args, null);
                 if (instance[index] != .type_arg) return s.signatureFailure(decl, .{ .parameter = index }, err);
                 // The unsupported type is supplied by the caller, not `T: type`.
                 s.failed_expr = .{ .file = s.file, .node = op.node(s) };
@@ -75566,7 +75688,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.arguments = from.arguments;
     s.blocks = from.blocks;
     s.failures = from.failures;
-    s.indirect_sites = from.indirect_sites;
+    s.instruction_sites = from.instruction_sites;
     s.bindings = from.bindings;
     s.queries = from.queries;
     s.imports = from.imports;
@@ -78165,10 +78287,19 @@ fn functionField(s: *Sema, owner: Inst.Index, field: aggregate.Field, input: ?In
     return if (optional) try s.presentValue(value) else value;
 }
 
+fn foldedRecordCall(s: *Sema, i: Inst.Index, owner: Inst.Index, depth: u32) !Local {
+    const context: CallContext = .{ .container_type = .{ .file = s.file, .ref = owner.toRef() } };
+    const result = try s.callResult(i, depth, context);
+    if (result != .comptime_record) return error.TypeMismatch;
+    const value = result.comptime_record;
+    if (value != .anonymous or value.anonymous.ty.site == null or value.anonymous.ty.site.?.inst != owner or value.anonymous.ty.site.?.file != s.file) return error.TypeMismatch;
+    return value;
+}
+
 fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto) return error.UnsupportedDeclaration;
-    const scope: ?*Program.Enclosing = if (comptimeField(p, owner.toRef())) null else blk: {
+    const scope: ?*Program.Enclosing = if (comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
         if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
         e.* = try s.localScope(s.localOrdinal(owner) catch return error.UnsupportedDeclaration);
@@ -78245,7 +78376,27 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             continue;
         }
         if (!optional and field.ty != .type_type and field.ty != .comptime_int_type) {
+            if (p == &s.file.program and s.folded_record_owner != null) {
+                const child = if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type) p.data(i).un_node.operand else field.ty else field.ty;
+                if (p.comptimeRecordOwner(child, null)) |nested| {
+                    if (child != field.ty and ref == .null_value) {
+                        value.* = .null_value;
+                        continue;
+                    }
+                    const call = ref.toIndex() orelse return error.UnsupportedExpression;
+                    if (!error_flow.isCall(p.tag(call))) return error.UnsupportedExpression;
+                    const v = try s.foldedRecordCall(call, nested, depth + 1);
+                    value.* = if (child == field.ty) v else try s.presentValue(v);
+                    continue;
+                }
+            }
             const int = Program.intType(field.ty) catch return error.UnsupportedDeclaration;
+            if (s.folded_record_owner != null) if (ref.toIndex()) |call| if (error_flow.isCall(p.tag(call))) {
+                const v = try s.comptimeValue(call);
+                if (v != .integer) return error.TypeMismatch;
+                value.* = .typed(.{ .integer = int }, try s.coerce(v.integer, int));
+                continue;
+            };
             const word = try s.scalarValue(.{ .integer = int }, ref, depth + 1);
             if (s.values.items[word].kind != .constant) {
                 try s.runtimeInitializer(s.files.by_path.get(p.file_path).?, owner, init_field.?);
@@ -84855,6 +85006,11 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     const stmt = dispatch.node;
     const operand_key = dispatch.key;
     const sw = dispatch.cases;
+    if (s.folded_return != null and s.knownInt(operand_key) == null) {
+        const tree = s.file.program.tree;
+        if (tree.fullSwitch(stmt)) |syntax| s.report(s.file, tree.nodeToSpan(syntax.ast.condition), .{ .lowering = "unable to resolve comptime value" });
+        return error.RuntimeArgument;
+    }
     // Explicit returns coerce to the function result independently. Only
     // arms breaking to this switch can contribute to an assignment join.
     if (dispatch.value == null and sw.fallback.result != .void_value) {

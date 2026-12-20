@@ -5470,14 +5470,38 @@ pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosi
 }
 
 pub fn hasComptimeField(p: *const Program, owner: Inst.Index) bool {
+    return p.comptimeFieldPath(owner, null) != 0;
+}
+
+pub fn comptimeFieldPath(p: *const Program, owner: Inst.Index, path: ?*FieldPath) usize {
+    var remaining: usize = 1024;
+    return p.findComptimeField(owner, path, 0, &remaining);
+}
+
+pub const FieldPath = [64]struct { owner: Inst.Index, index: usize, ty: Inst.Ref };
+
+// Follow by-value fields only. Leave cycles and computed types to layout
+// resolution. The caller can request the same path for diagnostic notes.
+fn findComptimeField(p: *const Program, owner: Inst.Index, path: ?*FieldPath, depth: usize, remaining: *usize) usize {
+    if (depth == @typeInfo(FieldPath).array.len or remaining.* == 0) return 0;
+    remaining.* -= 1;
     var it = p.zir.getStructDecl(owner).iterateFields();
     while (it.next()) |field| {
         if (field.is_comptime) continue;
-        const ty = p.result(field.type_body) catch continue;
-        if (ty == .type_type or ty == .comptime_int_type) return true;
-        if (ty.toIndex()) |i| if (p.tag(i) == .array_type and p.storeOperands(i).rhs == .type_type) return true;
+        var ty = p.result(field.type_body) catch continue;
+        while (ty.toIndex()) |i| {
+            if (p.tag(i) != .optional_type) break;
+            ty = p.data(i).un_node.operand;
+        }
+        if (path) |out| out[depth] = .{ .owner = owner, .index = field.idx, .ty = ty };
+        if (ty == .type_type or ty == .comptime_int_type or p.isPrototype(ty)) return depth + 1;
+        if (ty.toIndex()) |i| if (p.tag(i) == .array_type and p.storeOperands(i).rhs == .type_type) return depth + 1;
+        const decl = p.decls.get(p.declName(ty) catch continue) orelse continue;
+        const child = p.recordDecl(decl) catch continue;
+        const len = p.findComptimeField(child, path, depth + 1, remaining);
+        if (len != 0) return len;
     }
-    return false;
+    return 0;
 }
 
 fn isPrototype(p: *const Program, ref: Inst.Ref) bool {

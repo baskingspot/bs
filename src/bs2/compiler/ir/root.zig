@@ -1862,6 +1862,7 @@ pub const Function = struct {
                     .reduce_mask => |r| @intFromBool(if (r.op == .And) scratch[r.mask] == f.values[r.mask].width.mask() else scratch[r.mask] != 0),
                     .scan_mask => |r| if (scratch[r.mask] == 0) r.empty else if (r.reverse) 63 - @clz(scratch[r.mask]) else @ctz(scratch[r.mask]),
                     .store => |s| blk: {
+                        errdefer frame.failed_store = @intCast(i);
                         const address = std.math.add(u64, scratch[s.ptr], s.offset) catch return error.OutOfBounds;
                         try mem.store(address, @backingInt(v.width) / 8, scratch[s.value]);
                         break :blk scratch[s.value];
@@ -2072,6 +2073,7 @@ pub const Frame = struct {
     /// Opaque diagnostic index, set only on failure of a binary instruction.
     overflow_site: u32,
     failed_load: ?Ref = null,
+    failed_store: ?Ref = null,
     body: Function,
     data: []const u64,
     owner: usize,

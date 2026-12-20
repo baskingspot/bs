@@ -598,8 +598,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     var graph: Graph = .{ .arena = a, .mem = .initArena(a), .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     graph.mem.seals = &graph.seals;
-    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .request = request } });
-    const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression.node else owner.decl.src_node });
+    const requirement: Requirement = .{ .owner = &owner, .node = if (request == .expression) request.expression.node else owner.decl.src_node };
+    const wrapper = graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .request = request } }) catch |err| {
+        if (err == error.RuntimeArgument and parent.diagnostic != null and parent.diagnostic.?.notes.len == 0) try parent.comptimeReason(owner, requirement.node);
+        return err;
+    };
+    const run = try execute(a, &graph, parent, wrapper, requirement);
     return finish(ctx, parent, &graph, run.bits, run.slots);
 }
 
@@ -680,6 +684,12 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], null);
             return err;
         }
+        if (err == error.RuntimeArgument) if (frame.failed_store) |store| {
+            if (graph.instruction_sites.get(&frame.body.values[store])) |site| {
+                try parent.runtimeStore(site);
+                try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
+            }
+        };
         if (frame.failed_load) |load| {
             const exit = frame.body.blocks[frame.block].exit;
             if (exit == .branch) if (graph.failures.get(&frame.body.blocks[exit.branch.yes])) |failure| {
@@ -724,7 +734,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             const target = if (call.target) |token| blk: {
                 const index: ir.Ref = @truncate(token);
                 if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) {
-                    if (graph.call_sites.get(&caller.body.values[call.site])) |site| {
+                    if (graph.instruction_sites.get(&caller.body.values[call.site])) |site| {
                         const tree = &site.file.program.tree;
                         var buf: [1]Node = undefined;
                         var builtin_buf: [2]Node = undefined;
@@ -738,7 +748,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             } else try caller.target(call.site);
             const bound = graph.decls.values()[target];
             if (bound == null or bound.?.decl.linkage == .@"extern") {
-                if (graph.call_sites.get(&caller.body.values[call.site])) |site| {
+                if (graph.instruction_sites.get(&caller.body.values[call.site])) |site| {
                     parent.diagnostic = Sema.sourceDiagnostic(site.file, site.file.program.tree.nodeToSpan(site.node), .{ .lowering = "comptime call of extern function" });
                     try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
                 }
@@ -780,6 +790,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
                     switch (err) {
+                        error.RuntimeArgument => try graph.callNotes(parent, machine.frames[0..machine.depth], requirement),
                         error.ReachedUnreachable,
                         error.ComptimeExtern,
                         error.InactiveUnionField,
@@ -998,7 +1009,7 @@ const Graph = struct {
     pending: ?Memo.Pending = null,
     memo_words: ?[]const RecordOutput.Word = null,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
-    call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
+    instruction_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
     mem: memory.Memory,
     seals: memory.Memory.Seals,
     error_strings: ?u64 = null,
@@ -1124,7 +1135,7 @@ const Graph = struct {
         const message = if (requirement == null) "called at comptime here" else "called at comptime from here";
         var it = std.mem.reverseIterator(callers);
         while (it.next()) |frame| {
-            const site = g.call_sites.get(&frame.body.values[frame.next.? - 1]) orelse continue;
+            const site = g.instruction_sites.get(&frame.body.values[frame.next.? - 1]) orelse continue;
             notes[count] = Sema.sourceNote(d, site.file, site.file.program.tree.nodeToSpan(site.node), message);
             count += 1;
         }
@@ -1191,7 +1202,7 @@ const Graph = struct {
         const a = g.arena;
         const ctx = sema.evaluation;
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
-        for (sema.indirect_sites.items) |site| try g.call_sites.put(a, &body.values[site.ref], site.location);
+        for (sema.instruction_sites.items) |site| try g.instruction_sites.put(a, &body.values[site.ref], site.location);
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;
@@ -1204,7 +1215,7 @@ const Graph = struct {
             const kind = binding.dependency.kind;
             if (v.kind == .call) {
                 assert(kind == .call);
-                if (binding.comptime_site) |site| try g.call_sites.put(a, &body.values[i], site);
+                if (binding.comptime_site) |site| try g.instruction_sites.put(a, &body.values[i], site);
                 try calls.append(a, .{ .site = @intCast(i), .function = try g.functionIndex(decl) });
             } else {
                 assert(v.kind.data == cursor);
