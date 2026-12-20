@@ -5112,13 +5112,16 @@ test "an allocation header pointer keeps the factory member's captures" {
         \\        fn header(self: @This()) *Header {
         \\            return @ptrCast(@as([*]Header, @ptrCast(@alignCast(self.items.?))) - 1);
         \\        }
+        \\        fn keys(self: @This()) [*]T { return self.header().keys; }
         \\        fn read(self: @This()) u32 {
         \\            if (self.items == null) return 42;
+        \\            if (self.keys()[0] == .empty) return 0;
         \\            return self.header().capacity;
         \\        }
         \\    };
         \\}
-        \\export fn start() u8 { const t: Table(u8) = .{}; return @intCast(t.read()); }
+        \\const Key = enum(u32) { empty, full };
+        \\export fn start() u8 { const t: Table(Key) = .{}; return @intCast(t.read()); }
     , "start", 42);
 }
 

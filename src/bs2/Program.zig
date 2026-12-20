@@ -5659,6 +5659,14 @@ pub const Factory = struct {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
         const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
+        if (ptr.passing == .many or ptr.passing == .mutable_many) {
+            const child: Element = switch (arg) {
+                .inline_enum => |e| .{ .enumeration = e },
+                .type_arg => |ty| if (ty == .pointer) .{ .slice = try .fromInfo(ty.pointer) } else .{ .scalar = try ty.scalar() },
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .slice = .{ .elem = child, .passing = ptr.passing } };
+        }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
             if (arg == .record_type) return .{ .single = .init(.{ .record = arg.record_type.record }, ptr.passing) };
             if (arg == .inline_union) {
@@ -5865,18 +5873,14 @@ pub const Factory = struct {
                     else => error.UnsupportedSignature,
                 };
             }
-            const slice = ptr.passing == .slice or ptr.passing == .mutable_slice;
-            if (slice or ptr.passing == .many or ptr.passing == .mutable_many) {
-                if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            if (ptr.passing == .many or ptr.passing == .mutable_many)
+                return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
+            if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
-                const elem: Element = switch (try f.capture(p, slot)) {
-                    .inline_enum => |e| .{ .enumeration = e },
-                    .record_type => if (slice) return f.sliceField(p, body[0], field.ty) else return error.UnsupportedSignature,
-                    .type_arg => |ty| if (slice) return f.sliceField(p, body[0], field.ty) else if (ty == .pointer) .{ .slice = try .fromInfo(ty.pointer) } else .{ .scalar = try ty.scalar() },
+                switch (try f.capture(p, slot)) {
+                    .inline_enum, .record_type, .type_arg => {},
                     else => return error.UnsupportedSignature,
-                };
-                if (slice) return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice } };
-                return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
+                }
             }
             return f.sliceField(p, body[0], field.ty);
         }
@@ -9117,7 +9121,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
         const ptr = try c.factory.capturedPointer(p, body[0], body[1].toRef(), null);
         return switch (ptr) {
-            .slice => |slice| .{ .optional_slice = slice },
+            .slice => |slice| if (slice.passing.isSlice()) .{ .optional_slice = slice } else error.UnsupportedSignature,
             .descriptor_ptr => |child| .optionalDescriptor(child),
             else => error.UnsupportedSignature,
         };
@@ -9452,7 +9456,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
             };
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem| slice: {
-                if (generic.captureSlot(p.zir, elem) != null)
+                if (ptr.passing.isSlice() and generic.captureSlot(p.zir, elem) != null)
                     break :slice try (context orelse return error.UnsupportedSignature).factory.capturedSlice(p, elem, ty.payload);
                 if (@TypeOf(resolver) == @TypeOf(null) or (ptr.passing != .slice and ptr.passing != .mutable_slice)) return error.UnsupportedSignature;
                 const child = try resolver.pointerIdentity(ptr.elem);
