@@ -57636,15 +57636,28 @@ fn loopValue(s: *Sema, block: Inst.Index, initial: LoopValue) !Local {
 fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Local {
     const p = &s.file.program;
     const elem = input.source.element;
-    // An interpreter type ID supports equality, but cannot specialize a
-    // call. Keep literal types for the unrolled body's by-value captures.
-    if (s.evaluation.depth != 0 and !elem.by_ref and !s.locals.contains(ref)) {
+    // Preserve the typed operands for specialization. An interpreter type
+    // ID or a load from the array's backing storage loses that information.
+    if ((unroll or s.evaluation.depth != 0) and !elem.by_ref and !s.locals.contains(ref)) {
         if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
             const literal = try p.arrayInit(i);
-            if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type and (try p.arrayType(literal.ty)).elem_type == .type_type) {
+            if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
+                const array_type = try p.arrayType(literal.ty);
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                const array = try query.array(literal, null, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
-                return s.typeList(array.storage.operands, 0);
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                if (s.evaluation.depth != 0 and array_type.elem_type == .type_type) {
+                    const array = try query.array(literal, null, node);
+                    return s.typeList(array.storage.operands, 0);
+                }
+                if (unroll) if (try s.enumTarget(array_type.elem_type)) |e| {
+                    try query.checkInit(node, .{ .array = try query.length(array_type.len, 0) }, literal.operands.len);
+                    _ = try e.runtimeTag();
+                    const values = try s.arena.alloc(Local, literal.operands.len);
+                    for (values, literal.operands) |*value, operand| {
+                        value.* = .{ .enum_value = .{ .ty = e, .ref = try s.enumFieldValue(e, operand, 0) } };
+                    }
+                    return .{ .tuple = .{ .values = values } };
+                };
             };
         };
     }

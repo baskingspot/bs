@@ -845,6 +845,22 @@ test "noinline specializations preserve anonymous enum identity across edits" {
     try tests.checkSource(&s, prefix ++ "enum { no, yes }" ++ suffix, "start", 1);
 }
 
+test "inline for specializes calls with typed enum array captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { a = 1, b = 40, _ };
+        \\fn read(comptime k: Kind) u8 { return @backingInt(k); }
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for ([_]Kind{ .a, .b, .a }) |k| {
+        \\        sum += read(k);
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
 test "inline for joins runtime slice breaks with null on exhaustion" {
     var s = Session.init(gpa);
     defer s.deinit();
