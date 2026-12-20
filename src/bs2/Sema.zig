@@ -524,6 +524,7 @@ const Variable = struct {
     // All arms share this address. Once written, ref tracks definite
     // assignment only: an alias may already have changed the stored bits.
     uninitialized_slot: ?ir.Ref = null,
+    loop_scratch: ?ir.Ref = null,
     byte_view_passed: bool = false,
     copy_call: ?ir.Ref = null,
     comptime_depth: ?u32 = null,
@@ -46773,6 +46774,11 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     }
     const ref = current.ref orelse {
         if (s.query_depth != 0) if (try current.queryInteger(s)) |value| return value;
+        if (current.loop_scratch) |slot| {
+            const missing = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot, .offset = current.ty.layout().size } } });
+            try s.trapOnStatus(missing);
+            return s.loadScalar(slot, current.ty);
+        }
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
             // Defer one possible status read until the full CFG (including
@@ -53470,6 +53476,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (s.loop_continue != null and current.ref != null) return error.Uninitialized;
             // An alias may have written bytes without proving a full store.
             if (current.uninitialized_slot) |slot| try s.poisonElement(slot, .{ .scalar = current.ty });
+            if (current.loop_scratch) |slot| try s.writeScratch(slot, current.ty, null);
             current.byte_view_passed = false;
             current.copy_call = null;
             current.ref = null;
@@ -53495,6 +53502,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         const no = try s.endArm(other);
         current.ref = try s.merge(cond.split, yes, no, current.ty.storage());
     } else current.ref = updated;
+    if (current.loop_scratch) |slot| try s.writeScratch(slot, current.ty, current.ref);
     // After a definite first store, all reads go through the address.
     if (current.comptime_depth == null and current.error_type == null and s.file.program.addresses.contains(lhs)) {
         try s.borrowVariable(lhs, current.*);
@@ -53503,6 +53511,12 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         if (current.uninitialized_slot != null and s.runtime_depth != 0) return;
         _ = s.variables.orderedRemove(lhs);
     }
+}
+
+fn writeScratch(s: *Sema, ptr: ir.Ref, ty: Program.Scalar, value: ?ir.Ref) !void {
+    if (value) |ref| _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = ref } } });
+    const missing = try s.coerce(.{ .literal = @intFromBool(value == null) }, byte);
+    _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = ty.layout().size, .value = missing } } });
 }
 
 fn isTry(tree: Ast, node: Ast.Node.Index) bool {
@@ -56537,6 +56551,17 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         carried[len] = &s.variables.getPtr(key).?.ref.?;
         len += 1;
+    }
+    // Only exhaustion reaches the rest of a labeled block. A guarded read
+    // there can depend on a store several iterations before exhaustion.
+    if (writes.outer_break and branch_label != null and s.evaluation.depth == 0) {
+        for (writes.scratch.slice()) |key| {
+            const v = s.variables.getPtr(key).?;
+            if (!v.plainInteger() or v.ty.zeroBit() or v.loop_scratch != null) continue;
+            const layout = v.ty.layout();
+            v.loop_scratch = try s.stackSpace(.{ .size = layout.size + 1, .alignment = layout.alignment });
+            try s.writeScratch(v.loop_scratch.?, v.ty, null);
+        }
     }
     // Keep exit parameters separate from the bindings: the first read
     // inside each iteration must still see an uninitialized local.

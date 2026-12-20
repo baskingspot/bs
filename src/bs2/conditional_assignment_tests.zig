@@ -7,6 +7,37 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "guarded reads after a labeled loop see the last conditional store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(bytes: []const u8, read: bool) u8 {
+        \\    var result: u8 = 9;
+        \\    out: {
+        \\        var last: u8 = undefined;
+        \\        var i: usize = 0;
+        \\        while (i < bytes.len) : (i += 1) {
+        \\            switch (bytes[i]) {
+        \\                0 => continue,
+        \\                1 => break :out,
+        \\                else => last = bytes[i],
+        \\            }
+        \\        }
+        \\        if (read) { result = last; }
+        \\    }
+        \\    return result;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    return pick(&.{}, false) + pick(&.{ 4, 7, 0 }, true) + pick(&.{ 5, 1 }, true);
+        \\}
+    , "start", 25);
+    const image = try s.compile(source ++ "export fn start() u8 { return pick(&.{0}, true); }", "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
 test "a comptime-selected trap in a typed initializer terminates only the path reaching it" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
