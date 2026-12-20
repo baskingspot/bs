@@ -481,8 +481,8 @@ test "indices and counts need an explicit checked conversion from signed runtime
     const suffix = "; } export fn start() u8 { return f(1); }";
     try testing.expectError(error.NarrowingReturn, s.compile(prefix ++ "@intCast(a[n])" ++ suffix, "start"));
     try testing.expectError(error.NarrowingReturn, s.compile(prefix ++ "@as(u8, @intCast(a[1])) << n" ++ suffix, "start"));
-    try testing.expect(s.diagnostic.?.reason.narrowing.from_signed);
-    try testing.expectEqual(3, s.diagnostic.?.reason.narrowing.to);
+    try testing.expect(s.diagnostic.?.reason.narrowing.from.signed);
+    try testing.expectEqual(3, s.diagnostic.?.reason.narrowing.to.bits);
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @as(u8, 1) >> -1; }", "start"));
     try testing.expectEqual(-1, s.diagnostic.?.reason.out_of_range.value);
     const image = try s.compile(prefix ++ "@as(u8, @intCast(a[@intCast(n)])) << @intCast(n)" ++ suffix, "start");

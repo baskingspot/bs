@@ -196,7 +196,7 @@ test "bit counts include zero and the sign bit and fit exactly the Zig result ty
         inline for (.{ "clz", "ctz", "popCount" }) |name| {
             const bad = comptime std.fmt.comptimePrint("fn f(x: {s}) u8 {{ return @as(u{d}, @{s}(x)); }} export fn start() u8 {{ return f(0); }}", .{ @typeName(T), @bitSizeOf(Count) - 1, name });
             try testing.expectError(error.NarrowingReturn, s.compile(bad, "start"));
-            try testing.expectEqual(@bitSizeOf(Count), s.diagnostic.?.reason.narrowing.from);
+            try testing.expectEqual(@bitSizeOf(Count), s.diagnostic.?.reason.narrowing.from.bits);
         }
     }
 }

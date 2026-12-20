@@ -7544,7 +7544,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (p.tag(inst) == .store_node and iteration.assignment(p.tree, stmt)) {
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
                     errdefer if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
-                    errdefer s.conversionFailure(s.file, p.tree.nodeData(stmt).node_and_node[1]);
+                    errdefer s.scalarDiagnostic(p.tree.nodeData(stmt).node_and_node[1]);
                     const operands = p.storeOperands(inst);
                     if (s.assignStatement(stmt, operands, result, depth) catch |err| return s.assignmentFailure(stmt, operands.lhs, err)) return true;
                     count += 1;
@@ -8056,7 +8056,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         errdefer if (std.mem.eql(u8, p.data(inst).str_op.getStr(p.zir), p.tree.tokenSlice(local.ast.mut_token + 1))) s.statementFailure(stmt);
         const init_node = local.ast.init_node.unwrap().?;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(init_node))).?;
-        errdefer s.conversionFailure(s.file, init_node);
+        errdefer s.scalarDiagnostic(init_node);
         const ref = p.data(inst).str_op.operand;
         if (p.tag(inst) == .dbg_var_ptr) {
             _ = try s.registerNamespaces(inst);
@@ -15164,7 +15164,10 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
         if (input.kind == .constant) {
             return s.add(.{ .width = width, .kind = .{ .constant = try float_coercion.convert(input.width, input.kind.constant, width, explicit) } });
         }
-        if (!explicit and @backingInt(input.width) > @backingInt(width)) return error.TypeMismatch;
+        if (!explicit and @backingInt(input.width) > @backingInt(width)) {
+            s.reason = .{ .float_narrowing = .{ .from = @backingInt(input.width), .to = @backingInt(width) } };
+            return error.TypeMismatch;
+        }
         return s.add(.{ .width = width, .kind = .{ .float_cast = value.float } });
     }
     return s.add(.{ .width = width, .kind = .{ .constant = try literalBits(value, width, explicit) } });
@@ -38186,10 +38189,10 @@ fn indexFailure(s: *Sema, i: Inst.Index, ref: Inst.Ref, err: anyerror) anyerror 
     if (s.failed_expr) |site| if (site.file != s.file or site.node != index) return err;
     if (err == error.NarrowingReturn) {
         const reason = s.reason orelse return err;
-        if (reason != .narrowing or reason.narrowing.to != usize_type.bits() or reason.narrowing.to_signed) return err;
+        if (reason != .narrowing or reason.narrowing.to.bits != usize_type.bits() or reason.narrowing.to.signed) return err;
         const r = reason.narrowing;
-        const note = try s.evaluation.scratch.print("unsigned {d}-bit int cannot represent all possible {s} {d}-bit values", .{ r.to, if (r.from_signed) "signed" else "unsigned", r.from });
-        const failure = s.typeDiagnostic(index, "expected type 'usize', found '{s}{d}'", .{ if (r.from_signed) "i" else "u", r.from }, &.{note});
+        const note = try r.note(s.evaluation.scratch);
+        const failure = s.typeDiagnostic(index, "expected type 'usize', found '{f}'", .{r.from}, &.{note});
         return if (failure == error.TypeMismatch) err else failure;
     }
     if (err == error.OutOfRange) if (s.reason) |reason| {
@@ -52736,7 +52739,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     const value = if (ref == .undef and (ty == .integer or ty == .float)) blk: {
         if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
         break :blk try s.undefinedLane(ty);
-    } else try s.scalarValue(ty, ref, depth);
+    } else s.scalarValue(ty, ref, depth) catch |err| {
+        if (result == .scalar) s.scalarDiagnostic(expr);
+        return err;
+    };
     if (result == .scalar) return s.endReturn(value);
     try s.endReturn(try s.successWord(s.return_ptr, value, byte));
 }
@@ -54175,7 +54181,7 @@ fn constant(s: *Sema, n: Literal, to: Int) !ir.Value {
 }
 
 fn narrowing(from: Int, to: Int) Reason {
-    return .{ .narrowing = .{ .from = from.bits(), .to = to.bits(), .from_signed = from.signedness() == .signed, .to_signed = to.signedness() == .signed } };
+    return .{ .narrowing = .{ .from = diagnosticInt(from), .to = diagnosticInt(to) } };
 }
 
 fn coerce(s: *Sema, operand: Operand, to: Int) !ir.Ref {
@@ -56804,6 +56810,23 @@ fn scalarResult(s: *Sema, call: Emitted) !Local {
         return .{ .optional = .{ .ty = call.ty.scalar.optional, .ref = call.value, .status = status.integer.value.ref } };
     }
     return Local.typed(call.ty.scalar, call.value);
+}
+
+fn scalarDiagnostic(s: *Sema, expr: Ast.Node.Index) void {
+    if (s.diagnostic != null) return;
+    const tree = &s.file.program.tree;
+    const node = ungroup(tree.*, expr);
+    s.conversionFailure(s.file, node);
+    const d = if (s.diagnostic) |*d| d else return;
+    if (!d.reason.isTypeMismatch()) return;
+    // Preserve the primary failure if scratch space for a note runs out on unwind.
+    if (d.reason == .narrowing) {
+        const message = d.reason.narrowing.note(s.evaluation.scratch) catch return;
+        s.addNote(d, s.file, tree.nodeToSpan(node), message) catch return;
+    }
+    if (expression_site.returnType(tree.*, s.baseline, expr)) |ty| {
+        s.addNote(d, s.file, tree.nodeToSpan(ty), "function return type declared here") catch return;
+    }
 }
 
 // An inner call or a constant initializer takes precedence over its use.
@@ -65567,7 +65590,7 @@ fn coerceSequence(s: *Sema, arg: Inst.Ref, source: Sequence, target: Program.Res
 }
 
 fn diagnosticInt(ty: Int) Reason.Integer {
-    return .{ .bits = ty.bits(), .signed = ty.signedness() == .signed };
+    return .{ .bits = ty.bits(), .signed = ty.signedness() == .signed, .name = std.enums.tagName(Int, ty) };
 }
 
 fn scalarFailure(s: *Sema, err: anyerror, expected: Program.Scalar, ref: Inst.Ref) anyerror {
@@ -65592,13 +65615,20 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
     const local = if (s.rejected) |r| (if (r.ref == ref) r.value else return null) else s.locals.get(ref);
     const found: Program.Scalar = if (local) |value| switch (value) {
         .boolean => .boolean,
+        .type_value, .record_type, .nominal_type => return if (expected == .integer) .{ .found_type = diagnosticInt(expected.integer) } else null,
+        .sequence => |seq| return if (expected == .integer and seq.constStringPointer()) .{ .found_string = .{ .expected = diagnosticInt(expected.integer), .len = seq.fixedLen(s) catch return null } } else null,
         .integer => |n| if (n == .value) .{ .integer = n.value.ty } else return .{ .expected_bool = null },
         .wide => |w| if (expected == .integer) return narrowing(w.ty, expected.integer) else .{ .integer = w.ty },
         .spill => return if (expected == .integer) .{ .wide_out_of_range = .{ .bits = expected.integer.bits(), .signed = expected.integer.signedness() == .signed } } else null,
         else => return null,
     } else if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .str => return if (expected == .integer) .{ .found_string = .{ .expected = diagnosticInt(expected.integer), .len = p.data(i).str.get(p.zir).len } } else null,
         .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .has_decl, .has_field => .boolean,
-        .extended => if (p.data(i).extended.opcode == .in_comptime) .boolean else return null,
+        .extended => switch (p.data(i).extended.opcode) {
+            .in_comptime => .boolean,
+            .struct_decl, .tuple_decl, .union_decl, .opaque_decl => return if (expected == .integer) .{ .found_type = diagnosticInt(expected.integer) } else null,
+            else => return null,
+        },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             break :blk s.localScalar(p.typeValue(cast.dest_type)) catch return null;
@@ -65615,7 +65645,7 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
         .zero_u1, .one_u1 => .{ .integer = p.countType(.u1_type).? },
         .zero_u8, .one_u8 => .{ .integer = byte },
         .zero_usize, .one_usize => .{ .integer = usize_type },
-        else => return null,
+        else => return if (expected == .integer and @backingInt(ref) <= @backingInt(Inst.Ref.noreturn_type)) .{ .found_type = diagnosticInt(expected.integer) } else null,
     };
     if (expected == .boolean and found == .integer) return .{ .expected_bool = diagnosticInt(found.integer) };
     if (expected == .integer and found == .boolean) return .{ .found_bool = diagnosticInt(expected.integer) };
@@ -69371,7 +69401,13 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             }
             const to = try s.castType(dest, arg_type);
             if (cast.operand == .undef) return error.Uninitialized;
-            const value = try s.expression(cast.operand, depth + 1, to);
+            // An explicit @as and an implicit result coercion both carry
+            // the operand's site, not the enclosing return or declaration.
+            errdefer if (p.tag(i) == .as_node) s.scalarDiagnostic(d.pl_node.src_node.toAbsolute(s.baseline));
+            const value = s.expression(cast.operand, depth + 1, to) catch |err| {
+                if (p.tag(i) != .as_node) return err;
+                return s.scalarFailure(err, .{ .integer = to }, cast.operand);
+            };
             return Operand.typed(to, try s.coerce(value, to));
         },
         .block, .loop, .switch_block, .switch_block_err_union => {

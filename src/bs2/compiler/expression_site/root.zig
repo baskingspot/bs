@@ -20,6 +20,15 @@ pub fn instruction(zir: Zir, baseline: Ast.Node.Index, ref: Inst.Ref) ?Ast.Node.
     return if (offset == .zero) null else offset.toAbsolute(baseline);
 }
 
+/// AstGen also lowers individual arms of a conditional as exits. Only the
+/// operand of an explicit return gets a note at the function prototype.
+pub fn returnType(tree: Ast, baseline: Ast.Node.Index, expr: Ast.Node.Index) ?Ast.Node.Index {
+    if (!tree.isTokenPrecededByTags(tree.firstToken(expr), &.{.keyword_return})) return null;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, baseline) orelse return null;
+    return proto.ast.return_type.unwrap();
+}
+
 pub const Scalar = enum {
     declaration,
     annotation,

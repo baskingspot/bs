@@ -20,9 +20,11 @@ pub const Reason = union(enum) {
     empty_index,
     bounds: struct { left: u64, right: u64, strict: bool },
     loop_limit: u8,
-    narrowing: struct { from: u16, to: u16, from_signed: bool = false, to_signed: bool = false },
+    narrowing: Narrowing,
+    float_narrowing: struct { from: u16, to: u16 },
     expected_bool: ?Integer,
     found_bool: Integer,
+    found_type: Integer,
     found_string: struct { expected: Integer, len: usize },
     argument_count: struct { expected: u8, found: u8 },
     lookup: struct { err: LookupError, name: []const u8 },
@@ -39,13 +41,40 @@ pub const Reason = union(enum) {
     branch_quota: u32,
     unsupported_test,
 
-    pub const Integer = struct { bits: u16, signed: bool };
+    pub const Integer = struct {
+        bits: u16,
+        signed: bool = false,
+        name: ?[]const u8 = null,
+
+        pub fn format(t: Integer, w: *Io.Writer) Io.Writer.Error!void {
+            if (t.name) |name| return w.writeAll(name);
+            try w.print("{s}{d}", .{ if (t.signed) "i" else "u", t.bits });
+        }
+    };
+
+    pub const Narrowing = struct {
+        from: Integer,
+        to: Integer,
+
+        pub fn note(r: Narrowing, arena: Allocator) ![]const u8 {
+            return arena.print("{s} {d}-bit int cannot represent all possible {s} {d}-bit values", .{
+                if (r.to.signed) "signed" else "unsigned", r.to.bits, if (r.from.signed) "signed" else "unsigned", r.from.bits,
+            });
+        }
+    };
+
+    pub fn isTypeMismatch(reason: Reason) bool {
+        return switch (reason) {
+            .narrowing, .float_narrowing, .expected_bool, .found_bool, .found_string, .found_type => true,
+            else => false,
+        };
+    }
 
     /// Only these reasons belong to the operand being converted.
     pub fn isConversion(reason: Reason) bool {
         return switch (reason) {
-            .out_of_range, .wide_out_of_range, .narrowing, .expected_bool, .found_bool, .found_string => true,
-            else => false,
+            .out_of_range, .wide_out_of_range => true,
+            else => reason.isTypeMismatch(),
         };
     }
 };
@@ -172,13 +201,15 @@ pub const Diagnostic = struct {
             .empty_index => try w.writeAll("cannot index into empty array\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
             .loop_limit => |limit| try w.print("bs2 supports updating at most {d} distinct variables per loop\n", .{limit}),
-            .narrowing => |r| try w.print("expected type '{s}{d}', found '{s}{d}'\n", .{ if (r.to_signed) "i" else "u", r.to, if (r.from_signed) "i" else "u", r.from }),
+            .narrowing => |r| try w.print("expected type '{f}', found '{f}'\n", .{ r.to, r.from }),
+            .float_narrowing => |r| try w.print("expected type 'f{d}', found 'f{d}'\n", .{ r.to, r.from }),
             .expected_bool => |ty| if (ty) |t|
-                try w.print("expected type 'bool', found '{s}{d}'\n", .{ if (t.signed) "i" else "u", t.bits })
+                try w.print("expected type 'bool', found '{f}'\n", .{t})
             else
                 try w.writeAll("expected type 'bool', found 'comptime_int'\n"),
-            .found_bool => |t| try w.print("expected type '{s}{d}', found 'bool'\n", .{ if (t.signed) "i" else "u", t.bits }),
-            .found_string => |v| try w.print("expected type '{s}{d}', found '*const [{d}:0]u8'\n", .{ if (v.expected.signed) "i" else "u", v.expected.bits, v.len }),
+            .found_bool => |t| try w.print("expected type '{f}', found 'bool'\n", .{t}),
+            .found_type => |t| try w.print("expected type '{f}', found 'type'\n", .{t}),
+            .found_string => |v| try w.print("expected type '{f}', found '*const [{d}:0]u8'\n", .{ v.expected, v.len }),
             .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
             .lookup => |r| switch (r.err) {
                 error.PrivateFunction => try w.print("'{s}' is not marked 'pub'\n", .{r.name}),
@@ -204,10 +235,22 @@ pub const Diagnostic = struct {
     }
 };
 
+test "only type mismatches cite the declared return type" {
+    const reason: Reason = .{ .narrowing = .{ .from = .{ .bits = 16 }, .to = .{ .bits = 7, .signed = true } } };
+    const note = try reason.narrowing.note(testing.allocator);
+    defer testing.allocator.free(note);
+    try testing.expectEqualStrings("signed 7-bit int cannot represent all possible unsigned 16-bit values", note);
+    try testing.expect(reason.isTypeMismatch());
+    const range: Reason = .{ .out_of_range = .{ .value = 256, .bits = 8 } };
+    try testing.expect(range.isConversion() and !range.isTypeMismatch());
+}
+
 test "reasons preserve unsigned values, widths and one-based byte locations" {
     const cases = [_]struct { Reason, []const u8 }{
         .{ .{ .out_of_range = .{ .value = std.math.maxInt(u64), .bits = 32 } }, "type 'u32' cannot represent integer value '18446744073709551615'" },
-        .{ .{ .narrowing = .{ .from = 32, .to = 8 } }, "expected type 'u8', found 'u32'" },
+        .{ .{ .narrowing = .{ .from = .{ .bits = 32 }, .to = .{ .bits = 8 } } }, "expected type 'u8', found 'u32'" },
+        .{ .{ .found_type = .{ .bits = 64, .name = "usize" } }, "expected type 'usize', found 'type'" },
+        .{ .{ .float_narrowing = .{ .from = 64, .to = 32 } }, "expected type 'f32', found 'f64'" },
         .{ .{ .expected_bool = null }, "expected type 'bool', found 'comptime_int'" },
         .{ .{ .expected_bool = .{ .bits = 16, .signed = true } }, "expected type 'bool', found 'i16'" },
         .{ .{ .found_bool = .{ .bits = 8, .signed = false } }, "expected type 'u8', found 'bool'" },

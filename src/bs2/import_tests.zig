@@ -1175,7 +1175,8 @@ test "failed conversions belong to the innermost operand in the current imported
     const initial = try s.compileFiles(&.{ root, good }, "answer");
     defer gpa.free(initial);
     for ([_]struct { [:0]const u8, anyerror, []const u8, u32, []const u8 }{
-        .{ "x", error.NarrowingReturn, "x", 16, "expected type 'u8', found 'u16'" },
+        .{ "x", error.NarrowingReturn, "x", 16, "expected type 'u8', found 'u16'\nlib.zig:4:16: note: unsigned 8-bit int cannot represent all possible unsigned 16-bit values\nlib.zig:3:41: note: function return type declared here" },
+        .{ "@as(u8, x)", error.NarrowingReturn, "x", 24, "expected type 'u8', found 'u16'\nlib.zig:4:24: note: unsigned 8-bit int cannot represent all possible unsigned 16-bit values" },
         .{ "if (x == 0) 1 else 256", error.OutOfRange, "256", 35, "type 'u8' cannot represent integer value '256'" },
         .{ "take(true, take(x == 0, -1))", error.ArgumentOutOfRange, "-1", 40, "type 'u8' cannot represent integer value '-1'" },
         .{ "take(true, x)", error.NarrowingReturn, "x", 27, "expected type 'u8', found 'u16'" },
@@ -1190,13 +1191,13 @@ test "failed conversions belong to the innermost operand in the current imported
             try testing.expectError(case[1], s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = source } }, "answer"));
         }
         const d = s.diagnostic orelse return error.ExpectedDiagnostic;
-        var buf: [128]u8 = undefined;
+        var buf: [256]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try d.write(&w);
         try testing.expectFmt(w.buffered(), "lib.zig:4:{d}: error: {s}\n", .{ case[3], case[4] });
         w = Io.Writer.fixed(&buf);
         try d.writeMessage(&w);
-        try testing.expectFmt(w.buffered(), "{s}\n", .{case[4]});
+        try testing.expectFmt(w.buffered(), "{s}\n", .{std.mem.sliceTo(case[4], '\n')});
         const start = prefix.len + case[3] - 16;
         try testing.expectEqual(start, d.span.start);
         try testing.expectEqual(start, d.span.main);
@@ -1221,17 +1222,18 @@ test "failed imported scalar edits use the current initializer, store or return 
     defer s.gpa.free(initial);
     for ([_]struct { [:0]const u8, anyerror, []const u8, []const u8 }{
         .{ "pub fn flag() bool { return @addWithOverflow(@as(u3, 7), 8)[1] == 0; }", error.OutOfRange, "8", "lib.zig:1:58: error: type 'u3' cannot represent integer value '8'\n" },
-        .{ "pub fn flag() bool { const bit = @subWithOverflow(@as(u3, 0), 1)[1]; return bit; }", error.UnsupportedCondition, "bit", "lib.zig:1:77: error: expected type 'bool', found 'u1'\n" },
+        .{ "pub fn flag() bool { const bit = @subWithOverflow(@as(u3, 0), 1)[1]; return bit; }", error.UnsupportedCondition, "bit", "lib.zig:1:77: error: expected type 'bool', found 'u1'\nlib.zig:1:15: note: function return type declared here\n" },
         .{ prefix ++ "    x = 8" ++ suffix, error.OutOfRange, "8", "lib.zig:4:9: error: type 'u3' cannot represent integer value '8'\n" },
-        .{ prefix ++ "\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:5:9: error: expected type 'u3', found 'i8'\n" },
-        .{ "pub fn flag() bool { return run(3) == 7; }\nfn run(v: i8) u16 {\n    var x: u16 = 7;\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:4:9: error: expected type 'u16', found 'i8'\n" },
+        .{ prefix ++ "\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:5:9: error: expected type 'u3', found 'i8'\nlib.zig:5:9: note: unsigned 3-bit int cannot represent all possible signed 8-bit values\n" },
+        .{ "pub fn flag() bool { return run(3) == 7; }\nfn run(v: i8) u16 {\n    var x: u16 = 7;\n    x = v" ++ suffix, error.NarrowingReturn, "v", "lib.zig:4:9: error: expected type 'u16', found 'i8'\nlib.zig:4:9: note: unsigned 16-bit int cannot represent all possible signed 8-bit values\n" },
         .{ prefix ++ " x = true" ++ suffix, error.UnsupportedExpression, "true", "lib.zig:4:6: error: expected type 'u3', found 'bool'\n" },
         .{ "pub fn flag() bool {\n    const n: i8 = -129; return n == 0; }", error.OutOfRange, "-129", "lib.zig:2:19: error: type 'i8' cannot represent integer value '-129'\n" },
-        .{ "fn bad() u8 { return true; }\npub fn flag() bool { return bad() == 0; }", error.UnsupportedExpression, "true", "lib.zig:1:22: error: expected type 'u8', found 'bool'\n" },
+        .{ "fn bad() u8 { return true; }\npub fn flag() bool { return bad() == 0; }", error.UnsupportedExpression, "true", "lib.zig:1:22: error: expected type 'u8', found 'bool'\nlib.zig:1:10: note: function return type declared here\n" },
+        .{ "fn bad() i32 { const z = \"ab\"; return z; }\npub fn flag() bool { return bad() == 0; }", error.UnsupportedExpression, "z", "lib.zig:1:39: error: expected type 'i32', found '*const [2:0]u8'\nlib.zig:1:10: note: function return type declared here\n" },
         .{ "pub fn flag() bool {\n    const n: u8 = false; return n == 0; }", error.UnsupportedExpression, "false", "lib.zig:2:19: error: expected type 'u8', found 'bool'\n" },
         .{ "pub fn flag() bool { var n: u8 = false; n += 1; return n == 0; }", error.UnsupportedExpression, "false", "lib.zig:1:34: error: expected type 'u8', found 'bool'\n" },
-        .{ "\npub fn flag() bool {\n    return -7; }", error.UnsupportedCondition, "-7", "lib.zig:3:12: error: expected type 'bool', found 'comptime_int'\n" },
-        .{ "\npub fn flag() bool {\n    const n: i16 = -3;\n    return n; }", error.UnsupportedCondition, "n", "lib.zig:4:12: error: expected type 'bool', found 'i16'\n" },
+        .{ "\npub fn flag() bool {\n    return -7; }", error.UnsupportedCondition, "-7", "lib.zig:3:12: error: expected type 'bool', found 'comptime_int'\nlib.zig:2:15: note: function return type declared here\n" },
+        .{ "\npub fn flag() bool {\n    const n: i16 = -3;\n    return n; }", error.UnsupportedCondition, "n", "lib.zig:4:12: error: expected type 'bool', found 'i16'\nlib.zig:2:15: note: function return type declared here\n" },
     }) |case| {
         const files = [_]Session.Source{ root, .{ .path = good.path, .bytes = case[0] } };
         var fresh = Session.init(heap.allocator());
@@ -1243,7 +1245,7 @@ test "failed imported scalar edits use the current initializer, store or return 
             try testing.expectEqual(start, d.span.start);
             try testing.expectEqual(start, d.span.main);
             try testing.expectEqual(start + case[2].len, d.span.end);
-            var buf: [128]u8 = undefined;
+            var buf: [256]u8 = undefined;
             var w = Io.Writer.fixed(&buf);
             try d.write(&w);
             try testing.expectEqualStrings(case[3], w.buffered());
