@@ -807,6 +807,20 @@ test "inline indexed multiplication updates both words of each element" {
     try run(&s, prefix ++ "0x8000000000000000_0000000000000000); }", .{ .signal = .ILL });
 }
 
+test "a local array preserves the stride of a wide integer alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Word = u128;
+        \\export fn start() u8 {
+        \\    var data: [2]Word = undefined;
+        \\    data[0] = 0x290000000000000003;
+        \\    data[1] = 17;
+        \\    return if (data[0] == 0x290000000000000003 and data[1] == 17) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();
