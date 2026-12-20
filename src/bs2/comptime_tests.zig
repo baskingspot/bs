@@ -4407,22 +4407,100 @@ test "namespace aggregate initializers have their own branch quota" {
     , "start", 1201);
 }
 
+fn analysisRoot(files: *Files, a: std.mem.Allocator, source: [:0]const u8) !*const Files.File {
+    try files.enqueue(a, Files.root);
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
+    return files.by_path.get(Files.root).?;
+}
+
 fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var files = Files.empty;
     defer files.releaseExcept(gpa, &.empty);
-    try files.enqueue(a, Files.root);
-    var diagnostic: ?Diagnostic = null;
-    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
-    const file = files.by_path.get(Files.root).?;
+    const file = try analysisRoot(&files, a, source);
     const start = file.declaration(file.program.decls.getIndex("start").?);
     var evaluation = Comptime.init(gpa, a, a);
     var sema = Sema.init(a, a, &files, start, &evaluation);
     _ = try sema.analyze(null);
     try testing.expectEqual(expected, evaluation.budget.graph.limit - evaluation.budget.graph.remaining);
     try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
+}
+
+test "generic return type spends the caller's remaining branches through the base case" {
+    const source =
+        \\fn Pick(comptime n: usize) type {
+        \\    if (n == 0) return usize;
+        \\    return Pick(n - 1);
+        \\}
+        \\fn cast(comptime n: usize) Pick(n) { return n; }
+        \\export fn start() void {
+        \\    @setEvalBranchQuota(1003);
+        \\    inline for (0..2) |_| {}
+        \\    _ = cast(3);
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    // Two repeats and Pick(3), Pick(2), Pick(1), Pick(0). The runtime
+    // specialization itself costs no branch. Start near the default limit.
+    for ([_]u32{ 996, 997, 998, 999, 1000 }) |spent| {
+        var evaluation = Comptime.init(gpa, a, a);
+        evaluation.budget.branches.left -= spent;
+        var sema = Sema.init(a, a, &files, start, &evaluation);
+        if (spent + 6 <= 1003) {
+            _ = try sema.analyze(null);
+            try testing.expectEqual(1003 - spent - 6, evaluation.budget.branches.left);
+        } else {
+            try testing.expectError(error.BranchQuotaExceeded, sema.analyze(null));
+            const d = sema.diagnostic.?;
+            try testing.expectEqual(1003, d.reason.branch_quota);
+            try testing.expectEqual(3, d.location.line);
+            const calls = 1003 - spent - 2;
+            try testing.expectEqual(calls + 2, d.notes.len);
+            try testing.expectEqual(5, d.notes[calls].location.line);
+            try testing.expectEqualStrings("generic function instantiated here", d.notes[calls + 1].message);
+            try testing.expectEqual(9, d.notes[calls + 1].location.line);
+        }
+    }
+}
+
+test "inline recursion follows active runtime frames and permits decreasing known arguments" {
+    const source =
+        \\inline fn a(x: u32) u32 { if (x == 0) return 7; return b(x - 1); }
+        \\inline fn b(x: u32) u32 { return a(x); }
+        \\inline fn outer(x: u32) u32 { return a(x); }
+        \\export fn cycle(x: u32) u32 { return outer(x); }
+        \\export fn known() u32 { return outer(3) + outer(2); }
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    const file = try analysisRoot(&files, a, source);
+    var evaluation = Comptime.init(gpa, a, a);
+    var cycle = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex("cycle").?), &evaluation);
+    try testing.expectError(error.RecursiveInline, cycle.analyze(null));
+    const d = cycle.diagnostic.?;
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(3, d.notes.len);
+    for (d.notes, [_]u32{ 1, 3, 4 }) |note, line| {
+        try testing.expectEqual(line, note.location.line);
+        try testing.expectEqualStrings("called inline here", note.message);
+    }
+    evaluation = Comptime.init(gpa, a, a);
+    var known = Sema.init(a, a, &files, file.declaration(file.program.decls.getIndex("known").?), &evaluation);
+    _ = try known.analyze(null);
+    // Each call enters outer and a once, then b and a for every decrement.
+    try testing.expectEqual(1000 - (2 + 2 * 3) - (2 + 2 * 2), evaluation.budget.branches.left);
 }
 
 test "closed tuple calls distinguish integer slots and charge nested branches on reuse" {

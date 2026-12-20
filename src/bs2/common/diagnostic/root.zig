@@ -196,9 +196,20 @@ pub const Diagnostic = struct {
     pub fn write(d: Diagnostic, w: *Io.Writer) !void {
         try writePrefix(w, d.file, d.location);
         try d.writeMessage(w);
-        for (d.notes) |note| {
+        var notes = d.notes;
+        while (notes.len != 0) {
+            const note = notes[0];
+            var count: usize = 1;
+            for (notes[1..]) |next| {
+                if (siteOrder(note.file orelse d.file, note.location, next.file orelse d.file, next.location) != .eq or
+                    !std.mem.eql(u8, note.message, next.message)) break;
+                count += 1;
+            }
             try writeLocation(w, note.file orelse d.file, note.location);
-            try w.print("note: {s}\n", .{note.message});
+            try w.print("note: {s}", .{note.message});
+            if (count > 1) try w.print(" ({d} times)", .{count});
+            try w.writeByte('\n');
+            notes = notes[count..];
         }
         if (d.compile_log.len != 0) try w.print("\nCompile Log Output:\n{s}", .{d.compile_log});
     }
@@ -345,9 +356,12 @@ test "reasons preserve unsigned values, widths and one-based byte locations" {
 
 test "escaped path stays in one field and every short writer fails" {
     var d: Diagnostic = .at("é:\\n\n\r\t\x1b\xff:", .{ .line = 1, .column = 7 }, .{ .syntax = "syntax error" });
-    d.notes = &.{.{ .file = null, .location = .{ .line = 2, .column = 3 }, .span = d.span, .message = "here" }};
+    const note: Diagnostic.Note = .{ .file = null, .location = .{ .line = 2, .column = 3 }, .span = d.span, .message = "here" };
+    var other = note;
+    other.file = "other";
+    d.notes = &.{ note, note, other, note };
     const escaped = "é\\x3a\\\\n\\n\\r\\t\\x1b\\xff\\x3a";
-    const expected = escaped ++ ":1:7: error: syntax error\n" ++ escaped ++ ":2:3: note: here\n";
+    const expected = escaped ++ ":1:7: error: syntax error\n" ++ escaped ++ ":2:3: note: here (2 times)\nother:2:3: note: here\n" ++ escaped ++ ":2:3: note: here\n";
     var buf: [expected.len]u8 = undefined;
     for (0..buf.len) |len| {
         var short = Io.Writer.fixed(buf[0..len]);

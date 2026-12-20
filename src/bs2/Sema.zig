@@ -2365,6 +2365,7 @@ address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
 inline_parent: ?*Sema = null,
+runtime_only_inline: bool = false,
 // This belongs to one expansion, not the shared output buffer. A query or
 // sibling must not lend its callback identity to the next expansion.
 dispatch: Dispatch,
@@ -18621,6 +18622,7 @@ const NamedParams = struct {
     call: ?*std.ArrayList(Files.Namespace) = null,
     dimension_tuples: []?[]const TupleField = &.{},
     inline_namespace: ?usize = null,
+    runtime_only_inline: bool = false,
     computed_vector: ?Program.Vector = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -20919,7 +20921,10 @@ const NamedParams = struct {
         child.evaluation.depth = @max(1, previous);
         defer child.evaluation.depth = previous;
         try params.bindTypeArguments(&child, call, instance, 0);
-        const result = try child.callResult(call.inst, 0, .{});
+        const result = child.callResult(call.inst, 0, .{}) catch |err| {
+            if (err == error.BranchQuotaExceeded) s.childFailure(&child);
+            return err;
+        };
         try child.discardComptimeArgument(start);
         return result;
     }
@@ -59215,7 +59220,10 @@ fn chargeBranch(s: *Sema, inst: Inst.Index) !void {
     s.evaluation.budget.branches.charge() catch |err| {
         const p = &s.file.program;
         const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-        s.report(s.file, p.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.budget.branches.quota });
+        const quota = s.evaluation.budget.branches.quota;
+        const span = p.tree.nodeToSpan(node);
+        s.report(s.file, span, .{ .branch_quota = quota });
+        try s.addNote(&s.diagnostic.?, s.file, span, try s.evaluation.scratch.print("use @setEvalBranchQuota() to raise the branch limit from {d}", .{quota}));
         return err;
     };
 }
@@ -73031,10 +73039,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             try pending.explainFold(s, i);
         }
         const trace_inline = runtime_failure or failure == error.TypeMismatch or failure == error.NarrowingReturn or failure == error.ArgumentCount;
-        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and trace_inline)) and s.diagnostic != null) {
+        const trace_expansion = !pending.runtime_call and (failure == error.RecursiveInline or failure == error.BranchQuotaExceeded);
+        if (s.diagnostic != null and (trace_expansion or s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and trace_inline))) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
+            const message = if (trace_expansion and s.evaluation.depth != 0) "called at comptime here" else "called inline here";
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), message);
         }
         if ((err == error.MissingMember or err == error.ArrayLengthMismatch) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
             const p = &s.file.program;
@@ -76081,6 +76091,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
         } else if (g.wrapper == .plain and g.result == .type_call) {
             const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| {
+                if (err == error.BranchQuotaExceeded and s.diagnostic != null) {
+                    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "generic function instantiated here");
+                }
                 if (err == error.UnsupportedSignature) try s.explainComptimeCall(i, decl, args, g.result.type_call);
                 return s.signatureFailure(decl, .result, err);
             };
@@ -76330,6 +76344,26 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (expansion != null and (narrow or forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
         const guarded = result_borrow.require_unused.count() != 0;
         if (guarded and kind != .emitted) return error.UnsupportedBody;
+        // A known argument can select a different path at each expansion.
+        // Inspect source inputs only, excluding any indirect result slot.
+        named.runtime_only_inline = (declared_inline or forced) and blk: {
+            if (spec) |g| for (g.params) |param| {
+                if (param.is_comptime) break :blk false;
+            };
+            for (frame.inputs[0..slots]) |input| {
+                if (s.values.items[input].kind == .constant) break :blk false;
+            }
+            break :blk true;
+        };
+        if (named.runtime_only_inline) {
+            var ancestor: ?*Sema = s;
+            while (ancestor) |parent| : (ancestor = parent.inline_parent) {
+                if (!parent.runtime_only_inline or parent.caller.file != decl.file or !std.mem.eql(u8, parent.caller.symbol, decl.symbol)) continue;
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "inline call is recursive" });
+                return error.RecursiveInline;
+            }
+        }
         // As for comptime, a signature alone cannot validate the caller's
         // machine code. Preserve namespace reachability without a relocation.
         if (s.inline_depth >= 16) return error.DepthExceeded;
@@ -77153,6 +77187,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
     child.inline_parent = s;
+    child.runtime_only_inline = named.runtime_only_inline;
     // An expanded body belongs to the caller's atom, even across files.
     child.inline_line = s.debugLine();
     child.resumeOutput(s);
