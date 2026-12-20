@@ -5,6 +5,28 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "return a void field by comptime name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Box = struct { n: u8, result: void };
+        \\fn finish(b: *Box) void {
+        \\    b.n += 1;
+        \\    return @field(b, "
+    ;
+    const tail =
+        \\");
+        \\}
+        \\export fn run() u8 {
+        \\    var b: Box = .{ .n = 41, .result = {} };
+        \\    finish(&b);
+        \\    return b.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "result" ++ tail, "run", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "n" ++ tail, "run"));
+}
+
 test "omitted else only contributes void on reachable paths" {
     var s = Session.init(gpa);
     defer s.deinit();
