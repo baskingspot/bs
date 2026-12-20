@@ -5470,6 +5470,12 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => {
+            if (target.fields.len == 1) if (try namespace.siblingDecl(&p.zir, walk.container, target)) |index| {
+                if (try s.siblingFactoryScope(s.file, walk.container.?, p.zir.getDeclaration(index), reached)) |e| {
+                    origin.* = .empty;
+                    return s.resolve(.decl(target.fields[0]), .{ .factory = &e }, reached, origin, null);
+                }
+            };
             if (s.replaying) return err;
             if (origin.failed_decl) |alias| {
                 if (try s.projectedFactoryMethod(alias.file, alias.index, reached)) |method| return method;
@@ -51895,9 +51901,15 @@ const PointerLayout = struct {
             if (path.fields.len == 0 and alias.kind == .@"const" and alias.linkage == .normal and alias.type_body == null) factory_alias: {
                 const body = alias.value_body orelse break :factory_alias;
                 const call = (try p.result(body)).toIndex() orelse break :factory_alias;
+                const output = if (field) |f| &f.sibling_factory else null;
+                if (p.tag(call) == .call) {
+                    const e = try s.siblingFactoryScope(file, scope.?, alias, reached) orelse break :factory_alias;
+                    const owner = s.files.by_path.getIndex(e.factory_file.?.path).?;
+                    return siblingLayout(s, .init(owner, e.owner, null), e, output, reached);
+                }
                 if (p.tag(call) != .field_call) break :factory_alias;
                 try p.checkDecl(alias);
-                return try specializedLayout(s, file, scope, body, call, .{ .sibling = if (field) |f| &f.sibling_factory else null }, reached) orelse error.UnsupportedSignature;
+                return try specializedLayout(s, file, scope, body, call, .{ .sibling = output }, reached) orelse error.UnsupportedSignature;
             }
             // A conditional container needs memberType to select its owner
             // and record the reads that can change the selected arm.
@@ -54353,6 +54365,30 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
         };
     };
     return s.callInitializer(s.file.declaration(found.file));
+}
+
+fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Container, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?Program.Enclosing {
+    const p = &source.program;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 4 or p.tag(body[2]) != .call) return null;
+    const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
+    if (try names.lookup(&p.zir, &p.decls, container, call.name) != .file) return null;
+    var origin: Files.Origin = .empty;
+    const target = try s.files.bind(.factory, s.arena, source, .decl(call.name), reached, &origin);
+    const callee = &target.file.program;
+    const wrapper = target.file.declaration(target.index);
+    if (wrapper.decl.linkage != .normal) return null;
+    const info = callee.zir.getFnInfo((try callee.result(wrapper.decl.value_body.?)).toIndex().?);
+    if (info.ret_ty_ref != .type_type) return null;
+    try p.checkDecl(decl);
+    const args = try PointerLayout.mixedArguments(s, source, container, call, wrapper, null, reached);
+    if (try callee.returnedStruct(target.index, args)) |factory| return try s.factoryAliasScope(target.file, factory);
+    // The wrapper supplies fixed arguments, but the returned struct owns the method.
+    _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
+    const inner = try PointerLayout.tailCall(callee, info);
+    const file, const factory = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
+    return try s.factoryAliasScope(file, factory);
 }
 
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {

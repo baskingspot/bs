@@ -59,6 +59,47 @@ test "builtin membership distinguishes public declarations from fields and missi
     try testing.expectEqualStrings("struct declared here", d.notes[0].message);
 }
 
+test "a sibling factory alias selects a specialized method across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Make = @import("lib.zig").Make;
+        \\const Outer = struct {
+        \\    fn read() u8 { return Inner.value(); }
+        \\    const Inner = Make(
+    ;
+    const tail = "); }; export fn start() u8 { return Outer.read(); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "7" ++ tail },
+        .{ .path = "lib.zig", .bytes = "pub fn Make(comptime n: u8) type { return struct { pub fn value() u8 { return n; } }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = head ++ "31" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 31);
+    const record =
+        \\const Make = @import("lib.zig").Make;
+        \\const Outer = struct {
+        \\    item: Inner,
+        \\    fn init() Outer { return .{ .item = Inner.init() }; }
+        \\    const Inner = Make(
+    ;
+    const end = "); }; export fn start() u8 { return Outer.init().item.value; }";
+    files[0].bytes = record ++ "void" ++ end;
+    files[1].bytes =
+        \\pub fn Make(comptime T: type) type { return Table([]const u8, T, limit); }
+        \\const limit = 17;
+        \\fn Table(comptime K: type, comptime V: type, comptime n: u8) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        pub fn init() @This() { return .{ .value = @sizeOf(K) + @sizeOf(V) + n }; }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[0].bytes = record ++ "u32" ++ end;
+    try tests.checkFiles(&s, &files, "start", 37);
+}
+
 test "nested imported factory alias retains the method selector" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
