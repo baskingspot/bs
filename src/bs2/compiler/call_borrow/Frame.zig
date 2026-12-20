@@ -18,7 +18,6 @@ test {
 }
 
 count: u32,
-repeat_end: Ref = 0,
 steps: []const Step,
 args: []const Ref,
 calls: []const Call,
@@ -31,7 +30,7 @@ const Call = struct {
     requires: ?Guard,
     known: ?Guard,
     guarded: bool,
-    expanded: bool,
+    expanded_end: Ref,
     allocator: ?borrow.Callbacks.AllocatorMethod,
 };
 
@@ -128,7 +127,6 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
     const body = try a.create(Frame);
     body.* = .{
         .count = f.count,
-        .repeat_end = f.repeat_end,
         .steps = try a.dupe(Step, f.steps),
         .args = try a.dupe(Ref, f.args),
         .calls = try a.dupe(Call, f.calls),
@@ -171,6 +169,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         if (!back or !changed) break;
     } else return null;
     var bound: ?Ref = null;
+    var repeat_end: Ref = 0;
     for (f.values, 0..) |v, index| {
         while (index >= f.blocks[bi].end) : (bi += 1) bound = null;
         if (!returns[bi]) {
@@ -184,7 +183,13 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             .data => .{ .op = .external, .dst = i, .src = 0, .refinement = .data },
             .tls_address, .return_address, .thread_pointer, .error_trace, .syscall => .{ .op = .external, .dst = i, .src = 0 },
             .register_stores => |r| .{ .op = .move, .dst = i, .src = r.ptr },
-            .constant, .loop_param, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
+            .loop_param => |p| {
+                // Only loops entered before a copy can revisit it after
+                // a later allocation. Keep the outermost such back edge.
+                repeat_end = @max(repeat_end, f.blocks[p.back].end);
+                continue;
+            },
+            .constant, .merge, .trace_push, .trace_restore, .trace_save, .comptime_branch, .comptime_quota, .overflow, .check_overflow, .pair_high, .eq_bytes, .scan_mask, .reduce_mask, .bit_count => continue,
             .load => |r| if (v.width == .qword) .{ .op = .load, .dst = i, .src = r.ptr, .offset = .from(r.offset), .refinement = if (r.numeric_field) .numeric_field else .none, .variant = r.variant } else continue,
             .atomic_load => |ptr| if (v.width == .qword) .{ .op = .load, .dst = i, .src = ptr } else continue,
             .store => |st| blk: {
@@ -292,7 +297,8 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                         .resize => if (m.offset == @offsetOf(Allocator.VTable, "resize") and c.len == 6) op else null,
                     };
                 };
-                try calls.append(scratch, .{ .binding = binding, .shape = shape, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded = expanded, .allocator = allocator });
+                const expanded_end = if (expanded) @max(i + 1, repeat_end) else 0;
+                try calls.append(scratch, .{ .binding = binding, .shape = shape, .start = @intCast(args.items.len), .len = c.len, .known = known, .requires = conditions[i], .guarded = guarded, .expanded_end = expanded_end, .allocator = allocator });
                 try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);
                 break :blk .{ .op = .call, .dst = i, .src = @intCast(calls.items.len - 1) };
             },
@@ -315,7 +321,6 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
     }
     if (cb != indirect.len) return null;
     const exits = steps.items.len;
-    var repeat_end: Ref = 0;
     for (f.blocks) |block| switch (block.exit) {
         .ret => |ref| try steps.append(scratch, .{ .op = .result, .dst = 0, .src = ref }),
         .jump => |j| {
@@ -327,7 +332,6 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             });
         },
         .enter, .repeat => |j| {
-            if (block.exit == .repeat) repeat_end = block.end;
             const first = f.blocks[j.target - 1].end;
             for (f.arguments[j.start..][0..j.len], 0..) |src, k| try steps.append(scratch, .{ .op = .move, .dst = first + @as(Ref, @intCast(k)), .src = src });
         },
@@ -365,7 +369,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         kept += 1;
     }
     if (!observable) return &empty;
-    const body: Frame = .{ .count = @intCast(f.values.len), .repeat_end = repeat_end, .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
+    const body: Frame = .{ .count = @intCast(f.values.len), .steps = steps.items[0..kept], .args = args.items, .calls = calls.items };
     const owned = try body.clone(a);
     return owned;
 }
@@ -726,7 +730,7 @@ const Scan = struct {
         const hash = @backingInt(e.from.via) *% 0x9e3779b1 +% @backingInt(e.to.via) *% 0x85ebca77;
         const index: u6 = @intCast(hash >> 26);
         const bit = @as(u64, 1) << index;
-        const key: Applied = .{ .receiver = actual[0], .effect = e, .guarded = c.guarded, .expanded = c.expanded, .requires = c.requires };
+        const key: Applied = .{ .receiver = actual[0], .effect = e, .guarded = c.guarded, .expanded = c.expanded_end != 0, .requires = c.requires };
         if (s.applied_mask & bit != 0 and std.meta.eql(s.applied[index], key)) return true;
         s.applied_mask |= bit;
         s.applied[index] = key;
@@ -1083,12 +1087,10 @@ const Scan = struct {
                                     // A temporary loan through external storage loses its
                                     // stack identity on reload. Clearing the original slot
                                     // cannot revoke a copy saved by an expanded helper.
-                                    if (c.expanded and e.address_store and e.from.first == .direct and e.from.via != .direct and
+                                    if (c.expanded_end != 0 and e.address_store and e.from.first == .direct and e.from.via != .direct and
                                         e.to.via == .direct and from.base == outside and to.base <= outside)
                                     {
-                                        // A copy cannot contain a local created later. A
-                                        // back edge can revisit it after that allocation.
-                                        s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, step.dst + 1, f.repeat_end);
+                                        s.summary.expanded_copy_end = @max(s.summary.expanded_copy_end, c.expanded_end);
                                     }
                                     s.current.refinement = if (e.address_store) .none else .in_place;
                                     if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);

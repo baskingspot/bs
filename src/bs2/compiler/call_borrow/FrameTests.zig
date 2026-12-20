@@ -373,6 +373,7 @@ test "a copy through external storage cannot save a later allocation" {
     }, &.{}, 4);
     const alloc: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
     const call: ir.Value = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } };
+    const Binding = struct { call_ref: ?ir.Ref, dependency: struct { check_expanded: ?void = {}, check_retention: ?void = null, expanded_borrow: ?void = null } = .{} };
     for ([_]bool{ false, true }) |copy_first| {
         const store: ir.Value = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = if (copy_first) 2 else 1 } } };
         const f: ir.Function = .{
@@ -388,12 +389,44 @@ test "a copy through external storage cannot save a later allocation" {
             .result = .qword,
         };
         try f.validate();
-        const Binding = struct { call_ref: ?ir.Ref, dependency: struct { check_expanded: ?void = {}, check_retention: ?void = null, expanded_borrow: ?void = null } = .{} };
         const bindings: []const Binding = &.{.{ .call_ref = if (copy_first) 1 else 3 }};
         const body = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
         const actual = try Frame.solve(a, testing.allocator, &.{ .init(copy, &.{}), .init(body, &.{&.{0}}) });
         try testing.expectEqual(copy_first, actual[1].consumes(false));
         try testing.expect(!actual[1].closed());
+    }
+
+    // Moving the copy inside the loop lets its second execution observe
+    // the first store. A copy before the loop only sees the original word.
+    const counter: ir.Value = .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } };
+    for ([_]bool{ false, true }) |inside| {
+        const n: ir.Ref = if (inside) 3 else 4;
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .data = 0 } },
+                .{ .width = .qword, .kind = .{ .constant = 2 } },
+                .{ .width = .qword, .kind = .{ .constant = 1 } },
+                if (inside) counter else call,
+                if (inside) call else counter,
+                alloc,
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 5 } } },
+                .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub, .lhs = n, .rhs = 2 } } },
+            },
+            .arguments = &.{ 0, 1, 7 },
+            .blocks = &.{
+                .{ .end = n, .exit = .{ .enter = .carry(1, 1, 1) } },
+                .{ .end = n + 1, .exit = .{ .branch = .{ .op = .gte, .lhs = n, .rhs = 2, .signed = false, .yes = 2, .no = 3 } } },
+                .{ .end = 8, .exit = .{ .repeat = .carry(1, 2, 1) } },
+                .{ .end = 8, .exit = .{ .ret = 2 } },
+            },
+            .result = .qword,
+        };
+        try f.validate();
+        const bindings: []const Binding = &.{.{ .call_ref = if (inside) 4 else 3 }};
+        const body = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(copy, &.{}), .init(body, &.{&.{0}}) });
+        try testing.expect(!actual[1].unknown and actual[1].escapes);
+        try testing.expectEqual(!inside, actual[1].consumes(false));
     }
 }
 
