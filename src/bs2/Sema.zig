@@ -75488,7 +75488,11 @@ fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
             if (!direct) return false;
             if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;
         },
-        .array => |a| if (!direct or (a.elem != .scalar and a.elem != .optional_record_address)) return false,
+        .array => |a| switch (a.elem) {
+            .scalar => |ty_elem| if (!direct and ty_elem == .optional_context) return false,
+            .optional_record_address => if (!direct) return false,
+            else => return false,
+        },
         .slice => |view| if (view.elem != .scalar) return false,
         .sentinel_slice => |view| if (!direct or view.optional or view.end != .zero_byte) return false,
         .record_slice => |view| if (view.writable or view.optional_element or view.target == null or view.target.?.fields.len != 0) return false,
@@ -83075,10 +83079,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         (s.inline_depth != 0 or decl.enclosing != null or call_context.dest.?.members.len > 1 or sig.result == .error_slice) and sig.result.errors() == null);
     // A declared set already has stable status codes. Translate them at
     // the call site without changing how the producer is lowered.
-    const stable_codes = ordinary and (if (spec) |g|
-        g.error_set != .none and g.error_set != .anyerror_type
+    const stable_codes = if (spec) |g|
+        ordinary and g.error_set != .none and g.error_set != .anyerror_type
     else
-        sig.result.errors() != null or (sig.result == .error_single and s.returnsErrorIdentity() and (call_context.forward_error or call_context.propagate)));
+        sig.result.errors() != null or (ordinary and sig.result == .error_single and s.returnsErrorIdentity() and (call_context.forward_error or call_context.propagate));
     var infer_frame = false;
     if ((forced or forward_error or (codes != null and !stable_codes) or narrow) and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;

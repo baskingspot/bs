@@ -684,8 +684,7 @@ pub fn closedPrefix(s: *const Sema) bool {
     for (s.blocks.items) |block| switch (block.exit) {
         .branch => |b| if (b.no == 0) return false,
         .jump => |j| if (j.target == 0) return false,
-        .trap, .enter, .repeat => {},
-        .ret => return false,
+        .trap, .enter, .repeat, .ret => {},
     };
     for (s.values.items) |v| switch (v.kind) {
         .parameter => return false,
@@ -706,6 +705,11 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const a = arena.allocator();
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
+    // Only the appended return yields the requested word. An earlier
+    // return bypasses the query, even when its result has the same width.
+    for (blocks[0..s.blocks.items.len]) |*block| {
+        if (block.exit == .ret) block.exit = .trap;
+    }
     blocks[blocks.len - 1] = .{ .end = @intCast(values.len), .exit = .{ .ret = result } };
     const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = values[result].width, .trace = s.trace };
     // Calls may fill the wrapper's factory caches, so lower in its arena.
@@ -887,6 +891,7 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             };
         }
         if (err == error.ReachedUnreachable) {
+            if (requirement == null and machine.depth == 1 and parent.blocks.items[frame.block].exit == .ret) return error.RuntimeArgument;
             if (graph.failures.get(&frame.body.blocks[frame.block])) |failure| {
                 var diagnostic = failure.diagnostic;
                 const message: ?[]const u8 = switch (failure.message) {

@@ -94,6 +94,27 @@ test "typed local copies an aligned array field of a factory instance" {
     try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ "[3]" ++ tail, "start"));
 }
 
+test "nested formatting at comptime passes a record with an inline array through a tuple" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct {
+        \\    bytes: [4]u8,
+        \\    name: ?[]const u8,
+        \\    fn format(v: *const View) usize {
+        \\        const n: usize = if (v.name) |text| text.len else 0;
+        \\        return n + v.bytes[3];
+        \\    }
+        \\};
+        \\fn print(args: anytype) usize { return args[0].format() + args[1]; }
+        \\fn render(port: u16) usize {
+        \\    const v: View = .{ .bytes = .{ 1, 2, 3, 5 }, .name = null };
+        \\    return print(.{ v, port });
+        \\}
+        \\export fn start() usize { return comptime render(37); }
+    , "start", 42);
+}
+
 test "factory captures a wide integer of a dependent type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

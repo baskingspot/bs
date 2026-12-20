@@ -86,6 +86,29 @@ test "an inferred error union returns an aliased narrow integer" {
     , "start", 61);
 }
 
+test "comptime calls with declared error sets recurse in the interpreter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Empty, Invalid };
+        \\fn count(n: u8, ok: bool) E!u8 {
+        \\    if (n == 0) {
+        \\        if (!ok) return error.Invalid;
+        \\        return 0;
+        \\    }
+        \\    return 1 + try count(n - 1, ok);
+        \\}
+        \\fn check() u8 {
+        \\    const n = count(20, true) catch unreachable;
+        \\    return count(18, false) catch |err| switch (err) {
+        \\        error.Invalid => n + 22,
+        \\        error.Empty => 0,
+        \\    };
+        \\}
+        \\export fn start() u8 { return comptime check(); }
+    , "start", 42);
+}
+
 test "a union argument initializes a nested record with a qualified enum and error" {
     var s = Session.init(gpa);
     defer s.deinit();

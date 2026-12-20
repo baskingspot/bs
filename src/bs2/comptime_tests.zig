@@ -59,6 +59,7 @@ test "array length captures a frozen union inside a tuple" {
         \\}
         \\fn run() usize {
         \\    const p = make();
+        \\    if (p.prefix == 0) return 1;
         \\    return measure(.{p.item});
         \\}
         \\fn independent(n: usize) usize {
