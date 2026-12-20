@@ -164,6 +164,24 @@ test "lazy replay stops at the changed importer and keeps only eager exports" {
     }
 }
 
+test "conditional record defaults resolve the selected declaration literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const disabled = false;
+        \\const Parent = struct {
+        \\    child: if (disabled) void else Child = if (disabled) {} else .init,
+        \\};
+        \\export fn start() u8 {
+        \\    var p: Parent = .{};
+        \\    p.child.n += 1;
+        \\    return p.child.n;
+        \\}
+    ;
+    try tests.checkSource(&s, "const Child = struct { n: u8, pub const init: Child = .{ .n = 42 }; };" ++ body, "start", 43);
+    try testing.expectError(error.MissingMember, s.compile("const Child = struct { n: u8 };" ++ body, "start"));
+}
+
 test "conditional scalar defaults select one arm and respect explicit fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -626,10 +626,19 @@ const GlobalWriter = struct {
         writer.scope = record;
         const file = writer.decl.file;
         const source = &file.program;
-        const initial = try source.globalInit(body, null, child);
-        if (initial.operand.toIndex()) |i| if (source.tag(i) == .decl_val) {
+        const operand = blk: {
+            if (body.len == 2 and source.tag(body[0]) == .block and try source.result(body) == body[0].toRef()) {
+                const inner = source.blockBody(body[0]);
+                if (inner.len != 0 and source.tag(inner[inner.len - 1]) == .condbr) {
+                    const sema = writer.sema orelse return error.UnsupportedExpression;
+                    break :blk try sema.globalDefaultOperand(file, record, body[0].toRef());
+                }
+            }
+            break :blk (try source.globalInit(body, null, child)).operand;
+        };
+        if (operand.toIndex()) |i| if (source.tag(i) == .decl_val) {
             const scope: ?names.Container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file };
-            const binding = try names.lookup(&source.zir, &source.decls, scope, try source.declName(initial.operand));
+            const binding = try names.lookup(&source.zir, &source.decls, scope, try source.declName(operand));
             if (binding != .file) return error.UnsupportedExpression;
             writer.decl = file.declaration(binding.file);
             const decl = writer.decl.decl;
@@ -649,11 +658,11 @@ const GlobalWriter = struct {
         };
         // A factory method can compute the default from its captured arguments
         // before returning a literal. Evaluate it in the field's declaring file.
-        if (initial.operand.toIndex()) |i| if (child.factory != null and w.sema != null and source.tag(i) == .call) {
+        if (operand.toIndex()) |i| if (child.factory != null and w.sema != null and source.tag(i) == .call) {
             writer.offset += offset;
             return writer.evaluateRecord(scratch, bytes, child, i, null);
         };
-        try writer.nested(scratch, bytes, child, initial.operand, record.inst, offset);
+        try writer.nested(scratch, bytes, child, operand, record.inst, offset);
     }
 
     fn nested(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, operand: Ref, default_owner: ?Inst.Index, offset: u32) anyerror!void {

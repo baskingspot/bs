@@ -55328,9 +55328,10 @@ const PointerLayout = struct {
                     try factory.members.put(s.symbols, try p.declName(f.raw.ty), ty.record);
                 };
             };
-            // Value copies and borrow checks need the same specialized fields as method calls.
-            if (mode == .value and !f.underaligned) if (f.specialization) |spec| {
-                ty = .{ .record = try spec.receiver(s) };
+            // Frozen defaults need the specialized fields, but must not replace
+            // the receiver used for method calls and borrow checks.
+            if (!f.underaligned) if (f.specialization) |spec| {
+                ty = .{ .record = if (mode == .global) try spec.layout.materialize(s, spec.ns, .global) else try spec.receiver(s) };
             };
             // typeDefinition builds qualified names in scratch, unlike file-level names.
             if (ty == .tag and std.mem.findScalar(u8, ty.tag.name, ':') != null) ty.tag.name = try arena.dupe(u8, ty.tag.name);
