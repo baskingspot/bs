@@ -59451,11 +59451,12 @@ const ForInputs = struct {
                     item.len = try s.coerce(.{ .literal = values.len }, usize_type);
                     item.value = .{ .tuple = values };
                 },
-                inline .tuple, .type_list, .record_list => |tuple| {
+                inline .tuple, .tuple_ref, .type_list, .record_list => |tuple, tag| {
                     if (s.evaluation.depth != 0 or s.comptime_argument) f.unroll = true;
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
-                    item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
-                    item.value = .{ .tuple = tuple.values };
+                    const values = if (tag == .tuple_ref) tuple else tuple.values;
+                    item.len = try s.coerce(.{ .literal = values.len }, usize_type);
+                    item.value = .{ .tuple = values };
                 },
                 .tuple_storage => |slots| {
                     if (!f.unroll) return error.UnsupportedBody;

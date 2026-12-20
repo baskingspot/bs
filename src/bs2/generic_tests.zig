@@ -9685,6 +9685,20 @@ test "inline tuple edits bind fresh locals and reuse distinct type specializatio
     }
 }
 
+test "inline for over a pointer to a tuple captures types in order" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    var sum: usize = 0;
+        \\    inline for (&.{ f32, f64 }) |T| sum = sum * 10 + @sizeOf(T);
+        \\    return sum;
+        \\}
+    , "start", 48);
+}
+
 test "inline scalar tuples capture values and check only reached indices" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
