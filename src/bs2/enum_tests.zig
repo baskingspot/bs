@@ -9,6 +9,18 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reflected enum tag type supplies a function result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Item = struct { const Code = enum(i13) { low = -300, _ }; };
+        \\};
+        \\fn code() @typeInfo(Outer.Item.Code).@"enum".tag_type { return -300; }
+        \\export fn start() u8 { return if (@TypeOf(code()) == i13 and code() == -300) 42 else 1; }
+    , "start", 42);
+}
+
 test "factory methods compare an inferred enum field alias across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

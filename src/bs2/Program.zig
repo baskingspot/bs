@@ -10610,7 +10610,8 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
             if (try p.recordType(i)) |r| return r;
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.factoryResult(ref)) |r| return r;
         },
-        .field_ptr_load, .import => {},
+        .field_ptr_load => if (generic.typeInfoMember(p.zir, i, "enum", "tag_type") != null) return null,
+        .import => {},
         else => return null,
     }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
