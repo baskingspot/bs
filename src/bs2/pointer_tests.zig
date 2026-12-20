@@ -9877,6 +9877,10 @@ test "a temporary table can accompany a checked and discarded context" {
     const loop = head ++ "var x: u8 = 0; for (0..2) |_| x += read(h, &.{bytes}); return x;" ++ body;
     try tests.checkSource(&s, loop ++ safe, "start", 2 * 'a');
     try testing.expectError(error.UnsupportedBody, s.begin(loop ++ "h.saved = items; return first(items[0]); }", "start"));
+    const parts = head ++ "var x: u8 = 0; for ([_][]const u8{ \"A\", \"B\" }) |part| x += read(h, &.{bytes, part}); return x;" ++ body;
+    const last = "return first(items[1]); }";
+    try tests.checkSource(&s, parts ++ "_ = h; " ++ last, "start", 'A' + 'B');
+    try testing.expectError(error.UnsupportedBody, s.begin(parts ++ "h.saved = items; " ++ last, "start"));
     try tests.checkSource(&s, head ++ call ++ body ++ "_ = h; return items[0][1]; }", "start", 'z');
 }
 
@@ -11620,6 +11624,37 @@ test "a loop lends record snapshots until a generic callee saves one through the
     try testing.expectError(error.UnsupportedBody, fresh.begin(save, "start"));
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
     try tests.checkSource(&s, head ++ read, "start", 42);
+}
+
+test "a by-value method receiver in a loop still checks publication through another input" {
+    const head =
+        \\const Out = struct { saved: []const u8 };
+        \\const Handle = struct { userdata: ?*anyopaque };
+        \\const Context = struct { item: Item, handle: Handle };
+        \\export fn start() u8 {
+        \\    var out = Out{ .saved = "" };
+        \\    var ctx = Context{ .item = .{ .index = 1 }, .handle = .{ .userdata = &out } };
+        \\    return run(&ctx) catch 0;
+        \\}
+        \\fn run(ctx: *Context) !u8 {
+        \\    var bytes = [_]u8{ 3, 21 };
+        \\    var n: u8 = 0;
+        \\    for (0..2) |_| {
+        \\        const item = try ctx.item.get(ctx.handle, &bytes);
+        \\        n += item.index;
+        \\    }
+        \\    return n;
+        \\}
+        \\const Item = struct {
+        \\    index: u8,
+        \\    fn get(self: Item, raw: Handle, bytes: []const u8) error{Bad}!Item {
+        \\        const out: *Out = @ptrCast(@alignCast(raw.userdata orelse return error.Bad));
+    ;
+    const end = "return .{ .index = bytes[self.index] }; } };";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "_ = out; " ++ end, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out.saved = bytes; " ++ end, "start"));
 }
 
 test "a loop lends an immutable record snapshot and a scalar option to an opaque destination" {

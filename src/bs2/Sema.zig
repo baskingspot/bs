@@ -64600,6 +64600,7 @@ const CallArguments = struct {
     read_only_bytes: call_borrow.Inputs = .empty,
     union_literals: call_borrow.Inputs = .empty,
     local_tables: call_borrow.Inputs = .empty,
+    temporary_table: bool = false,
     byte_tables: call_borrow.Inputs = .empty,
     byte_table_base: ?Table = null,
     snapshots: call_borrow.Inputs = .empty,
@@ -65243,7 +65244,14 @@ const CallArguments = struct {
             try s.includeSequence(a, arg, seq);
             if (span.len != 0) a.inputs[slot] = seq.ptr;
             if (ty.passing.isSlice()) {
-                if (ty.elem == .slice and seq.local_storage and seq.nonlocal_children and !ty.passing.isMutableSlice()) a.local_tables.set(slot);
+                if (ty.elem == .slice and seq.local_storage and !ty.passing.isMutableSlice()) {
+                    if (seq.nonlocal_children) a.local_tables.set(slot);
+                    // Local children still count as local data. Only a whole-frame
+                    // proof can lend this temporary across loop iterations.
+                    if (arg.toIndexAllowNone()) |source| {
+                        if (s.file.program.tag(source) == .array_init_ref and !s.locals.contains(arg)) a.temporary_table = true;
+                    }
+                }
                 if (ty.elem == .slice and seq.local_storage and ty.elem.slice.writable and ty.elem.slice.element().same(.byte)) {
                     a.byte_tables.set(slot);
                     a.byte_table_base = seq.descriptorTable();
@@ -68903,9 +68911,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (sig.variadic or sig.c_abi or call_context.payload != null) return error.UnsupportedBody;
         var owner: usize = 0;
         if (receiver) |record| {
-            if (record.ptr != frame.inputs[0]) return error.UnsupportedBody;
-            if (record.borrow != .none or s.values.items[record.ptr].kind != .alloc) {
-                // A projected receiver may alias an earlier iteration. Require
+            if (record.ptr != frame.inputs[0] or record.borrow != .none or s.values.items[record.ptr].kind != .alloc) {
+                // A copied or projected receiver isn't a private destination. Require
                 // the whole frame to stay closed, including its back edges.
                 if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;
                 break :loop_loan;
@@ -68923,7 +68930,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const ptr = s.locals.get(arg.base orelse continue).?.record.ptr;
                 if (frame.inputs[slot] == ptr) break slot;
             } else {
-                if (!local_snapshot and !frame.local.table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
+                if (!local_snapshot and !frame.local.table and !frame.temporary_table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
                 // Without a private receiver, check the whole loop, including
                 // aliases carried from an earlier iteration.
                 if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;
