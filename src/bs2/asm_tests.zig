@@ -6,6 +6,32 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "empty volatile asm evaluates float inputs once and retains safety checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var count: u8 = 0;
+        \\fn first() f32 { count += 1; return 1.25; }
+        \\fn second() f64 { count *= 7; return 2.5; }
+        \\export fn probe() u8 {
+        \\    asm volatile ("" : : [_] "rm" (first()));
+        \\    asm volatile ("" : : [x] "rm" (second()));
+        \\    return count;
+        \\}
+    , "probe", 7);
+    const trap = try s.compile(
+        \\fn use(a: f32, b: f32) void {
+        \\    asm volatile ("" : : [_] "rm" (@divExact(a, b)));
+        \\}
+        \\export fn probe() u8 { use(5, 2); return 0; }
+    , "probe");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+    inline for (.{ "\"\" : : [_] \"r\"", "\"\" : : [_] \"rmx\"", "\"nop\" : : [_] \"rm\"" }) |bad| {
+        try testing.expectError(error.UnsupportedAssembly, s.begin("export fn probe() u8 { asm volatile (" ++ bad ++ " (@as(f32, 1))); return 0; }", "probe"));
+    }
+}
+
 test "local function exports alias the C entry even after an unrelated edit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

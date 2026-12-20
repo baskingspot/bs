@@ -300,7 +300,9 @@ fn emptyConstraints(output: ?[]const u8, input: ?[]const u8, register: bool) !vo
 }
 
 fn memoryClass(text: []const u8) !bool {
-    if (std.mem.eql(u8, text, "m")) return true;
+    // Adjacent classes share one alternative. Either order permits memory
+    // even when the evaluated operand cannot supply a general register.
+    if (std.mem.eql(u8, text, "m") or std.mem.eql(u8, text, "rm") or std.mem.eql(u8, text, "mr")) return true;
     if (std.mem.eql(u8, text, "r")) return false;
     return error.UnsupportedAssembly;
 }
@@ -352,16 +354,20 @@ fn checkClobbers(tree: Ast, node: Ast.full.Asm, comptime required: []const []con
 test "empty asm requires a common usable alternative" {
     const testing = std.testing;
     // Each bit names a column containing memory, independent of the parser.
-    const forms = [_][]const u8{ "=r", "=m", "=r,r", "=m,r", "=r,m", "=m,m" };
-    const memory = [_]u2{ 0, 1, 0, 1, 2, 3 };
+    const forms = [_][]const u8{ "=r", "=m", "=rm", "=mr", "=r,r", "=m,r", "=r,m", "=m,m", "=rm,r", "=r,mr" };
+    const memory = [_]u2{ 0, 1, 1, 1, 0, 1, 2, 3, 1, 2 };
     for (forms, memory) |out, dst| {
         for (forms, memory) |in, src| {
             for ([_]bool{ false, true }) |register| {
-                const expected = out.len == in.len and (if (register) dst else dst & src) != 0;
+                const aligned = std.mem.countScalar(u8, out, ',') == std.mem.countScalar(u8, in, ',');
+                const expected = aligned and (if (register) dst else dst & src) != 0;
                 const actual = emptyConstraints(out, in[1..], register);
                 if (expected) try actual else try testing.expectError(error.UnsupportedAssembly, actual);
             }
         }
+    }
+    for ([_][]const u8{ "rm,", "rm,x", "rm\x00", "rmm", "mm", "=rm" }) |bad| {
+        try testing.expectError(error.UnsupportedAssembly, emptyConstraints(null, bad, true));
     }
     for ([_][]const u8{ "m,r", "=m,", "=m,,r", "=m,x", "=m,=r", "=m\x00r" }) |bad| {
         try testing.expectError(error.UnsupportedAssembly, emptyConstraints(bad, null, true));
