@@ -55039,6 +55039,29 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
     return .{ .ty = ty, .ref = ref, .comptime_depth = s.runtime_depth };
 }
 
+// Crossing a call needs the whole lifetime in this block: even before the
+// writer another instruction could have exposed an alias. callOutput already
+// counted exactly one argument use, and the callee proof checks that store.
+fn privateWordOutput(s: *const Sema, slot: ir.Ref, writer: ir.Ref, start: ir.Ref) bool {
+    const values = s.values.items;
+    if (slot < start or values[slot].kind != .alloc or !values[slot].kind.alloc.scalar) return false;
+    for (values[slot + 1 ..], slot + 1..) |v, index| switch (v.kind) {
+        .constant, .alloc => {},
+        .poison => |fill| {
+            if (values[fill.dst].kind != .alloc or fill.bytes == slot) return false;
+            if (fill.dst == slot and index > writer) return false;
+        },
+        .load => |load| if (load.ptr == slot and index < writer) return false,
+        .binary => |op| if (op.lhs == slot or op.rhs == slot) return false,
+        .shift => |op| if (op.operand == slot or op.count == slot) return false,
+        .copy, .widen, .widen_signed => |ref| if (ref == slot) return false,
+        .narrow => |op| if (op.operand == slot) return false,
+        .call => |call| if (call.target != null or call.abi.extended_result != null) return false,
+        else => return false,
+    };
+    return true;
+}
+
 // Demand a store at the read, not when taking an address. An ordinary
 // call must dominate the read in this block; a try must enter it on success.
 fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
@@ -55080,6 +55103,10 @@ fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
             .alloc => {},
             .poison => |fill| if (fill.dst < after or s.values.items[fill.dst].kind != .alloc) return null,
             .constant, .load, .binary, .shift, .copy, .widen, .widen_signed, .narrow => {},
+            .call => {
+                if (binding.try_split != null or !s.privateWordOutput(slot, ref, start)) return null;
+                break;
+            },
             else => return null,
         };
         return .{ .binding = binding, .slot = @intCast(output) };

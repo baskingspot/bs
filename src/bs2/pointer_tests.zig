@@ -18501,6 +18501,42 @@ test "a scalar output needs a store on every ordinary return across edits" {
     try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
 }
 
+test "a private scalar output stays initialized across an unrelated call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn first(p: *u64, n: u64) void { ";
+    const caller =
+        \\}
+        \\var saved: *u64 = undefined;
+        \\fn wipe() void { saved.* = undefined; }
+        \\fn write(p: *u64, n: u64) void { p.* = n; }
+        \\fn clear(p: *u64) void { p.* = undefined; }
+        \\export fn start() u8 {
+        \\    var x: u64 = undefined;
+    ;
+    const tail =
+        \\    var y: u64 = undefined;
+        \\    write(&y, 5);
+        \\    return @intCast(x + y);
+        \\}
+    ;
+    const full = head ++ "p.* = n;" ++ caller;
+    const call = "first(&x, 37);";
+    try tests.checkSource(&s, full ++ call ++ tail, "start", 42);
+    inline for (.{
+        "const low: *u8 = @ptrCast(p); low.* = @truncate(n);",
+        "if (n == 0) p.* = n;",
+        "p.* = p.* + n;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ caller ++ call ++ tail, "start"));
+    inline for (.{
+        "first(&x, x);",
+        call ++ "const alias = &x; clear(alias);",
+        "saved = &x;" ++ call ++ "wipe();",
+        call ++ "x = undefined;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(full ++ body ++ tail, "start"));
+    try tests.checkSource(&s, full ++ call ++ tail, "start", 42);
+}
+
 test "two scalar outputs require independent full stores across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
