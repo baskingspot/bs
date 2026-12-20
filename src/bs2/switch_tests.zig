@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime switch selects sentinel arrays for a returned record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = extern struct {
+        \\    code: [2:0]u8 = Codes.b,
+        \\    pad: [1:4]u8 = @splat(6),
+        \\    kind: Kind,
+        \\    const Kind = enum(u8) { red, blue, green };
+        \\    const Codes = struct {
+        \\        const a = [_:0]u8{ 3, 7 };
+        \\        const b = [_:0]u8{ 5, 9 };
+        \\    };
+        \\    fn make(k: Kind) Packet {
+        \\        return .{ .kind = k, .code = switch (k) { .blue => Codes.a, else => Codes.b } };
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    const x = Packet.make(.blue);
+        \\    const y = Packet.make(.green);
+        \\    return x.code[0] + y.code[1] + x.code[2] + x.pad[0] + y.pad[1];
+        \\}
+    , "start", 22);
+}
+
 test "factory method returns a nested record with an optional sibling pointer in a tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

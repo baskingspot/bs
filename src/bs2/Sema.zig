@@ -15388,6 +15388,26 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
         const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(e.owner), path.start.decl) orelse return err;
         // Let fieldLocal project the list value rather than a namespace.
         if (std.mem.eql(u8, path.fields[0], "len") and fieldListInitializer(p, p.zir.getDeclaration(member)) != null) return null;
+        if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| literal: {
+            const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(child), path.fields[0]) orelse break :literal;
+            const decl = p.zir.getDeclaration(index);
+            if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :literal;
+            const body = decl.value_body orelse break :literal;
+            const root = (try p.result(body)).toIndex() orelse break :literal;
+            if (p.tag(root) != .array_init) break :literal;
+            // Only self-contained literals can be lowered outside the declaring scope.
+            for (body) |step| switch (p.tag(step)) {
+                .int, .negate, .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type, .as_node, .array_init, .break_inline => {},
+                else => break :literal,
+            };
+            try p.checkDecl(p.zir.getDeclaration(member));
+            try p.checkDecl(decl);
+            try s.visit(&.{});
+            const baseline = s.baseline;
+            defer s.baseline = baseline;
+            s.baseline = decl.src_node;
+            return try s.arrayLiteral(root, 0, null, true);
+        }
         if (p.tag(i) == .field_ptr_load) {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             if (try s.blockField(field)) |value| return value;
@@ -45120,9 +45140,11 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 continue;
             }
             if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedBody;
+            const splat = (try s.file.program.result(body)).toIndex() orelse return error.UnsupportedBody;
+            if (s.file.program.tag(splat) != .splat) return error.UnsupportedBody;
             const dst = try s.fieldPtr(ptr, offset + field.offset);
             const len = try s.coerce(.{ .literal = a.len }, usize_type);
-            try s.initSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true, .sentinel = a.sentinel }, (try s.file.program.result(body)).toIndex().?, depth + 1);
+            try s.initSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true, .sentinel = a.sentinel }, splat, depth + 1);
             continue;
         }
         if (field.ty == .empty_error_record) {
@@ -51393,7 +51415,7 @@ const PointerLayout = struct {
                 // Binding a signature does not construct the record. Keep
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
-                    .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record, .array_storage, .optional_records => {},
+                    .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record, .array, .array_storage, .optional_records => {},
                     // Copies preserve the address without evaluating the default.
                     .many => {},
                     .void_value => if (body.len != 1 or try p.result(body) != .void_value) {
@@ -51406,9 +51428,6 @@ const PointerLayout = struct {
                         ty = .layout_only;
                     },
                     .sentinel_slice => if (!optionalSentinelBytes(ty) or !try nullDefault(p, f.raw.*, body)) {
-                        ty = .layout_only;
-                    },
-                    .array => |a| if (a.sentinel != null) {
                         ty = .layout_only;
                     },
                     .record => {
@@ -81338,7 +81357,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             if (sentinel != null and sentinel != base.sequence.exactSentinel(s)) return error.TypeMismatch;
             return base.sequence;
         },
-        .decl_val, .field_ptr_load, .as_node, .array_cat, .call, .field_call, .builtin_call => try s.infer(arg, depth, null),
+        .decl_val, .field_ptr_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
         .negate, .negate_wrap, .bit_not, .bool_not => {
             const v = try s.infer(arg, depth, null);
             if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;
@@ -89777,14 +89796,13 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
 const AggregateJoin = struct {
     peer: Program.AggregatePeer,
 
-    // Check concatenations on their own edges rather than evaluating
-    // operands early or duplicating arrayCat's typing in boundPeer.
+    // Check concatenations and field loads on their own edges rather than
+    // evaluating operands early or duplicating their typing in boundPeer.
     fn deferredArray(s: *const Sema, ref: Inst.Ref) bool {
         const p = &s.file.program;
-        const i = ref.toIndex() orelse return false;
-        if (p.tag(i) != .as_node) return p.tag(i) == .array_cat;
-        const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-        return p.tag(cast.operand.toIndex() orelse return false) == .array_cat;
+        var i = ref.toIndex() orelse return false;
+        if (p.tag(i) == .as_node) i = p.storeOperands(i).rhs.toIndex() orelse return false;
+        return p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load;
     }
 
     fn switchArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {
