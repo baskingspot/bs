@@ -104,6 +104,28 @@ test "a constant array loop passes an earlier call result to a comptime paramete
     , "start", 789);
 }
 
+test "a factory method alias compares an optional call result across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn size(comptime T: type) ?comptime_int {
+        \\    if (@bitSizeOf(T) >= 64) return null;
+        \\    return @divExact(64, @bitSizeOf(T));
+        \\}
+        \\fn Reader(comptime T: type) type {
+        \\    return struct {
+        \\        fn many() u8 { return 11; }
+        \\        fn one() u8 { return 42; }
+        \\        const read = if (size(T) != null) many else one;
+        \\        fn run() u8 { return read(); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Reader(
+    ;
+    try tests.checkSource(&s, source ++ "u64).run(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "u32).run(); }", "start", 11);
+}
+
 test "a factory method calls a sibling alias selected by labeled breaks" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

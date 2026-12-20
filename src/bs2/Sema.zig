@@ -5572,12 +5572,14 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         var ref = try p.result(body);
         const root = ref.toIndex() orelse return error.ExpectedFunction;
         if (p.tag(root) == .block or p.tag(root) == .switch_block) {
-            var walk: ScalarWalk = .scoped(file, if (binding == .sibling) e else null);
+            var alias: Files.Decl = .init(file, decl, p.zir.nullTerminatedString(decl.name));
+            if (binding == .sibling) alias.enclosing = e;
+            var walk: ScalarWalk = .scoped(file, alias.enclosing);
             ref = try p.scalarBody(body);
             for (0..64) |depth| {
                 const i = ref.toIndex() orelse return error.ExpectedFunction;
                 ref = switch (p.tag(i)) {
-                    .block => try s.selectedScalar(file, i, &walk, @intCast(depth), decl.src_node),
+                    .block => try s.selectScalarArm(file, i, &walk, @intCast(depth), decl.src_node, alias),
                     .switch_block => try p.scalarBody(try p.targetArm(s.files.platform(), i)),
                     else => break,
                 };
@@ -14313,6 +14315,10 @@ pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Pr
 }
 
 fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !Inst.Ref {
+    return s.selectScalarArm(file, i, walk, depth, baseline, null);
+}
+
+fn selectScalarArm(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index, bound: ?Files.Decl) !Inst.Ref {
     const p = &file.program;
     var body = p.blockBody(i);
     // A labeled expression can leave through a guarded break before its
@@ -14331,7 +14337,19 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
             if (p.tree.fullIf(node)) |stmt| s.failed_expr = .{ .file = file, .node = stmt.ast.cond_expr };
             return error.Uninitialized;
         }
-        const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
+        const value = blk: {
+            // Evaluate calls with their comparison, so an optional result
+            // never has to be represented as a scalar. Leave both arms lazy.
+            if (bound) |alias| if (condition.toIndex()) |root| {
+                if (Program.comparisonOp(p.tag(root)) != null) for (p.blockBody(guard)) |step| {
+                    if (!error_flow.isCall(p.tag(step))) continue;
+                    if (s.replaying) return error.UnsupportedExpression;
+                    const node = p.data(root).pl_node.src_node.toAbsolute(baseline);
+                    break :blk try evaluatedScalar(try s.evaluate(alias, root, node));
+                };
+            };
+            break :blk try s.scalarExpr(file, condition, walk, depth + 1, baseline);
+        };
         if ((try s.coerceScalar(value, .boolean)).boolean) {
             body = cond.yes;
             break;
