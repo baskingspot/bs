@@ -1197,9 +1197,16 @@ const UnionType = struct {
         return .{ .child = elem, .passing = ptr.passing, .nested = false };
     }
 
-    fn slicePayload(ty: *const UnionType, field: Inst.Ref) !?@FieldType(Program.Record.FieldType, "slice") {
+    fn slicePayload(ty: *const UnionType, s: *Sema, field: Inst.Ref) !?@FieldType(Program.Record.FieldType, "slice") {
         const ptr = try pointer.decode(&ty.file.program.zir, field) orelse return null;
         if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedUnionType;
+        if (ptr.elem.toIndex() != null and !ty.reified()) {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&ty.file.program.zir, ptr.elem, null, &fields);
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const member, _ = try s.fieldElementType(ty.file, ty.owner, path, &reached);
+            return .{ .elem = try s.recordSliceElement(member, &reached), .writable = ptr.passing == .mutable_slice };
+        }
         return .{ .elem = .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } }, .writable = ptr.passing == .mutable_slice };
     }
 
@@ -23024,7 +23031,7 @@ pub const NamedParams = struct {
                 has_pointer = true;
                 continue;
             };
-            if (try u.slicePayload(ty) != null) {
+            if (try u.slicePayload(s, ty) != null) {
                 has_slice = true;
                 continue;
             }
@@ -26901,7 +26908,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         const scalar: Program.Scalar = .{ .optional = child };
         if (scalar.wideOptional()) return error.UnsupportedUnionType;
         payload.* = .typed(scalar, try s.scalarValue(scalar, operand, depth + 1));
-    } else if (try owner.slicePayload(ty)) |slice| {
+    } else if (try owner.slicePayload(s, ty)) |slice| {
         payload.* = if (operand == .undef)
             .{ .undef = value_type }
         else
@@ -41190,6 +41197,13 @@ fn fieldElementType(s: *Sema, file: *const Files.File, owner: Inst.Index, path: 
     return .{ try s.files.memberType(s.arena, file, scope, path, reached, &origin), scope };
 }
 
+fn recordSliceElement(s: *Sema, member: Files.MemberType, reached: *std.ArrayList(Files.Namespace)) !Program.Element {
+    const index = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
+    const record = try member.file.program.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), reached) orelse return error.UnsupportedSignature;
+    try s.visit(reached.items);
+    return .{ .record = record };
+}
+
 pub fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType, use: enum { init, access }) !Program.Record.FieldType {
     if (ty == .optional_many and use == .access) {
         const ptr = ty.optional_many;
@@ -41235,10 +41249,7 @@ pub fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Recor
                 break :blk try s.ordinaryUnionElement(try s.namedUnion(member.file, owner));
             }
         }
-        const index = namespace.structIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
-        const elem = try member.file.program.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return error.UnsupportedSignature;
-        try s.visit(reached.items);
-        break :blk .{ .record = elem };
+        break :blk try s.recordSliceElement(member, &reached);
     };
     return .{ .slice = .{ .elem = child, .writable = slice.writable, .alignment = slice.alignment } };
 }
@@ -93573,7 +93584,7 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     if (ty == .void_type) return .{ .scalar = .void_value };
     if (try owner.packedPayload(s, ty)) |r| return .{ .packed_record = .{ .file = owner.file.path, .inst = ty.toIndex().?, .int = r.carrier } };
     if (try owner.aggregatePayload(s, ty)) |member| return member;
-    if (try owner.slicePayload(ty)) |slice| return .{ .slice = slice };
+    if (try owner.slicePayload(s, ty)) |slice| return .{ .slice = slice };
     const p = &owner.file.program;
     if (ty.toIndex()) |i| if (p.tag(i) == .optional_type) {
         const child = try p.typeOperand(p.data(i).un_node.operand);

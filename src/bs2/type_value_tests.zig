@@ -11,6 +11,29 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tagged parameter carries a slice of records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Entry = extern struct { base: [*]u8, len: usize };
+        \\const Input = union(enum) { bytes: []u8, entries: []const Entry };
+        \\fn read(input: Input) usize {
+        \\    return switch (input) { .bytes => |b| b.len, .entries => |e| e[1].len + e.len };
+        \\}
+        \\export fn start() usize {
+        \\    var data: [13]u8 = @splat(3);
+        \\    var items = [_]
+    ;
+    const tail =
+        \\{ .{ .base = &data, .len = 4 }, .{ .base = &data, .len = 9 } };
+        \\    return read(.{ .entries = items[0..] });
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "Entry" ++ tail, "start", 11);
+    const other = "const Other = extern struct { base: [*]u8, len: usize };";
+    try testing.expectError(error.TypeMismatch, s.begin(other ++ source ++ "Other" ++ tail, "start"));
+}
+
 test "captured nominal type selects inferred arithmetic after a sibling edit" {
     var s = Session.init(gpa);
     defer s.deinit();
