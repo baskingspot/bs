@@ -1709,6 +1709,14 @@ const Local = union(enum) {
         return .{ .process = .{ .field = .minimal, .ptr = words[0], .len = words[1], .env_ptr = words[2], .env_len = words[3] } };
     }
 
+    fn inlineErrorBorrow(value: Local) ?bool {
+        return switch (value) {
+            .identity_union => |v| v.call.borrows_local,
+            .slice_success => |v| v.value.local_storage,
+            else => null,
+        };
+    }
+
     fn terminatedString(ptr: ir.Ref) Local {
         return .{ .slice_ptr = .{ .ptr = ptr, .elem = .{ .scalar = .{ .integer = byte } }, .writable = false, .sentinel = 0 } };
     }
@@ -58216,6 +58224,11 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
     if (!s.locals.contains(ref) and (p.tag(call_inst) == .decl_val or p.tag(call_inst) == .field_ptr_load)) {
         try s.bindConst(ref, try s.infer(ref, depth + 1, null));
     }
+    if (s.knownSuccess(call_inst)) |value| {
+        if (check_void) return error.TypeMismatch;
+        try s.bindConst(payload.toRef(), value);
+        return .{ .edge = .{ .known = true } };
+    }
     const call, const codes = if (s.locals.contains(ref) or s.unionVariable(call_inst) != null) saved: {
         if (s.locals.get(ref)) |value| if (value == .identity_union) {
             identity = value.identity_union.identity;
@@ -63739,6 +63752,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const len: u32 = if (local == .bool_lanes) @intCast(local.bool_lanes.len) else @backingInt(s.values.items[local.bool_vector].width);
             return .{ .type_value = .{ .vector = .{ .len = len, .lane = .{ .ref = .bool_type } } } };
         }
+        if (local == .slice_success and args.len == 1) {
+            const slot = try s.arena.create(Local);
+            slot.* = .{ .type_value = .{ .pointer = try local.slice_success.value.sliceInfo(s) } };
+            return .{ .error_union_type = .{ .set = .{ .explicit = local.slice_success.set }, .payload = slot } };
+        }
         if (local == .open_void) {
             try error_peers.addUnion(s.arena, .{ .error_void = null }, true, &peers);
             continue;
@@ -65952,6 +65970,13 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             element.* = .{ .comptime_address = addr };
             continue;
         };
+        // Read the saved status rather than re-evaluating its initializer.
+        if (s.variables.get(operand)) |variable| if (variable.error_type) |slot| {
+            if (slot.ty == .error_scalar and slot.ty.errors() == null and slot.payload_ptr == null) {
+                element.* = try s.identityUnion(try s.savedUnion(operand.toIndex().?), &slot.codes);
+                continue;
+            }
+        };
         element.* = try s.inferArgument(null, operand, depth + 1);
         if (element.hasLanes()) continue;
         if (element.* == .sequence) {
@@ -65975,6 +66000,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 element.* = try s.unionCopy(slot);
             },
             .captured_error, .error_identity, .error_literal, .type_info => {},
+            .identity_union, .slice_success => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_value => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
@@ -66094,6 +66120,11 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 if (s.values.items[opt.ref].kind != .constant) return error.RuntimeArgument;
                 if (opt.status) |status| if (s.values.items[status].kind != .constant) return error.RuntimeArgument;
             }
+            needs_expansion = true;
+        },
+        .identity_union, .slice_success => {
+            if (is_comptime) return error.RuntimeArgument;
+            if (element.inlineErrorBorrow().?) frame.local.data = true;
             needs_expansion = true;
         },
         .error_identity => {
@@ -71726,6 +71757,10 @@ const ArgumentBinding = struct {
             sig.aggregate_info[index] = .{ .callback = value.function_pointer.signature };
             op.inferred = .{ .word = value.function_pointer.ptr };
             return .fixed;
+        }
+        if (value.inlineErrorBorrow()) |local| {
+            if (local) frame.local.data = true;
+            return named.inlineLocal(index, value);
         }
         if (value == .fallible) {
             const call = value.fallible;

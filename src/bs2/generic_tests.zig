@@ -2888,6 +2888,38 @@ test "comptime branch returns an immutable suffix including an empty one" {
     , "start", 42);
 }
 
+test "tuple expansion preserves open error identities across generic calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(value: anytype) u8 {
+        \\    if (value) |v| return v else |err| return @errorName(err)[0] - 'A';
+        \\}
+        \\fn get(args: anytype) u8 { return read(args[0]); }
+        \\fn call(value: anyerror!u8) u8 { return get(.{value}); }
+        \\export fn start() u8 {
+        \\    const fail: anyerror!u8 = error.Cat;
+        \\    return call(35) + call(error.Fox) + get(.{fail});
+        \\}
+    , "start", 42);
+}
+
+test "tuple expansion keeps a successful slice's error union type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(value: anytype) u8 {
+        \\    if (@typeInfo(@TypeOf(value)) != .error_union) @compileError("lost union");
+        \\    if (value) |v| return v[1] else |_| return 0;
+        \\}
+        \\fn get(args: anytype) u8 { return read(args[0]); }
+        \\export fn start() u8 {
+        \\    const data: anyerror![]const u8 = "a*";
+        \\    return get(.{data});
+        \\}
+    , "start", 42);
+}
+
 test "tuple expansion preserves packed and separate optional status" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
