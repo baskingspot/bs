@@ -10819,6 +10819,99 @@ test "if captures the imported record or its error across layout and body edits"
     try testing.expect(s.committed.?.reused > 0);
 }
 
+test "a fallible slice follows an expanded union loan in a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Options = struct { count: usize };
+        \\const Input = union(enum) { data: []const u8, done };
+        \\export fn start() usize {
+        \\    var x: u8 = 3;
+        \\    return run(.{ .ptr = &x });
+        \\}
+        \\fn run(h: Handle) usize {
+        \\    var buf = [_]u8{3};
+        \\    var n: usize = 0;
+        \\    while (n < 4) {
+        \\        const bytes = read(h, .{ .data = &buf }, .{ .count = 2 }) catch return 0;
+        \\        n += bytes.len;
+        \\    }
+        \\    return n;
+        \\}
+        \\var saved: []const u8 = undefined;
+        \\fn read(h: Handle, input: Input, opts: Options) ![]const u8 {
+        \\    const p: *u8 = @ptrCast(h.ptr);
+        \\    if (p.* != input.data[0] or opts.count != 2) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "return \"ok\"; }", "start", 4);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = input.data; return \"ok\"; }", "start"));
+}
+
+test "forwarding a fallible record checks which slice reaches the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { bytes: []const u8 };
+        \\fn forward() error{Bad}!R {
+        \\    var local = [_]u8{3};
+        \\    return make(&local);
+        \\}
+        \\export fn start() u8 {
+        \\    const r = forward() catch return 0;
+        \\    return r.bytes[0];
+        \\}
+        \\fn make(input: []const u8) error{Bad}!R {
+        \\    if (input[0] != 3) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "return .{ .bytes = \"a\" }; }", "start", 'a');
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return .{ .bytes = input }; }", "start"));
+}
+
+test "expanded fallible record forwarding rechecks the outer result slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { plain: []const u8 };
+        \\const U = union(enum) { data: []const u8, done };
+        \\fn forward(u: U) error{Bad}!R { return make(u); }
+        \\fn make(u: U) error{Bad}!R {
+        \\    var r: R = .{ .plain = u.data };
+        \\    var local = [_]u8{1};
+        \\    set(&r, &local);
+        \\    return r;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = forward(.{ .data = "a" }) catch return 0;
+        \\    return r.plain[0];
+        \\}
+        \\fn set(r: *R, local: *const [1]u8) void {
+    ;
+    try tests.checkSource(&s, source ++ "if (local[0] == 0) r.plain = \"\"; }", "start", 'a');
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "r.plain = local; }", "start"));
+}
+
+test "a fallible record returns integer views after a setter reads local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { data: [:0]const u8, plain: []const i32 };
+        \\fn make(data: []const i32) !R {
+        \\    var r: R = .{ .data = "c", .plain = data };
+        \\    var local = [_]i32{1};
+        \\    set(&r, &local);
+        \\    return r;
+        \\}
+        \\export fn start() i32 {
+        \\    const r = make(&[_]i32{7}) catch return 0;
+        \\    return @as(i32, r.data[0]) - r.plain[0];
+        \\}
+        \\fn set(r: *R, local: *const [1]i32) void {
+    ;
+    try tests.checkSource(&s, source ++ "if (local[0] == 0) r.data = \"\"; }", "start", 92);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "r.plain = local; }", "start"));
+}
+
 test "fallible records borrow caller bytes across try, forwarding and edits" {
     var s = Session.init(gpa);
     defer s.deinit();

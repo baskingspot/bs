@@ -4055,6 +4055,88 @@ test "reflected child records keep their declaring file and distinct defaults" {
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "an anytype tuple preserves an enum slice field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inspect(args: anytype) usize {
+        \\    if (args[0][1] != .b) return 0;
+        \\    return args[0].len;
+        \\}
+        \\export fn start() usize {
+        \\    const Tag = enum { a, b };
+        \\    const R = struct { items: []const Tag };
+        \\    const r: R = .{ .items = &.{ .a, .b } };
+        \\    return inspect(.{r.items});
+        \\}
+    , "start", 2);
+}
+
+test "a store through an enum pointer call evaluates the receiver once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        used: usize = 0,
+        \\        fn next(self: *@This()) *T {
+        \\            self.used += 1;
+        \\            return &self.items[self.used - 1];
+        \\        }
+        \\        fn put(self: *@This(), item: T) void { self.next().* = item; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const Tag = enum { a, b };
+        \\    var tags: [2]Tag = undefined;
+        \\    tags[1] = .a;
+        \\    var list: List(Tag) = .{ .items = &tags };
+        \\    list.put(.b);
+        \\    if (tags[0] != .b or tags[1] != .a) return 0;
+        \\    return list.used;
+        \\}
+    , "start", 1);
+}
+
+test "a factory initializes an empty slice of its captured enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn init() @This() { return .{ .items = &[_]T{} }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const Tag = enum { only };
+        \\    const list = List(Tag).init();
+        \\    return list.items.len + @sizeOf(@TypeOf(list.items[0]));
+        \\}
+    , "start", 0);
+}
+
+test "reflected slices of captured enums have typed absent defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(T: type) usize {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    inline for (info.field_types, info.field_attrs) |F, attr| {
+        \\        if (attr.defaultValue(F)) |v| return v.len;
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn start() usize {
+        \\    const Tag = enum { only };
+        \\    const Other = enum { a, b };
+        \\    return check(struct { first: []const Tag, second: []Other });
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "reflected record arrays keep their extent and snapshot across generic returns" {
     var s = Session.init(gpa);
     defer s.deinit();

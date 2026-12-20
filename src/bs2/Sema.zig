@@ -402,6 +402,10 @@ const Sequence = struct {
         };
     }
 
+    fn needsTupleExpansion(seq: Sequence) bool {
+        return seq.elem == .record or seq.elem == .slice or seq.elem == .enumeration or seq.elem.same(.{ .scalar = .boolean });
+    }
+
     fn sliceInfo(seq: Sequence, s: *Sema) !pointer.Info {
         if (seq.array or seq.array_ptr or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedSignature;
         return pointer.Info.init(seq.elem.scalar.integer, .slice, .{ .is_const = seq.writer == .none, .is_volatile = false, .allow_zero = seq.allow_zero, .alignment = seq.alignment }, seq.exactSentinel(s));
@@ -11851,6 +11855,10 @@ const LayoutQuery = struct {
             if (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null)) {
                 const local = try q.sema.typeBinding(ref);
                 if (recordIdentity(local)) |r| return .{ .record = r };
+                if (local == .enum_type) {
+                    _ = try local.enum_type.runtimeTag();
+                    return .{ .enumeration = local.enum_type };
+                }
                 if (local == .tagged_type) return .{ .union_storage = local.tagged_type };
                 if (local == .union_type) {
                     const u = local.union_type;
@@ -35519,7 +35527,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             // The field projection already produced the many pointer. The
             // dereference cancels & in (&p.ptr).*, not the pointer itself.
             if (local == .slice_ptr and p.tag(operand.toIndex().?) == .field_ptr) return local;
-            if (local == .scalar_ptr and !s.locals.contains(operand) and error_flow.isCall(p.tag(operand.toIndex().?))) return local;
+            if ((local == .scalar_ptr or local == .enum_slot) and !s.locals.contains(operand) and error_flow.isCall(p.tag(operand.toIndex().?))) return local;
             if (local == .pointer or local == .incomplete_pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr or local == .pointer_word or local == .address_slot) break :blk local;
             if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
                 var slots = local.vector_ptr.slots;
@@ -54654,6 +54662,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         _ = try s.storeDescriptor(target.descriptor, 0, store.rhs, 0);
         return true;
     }
+    if (target == .enum_slot and p.tag(lhs) == .ref_deref) {
+        try target.enum_slot.store(s, store.rhs);
+        return true;
+    }
     if (target == .pointer or (target == .scalar_ptr and p.tag(lhs) == .ref_deref)) {
         const writable = if (target == .pointer) target.pointer.writable else target.scalar_ptr.writable;
         if (!writable) return error.TypeMismatch;
@@ -70844,7 +70856,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 if (!owned and source != .elem_ptr_load) return error.UnsupportedBody;
                 for (ty.fields) |field| switch (field.ty) {
                     .scalar, .tag => {},
-                    .slice => |slice| if ((!owned and slice.writable) or !slice.elem.same(.byte)) return error.UnsupportedBody,
+                    .slice => |slice| {
+                        if (slice.elem != .scalar and slice.elem != .enumeration) return error.UnsupportedBody;
+                        if (!owned and (slice.writable or !slice.elem.same(.byte))) return error.UnsupportedBody;
+                    },
+                    .sentinel_slice => |slice| if (!owned or slice.end == .null_pointer) return error.UnsupportedBody,
                     else => return error.UnsupportedBody,
                 };
             }
@@ -76839,7 +76855,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
             if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .integer) continue;
-            if (!seq.array and !seq.array_ptr and (seq.elem == .record or seq.elem == .slice or seq.elem.same(.{ .scalar = .boolean })) and use == .argument) continue;
+            if (!seq.array and !seq.array_ptr and use == .argument and seq.needsTupleExpansion()) continue;
             _ = try seq.sliceInfo(s);
             continue;
         }
@@ -77095,7 +77111,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 needs_expansion = true;
                 continue;
             }
-            if (seq.elem == .record or seq.elem == .slice or seq.elem.same(.{ .scalar = .boolean })) needs_expansion = true;
+            if (seq.needsTupleExpansion()) needs_expansion = true;
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;
@@ -80323,6 +80339,15 @@ const CallArguments = struct {
         return .records;
     }
 
+    fn copiedSliceFrame(a: *const CallArguments, s: *const Sema) bool {
+        if (!a.local.data or a.local.table or a.local.writable_table) return false;
+        if (a.records.items.len + 1 != a.layout.count) return false;
+        for (a.records.items, 0..) |arg, index| {
+            if (arg.local or arg.address_slot != null or (arg.value_slot orelse return false) != index) return false;
+        }
+        return s.values.items[a.inputs[a.records.items.len]].kind == .alloc;
+    }
+
     // By-value records and any result slot account for the whole call.
     // Follow the actual fields copied out of each snapshot in the frame.
     fn recordSnapshots(a: *const CallArguments, s: *const Sema, result: Program.Result) enum { none, values, tuple_loan } {
@@ -82237,13 +82262,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.lendStorage(.{ .storage = frame.inputs[0] });
                 scope = .receiver;
                 s.retention.lent_inputs = .full;
-            } else if (sig.result == .error_slice and frame.layout.count == 2 and frame.records.items.len == 1 and
-                frame.records.items[0].value_slot == 0 and !frame.records.items[0].local and
-                frame.local.data and !frame.local.table and !frame.local.writable_table and !s.in_loop and
-                s.values.items[frame.inputs[0]].kind == .alloc and s.values.items[frame.inputs[1]].kind == .alloc)
-            {
-                // Only the copied handle and result slot travel as words.
-                // Expanded arguments can still lend addresses to the handle.
+            } else if (sig.result == .error_slice and frame.copiedSliceFrame(s)) {
+                // Only copied records and the result slot travel as words.
+                // Check expanded loans across loop back edges as well.
                 s.retention.lent_inputs = .full;
                 checked_storage = true;
             } else {
@@ -82332,10 +82353,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (pending.runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
         if (named.packed_result) |ty| if (!sig.result.fallible())
             return CallResult.packedResult(s, ty, sig.result, expanded.emitted.value, expanded.emitted.result_ptr);
-        // Only a declared inline function shares its caller's frame. A
-        // forwarded result slot can outlive that frame, unlike a fresh one.
+        // A wrapper can forward a fresh record slot from an outer expansion.
+        // Check that allocation below, never a caller-supplied parameter.
         if (expanded.emitted.borrows_local) {
-            if (call_context.payload != null or (s.in_loop and pending.declared_inline)) return error.UnsupportedBody;
+            if (call_context.payload != null and (pending.declared_inline or sig.result != .error_record)) return error.UnsupportedBody;
+            if (s.in_loop and pending.declared_inline) return error.UnsupportedBody;
             if (!pending.declared_inline) {
                 // A callback given scratch bytes may return an unrelated handle.
                 // Frame checks the fresh slot after following loop back edges
@@ -86371,7 +86393,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Check stores to the caller's result slot against the resolved bodies.
     if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
         result_borrow.recovered_inputs.count() == 0 and output.result_ptr != null and output.result_ptr == s.return_ptr and
-        ((sig.result == .error_record and sig.result.error_record.payload.hasBorrow(.record_address)) or
+        ((sig.result == .error_record and (sig.result.error_record.payload.hasBorrow(.record_address) or sig.result.error_record.payload.hasBorrow(.slice))) or
             (sig.result == .error_tagged and sig.result.error_tagged.payload.has_slice) or
             (sig.result == .optional_record and sig.result.optional_record.hasBorrow(.record_address)) or
             (sig.result == .record and frame.recordSnapshots(s, sig.result) == .values)))
@@ -91074,7 +91096,9 @@ const RecordAttributes = struct {
             };
             return .{ .inline_optional = .{ .optional_record = try s.optionalRecordValue(record, .null_value, null) } };
         }
-        if (expected == .reflected_pointer and expected.reflected_pointer.child == .pointer) {
+        if (expected == .reflected_pointer and expected.reflected_pointer.size == .slice and
+            (body == null or expected.reflected_pointer.child == .pointer))
+        {
             if (binding != .reflected_pointer or !std.meta.eql(expected.reflected_pointer, binding.reflected_pointer)) return error.TypeMismatch;
             const slice = try s.reflectedSliceType(expected.reflected_pointer);
             const seq = if (body) |b| try s.arraySliceDefault(a.owner.file, a.owner.inst, b, slice) else try s.optionalSliceValue(slice, .null_value, 0);
