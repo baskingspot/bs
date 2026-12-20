@@ -2215,10 +2215,15 @@ pub const Record = struct {
         fixed: bool,
         // An empty slice default emits constants with no separate scalar read.
         empty_slice_default: bool,
+        // The pointee is resolved on access, but a copy already carries its borrow.
+        factory_pointer_writable: ?bool = null,
     };
 
     pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, record_address, descriptor, address_word, slice, context, writable_context, table, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
+            .layout_only => if (field.factory_pointer_writable) |writable| {
+                if (access == .any or access == .record_address or (access == .writable and writable)) return true;
+            },
             .tagged => |t| {
                 if ((access == .any or access == .slice) and t.has_slice) return true;
                 if ((access == .scalar_pointer or access == .record_address) and t.mayBorrowPointer()) return true;
@@ -2333,6 +2338,7 @@ pub const Record = struct {
         // A factory's captured optional pointer occupies a layout-only field.
         if (writable) if (r.factory) |f| if (f.pointee != null) return true;
         for (r.fields) |field| switch (field.ty) {
+            .layout_only => if (field.factory_pointer_writable != null) return true,
             .record, .record_storage, .optional_record => |child| if (child.mayStoreDescriptor(writable)) return true,
             .optional_records => |a| if (a.payload.mayStoreDescriptor(writable)) return true,
             .array => |a| if ((a.elem == .address and writable) or (a.elem == .record and a.elem.record.mayStoreDescriptor(writable))) return true,

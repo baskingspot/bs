@@ -47270,6 +47270,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         if (declared.ty == .record_storage) field.ty = .{ .record = declared.ty.record_storage };
         if (field.ty == .layout_only) {
             if (record.ty.factory != null) return error.UnsupportedSignature;
+            if (field.factory_pointer_writable != null) {
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
+                continue;
+            }
             const member = try PointerLayout.recordMember(s, record.ty, index);
             if (member.value == .layout_only and !member.underaligned) if (member.tagged_union) |u| {
                 // A layout-only field carries no borrow information. Check every
@@ -47762,6 +47766,7 @@ const PointerLayout = struct {
         for (layout.fields, fields, 0..) |f, *field, i| {
             // A factory's dimensions alone cannot describe borrows in a copy.
             var ty = f.value;
+            var factory_pointer_writable: ?bool = null;
             // Callers need the borrow even when they only forward a result.
             // An opaque array can still be initialized to undefined.
             if (ty == .array_storage and f.element_view == null) {
@@ -47867,10 +47872,16 @@ const PointerLayout = struct {
                 if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
-                    ty = try f.singleInteger(p) orelse
-                        p.namedPointerField(arena, ns.container, (try pointer.decode(&p.zir, f.raw.ty)).?) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => .layout_only,
+                    ty = try f.singleInteger(p) orelse named: {
+                        const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
+                        const resolved = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => .layout_only,
+                        };
+                        if (resolved == .layout_only and !f.underaligned and (ptr.passing == .read_only or ptr.passing == .writable) and
+                            f.raw.type_body.len != 0 and try Program.generic.Callback.factoryPointer(&p.zir, f.raw.type_body[0 .. f.raw.type_body.len - 1], f.raw.ty))
+                            factory_pointer_writable = ptr.passing == .writable;
+                        break :named resolved;
                     };
                 };
             }
@@ -47905,6 +47916,7 @@ const PointerLayout = struct {
                 .alignment = f.array_alignment,
                 .default_body = f.raw.default_body,
                 .empty_slice_default = empty_slice_default,
+                .factory_pointer_writable = factory_pointer_writable,
                 .ty = ty,
                 .fixed = false,
             };
@@ -72049,13 +72061,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // an identity-only argument. Neither needs the later type arguments.
             if (spec) |g| {
                 const param = g.params[0];
-                if (param.is_comptime or param.optional or param.ty != .pointer or param.ty.pointer.child != .named) return error.UnsupportedSignature;
+                if (param.is_comptime or param.optional) return error.UnsupportedSignature;
+                if (param.ty != .ref and (param.ty != .pointer or param.ty.pointer.child != .named)) return error.UnsupportedSignature;
                 instance[0] = .fixed;
                 try sig.specialize(callee, decl.decl, param, 0, &named);
             }
             if (!sig.runtime(0) or sig.callbacks.isSet(0)) return error.UnsupportedSignature;
             const first = sig.parameter(0);
-            if (spec != null and first.passing != .writable and first.passing != .read_only) return error.TypeMismatch;
             if (first.elem == .record and (first.passing == .value or first.passing == .read_only or first.passing == .writable)) {
                 const record = first.elem.record;
                 if (scope == .factory) {
@@ -72065,6 +72077,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 receiver_writable = ptr.writable;
                 receiver = .{ .ty = record, .ptr = ptr.ptr, .borrow = if (ptr.writable) .writable else .read_only, .writer = ptr.base, .borrows_local = ptr.local };
             } else {
+                if (spec != null and first.passing != .writable and first.passing != .read_only) return error.TypeMismatch;
                 const span = try sig.place(&frame.layout, 0);
                 frame.inputs[span.start] = try s.incompleteArgument(obj, first);
                 frame.local.data = frame.local.data or obj.incomplete_pointer.local;

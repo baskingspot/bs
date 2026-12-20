@@ -7685,6 +7685,57 @@ test "factory pointer loads and stores check specialization, const and local lif
         \\export fn start() u8 { _ = leak(); return 0; }
     ;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+
+    const receiver =
+        \\const cells = @import("cell.zig");
+        \\const M = struct {
+        \\    guard: u32,
+        \\    slot: *cells.Cell(u32),
+        \\    fn add(self: M, n: u32) u32 { return self.slot.bump(n) + self.guard; }
+        \\    fn run(self: *M) u32 { return self.add(3); }
+        \\    fn copy(self: M) M { return self; }
+        \\};
+    ;
+    files[0].bytes = receiver ++
+        \\export fn start() u8 {
+        \\    var x: cells.Cell(u32) = .init(35);
+        \\    var m: M = .{ .guard = 4, .slot = &x };
+        \\    return @intCast(m.run());
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = receiver ++
+        \\fn leak() M {
+        \\    var x: cells.Cell(u32) = .init(35);
+        \\    const m: M = .{ .guard = 4, .slot = &x };
+        \\    return m.copy();
+        \\}
+        \\export fn start() u8 { _ = leak(); return 0; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+
+    const generic =
+        \\const cells = @import("cell.zig");
+        \\const Other = struct { guard: u32, slot: *cells.Cell(u32) };
+        \\const M = struct {
+        \\    guard: u32,
+        \\    slot: *cells.Cell(u32),
+        \\    fn add(self:
+    ;
+    const body =
+        \\, T: type, n: T) T { return self.slot.bump(n) + self.guard; }
+        \\    fn run(self: *const M, n: anytype) u32 { return self.add(@TypeOf(n), n); }
+        \\};
+        \\export fn start() u8 {
+        \\    var x: cells.Cell(u32) = .init(35);
+        \\    const m: M = .{ .guard = 4, .slot = &x };
+        \\    return @intCast(m.run(@as(u32, 3)));
+        \\}
+    ;
+    files[0].bytes = generic ++ "M" ++ body;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = generic ++ "Other" ++ body;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "atomic loads of optional pointers rebind named and opaque children across edits" {
