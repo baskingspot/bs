@@ -67785,11 +67785,20 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .info_type;
         }
-        if (args.len == 1 and local == .numeric_info) {
-            const ty = try s.infoUnion();
-            const field_type = ty.fields.get(if (local.numeric_info.signedness == null) "float" else "int") orelse return error.TypeMismatch;
+        if (local == .enum_info) {
+            if (index != singletons or nulls != 0) return error.TypeMismatch;
+            for (args[index + 1 ..]) |other| {
+                const peer = try s.queryOperand(other);
+                if (peer != .enum_info and peer != .undefined_value) return error.TypeMismatch;
+            }
+            const ty = try s.infoPayloadType("enum");
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .nominal_type = .{ .file = ty.file, .index = field_type.toIndex() orelse return error.TypeMismatch } };
+            return .{ .nominal_type = ty };
+        }
+        if (args.len == 1 and local == .numeric_info) {
+            const ty = try s.infoPayloadType(if (local.numeric_info.signedness == null) "float" else "int");
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .nominal_type = ty };
         }
         if (args.len == 1) if (try s.localShape(local)) |ty| {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
@@ -76284,6 +76293,14 @@ const ArgumentBinding = struct {
                 s.conversionFailure(s.file, op.node(s));
                 return err;
             };
+        } else if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_struct) blk: {
+            const fields = instance[param.ty.parameter].inline_struct;
+            if (fields != .declared) break :blk null;
+            const value = s.locals.get(try Program.generic.castTarget(p.zir, arg)) orelse break :blk null;
+            if (value != .enum_info) break :blk null;
+            const ty = try s.infoPayloadType("enum");
+            if (fields.declared.file != ty.file or fields.declared.inst != ty.index) return error.TypeMismatch;
+            break :blk try named.inlineLocal(index, value);
         } else null;
     }
 
@@ -76376,7 +76393,7 @@ const ArgumentBinding = struct {
             if (ordinary) value.tagged_field.frozen = null;
             return named.inlineLocal(index, value);
         }
-        if (value == .enum_literal or value == .type_info) return named.inlineLocal(index, value);
+        if (value == .enum_literal or value == .type_info or value == .enum_info) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
         if (value == .anonymous) {
             if (param.is_comptime and value.anonymous.types_only) return named.inlineLocal(index, value);
@@ -82129,6 +82146,12 @@ fn infoUnion(s: *Sema) !*const UnionType {
     return result;
 }
 
+fn infoPayloadType(s: *Sema, name: []const u8) !NominalType {
+    const ty = try s.infoUnion();
+    const field = ty.fields.get(name) orelse return error.TypeMismatch;
+    return .{ .file = ty.file, .index = field.toIndex() orelse return error.TypeMismatch };
+}
+
 fn typeInfoBinding(s: *Sema, target: Inst.Ref) !Local {
     const binding = try s.reflectionBinding(target);
     if (binding == .struct_type and binding.struct_type == .declared and binding.struct_type.declared.file == s.file)
@@ -83456,6 +83479,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         return s.scalarLocal(value);
     }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(obj.nominal_type, name);
+    if (obj == .enum_info) return s.enumInfoField(obj.enum_info, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
     if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null)) {
         const scope: Program.Enclosing = if (obj == .factory) obj.factory.* else blk: {

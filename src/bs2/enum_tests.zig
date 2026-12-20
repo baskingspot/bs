@@ -1920,6 +1920,27 @@ test "@Enum accepts a computed singleton vector with zero-bit lanes" {
     , "start", 0);
 }
 
+test "reflected enum payloads share a type but retain their own fields through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn inner(comptime T: type, a: T, b: T) u32 {
+        \\    const A = @field(a, "tag_type");
+        \\    const B = @field(b, "tag_type");
+        \\    return 10 * @bitSizeOf(A) + @bitSizeOf(B);
+        \\}
+        \\fn pair(a: anytype, b: anytype) u32 { return inner(@TypeOf(a, b), a, b); }
+        \\export fn start() u32 {
+        \\    return pair(@typeInfo(enum(u4) { a, b }).@"enum", @typeInfo(enum(u2) { c }).@"enum");
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = union(enum) { @\"enum\": Enum, pub const Enum = struct { tag_type: type }; };" },
+    }, "start", 42);
+}
+
 test "reflected enum modes retain the language enum type through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();
