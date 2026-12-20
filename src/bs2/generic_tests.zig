@@ -35,6 +35,31 @@ test "array elements follow an imported factory alias in each specialization" {
     try tests.checkFiles(&s, &.{ root, data }, "start", 192);
 }
 
+test "a type argument selects an integer constructor with a reflected width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const score =
+        \\fn score(comptime T: type) u32 {
+        \\    return if (@typeInfo(T).int.signedness == .signed) @bitSizeOf(T) else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, score ++
+        \\fn choose(comptime T: type) u32 {
+        \\    const info = @typeInfo(T);
+        \\    const Item = if (info.int.signedness == .unsigned) @Int(.signed, info.int.bits) else T;
+        \\    return score(Item);
+        \\}
+        \\export fn start() u32 { return choose(u16) * 100 + choose(i8); }
+    , "start", 1608);
+    try testing.expectError(error.RuntimeArgument, s.compile(score ++
+        \\fn choose(width: u16) u32 {
+        \\    const Item = if (true) @Int(.signed, width) else i8;
+        \\    return score(Item);
+        \\}
+        \\export fn start() u32 { return choose(16); }
+    , "start"));
+}
+
 test "a constant array loop passes an earlier call result to a comptime parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

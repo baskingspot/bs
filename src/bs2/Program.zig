@@ -12788,6 +12788,12 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .is_non_null => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .block_comptime => {
+            if (result_ref.toIndex()) |idx| if (p.tag(idx) == .reify_int) {
+                const args = p.storeOperands(idx);
+                if (args.lhs != i.toRef() and args.rhs != i.toRef()) return error.UnsupportedExpression;
+                _ = try generic.castTarget(p.zir, i.toRef());
+                continue;
+            };
             if (result_ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
                 const array = try p.arrayType(result_ref);
                 if (array.len != i.toRef() and array.elem_type != i.toRef()) return error.UnsupportedExpression;
