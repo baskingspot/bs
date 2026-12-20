@@ -18887,7 +18887,7 @@ const NamedParams = struct {
     }
 
     // A member name alone cannot reconstruct a computed enum in the callee.
-    fn inlineEnum(params: *NamedParams, index: usize, call: Inst.Index, ty: *const Enum, input: Local) !Program.Argument {
+    fn inlineEnum(params: *NamedParams, index: usize, call: Ast.Node.Index, ty: *const Enum, input: Local) !Program.Argument {
         const value = try params.sema.enumValue(call, ty, input);
         if (params.sema.knownEnumTag(value) == null) return error.RuntimeArgument;
         return params.inlineLocal(index, value);
@@ -22204,6 +22204,11 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
         .key = key,
         .name = if (s.caller.file == s.file and s.caller.decl.kind == .@"const" and try p.result(s.caller.decl.value_body.?) == i.toRef())
             p.zir.nullTerminatedString(s.caller.decl.name)
+        else if (s.type_result and s.caller.file == s.file and s.caller.enclosing == null and s.caller.instance.len != 0)
+            s.specializationName(arena, try s.file.typePrefix(s.arena), p.zir.nullTerminatedString(s.caller.decl.name), s.caller.instance) catch |err| switch (err) {
+                error.UnsupportedExpression => null,
+                else => return err,
+            }
         else
             null,
         .tag = tag,
@@ -24662,7 +24667,11 @@ fn enumDiagnostic(s: *Sema, site: anytype, comptime fmt: []const u8, args: anyty
 fn missingEnumValue(s: *Sema, site: anytype, ty: *const Enum, comptime fmt: []const u8, args: anytype) !void {
     const file = ty.key.file;
     const index = ty.key.index;
-    const name = s.containerName(file, index) catch return s.enumDiagnostic(site, "enum has no " ++ fmt, args);
+    const name = s.containerName(file, index) catch |err| blk: {
+        if (err == error.OutOfMemory) return err;
+        if (file.program.data(index).extended.opcode == .reify_enum) if (ty.name) |name| break :blk name;
+        return s.enumDiagnostic(site, "enum has no " ++ fmt, args);
+    };
     try s.enumDiagnostic(site, "enum '{s}' has no " ++ fmt, .{name} ++ args);
     try s.enumDeclarationNote(ty, "enum declared here");
 }
@@ -30477,8 +30486,12 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
 
 fn factoryName(s: *Sema, file: *const Files.File, factory: *const Program.Factory, prefix: []const u8) ![]const u8 {
     if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
-    const args = try s.arena.alloc([]const u8, factory.args.len);
-    for (factory.args, args) |arg, *name| name.* = switch (arg) {
+    return s.specializationName(s.arena, prefix, file.program.decls.keys()[factory.origin.file], factory.args);
+}
+
+fn specializationName(s: *Sema, arena: Allocator, prefix: []const u8, function: []const u8, instance: []const Program.Argument) ![]const u8 {
+    const args = try s.arena.alloc([]const u8, instance.len);
+    for (instance, args) |arg, *name| name.* = switch (arg) {
         .type_arg => |ty| try s.typeSpelling(ty),
         .record_type => |ty| record: {
             const r = ty.record;
@@ -30489,7 +30502,7 @@ fn factoryName(s: *Sema, file: *const Files.File, factory: *const Program.Factor
         .inline_union => |u| try s.containerName(u.file, u.index),
         else => return error.UnsupportedExpression,
     };
-    return names.factoryName(s.arena, prefix, file.program.decls.keys()[factory.origin.file], args);
+    return names.factoryName(arena, prefix, function, args);
 }
 
 fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
@@ -51719,10 +51732,11 @@ const PointerLayout = struct {
     fn factoryAliasElement(s: *Sema, file: *const Files.File, scope: ?names.Container, target: names.Path, mode: union(enum) { local, sibling, member: []const u8 }) !?Program.Element {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const bound: Files.ScalarDecl = if (mode == .sibling and scope != null and target.fields.len == 0) blk: {
-            const idx = try namespace.siblingDecl(&file.program.zir, scope, target) orelse return null;
-            break :blk .{ .file = file, .decl = file.program.zir.getDeclaration(idx), .index = null, .owner = scope.?.owner };
-        } else try s.files.bindScoped(.scalar, s.arena, file, scope, target, &reached, &origin);
+        const sibling = if (mode == .sibling and target.fields.len == 0) try namespace.siblingDecl(&file.program.zir, scope, target) else null;
+        const bound: Files.ScalarDecl = if (sibling) |idx|
+            .{ .file = file, .decl = file.program.zir.getDeclaration(idx), .index = null, .owner = scope.?.owner }
+        else
+            try s.files.bindScoped(.scalar, s.arena, file, scope, target, &reached, &origin);
         const p = &bound.file.program;
         const decl = bound.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
@@ -51895,7 +51909,7 @@ const PointerLayout = struct {
         const destination = if (output == .direct) output.direct else null;
         const p = &file.program;
         const c = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
-        if (output == .local and c.data.flags.args_len != 2) return null;
+        if (output == .local and c.data.flags.args_len > 2) return null;
         if (output == .member and c.data.flags.args_len != 1) return null;
         var element: ?Program.Argument = null;
         const options = if (c.data.flags.args_len == 1) blk: {
@@ -51957,6 +51971,11 @@ const PointerLayout = struct {
                 return scratch;
             };
             const enclosing = try s.factoryScope(target.file, factory);
+            if (output == .local) {
+                const record = try s.factoryLayout(&enclosing);
+                output.local.* = record;
+                return record.layout;
+            }
             if (output == .member) {
                 const child = output.member;
                 const parent = enclosing.factory.?;
@@ -74772,7 +74791,7 @@ const ArgumentBinding = struct {
             break :blk try named.inlineLocal(index, value);
         } else if (param.is_comptime and !param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_enum) blk: {
             const e = instance[param.ty.parameter].inline_enum;
-            break :blk try named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e));
+            break :blk try named.inlineEnum(index, op.node(s), e, try s.enumArgument(i, arg, depth + 1, e));
         } else if (param.is_comptime and !param.optional and param.ty == .ref and names.isThis(&callee.zir, param.ty.ref) and
             decl.enclosing != null and callee.data(decl.enclosing.?.owner).extended.opcode == .union_decl)
         blk: {
@@ -74808,7 +74827,7 @@ const ArgumentBinding = struct {
             var value = try s.enumArgument(i, arg, depth + 1, expected.enum_type);
             const key = expected.enum_type.key;
             if (!param.optional and key.file.program.data(key.index).extended.opcode == .reify_enum)
-                break :blk try named.inlineEnum(index, i, expected.enum_type, value);
+                break :blk try named.inlineEnum(index, op.node(s), expected.enum_type, value);
             if (param.optional and value == .optional_enum) {
                 const opt = value.optional_enum;
                 if (opt.ty != expected.enum_type) return error.TypeMismatch;
@@ -76368,7 +76387,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     continue;
                 }
                 if (named.enums[index]) |e| {
-                    instance[index] = named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e)) catch |err| return s.argumentFailure(i, decl, index, skip, err);
+                    instance[index] = named.inlineEnum(index, op.node(s), e, try s.enumArgument(i, arg, depth + 1, e)) catch |err| return s.argumentFailure(i, decl, index, skip, err);
                     inline_only = true;
                     continue;
                 }

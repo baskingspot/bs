@@ -4635,6 +4635,46 @@ test "a computed mutable slice checks the identity of a tagged union" {
     try tests.checkSource(&s, head ++ "Value }).ptr[1]; return ptr.n; }", "start", 42);
 }
 
+test "a file alias used inside its row type diagnoses a missing comptime field at the argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Store = lib.Store(Row);
+        \\export fn start() usize { var s = Store{}; return Row.read(&s); }
+        \\const Row = struct {
+        \\    x: u32, y: i32,
+        \\    fn read(s: *Store) usize { return s.get(.
+    ;
+    const end = "); } };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "y" ++ end },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Keys(comptime T: type) type {
+        \\    return @Enum(u1, .exhaustive, @typeInfo(T).@"struct".field_names, &.{0, 1});
+        \\}
+        \\pub fn Store(comptime T: type) type {
+        \\    return struct {
+        \\        n: usize = 41,
+        \\        const Self = @This();
+        \\        const Key = Keys(T);
+        \\        comptime { if (@sizeOf(usize) < 4) @compileError("small"); }
+        \\        pub fn get(self: Self, comptime key: Key) usize { return self.n + @backingInt(key); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "z" ++ end;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("enum 'lib.Keys(root.Row)' has no member named 'z'", d.reason.lowering);
+    try testing.expectEqualStrings(".z", files[0].bytes[d.span.start..d.span.end]);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("lib.zig", d.notes[0].file.?);
+    try testing.expectEqualStrings("enum declared here", d.notes[0].message);
+}
+
 test "a factory method's comptime enum follows the captured struct's field order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
