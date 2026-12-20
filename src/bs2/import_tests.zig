@@ -345,7 +345,7 @@ test "comptime calls pass the target OS by value across edits" {
     }
 }
 
-test "optional enum fallback keeps the builtin architecture's nominal type across edits" {
+test "optional enum fallback keeps the builtin architecture and OS nominal types across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
     const library: Session.Source = .{ .path = "std:std.zig", .bytes =
@@ -353,6 +353,7 @@ test "optional enum fallback keeps the builtin architecture's nominal type acros
     };
     const target: Session.Source = .{ .path = "std:Target.zig", .bytes =
         \\pub const Cpu = struct { pub const Arch = enum { aarch64, x86_64 }; };
+        \\pub const Os = struct { pub const Tag = enum { macos, linux }; };
     };
     const body =
         \\const builtin = @import("builtin");
@@ -360,13 +361,21 @@ test "optional enum fallback keeps the builtin architecture's nominal type acros
         \\    const arch = a orelse builtin.cpu.arch;
         \\    return if (arch == .x86_64) 40 else 2;
         \\}
-        \\export fn answer() u8 { return choose(null) + choose(.aarch64); }
+        \\fn os(a: ?Tag) u8 {
+        \\    const tag = a orelse builtin.os.tag;
+        \\    return if (tag == .linux) 4 else 1;
+        \\}
+        \\export fn answer() u8 { return choose(null) + choose(.aarch64) + os(null) + os(.macos); }
     ;
-    const root: Session.Source = .{ .path = "root.zig", .bytes = "const Arch = @import(\"std\").Target.Cpu.Arch;\n" ++ body };
-    const wrong: Session.Source = .{ .path = "root.zig", .bytes = "const Arch = enum { aarch64, x86_64 };\n" ++ body };
-    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 42);
+    const arch = "const Arch = @import(\"std\").Target.Cpu.Arch;\n";
+    const tag = "const Tag = @import(\"std\").Target.Os.Tag;\n";
+    const root: Session.Source = .{ .path = "root.zig", .bytes = arch ++ tag ++ body };
+    const wrong: Session.Source = .{ .path = "root.zig", .bytes = "const Arch = enum { aarch64, x86_64 };\n" ++ tag ++ body };
+    const wrong_os: Session.Source = .{ .path = "root.zig", .bytes = arch ++ "const Tag = enum { macos, linux };\n" ++ body };
+    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 47);
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ wrong, library, target }, "answer"));
-    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ wrong_os, library, target }, "answer"));
+    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 47);
 }
 
 test "comptime enum predicates and field queries follow the target alias" {

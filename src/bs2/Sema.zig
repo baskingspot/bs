@@ -68194,6 +68194,7 @@ fn platformEnumValue(s: *Sema, site: Inst.Index, arg: Inst.Ref) !?Local {
     const path, const name = switch (operand.field) {
         .endian => |order| .{ endian_path, @tagName(order) },
         .arch => |arch| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Cpu", "Arch" }), @tagName(arch) },
+        .os => |os| .{ names.Path.init(.{ .import = "std" }, &.{ "Target", "Os", "Tag" }), @tagName(os) },
         else => return null,
     };
     const ty = try s.resolveType(s.file, path, null);
