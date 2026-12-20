@@ -11,6 +11,24 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "namespace array length uses a caught call in arithmetic" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct {
+        \\    fn count(n: u8) !u8 {
+        \\        if (n == 0) return error.Empty;
+        \\        return @divCeil(n, 7);
+        \\    }
+        \\    const len = 1 + (count(16) catch unreachable);
+        \\};
+        \\export fn start() usize {
+        \\    const buf: [Packet.len]u8 = undefined;
+        \\    return buf.len;
+        \\}
+    , "start", 4);
+}
+
 test "comptime scalar arithmetic evaluates a labeled block operand" {
     var s = Session.init(gpa);
     defer s.deinit();

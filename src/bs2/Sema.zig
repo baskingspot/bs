@@ -14227,6 +14227,8 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                 }
                 // The scalar walk only resolves @backingInt of sibling enum tags.
                 if (p.tag(inst) == .backing_int and walk.tag_owner == null) break true;
+                // A catch operand keeps its call inside the block.
+                if (p.tag(inst) == .block) break true;
                 // A shifted intermediate can spill before the final result
                 // fits back into ScalarValue. Keep it in the evaluator.
                 if (inst != root) switch (p.tag(inst)) {

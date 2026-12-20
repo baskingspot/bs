@@ -12218,6 +12218,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             switch (p.tag(consumer)) {
                 .switch_block => if (p.zir.getSwitchBlock(consumer).main_operand != i.toRef()) return error.UnsupportedExpression,
                 .struct_init => if (!p.literalContains(result_ref, i.toRef(), 0)) return error.UnsupportedExpression,
+                .add, .sub, .mul, .bit_and, .bit_or, .xor => {
+                    const bin = p.zir.extraData(Inst.Bin, p.data(consumer).pl_node.payload_index).data;
+                    if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedExpression;
+                },
                 else => return error.UnsupportedExpression,
             }
         },
