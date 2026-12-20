@@ -7941,3 +7941,19 @@ test "a labeled slice initializer scopes destructured bounds and retains the bor
     try tests.checkSource(&s, head ++ "break :b input[off..][0..len];" ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const local = [_]u8{input[off], 0}; break :b local[0..len];" ++ tail, "start"));
 }
+
+test "record slice initializers check qualified scalar aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Bag = struct { words: []types.Word, count: usize };
+        \\fn bag(words: []usize) Bag { return .{ .words = words, .count = words.len }; }
+        \\export fn start() usize {
+        \\    var words = [_]usize{ 2, 42 };
+        \\    const b = bag(&words);
+        \\    return b.count;
+        \\}
+    ;
+    try tests.checkSource(&s, "const types = struct { const Word = usize; };\n" ++ source, "start", 2);
+    try testing.expectError(error.TypeMismatch, s.begin("const types = struct { const Word = isize; };\n" ++ source, "start"));
+}

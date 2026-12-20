@@ -2148,3 +2148,27 @@ test "direct imports check each alias and diagnose the defining file after rollb
     try testing.expectEqualSlices(u8, image, restored);
     try testing.expectEqual(1, s.committed.?.reused);
 }
+
+test "a contextual constructor with imported fields calls its parent's helper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Box = struct {
+        \\    const Item = struct {
+        \\        n: u8, loc: @import("loc.zig").Loc,
+        \\        fn init(n: u8) Item { return .{ .n = add(n), .loc = .{ .offset = 0 } }; }
+        \\    };
+    ;
+    const tail =
+        \\};
+        \\fn read(x: Box.Item) u8 { return x.n; }
+        \\export fn start() u8 { return read(.init(35)); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "fn add(x: u8) u8 { return x + 7; }" ++ tail },
+        .{ .path = "loc.zig", .bytes = "pub const Loc = struct { offset: usize };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "fn add(x: u8) u8 { return x + 2; }" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 37);
+}

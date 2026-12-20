@@ -843,3 +843,25 @@ test "memcpy and memmove use the same loop sizes and scratch for one byte and a 
     }
     try testing.expectEqual(sizes[0], sizes[1]);
 }
+
+test "relocating records with imported fields retains sibling slice descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Outer = struct {
+        \\    const Item = struct { name: []const u8, children: []Child, loc: @import("loc.zig").Loc };
+        \\    const Child = struct { n: usize };
+        \\};
+        \\fn relocate(comptime T: type, bytes: []u8) ?[]T {
+        \\    return @ptrCast(@alignCast(bytes));
+        \\}
+        \\export fn start() usize {
+        \\    var data = [_]usize{ 8, 0, 8, 0, 3, 8, 0, 8, 0, 39 };
+        \\    const items = relocate(Outer.Item, @ptrCast(&data)) orelse return 1;
+        \\    return items.len;
+        \\}
+        },
+        .{ .path = "loc.zig", .bytes = "pub const Loc = struct { offset: usize };" },
+    }, "start", 2);
+}

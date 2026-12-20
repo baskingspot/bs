@@ -4124,3 +4124,33 @@ test "array and direct sibling receivers call separate method specializations" {
         \\export fn start() u8 { var v: Tree = .{}; return @intCast(read(&v, 1) - 2048); }
     , "start", 5);
 }
+
+test "a factory field checks a qualified row type before using a declaration literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const bag =
+        \\pub fn Bag(T: type) type {
+        \\    return struct {
+        \\        comptime { if (@sizeOf(T) != 4) @compileError("wrong size"); }
+        \\        pub const empty: @This() = .{ .count = 0 };
+        \\        count: usize,
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Self = @This();
+        \\bag: lib.Bag(lib.Outer.Row),
+        \\export fn start() usize {
+        \\    var v: Self = .{ .bag = .empty };
+        \\    v.bag.count += 42;
+        \\    return v.bag.count;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = bag ++ "pub const Outer = struct { pub const Row = struct { n: u32 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = bag ++ "pub const Outer = struct { pub const Row = struct { n: u64 }; };";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}

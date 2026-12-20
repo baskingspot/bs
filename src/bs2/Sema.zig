@@ -5130,10 +5130,9 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             },
             .missing => {
                 if (target.explicit_container or target.fields.len != 0) return error.UnknownFunction;
-                if (e.source == null and e.factory == null) {
-                    // A result typed by a bare sibling name can reach its
-                    // method without the qualifier that supplied the parent.
-                    const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse return error.UnknownFunction).owner;
+                if (e.source == null and e.factory == null) lexical: {
+                    // A method reached through a record layout may lack its parent.
+                    const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse break :lexical).owner;
                     if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent), target.start.decl)) |index| {
                         const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), parent) orelse return error.UnknownNamespace;
                         const prefix = s.file.symbols[p.decls.getIndex(p.zir.nullTerminatedString(name)).?];
@@ -35570,6 +35569,10 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
         // A sibling or qualified element needs the declaring container's scope.
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const member, const scope = try s.fieldElementType(file, record.inst, path, &reached);
+        if (member.ref.toIndex() == null) {
+            try s.visit(reached.items);
+            break :blk .{ .scalar = try Program.Scalar.fromElementRef(member.ref) };
+        }
         // Access goes through loadRecordPointer. Initializing the descriptor
         // needs the same element identity and borrow checks as a slice argument.
         if (namespace.containerIndex(&member.file.program.zir, member.ref)) |owner| {
@@ -49026,10 +49029,17 @@ const PointerLayout = struct {
             if (field != null and child == ref and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                 var parts: [names.max_fields][]const u8 = undefined;
                 if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| descriptor: {
-                    if (try namespace.siblingDecl(&p.zir, scope, path) != null) break :descriptor;
-                    if (path.fields.len == 0) {
+                    if (path.fields.len != 0 and try namespace.siblingDecl(&p.zir, scope, path) != null) break :descriptor;
+                    if (path.fields.len == 0) nominal: {
                         if (path.start != .decl) break :descriptor;
-                        const decl = p.decls.get(path.start.decl) orelse break :descriptor;
+                        const decl = p.decls.get(path.start.decl) orelse {
+                            const owner = scope orelse break :descriptor;
+                            const ns = try namespace.lexicalScope(&p.zir, &p.decls, owner.owner, path) orelse break :descriptor;
+                            const sibling = (try namespace.siblingDecl(&p.zir, ns, path)).?;
+                            const inst = namespace.container(&p.zir, p.zir.getDeclaration(sibling)) orelse break :descriptor;
+                            if (p.data(inst).extended.opcode != .struct_decl) break :descriptor;
+                            break :nominal;
+                        };
                         _ = p.recordDecl(decl) catch {
                             // An integer alias has no record identity. Keep its actual
                             // element type so value copies retain the descriptor borrow.
@@ -50211,7 +50221,7 @@ const PointerLayout = struct {
             const argument = (try names.setCall(&p.zir, i)).argument;
             const ref = try Program.generic.operand(p.zir, i, argument[argument.len - 1]);
             const tag = if (ref.toIndex()) |idx| p.tag(idx) else null;
-            if (destination != null and (tag == null or tag == .decl_val or (tag == .ptr_type and p.data(ref.toIndex().?).ptr_type.size == .one))) {
+            if (destination != null and (tag == null or tag == .decl_val or tag == .field_ptr_load or (tag == .ptr_type and p.data(ref.toIndex().?).ptr_type.size == .one))) {
                 element = try BoundFactory.forwardedArgument(argument, s, file, scope, i, reached);
                 if (element.? == .inline_struct) {
                     const t = element.?.inline_struct.declared;
