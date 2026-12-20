@@ -43324,6 +43324,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .elem_ptr_load => blk: {
             const access = p.storeOperands(field.name);
             const list = try s.localAt(access.lhs, depth + 1) orelse return error.UnsupportedExpression;
+            if (list == .sequence and list.sequence.elem == .slice) return error.RuntimeArgument;
             if (list != .field_names) return error.UnsupportedExpression;
             const fields = list.field_names;
             const index = try s.tupleIndex(access.rhs, depth, fields.len());
@@ -65490,6 +65491,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .union_slot) return .{ .union_slot = result.union_slot };
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
+    if (result == .frozen_slice) return .{ .sequence = result.frozen_slice };
     if (result == .frozen_enums) return .{ .frozen_enums = result.frozen_enums };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .inline_packed) return result.inline_packed;
@@ -70897,6 +70899,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const result = try s.inlineVector(expanded.inline_vector, true);
         expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
     } else if (!pending.inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value and expanded != .union_slot and expanded != .comptime_record) s.values.shrinkRetainingCapacity(pending.argument_start);
+    if (pending.runtime_call and expanded == .field_names) return .{ .frozen_slice = try s.fieldNameTable(expanded.field_names) };
     return expanded;
 }
 
@@ -72766,8 +72769,6 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (g.wrapper != .plain or g.result != .ref) break :blk false;
         break :blk callee.tag(g.result.ref.toIndex() orelse break :blk false) == .vector_type;
     } else false;
-    // An ordinary call returns a runtime slice, not a comptime field name.
-    if (returns_names and ordinary) return error.RuntimeArgument;
     const narrow = fallible and call_context.dest != null and (if (spec) |g|
         g.error_set == .none
     else
@@ -73888,7 +73889,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             return .{ .function = key };
         }
         // Expansion must not make ordinary runtime arguments comptime-known.
-        const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes or kind == .inline_vector or kind == .packed_value);
+        const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes or kind == .inline_vector or kind == .packed_value or kind == .field_names);
         if (runtime_call) s.traceCall(&sig);
         // Inferred error sets belong to the function, even when a comptime
         // caller supplies a constant that selects only a successful prong.

@@ -13113,6 +13113,36 @@ const reflected_names =
     \\}
 ;
 
+test "ordinary reflected field names support runtime indexing" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn labels(comptime T: type) []const [:0]const u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| info.field_names,
+        \\        .@"union" => |info| info.field_names,
+        \\        .@"enum" => |info| info.field_names,
+        \\        .error_set => |info| info.error_names.?,
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\fn read(i: usize) u8 {
+        \\    const E = enum { a, b };
+        \\    const Errors = error{Bad};
+        \\    const U = union { x: u8, y: void };
+        \\    const S = struct { a: bool, long: u8 };
+        \\    const tags = labels(E);
+        \\    const errors = labels(Errors);
+        \\    const variants = labels(U);
+        \\    if (tags[i][0] != 'b' or errors[0][1] != 'a' or variants[i][0] != 'y') return 2;
+        \\    const names = labels(S);
+        \\    if (names.len != 2 or names[i].len != 4) return 1;
+        \\    return names[i][2];
+        \\}
+        \\export fn start() u8 { return read(1); }
+    , "start", 'n');
+}
+
 test "comptime field names select reordered and repeated heterogeneous arguments" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
