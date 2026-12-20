@@ -10093,7 +10093,16 @@ const LayoutQuery = struct {
         if (p.typeValue(ref).wordPair()) |int| return if (allow_pair) .{ .scalar = .{ .integer = int } } else q.wideElement(int);
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
-        if (q.scalar == null) if (try p.optionalElement(ref)) |elem| return elem;
+        if (q.scalar == null) {
+            if (ref.toIndex()) |i| if (q.file == q.sema.file and p.tag(i) == .optional_type) {
+                const child = try p.typeOperand(p.data(i).un_node.operand);
+                if (child.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load or p.tag(idx) == .decl_val) {
+                    const ty = try q.resolveType(child, 0);
+                    return Program.optionalScalarElement(try .fromScalar(try ty.scalar()));
+                };
+            };
+            if (try p.optionalElement(ref)) |elem| return elem;
+        }
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
             if (!ptr.passing.isSlice()) return .{ .address = try .decode(ptr) };
@@ -33338,7 +33347,9 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
             .remaining = @intCast(len -| offset),
         } };
     }
-    if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float)) {
+    if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or
+        (use == .store and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional())))
+    {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
         return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs), .alignment = proof.alignment, .local_storage = seq.local_storage } };
     }

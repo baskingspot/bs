@@ -8845,6 +8845,10 @@ pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
         }
     };
     const payload = try p.optionalPayload(ref) orelse return null;
+    return try optionalScalarElement(payload);
+}
+
+pub fn optionalScalarElement(payload: Payload) !Element {
     // The packed carrier needs room for both the payload and its tag.
     if (payload.scalar().storage() == .qword) return error.UnsupportedSignature;
     return .{ .scalar = .{ .optional = payload } };

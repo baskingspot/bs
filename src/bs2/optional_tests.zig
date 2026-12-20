@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "indexed writes preserve presence in an array of optional qualified scalars" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tokens = struct { const Index = u32; };
+        \\fn lookup(i: usize) u32 {
+        \\    var opts: [3]?Tokens.Index = @splat(null);
+        \\    opts[i] = 42;
+        \\    return opts[0] orelse opts[2].?;
+        \\}
+        \\export fn start() u32 { return lookup(2); }
+    , "start", 42);
+}
+
 test "while guard starts with an inlined iterator loop" {
     var s = Session.init(gpa);
     defer s.deinit();
