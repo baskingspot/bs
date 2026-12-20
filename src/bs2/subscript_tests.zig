@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a method lends an array of sibling records to a slice parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Table = struct {
+        \\        saved: [3]Row,
+        \\        const Row = struct { prefix: u16, weight: u4 };
+        \\        fn fill(rows: []Row) void {
+        \\            rows[rows.len - 1] = .{ .prefix = 37, .weight = 5 };
+        \\        }
+        \\        fn run(n: usize) u16 {
+        \\            var rows: [3]Row = undefined;
+        \\            fill(rows[0..n]);
+        \\            const table: Table = .{ .saved = rows };
+        \\            rows[1].prefix = 0;
+        \\            return table.saved[1].prefix + table.saved[1].weight;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u16 { return Outer.Table.run(2); }
+    , "start", 42);
+}
+
 test "fixed array pointers preserve narrow element widths and stride" {
     var s = Session.init(gpa);
     defer s.deinit();

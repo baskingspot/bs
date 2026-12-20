@@ -13460,6 +13460,21 @@ test "callback packed parameters retain their declaration and carrier" {
     }
 }
 
+test "callback binding checks inferred array contexts by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn apply(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) u8) u8 { return cb(ctx); }
+        \\export fn start() u8 { return apply([2]u4{ 3, 11 }, read); }
+        \\fn read(a:
+    ;
+    const suffix = ") u8 { return a[1]; }";
+    try tests.checkSource(&s, prefix ++ "[2]u4" ++ suffix, "start", 11);
+    inline for (.{ "[3]u4", "[2]u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+}
+
 test "callback binding checks array lengths, elements and both words of u128" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

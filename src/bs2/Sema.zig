@@ -11172,7 +11172,12 @@ const LayoutQuery = struct {
                 return q.sema.recordElement(ref) catch |err| switch (err) {
                     error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
                         const name = try p.declName(ref);
-                        if (try q.sema.caller.lookup(name) == .file) if (try q.sema.enumTarget(ref)) |e| {
+                        const binding = try q.sema.caller.lookup(name);
+                        if (binding == .sibling) {
+                            var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
+                            if (try params.siblingResult(ref)) |member| if (member == .record) break :blk .{ .record = member.record };
+                        }
+                        if (binding == .file) if (try q.sema.enumTarget(ref)) |e| {
                             _ = try e.runtimeTag();
                             break :blk .{ .enumeration = e };
                         };
@@ -44577,8 +44582,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const view = try info.namedArrayField(s, ns, ptr, offset + field.offset, true, .none) orelse return error.UnsupportedBody;
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
-                if (view.sequence.elem == .record and p.tag(rhs) == .splat and !s.locals.contains(init_field.operand)) {
-                    try s.initSplat(view.sequence, rhs, depth + 1);
+                if (view.sequence.elem == .record) {
+                    if (p.tag(rhs) == .splat and !s.locals.contains(init_field.operand)) {
+                        try s.initSplat(view.sequence, rhs, depth + 1);
+                    } else try s.copyArray(view.sequence.ptr, view.sequence.elem, info.array_len, null, init_field.operand, depth + 1);
                     continue;
                 }
                 if (view.sequence.elem != .union_storage) return error.UnsupportedBody;

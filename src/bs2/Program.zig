@@ -7424,10 +7424,8 @@ pub const Signature = struct {
                     !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
-            if (ty == .parameter) {
-                const arg = sig.instance[ty.parameter];
-                if (arg == .type_arg and arg.type_arg == .array) {
-                    const expected = arg.type_arg.array;
+            if (sig.boundArrayType(ty)) |expected| {
+                if (expected.mode == .value) {
                     if (actual.passing[i] != .array_value) return error.TypeMismatch;
                     const got = actual.parameter(i);
                     if (got.array_len != expected.ty.len or got.sentinel_bits != expected.sentinel or
@@ -7856,12 +7854,16 @@ pub const Signature = struct {
 
     pub fn boundArray(sig: *const Signature, param: generic.Parameter) ?ArrayInfo {
         if (param.is_comptime or param.optional) return null;
-        if (param.ty == .type_of) {
-            const source = sig.instance[param.ty.type_of];
+        return sig.boundArrayType(param.ty);
+    }
+
+    fn boundArrayType(sig: *const Signature, ty: generic.Type) ?ArrayInfo {
+        if (ty == .type_of) {
+            const source = sig.instance[ty.type_of];
             return if (source == .inferred_array) source.inferred_array else null;
         }
-        if (param.ty != .parameter) return null;
-        const arg = sig.instance[param.ty.parameter];
+        if (ty != .parameter) return null;
+        const arg = sig.instance[ty.parameter];
         if (arg != .type_arg) return null;
         if (arg.type_arg == .array_pointer) return arg.type_arg.array_pointer;
         if (arg.type_arg != .array) return null;
