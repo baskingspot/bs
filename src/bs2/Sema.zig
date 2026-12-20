@@ -61607,7 +61607,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
         if (s.locals.get(target.lhs)) |base| if (base.arrayValue() and base.sequence.writer == target.lhs and
-            (base.sequence.elem == .named_address or base.sequence.elem == .extended or base.sequence.elem == .wide_integer))
+            (base.sequence.elem == .named_address or base.sequence.elem == .extended or
+                (base.sequence.elem == .wide_integer and !base.sequence.elem.wide_integer.ty.isWordPair())))
         {
             const seq = base.sequence;
             const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);

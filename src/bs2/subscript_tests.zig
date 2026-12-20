@@ -787,6 +787,26 @@ test "a referenced array literal resolves a qualified enum alias" {
     , "start", 42);
 }
 
+test "inline indexed multiplication updates both words of each element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn scale(a: u128, b: u128) u8 {
+        \\    var r: [2]u128 = undefined;
+        \\    r[0] = a;
+        \\    r[1] = b;
+        \\    comptime var i = 0;
+        \\    inline while (i < 2) : (i += 1) {
+        \\        r[i] *= 2;
+        \\    }
+        \\    return if (r[0] == 0x2469_0000000000000006 and r[1] == 0x68ac_000000000000000a) 42 else 1;
+        \\}
+        \\export fn main() u8 { return scale(0x1234_8000000000000003,
+    ;
+    try run(&s, prefix ++ "0x3456_0000000000000005); }", .{ .exited = 42 });
+    try run(&s, prefix ++ "0x8000000000000000_0000000000000000); }", .{ .signal = .ILL });
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();
