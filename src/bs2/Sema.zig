@@ -264,13 +264,31 @@ const Sequence = struct {
 
     // Check the coerced stores, including values folded from layout queries.
     fn knownArrayStores(seq: Sequence, s: *const Sema) !bool {
+        var words: usize = 1;
+        if (seq.elem == .record) {
+            words = 0;
+            for (seq.elem.record.fields) |field| {
+                if (field.fixed) return false;
+                words += switch (field.ty) {
+                    .scalar => |ty| if (ty.zeroBit() or ty.layout().size > 8) return false else @as(usize, 1),
+                    .tag => 1,
+                    .slice => |slice| if (slice.writable or slice.optional or !slice.elem.same(.byte)) return false else @as(usize, 2),
+                    else => return false,
+                };
+            }
+        }
         var count: usize = 0;
         for (s.values.items[seq.ptr..seq.len]) |v| {
             if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
-            if (s.values.items[v.kind.store.value].kind != .constant) return false;
+            const input = s.values.items[v.kind.store.value].kind;
+            if (input != .constant) {
+                if (seq.elem != .record or input != .data) return false;
+                const dep = s.bindings.items[input.data].dependency;
+                if (dep.kind != .string or dep.kind.string != .literal) return false;
+            }
             count += 1;
         }
-        return count == try seq.fixedLen(s) + @as(usize, @intFromBool(seq.sentinel != null));
+        return count == words * try seq.fixedLen(s) + @as(usize, @intFromBool(seq.sentinel != null));
     }
 
     fn constStringPointer(seq: Sequence) bool {
@@ -67756,10 +67774,12 @@ const ArgumentBinding = struct {
                         const array_type = try p.arrayType(ty.toRef());
                         if (try query.length(array_type.len, 0) != array.operands.len) return error.ArrayLengthMismatch;
                         const elem = try query.storageElement(array_type.elem_type, array_type.sentinel == .none);
-                        if (elem != .scalar) return error.UnsupportedSignature;
-                        const value = try s.immutableArray(.literal(elem, array.operands, try query.sentinel(array_type, 0)), depth + 1);
-                        if (value.sequence.local_storage) return error.RuntimeArgument;
-                        return named.inlineLocal(index, value);
+                        if (elem != .record) {
+                            if (elem != .scalar) return error.UnsupportedSignature;
+                            const value = try s.immutableArray(.literal(elem, array.operands, try query.sentinel(array_type, 0)), depth + 1);
+                            if (value.sequence.local_storage) return error.RuntimeArgument;
+                            return named.inlineLocal(index, value);
+                        }
                     };
                 }
                 if (p.tag(idx) == .struct_init and (g.result == .type_call or (g.result == .ref and g.result.ref == .type_type))) {
@@ -67866,6 +67886,11 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (param.is_comptime and value != .tuple) {
+            if (value.arrayValue() and value.sequence.elem == .record) {
+                const seq = value.sequence;
+                if (seq.writer != .none or seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
+                return named.inlineLocal(index, value);
+            }
             if (value == .open_void or (value == .fallible and value.fallible.ty == .error_void)) {
                 const status = if (value == .open_void) value.open_void.ref else value.fallible.value;
                 if (s.values.items[status].kind != .constant) return error.RuntimeArgument;

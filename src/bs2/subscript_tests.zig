@@ -723,6 +723,31 @@ test "a reflected name subrange copies descriptors without changing the original
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "4" ++ suffix, "start"));
 }
 
+test "a comptime anytype argument retains tuple array fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Tag = enum { a, b, c };
+        \\const Pair = struct { []const u8, Tag };
+        \\inline fn score(comptime rows: anytype) u32 {
+        \\    return @intCast(rows[1][0].len + @intFromEnum(rows[0][1]));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn probe() u32 {
+        \\    const rows = [_]Pair{ .{ "abc", .c }, .{ "x", .b } };
+        \\    return score(rows) + score([_]Pair{ .{ "q", .a }, .{ "four", .c } });
+        \\}
+    , "probe", 7);
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++
+        \\fn run(tag: Tag) u32 {
+        \\    const rows = [_]Pair{ .{ "abc", tag }, .{ "x", .b } };
+        \\    return score(rows);
+        \\}
+        \\export fn probe() u32 { return run(.c); }
+    , "probe"));
+}
+
 test "inline tuple array initializers match the element type structurally" {
     var s = Session.init(gpa);
     defer s.deinit();
