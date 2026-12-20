@@ -71,6 +71,40 @@ test "a returned record gives an indexed byte cast its pointer field type" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "&bytes[offset]" ++ tail, "start"));
 }
 
+test "a many pointer defaults to a sibling array view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Buffer = struct {
+        \\    const Word = usize;
+        \\    items: [*]Word = empty,
+        \\    const data = [_]Word{ 13, 42, undefined };
+        \\    const empty =
+    ;
+    const body =
+        \\    fn reset(self: *Buffer) void { self.items = empty; }
+        \\};
+        \\export fn start() usize {
+        \\    var b = Buffer{};
+        \\    const first = b.items[0];
+        \\    b.items = undefined;
+        \\    b.reset();
+        \\    return first + b.items[0];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "@constCast(data[1..2]);" ++ body, "start", 84);
+    try tests.checkSource(&s, prefix ++ "@constCast(data[0..2]);" ++ body, "start", 26);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "data[0..2];" ++ body, "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "@constCast(data[0..4]);" ++ body, "start"));
+    try tests.checkSource(&s,
+        \\const Buffer = struct {
+        \\    items: [*]u16 = @constCast(data[1..]),
+        \\    const data = [_]u16{ 9, 41 };
+        \\};
+        \\export fn start() u16 { const b = Buffer{}; return b.items[0]; }
+    , "start", 41);
+}
+
 test "a value receiver copies a many pointer independently of its default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

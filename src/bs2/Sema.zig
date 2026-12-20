@@ -9602,6 +9602,8 @@ const LayoutQuery = struct {
         const len = try q.length(ty.len, 0);
         if (q.scalar) |ctx| if (ctx.owner) |source| {
             if (ty.sentinel == .none) if (source.enclosing) |scope| {
+                if (try p.siblingIntegerElement(scope.owner, ty.elem_type)) |elem|
+                    return .{ .elem = elem, .len = len, .sentinel = null };
                 if (try p.siblingRecord(scope.owner, ty.elem_type)) |record|
                     return .{ .elem = .{ .record = record }, .len = len, .sentinel = null };
             };
@@ -23319,6 +23321,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (found == .sibling) {
                 if (try s.memberType(p, s.caller.enclosing.?, found.sibling)) |ty| return ty;
                 const decl = p.zir.getDeclaration(found.sibling);
+                if (try s.declaredSequence(found, depth)) |seq| return seq;
                 if (try s.addressConstant(null, decl)) |value| return value;
                 if (decl.type_body) |body| if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null) {
                     if (try constantSplat(p, decl)) |root| {
@@ -23332,7 +23335,7 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (try s.declaredFunctions(found.file)) |functions| return functions;
-                if (try s.declaredSequence(found.file, depth)) |seq| return seq;
+                if (try s.declaredSequence(found, depth)) |seq| return seq;
                 if (try p.constantEnumLiteral(decl)) |literal| {
                     try s.reads.append(s.arena, .declSource(p, found.file));
                     return .{ .enum_literal = literal };
@@ -23527,7 +23530,11 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     return value;
                 }
                 if (value != .sequence) return error.TypeMismatch;
-                _ = try value.sequence.sliceInfo(s);
+                if (value.sequence.array_ptr) {
+                    _ = try value.sequence.arrayInfo(s);
+                } else {
+                    _ = try value.sequence.sliceInfo(s);
+                }
                 value.sequence.writer = ref;
                 return value;
             }
@@ -25574,17 +25581,40 @@ fn declaredVector(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     return value;
 }
 
+// A fixed slice, optionally under @constCast, still denotes an array
+// pointer. Only replay pure address arithmetic from an initializer.
+fn arrayViewBody(p: *const Program, body: []const Inst.Index, root: Inst.Index) bool {
+    const view = if (p.tag(root) == .extended) blk: {
+        const ext = p.data(root).extended;
+        if (ext.opcode != .ptr_cast_no_dest) return false;
+        break :blk p.zir.extraData(Inst.UnNode, ext.operand).data.operand.toIndex() orelse return false;
+    } else root;
+    if (p.tag(view) != .slice_start and p.tag(view) != .slice_end) return false;
+    for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+        .decl_ref, .ref, .ptr_type, .int, .ptr_from_int, .as_node, .slice_start, .slice_end => {},
+        .extended => if (part != root) return false,
+        else => return false,
+    };
+    return true;
+}
+
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
-fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
+fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local {
     const p = &s.file.program;
-    const decl = p.decls.values()[index];
+    const decl = switch (found) {
+        .file => |index| p.decls.values()[index],
+        .sibling => |index| p.zir.getDeclaration(index),
+        .missing => return null,
+    };
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
-    if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(index, depth);
-    const slice = p.tag(root) == .slice_start or p.tag(root) == .slice_end;
+    const slice = arrayViewBody(p, body, root);
+    if (found == .sibling and !slice) return null;
+    if (slice and decl.type_body != null) return null;
+    if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(found.file, depth);
     const dest = if (decl.type_body) |ty| blk: {
         const annotation = p.result(ty) catch return null;
         if (annotation.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
@@ -25597,7 +25627,7 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
             const from = p.decls.getIndex(try p.declName(source)) orelse return null;
             const vector = try s.declaredVector(from, depth) orelse return null;
             try p.checkDecl(decl);
-            try s.reads.append(s.arena, .declSource(p, index));
+            try s.reads.append(s.arena, .declSource(p, found.file));
             const value = try s.checkArrayValue(annotation, vector);
             return value;
         };
@@ -25606,24 +25636,18 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
         if (ptr.elem != .u8_type or !ptr.passing.isMany() or ptr.passing.isC()) return null;
         break :blk ptr.passing;
     } else null;
-    if (slice and dest != null) return null;
     if (!slice and dest == null) switch (p.tag(root)) {
         .tag_name, .error_name, .type_name => {},
         else => return null,
     };
-    // Replay only pure address arithmetic. Keep literal data on bindData's path.
-    for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
-        .decl_ref => {},
-        .import, .field_ptr => if (p.tag(root) != .type_name) return null,
-        .ref => if (!slice and p.tag(root) != .type_name) return null,
+    if (!slice) for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+        .import, .field_ptr, .ref => if (p.tag(root) != .type_name) return null,
         .extended => if (p.tag(root) != .type_name or !names.isThis(&p.zir, part.toRef())) return null,
-        .ptr_type, .int, .ptr_from_int, .as_node, .slice_start, .slice_end => if (!slice) return null,
-        .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name, .type_name => if (slice) return null,
+        .decl_ref, .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name, .type_name => {},
         else => return null,
     };
     if (depth >= 64) return error.ExpressionTooDeep;
     try p.checkDecl(decl);
-    try s.reads.append(s.arena, .declSource(p, index));
     const baseline = s.baseline;
     defer s.baseline = baseline;
     s.baseline = decl.src_node;
@@ -25631,9 +25655,12 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     // file even when a method reads the resulting string.
     const enclosing = s.caller.enclosing;
     defer s.caller.enclosing = enclosing;
-    s.caller.enclosing = null;
+    if (found == .file) {
+        try s.reads.append(s.arena, .declSource(p, found.file));
+        s.caller.enclosing = null;
+    } else try s.visit(&.{});
     if (slice) {
-        const result = try s.lowerSubscript(root, depth + 1);
+        const result = try s.infer(ref, depth + 1, null);
         if (result == .qualified_address and result.qualified_address.peer.facts.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
         if (result != .sequence or !result.sequence.array_ptr or try s.staticAddress(result.sequence.ptr) == null) return error.RuntimeArgument;
         return result;
@@ -27540,9 +27567,9 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             const name = try p.declName(base);
             const found = try s.caller.lookup(name);
             if (try s.declaredFieldList(found, depth)) |list| break :blk list;
+            if (found == .file) if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
+            if (try s.declaredSequence(found, depth)) |seq| break :blk seq;
             if (found == .file) {
-                if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
-                if (try s.declaredSequence(found.file, depth)) |seq| break :blk seq;
                 if (p.tag(inst) == .decl_ref) if (try s.numericAddress(found.file)) |addr| break :blk addr;
                 const decl = p.decls.values()[found.file];
                 if (p.tag(inst) == .decl_ref and decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
@@ -37469,6 +37496,32 @@ fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, 
     return value.record;
 }
 
+fn manyDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field, depth: u32) !ir.Ref {
+    if (!record.fileOwned() or !std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedBody;
+    const p = &s.file.program;
+    const enclosing = s.caller.enclosing;
+    defer s.caller.enclosing = enclosing;
+    s.caller.enclosing = if (record.inst == .main_struct_inst) null else .{
+        .owner = record.inst,
+        .prefix = try s.symbols.print("{s}:{s}", .{ record.file, record.name }),
+        .source = null,
+        .factory = null,
+    };
+    const body = field.default_body.?;
+    const ref = try p.result(body);
+    const root = ref.toIndex() orelse return error.UnsupportedBody;
+    if (!arrayViewBody(p, body, root) and (body.len != 2 or p.tag(root) != .decl_val)) return error.UnsupportedBody;
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = record.baseline;
+    // The view's bounds and qualifiers belong to the declaring namespace,
+    // not to the caller's data binding. Revisit them on edits.
+    try s.visit(&.{});
+    const ptr = (try s.manyArgument(ref, field.ty.many, depth)).slice_ptr.ptr;
+    if (try s.staticAddress(ptr) == null) return error.RuntimeArgument;
+    return ptr;
+}
+
 fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32) !bool {
     var borrows_local = false;
     var initialized = fields.len;
@@ -37747,6 +37800,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden) continue;
             const value = try s.dataAddress(binding);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            initialized += 1;
+            continue;
+        }
+        if (field.ty == .many) {
+            const value = try s.manyDefault(record, field, depth);
+            if (overridden) continue;
+            try s.storeWord(ptr, usize_type, offset + field.offset, value);
             initialized += 1;
             continue;
         }
@@ -45516,7 +45576,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .{ .record = elem.record } };
         }
         const value = if (intermediate) f.value else try f.sliceType(s);
-        if (value == .record or (value == .slice and (!intermediate or !value.slice.optional))) {
+        if (value == .record or (!intermediate and value == .many) or (value == .slice and (!intermediate or !value.slice.optional))) {
             if (ptr.optional) return error.TypeMismatch;
             if (f.field.raw.fixed or f.field.underaligned) return error.UnsupportedBody;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = value };

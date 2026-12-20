@@ -379,14 +379,20 @@ pub fn siblingManyField(p: *const Program, owner: Inst.Index, field: aggregate.F
     if (body.len != 3 or p.tag(body[0]) != .decl_val or body[1].toRef() != field.ty or p.tag(body[1]) != .ptr_type) return null;
     const ptr = (pointer.decode(&p.zir, field.ty) catch return null) orelse return null;
     if ((ptr.passing != .many and ptr.passing != .mutable_many) or ptr.elem != body[0].toRef()) return null;
-    const index = try p.signatureMember(.{ .owner = owner, .scope = .file }, ptr.elem) orelse return null;
+    const elem = try p.siblingIntegerElement(owner, ptr.elem) orelse return null;
+    return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
+}
+
+pub fn siblingIntegerElement(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?Element {
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const index = try p.signatureMember(.{ .owner = owner, .scope = .file }, ref) orelse return null;
     const decl = p.zir.getDeclaration(index);
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const alias = decl.value_body orelse return null;
     if (alias.len != 1) return null;
     try p.checkDecl(decl);
     const int = intType(try p.result(alias)) catch return null;
-    return .{ .many = .{ .elem = .{ .scalar = .{ .integer = int } }, .passing = ptr.passing } };
+    return .{ .scalar = .{ .integer = int } };
 }
 
 fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
