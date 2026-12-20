@@ -17196,8 +17196,8 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
 }
 
 fn callSetName(s: *Sema, call: Emitted) ![]const u8 {
-    if (call.ty.errors()) |set| return s.errorSetName(set.explicit());
     if (call.expanded_set) |origin| return origin.spell(s);
+    if (call.ty.errors()) |set| return s.errorSetName(set.explicit());
     if (call.binding == null) return "anyerror";
     return try s.inferredSetName(call) orelse "anyerror";
 }
@@ -80005,8 +80005,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     };
     if (expanded == .terminated) return expanded;
     if (expanded == .emitted) {
-        // An expanded call has no binding to identify the inferred set.
-        if (call_context.names != null and pending.info.inferred_error_set and pending.instance.len == 0) {
+        // Collecting status codes for a saved result does not give its
+        // inferred set an explicit name. Expansion leaves no binding to query.
+        if (pending.codes != null and pending.info.inferred_error_set and pending.instance.len == 0) {
             const origin = try s.arena.create(SetOrigin);
             origin.* = .init(pending.decl);
             expanded.emitted.expanded_set = origin;
@@ -82312,7 +82313,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var codes = if (fallible or forward_error) call_context.names else null;
     // A saved result may be captured later. The ordinary inferred ABI
     // collapses failures to one status, so collect the exits before binding it.
-    if (call_context.local_result and codes == null and spec == null and sig.result == .error_tagged and sig.result.errors() == null) {
+    if (call_context.local_result and codes == null and spec == null and sig.result.errors() == null and
+        (sig.result == .error_tagged or sig.result == .error_scalar))
+    capture: {
+        if (sig.result == .error_scalar) {
+            if (decl.decl.linkage != .normal) break :capture;
+            const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
+            if (!callee.zir.getFnInfo(func).inferred_error_set) break :capture;
+        }
         codes = try s.arena.create(ErrorNames);
         codes.?.* = .empty;
     }

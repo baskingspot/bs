@@ -7980,6 +7980,38 @@ test "unbraced try guards preserve C integer types and propagate only taken erro
     , "start", 42);
 }
 
+test "anytype forwards a saved inferred byte error union alongside anyerror" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) !u8 {
+        \\    if (n == 0) return error.Short;
+        \\    if (n == 1) return error.Empty;
+        \\    return n;
+        \\}
+        \\fn check(expected: anyerror, result: anytype) !void {
+        \\    if (result) |n| {
+        \\        if (n == 37) return error.Found;
+        \\        return error.BadByte;
+        \\    } else |err| {
+        \\        if (expected != err) return error.Wrong;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const short = read(0);
+        \\    const bad = read(1);
+        \\    const good = read(37);
+        \\    check(error.Short, short) catch return 5;
+        \\    check(error.Empty, bad) catch return 1;
+        \\    check(error.Other, bad) catch |err| {
+        \\        if (err != error.Wrong) return 2;
+        \\        check(error.Empty, good) catch |e| return if (e == error.Found) 42 else 3;
+        \\    };
+        \\    return 4;
+        \\}
+    , "start", 42);
+}
+
 test "a fixed anyerror parameter keeps its identity across calls to one generic instance" {
     var s = Session.init(gpa);
     defer s.deinit();
