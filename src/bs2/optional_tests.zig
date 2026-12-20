@@ -2427,6 +2427,21 @@ test "optional pointer captures resolve fields of a same-file record" {
     , "start", 15);
 }
 
+test "passing an unwrapped optional record checks presence before the call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Pair = struct { a: u8, b: u8 };
+        \\fn pair(n: u8) ?Pair {
+        \\    if (n == 0) return null;
+        \\    return .{ .a = n, .b = 5 };
+        \\}
+        \\fn sum(p: Pair) u8 { return p.a + p.b; }
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return sum(pair(37).?); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return sum(pair(0).?); }", "start", error.ReachedUnreachable);
+}
+
 test "unwrapped record pointer arguments retain identity and write access" {
     var s = Session.init(gpa);
     defer s.deinit();

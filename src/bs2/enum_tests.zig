@@ -184,6 +184,46 @@ test "qualified enum slices preserve tag values during iteration" {
     , "start", 0);
 }
 
+test "qualified enum slices retain their stride through nested fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct { const Tag = enum(u16) { first = 513, last = 7, _ }; };
+        \\const Frame = struct {
+        \\    header: Header,
+        \\    const Header = struct { tags: []const Packet.Tag };
+        \\};
+        \\fn score(tags: []const Packet.Tag) usize {
+        \\    const frame: Frame = .{ .header = .{ .tags = tags } };
+        \\    var result: usize = 0;
+        \\    for (frame.header.tags, 0..) |tag, i| {
+        \\        const weight: usize = if (i == frame.header.tags.len - 1) 2 else 1;
+        \\        result += @backingInt(tag) * weight;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return @intFromBool(score(&.{ .first, .last }) != 527); }
+    , "start", 0);
+}
+
+test "pointers to enum arrays preserve tag identity across a mutable and a const loan" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u32) { first = 13, second = 42, _ }; };
+        \\fn score(a: *const [2]Node.Index) u8 { return @intCast(@backingInt(a[1])); }
+        \\fn fill(buf: *[2]Node.Index) u8 {
+        \\    buf[0] = .first;
+        \\    buf[1] = .second;
+        \\    return score(buf);
+        \\}
+        \\export fn start() u8 {
+        \\    var buffer: [2]Node.Index = undefined;
+        \\    return fill(&buffer);
+        \\}
+    , "start", 42);
+}
+
 test "qualified enum slice results retain their stride and tag identity" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -194,6 +234,19 @@ test "qualified enum slice results retain their stride and tag identity" {
         \\    const a = tail(&.{ .first, .second });
         \\    if (a.len != 1) return 2;
         \\    return @intCast(@intFromEnum(a[0]));
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u32) { first = 13, second = 42, _ }; };
+        \\fn tail(a: []const Node.Index, yes: bool) ?[]const Node.Index {
+        \\    if (!yes) return null;
+        \\    return a[1..];
+        \\}
+        \\export fn start() u8 {
+        \\    if (tail(&.{ .first, .second }, false) != null) return 1;
+        \\    const a = tail(&.{ .first, .second }, true).?;
+        \\    if (a.len != 1) return 2;
+        \\    return @intCast(@backingInt(a[0]));
         \\}
     , "start", 42);
 }

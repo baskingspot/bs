@@ -7136,8 +7136,22 @@ pub const Signature = struct {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             break :blk try resolver.namedDimension(array.len);
         } else try dimension(sig.instance, p, array.params, array.len, 0);
-        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
+        if (@TypeOf(resolver) != @TypeOf(null) and array.mode != .value) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
+            const ty = try resolver.signatureType(array.elem);
+            if (ty == .integer) return sig.arrayParameter(index, try .init(ty.integer, len), array.mode);
+            if (ty != .enum_type) return error.UnsupportedSignature;
+            _ = try ty.enum_type.runtimeTag();
+            const elem: Element = .{ .enumeration = ty.enum_type };
+            _ = try elem.layout().array(len);
+            const shape = try resolver.sema.symbols.create(NestedArray);
+            shape.* = .{ .elem = elem, .len = len };
+            sig.nested_arrays.set(index);
+            sig.aggregate_info[index] = .{ .nested_array = shape };
+            sig.passing[index] = if (array.mode == .writable) .mutable_array else .const_array;
+            return;
+        };
+        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count, resolver), array.mode);
         var child = array.elem;
         var leaf: ?u32 = null;
         var rows: ?u32 = null;
@@ -9114,7 +9128,14 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     if (ptr.passing.isSlice()) {
         // Only the private parameter ABI carries a separate presence word.
         if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
-        const elem: Element = if (parameter != null and ptr.elem.toIndex() != null) blk: {
+        const elem: Element = if (ptr.elem.toIndex()) |index| blk: {
+            if (parameter == null) {
+                if (@TypeOf(resolver) == @TypeOf(null) or ptr.passing != .slice or !p.namedSignatureType(index)) return error.UnsupportedSignature;
+                const ty = try resolver.signatureType(ptr.elem);
+                if (ty != .enum_type) return error.UnsupportedSignature;
+                _ = try ty.enum_type.runtimeTag();
+                break :blk .{ .enumeration = ty.enum_type };
+            }
             const item = try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
             if (item != .record) return error.UnsupportedSignature;
             break :blk item;

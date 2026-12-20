@@ -34384,6 +34384,13 @@ fn ordinaryUnionElement(s: *Sema, file: *const Files.File, owner: Inst.Index) !P
     return .{ .union_storage = elem };
 }
 
+fn enumSliceElement(s: *Sema, file: *const Files.File, scope: names.Container, member: Files.MemberType, index: Inst.Index) !Program.Element {
+    const name = try PointerLayout.siblingEnumName(s, file, scope, member, index);
+    const e = try s.fileEnum(member.file, index, name);
+    _ = try e.runtimeTag();
+    return .{ .enumeration = e };
+}
+
 fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType, use: enum { init, access }) !Program.Record.FieldType {
     if (ty == .optional_many and use == .access) {
         const ptr = ty.optional_many;
@@ -34415,10 +34422,15 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
         // A sibling or qualified element needs the declaring container's scope.
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const member = try s.files.memberType(s.arena, file, .{ .owner = record.inst, .scope = .file }, path, &reached, &origin);
+        const scope: names.Container = .{ .owner = record.inst, .scope = .file };
+        const member = try s.files.memberType(s.arena, file, scope, path, &reached, &origin);
         // Access goes through loadRecordPointer. Initializing the descriptor
         // needs the same element identity and borrow checks as a slice argument.
-        if (namespace.ownerIndex(&member.file.program.zir, member.ref)) |owner| {
+        if (namespace.containerIndex(&member.file.program.zir, member.ref)) |owner| {
+            if (member.file.program.data(owner).extended.opcode == .enum_decl) {
+                try s.visit(reached.items);
+                break :blk try s.enumSliceElement(file, scope, member, owner);
+            }
             if (member.file.program.data(owner).extended.opcode == .union_decl) {
                 if (use != .init or !slice.writable or member.file.program.zir.getUnionDecl(owner).kind != .auto) return .layout_only;
                 try s.visit(reached.items);
@@ -49342,24 +49354,29 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
     const path = try names.read(&p.zir, ptr.elem, null, &fields);
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
-    const member = try s.files.memberType(s.arena, file, .{ .owner = ns.container, .scope = .file }, path, &reached, &origin);
+    const scope: names.Container = .{ .owner = ns.container, .scope = .file };
+    const member = try s.files.memberType(s.arena, file, scope, path, &reached, &origin);
     const child = &member.file.program;
-    const index = namespace.ownerIndex(&child.zir, member.ref) orelse return null;
+    const index = namespace.containerIndex(&child.zir, member.ref) orelse return null;
+    const opcode = child.data(index).extended.opcode;
+    if (opcode == .opaque_decl or (many and opcode == .enum_decl)) return null;
     if (isPacked(child, member.ref)) return error.UnsupportedSignature;
-    if (many and child.data(index).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+    if (many and opcode != .struct_decl) return error.UnsupportedSignature;
     const writable = ptr.passing == .mutable_slice;
     const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset } } });
     const len = if (many) null else try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = base, .offset = offset + 8 } } });
-    if (child.data(index).extended.opcode == .union_decl) {
+    if (opcode == .union_decl) {
         try s.visit(reached.items);
         var slot = try s.unionSlot(try s.namedUnion(member.file, index), addr);
         if (alignment) |a| if (a.toByteUnits() < slot.storage.layout.alignment) return error.TypeMismatch;
         slot.writable = writable;
         return .{ .union_array = .{ .first = slot, .len = len.?, .view = true } };
     }
-    const record = try child.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return error.UnsupportedSignature;
+    const elem: Program.Element = if (opcode == .enum_decl)
+        try s.enumSliceElement(file, scope, member, index)
+    else
+        .{ .record = try child.recordType(index) orelse try PointerLayout.valueRecord(s, member.container(s.files, index), &reached) orelse return error.UnsupportedSignature };
     try s.visit(reached.items);
-    const elem: Program.Element = .{ .record = record };
     if (underaligned(elem, alignment)) return error.TypeMismatch;
     if (many) return .{ .slice_ptr = .{ .elem = elem, .ptr = addr, .writable = ptr.passing.isMutableMany(), .local_storage = local } };
     return .{ .sequence = .{
@@ -63349,7 +63366,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
-        .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),
+        .optional_payload_safe, .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
