@@ -9199,6 +9199,7 @@ pub const Signature = struct {
 
     fn resolveSliceResult(sig: *const Signature, spec: generic.Signature) !Result.Slice {
         const slice = spec.result.slice;
+        if (slice.is_volatile) return sig.resolveSlice(slice);
         const elem = sig.instance[slice.parameter orelse return sig.resolveSlice(slice)];
         if (slice.sentinel == null and elem == .inline_enum) return .{
             .elem = .{ .enumeration = elem.inline_enum },
@@ -9233,6 +9234,10 @@ pub const Signature = struct {
 
     fn resolveSlice(sig: *const Signature, slice: generic.Slice) !Result.Slice {
         if (slice.is_volatile) {
+            if (slice.parameter) |i| if (boundRecord(sig.instance[i])) |record| {
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                return .{ .elem = .{ .record = record }, .passing = .forSlice(!slice.writable, false), .is_volatile = true };
+            };
             const int = if (slice.parameter) |i| switch (sig.instance[i]) {
                 .type_arg => |ty| try ty.integer(),
                 else => return error.UnsupportedSignature,

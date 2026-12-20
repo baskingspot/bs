@@ -38207,21 +38207,22 @@ fn laneAddress(s: *Sema, seq: Sequence, access: Inst.Ref, target: Inst.Bin, dept
     } };
 }
 
-fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !Pointer {
+fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !FieldAddress {
     const peer = addr.peer;
-    if (!peer.facts.is_volatile or peer.facts.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
+    if (!peer.facts.is_volatile or peer.facts.allow_zero) return error.UnsupportedExpression;
+    if (peer.elem != .record and (peer.elem != .scalar or peer.elem.scalar != .integer)) return error.UnsupportedExpression;
     const index = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
     if (peer.facts.kind != .many) {
         const len = addr.slice_len orelse try s.coerce(.{ .literal = peer.facts.len orelse return error.UnsupportedExpression }, usize_type);
         try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, len);
     }
     return .{
-        .ty = peer.elem.scalar.integer,
+        .elem = peer.elem,
         .ptr = try s.indexPtr(addr.ptr, index, peer.elem.layout().size),
         .writable = peer.facts.writable,
         .is_volatile = true,
-        .field_alignment = s.offsetProof(peer.facts.alignment, false, peer.elem, index).alignment,
-        .local_storage = peer.facts.local_storage,
+        .alignment = s.offsetProof(peer.facts.alignment, false, peer.elem, index).alignment,
+        .local = peer.facts.local_storage,
     };
 }
 
@@ -38246,7 +38247,9 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .qualified_address) {
         if (use != .borrow and !base.qualified_address.peer.facts.writable) return error.TypeMismatch;
-        return .{ .integer = try s.volatileElement(base.qualified_address, target.rhs, depth) };
+        const addr = try s.volatileElement(base.qualified_address, target.rhs, depth);
+        if (addr.elem == .record) return if (purpose == .store) .{ .field = addr } else error.UnsupportedExpression;
+        return .{ .integer = addr.value().pointer };
     }
     if (base == .record and base.record.ty.kind == .tuple and (use == .store or use == .borrow)) {
         const fields = base.record.ty.fields;
@@ -51705,8 +51708,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         return s.stringAt(if (base == .process) base.process.ptr else base.many_string, index, env);
     }
-    if (base == .qualified_address and op == .elem_ptr_load)
-        return s.loadPointer(try s.volatileElement(base.qualified_address, start_ref, depth));
+    if (base == .qualified_address and op == .elem_ptr_load) {
+        const addr = try s.volatileElement(base.qualified_address, start_ref, depth);
+        if (addr.elem != .record) return s.loadPointer(addr.value().pointer);
+        const ptr = try s.stackSpace(addr.elem.record.layout);
+        try s.volatileRecord(addr.elem.record, ptr, addr.ptr, .read);
+        return .{ .record = .{ .ty = addr.elem.record, .ptr = ptr } };
+    }
     if (base == .qualified_address and op == .slice_start and base.qualified_address.peer.facts.kind == .array) {
         if (s.knownInt(try s.expression(start_ref, depth + 1, usize_type)) != 0) return error.UnsupportedExpression;
         return base;
@@ -53298,7 +53306,10 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     if (dest == .qualified_address and p.tag(inst) == .memset) {
         const seq = try s.volatileSequence(dest.qualified_address, bin.lhs);
         if (seq.writer == .none) return error.TypeMismatch;
-        const fill = try s.scalarValue(seq.elem.scalar, bin.rhs, 0);
+        const fill = if (seq.elem == .record)
+            try s.recordArgument(try s.recordInput(inst, bin.rhs, seq.elem, 0))
+        else
+            try s.scalarValue(seq.elem.scalar, bin.rhs, 0);
         return s.memoryLoop(seq, .{ .volatile_fill = fill }, false);
     }
     if (dest == .array_snapshot and (p.tag(inst) == .memcpy or p.tag(inst) == .memset)) {
@@ -53522,6 +53533,8 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
         try s.comptimeMove(ptr, try s.elementPtr(input.copy, at), layout.size);
     } else if (seq.elem == .slice and input == .copy) {
         try s.snapshotArray(ptr, try s.elementPtr(input.copy, at), .{ .integer = usize_type }, 2);
+    } else if (seq.elem == .record and input == .volatile_fill) {
+        try s.volatileRecord(seq.elem.record, ptr, input.volatile_fill, .write);
     } else if (seq.elem != .scalar) {
         const src = if (input == .fill) input.fill else try s.elementPtr(input.copy, at);
         if (temp) |tmp| try s.copyToFreshArray(tmp, src, layout.size);
@@ -55142,6 +55155,28 @@ fn copyVariant(s: *Sema, dest: ir.Ref, src: ir.Ref, layout: Layout) !void {
     for (s.values.items[first..]) |*item| if (item.kind == .load) {
         item.kind.load.union_word = true;
     };
+}
+
+// One side is a private snapshot. Access each scalar at its own width,
+// without treating padding as an initialized field or a device register.
+fn volatileRecord(s: *Sema, ty: *const Program.Record, dst: ir.Ref, src: ir.Ref, access: enum { read, write }) !void {
+    for (ty.fields) |field| {
+        if (field.fixed or field.ty == .void_value) continue;
+        const scalar = switch (field.ty) {
+            .scalar => |scalar| scalar,
+            .array => |a| try a.scalar(),
+            else => return error.UnsupportedBody,
+        };
+        if (scalar.zeroBit()) continue;
+        if (scalar != .integer or scalar.integer.bits() > 64) return error.UnsupportedBody;
+        const count = if (field.ty == .array) field.ty.array.count() else 1;
+        if (count > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+        for (0..count) |i| {
+            const offset: u32 = @intCast(field.offset + i * scalar.layout().size);
+            const value = try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = src, .offset = offset, .is_volatile = access == .read } } });
+            _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = dst, .offset = offset, .value = value, .is_volatile = access == .write } } });
+        }
+    }
 }
 
 fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
@@ -60822,6 +60857,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (addr == .field and addr.field.elem == .record) {
+            if (addr.field.is_volatile) {
+                const ty = addr.field.elem.record;
+                const src = try s.recordArgument(try s.recordOperand(store.rhs, ty, 0));
+                return s.volatileRecord(ty, addr.field.ptr, src, .write);
+            }
             // Copy directly from a borrowed pointee, including inactive union
             // payloads and undefined array tails. Snapshot before overwriting.
             const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
@@ -73802,7 +73842,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             if (aggregateSliceElement(peer.elem) and !peer.facts.optional and peer.facts.sentinel == null) {
                 return aggregatePointerType(peer.elem, peer.facts.size(), peer.facts.len, .{
                     .is_const = !peer.facts.writable,
-                    .is_volatile = false,
+                    .is_volatile = peer.facts.is_volatile,
                     .allow_zero = peer.facts.allow_zero,
                     .alignment = peer.facts.alignment,
                 });
@@ -87961,7 +88001,7 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
 // Keep the borrow when projecting a descriptor, including for @volatileCast.
 fn volatileSequence(s: *Sema, addr: @FieldType(Local, "qualified_address"), ref: Inst.Ref) !Sequence {
     const facts = addr.peer.facts;
-    if (addr.peer.elem != .scalar or addr.peer.elem.scalar != .integer) return error.UnsupportedExpression;
+    if (addr.peer.elem != .record and (addr.peer.elem != .scalar or addr.peer.elem.scalar != .integer)) return error.UnsupportedExpression;
     return .{
         .elem = addr.peer.elem,
         .ptr = addr.ptr,

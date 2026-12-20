@@ -40,6 +40,62 @@ test "generic volatile slices write through array borrows" {
     if (tests.native) try tests.execute(image, .{ .exited = 55 });
 }
 
+test "generic volatile record slices transfer each field once and skip padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const item = "const Item = struct { n: u32, data: [2]u8 }; ";
+    const start =
+        \\export fn start() u8 {
+        \\    var a = [2]Item{ .{ .n = 1, .data = .{ 2, 3 } }, .{ .n = 400, .data = .{ 5, 6 } } };
+        \\    update(Item, &a);
+        \\    if (a[0].n != 400 or a[0].data[1] != 6) return 1;
+        \\    if (a[1].n != 1 or a[1].data[0] != 2) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try s.begin(item ++
+        \\fn update(comptime T: type, s: []volatile T) void {
+        \\    if (!@typeInfo(@TypeOf(s)).pointer.attrs.@"volatile") unreachable;
+        \\    _ = s[0];
+        \\    const last = s[1];
+        \\    s[1] = s[0];
+        \\    @memset(s[0..1], last);
+        \\}
+    ++ start, "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var trace: std.ArrayList(u8) = .empty;
+    while (try s.next(arena.allocator())) |job| {
+        const before = trace.items.len;
+        for (job.input.values) |v| switch (v.kind) {
+            .load => |l| if (l.is_volatile) try trace.append(arena.allocator(), if (v.width == .byte) 'r' else 'R'),
+            .store => |w| if (w.is_volatile) try trace.append(arena.allocator(), if (v.width == .byte) 'w' else 'W'),
+            else => {},
+        };
+        const done = try job.run();
+        if (trace.items.len != before) {
+            // Each transfer has a private and a volatile side. Count both
+            // sides in the emitted MOVs, including the discarded first read.
+            for ([_][]const u8{ "\x8b\x00", "\x89\x01", "\x0f\xb6\x40\x04", "\x88\x41\x04", "\x0f\xb6\x40\x05", "\x88\x41\x05" }) |op| {
+                try testing.expectEqual(5, std.mem.count(u8, done.code.bytes, op));
+            }
+        }
+        try testing.expect(try s.accept(done));
+    }
+    try testing.expectEqualStrings("RrrRrrRrrWwwWww", trace.items);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    const read_only = item ++ "fn update(comptime T: type, s: []const volatile T) void { ";
+    try testing.expectError(error.TypeMismatch, s.begin(read_only ++ "s[1] = s[0]; }" ++ start, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(read_only ++ "@memset(s, s[0]); }" ++ start, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(item ++
+        \\fn view(comptime T: type, s: []volatile T) []const volatile T { return s; }
+        \\fn plain(comptime T: type, s: []const T) void { _ = s[0]; }
+        \\fn update(comptime T: type, s: []volatile T) void { plain(T, view(T, s)); }
+    ++ start, "start"));
+}
+
 test "generic volatile slices retain qualifiers and caller lifetime" {
     var s = Session.init(gpa);
     defer s.deinit();
