@@ -285,6 +285,30 @@ test "comptime calls pass the target OS by value across edits" {
     }
 }
 
+test "optional enum fallback keeps the builtin architecture's nominal type across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const library: Session.Source = .{ .path = "std:std.zig", .bytes =
+        \\pub const Target = @import("Target.zig");
+    };
+    const target: Session.Source = .{ .path = "std:Target.zig", .bytes =
+        \\pub const Cpu = struct { pub const Arch = enum { aarch64, x86_64 }; };
+    };
+    const body =
+        \\const builtin = @import("builtin");
+        \\fn choose(a: ?Arch) u8 {
+        \\    const arch = a orelse builtin.cpu.arch;
+        \\    return if (arch == .x86_64) 40 else 2;
+        \\}
+        \\export fn answer() u8 { return choose(null) + choose(.aarch64); }
+    ;
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "const Arch = @import(\"std\").Target.Cpu.Arch;\n" ++ body };
+    const wrong: Session.Source = .{ .path = "root.zig", .bytes = "const Arch = enum { aarch64, x86_64 };\n" ++ body };
+    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ wrong, library, target }, "answer"));
+    try helpers.checkFiles(&s, &.{ root, library, target }, "answer", 42);
+}
+
 test "comptime enum predicates and field queries follow the target alias" {
     var s = Session.init(gpa);
     defer s.deinit();

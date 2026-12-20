@@ -37958,7 +37958,7 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             s.contextual_enum = .{ .target = target, .ty = ty };
         };
     }
-    const value = if (tag == .call) try s.enumCall(i, depth + 1, ty) else try s.infer(ref, depth + 1, null);
+    const value = if (tag == .call) try s.enumCall(i, depth + 1, ty) else try s.platformEnumValue(i, ref) orelse try s.infer(ref, depth + 1, null);
     const local = try s.enumValue(i, ty, value);
     if (local != .enum_value) return error.TypeMismatch;
     return local.enum_value.ref;
