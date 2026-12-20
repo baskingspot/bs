@@ -281,6 +281,22 @@ test "a nested else-if can leave only the payload arm live" {
     , "start", 42);
 }
 
+test "pointer capture borrows each optional field selected by an inline loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: ?u32, b: ?u32, c: ?u32 };
+        \\fn sum(row: Row) u32 {
+        \\    var total: u32 = 0;
+        \\    inline for (@typeInfo(Row).@"struct".field_names) |name| {
+        \\        if (@field(row, name)) |*v| total += v.*;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u32 { return sum(.{ .a = 37, .b = null, .c = 5 }); }
+    , "start", 42);
+}
+
 test "pointer capture advances an optional slice field in place" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -42438,6 +42438,12 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (p.tag(i) == .field_ptr_named and obj == .record) {
         const ty = obj.record.ty;
         const member = ty.fields[try ty.fieldIndex(name)];
+        if (member.ty == .optional and !member.fixed) return .{ .optional_slot = .{
+            .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+            .ty = member.ty.optional,
+            .writable = obj.record.writable(referenceBase(p, field.object)),
+            .alignment = member.alignment,
+        } };
         if (member.ty == .array) return s.recordField(obj.record, member, referenceBase(p, field.object), i.toRef());
     }
     return s.loadLocalMember(i, field.object, obj, name);
@@ -60228,6 +60234,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         },
         .is_non_null_ptr => {
             const ptr = p.data(cmp).un_node.operand;
+            // The same @field instruction can select a new slot each inline iteration.
+            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr_named) {
+                const field = try s.indexedField(source, depth + 1);
+                try s.locals.put(s.arena, ptr, field);
+            };
             if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalSliceField(source)) |descriptor| {
                 try s.locals.put(s.arena, ptr, .{ .descriptor = descriptor });
                 // Null has no initialized length. Test only the address word.
