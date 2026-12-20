@@ -1726,7 +1726,7 @@ const Local = union(enum) {
     pointer_word: PointerWord,
     address_slot: struct { cursor: Cursor, writable: bool = false, owns_slot: bool = false },
     single_slot: *OptionalSingle,
-    borrowed_single_slot: OptionalSingle,
+    borrowed_single_slot: struct { slot: OptionalSingle, writable: bool },
     // A checked payload address aliases the slot. Only a load snapshots the pointer.
     single_payload: *OptionalSingle,
     field_address: FieldAddress,
@@ -2024,6 +2024,10 @@ const Local = union(enum) {
     }
 
     fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, sig: *const Program.Signature, index: usize) Local {
+        if (sig.optional_pointer_slots.isSet(index)) return .{ .borrowed_single_slot = .{
+            .slot = .{ .ptr = ptr, .ty = .{ .child = ty.elem, .passing = .forSingle(sig.writable_children.isSet(index), false), .nested = false } },
+            .writable = ty.passing == .writable,
+        } };
         var value = borrowed(ty, param, ptr);
         const result = sig.result;
         // A pointer result takes the lifetime of its inputs at the call site.
@@ -27616,7 +27620,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .comptime_address) return base.comptime_address.load(s);
             if (base == .constant_pointer) return base.constant_pointer.*;
             if (base == .pointer_word) return base.pointer_word.load();
-            if (base == .borrowed_single_slot) return s.loadOptionalSingle(base.borrowed_single_slot);
+            if (base == .borrowed_single_slot) return s.loadOptionalSingle(base.borrowed_single_slot.slot);
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot.cursor);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
@@ -45578,7 +45582,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
         },
         .optional_address => |a| blk: {
             const value = try s.loadOptionalSingle(.{ .ty = a.single(), .ptr = ptr, .local_storage = seq.local_storage and !seq.nonlocal_children });
-            break :blk if (a.slot) .{ .borrowed_single_slot = value.optional_single } else value;
+            break :blk if (a.slot) .{ .borrowed_single_slot = .{ .slot = value.optional_single, .writable = true } } else value;
         },
         .record_address => |ty| s.loadRecordSlot(.{ .ty = ty, .ptr = ptr, .borrow = .writable, .local_projection = seq.local_storage, .borrows_local = seq.local_storage }),
         .slice => |child| blk: {
@@ -55242,7 +55246,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     };
     if (s.integerSlot(store.lhs)) |slot| return s.storeIntegerSlot(slot, try s.infer(store.rhs, 0, null));
     if (s.pointerLocal(store.lhs)) |dest| if (dest == .borrowed_single_slot) {
-        const slot = dest.borrowed_single_slot;
+        if (!dest.borrowed_single_slot.writable) return error.TypeMismatch;
+        const slot = dest.borrowed_single_slot.slot;
         const value = try s.optionalSingleValue(slot.ty, store.rhs, 0);
         if (value.local_storage) return error.UnsupportedBody;
         if (store.rhs != .null_value) s.retention.stores_descriptor = true;
@@ -73451,6 +73456,7 @@ const CallArguments = struct {
     slice_temps: std.AutoHashMapUnmanaged(Inst.Ref, Descriptor) = .empty,
     descriptor_table: ?Table = null,
     writable_tables: std.ArrayList(?Table) = .empty,
+    pointer_slots: std.ArrayList(struct { local: ?*OptionalSingle, writable: bool }) = .empty,
 
     fn aliasesRecord(a: *const CallArguments, s: *const Sema) !bool {
         var slots = a.record_addresses.iterator(.{});
@@ -73972,6 +73978,18 @@ const CallArguments = struct {
                 a.inputs[slot] = src.slot.ptr;
             }
             a.local.data = true;
+        } else if (sig.optional_pointer_slots.isSet(index)) {
+            const obj = s.pointerLocal(arg) orelse return error.TypeMismatch;
+            const src = switch (obj) {
+                .single_slot => |v| v.*,
+                .borrowed_single_slot => |v| if (v.writable or ty.passing == .read_only) v.slot else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            };
+            if (!src.ty.child.same(ty.elem) or src.ty.nested or src.ty.alignment != null or
+                src.ty.passing != pointer.Passing.forSingle(sig.writable_children.isSet(index), false)) return error.TypeMismatch;
+            try a.pointer_slots.append(s.arena, .{ .local = if (obj == .single_slot) obj.single_slot else null, .writable = ty.passing == .writable });
+            if (obj == .borrowed_single_slot and src.local_storage) a.local.data = true;
+            a.inputs[slot] = src.ptr;
         } else if (sig.optional_pointers.isSet(index) and !erased_record) {
             if (ty.passing.isArray() and arg == .null_value) {
                 a.inputs[slot] = try s.coerce(.{ .literal = 0 }, usize_type);
@@ -74523,6 +74541,9 @@ const CallArguments = struct {
             owns_table = exposes_table and a.writable_tables.items.len == 1 and a.records.items.len == 0 and a.descriptor_table == null;
         };
         const records = a.records.items;
+        for (a.pointer_slots.items) |slot| if (slot.local) |dest| {
+            if (dest.local_storage) a.local.data = true;
+        };
         // Generic signatures have no result type until all arguments are bound.
         if (a.local_scalar and result != null and result.?.borrowsScalar()) a.local.data = true;
         // Keep the receiver in the retention checks. Only an expanded
@@ -74531,6 +74552,19 @@ const CallArguments = struct {
         const receiver_only = a.receiver_address_only and !a.local.data and !a.local.table;
         if (a.receiver_address_only) a.local.data = true;
         var borrow = try s.finishBorrows(records, a.local, record);
+        // A callee may copy any input address into an output slot. A local
+        // slot can inherit that lifetime, but a caller-owned one cannot.
+        if (a.pointer_slots.items.len != 0) {
+            const local = borrow.local or for (records) |arg| {
+                if (arg.local_address) break true;
+            } else false;
+            if (local) for (a.pointer_slots.items) |slot| {
+                if (!slot.writable) continue;
+                const dest = slot.local orelse return error.UnsupportedBody;
+                if (s.in_loop and !dest.local_storage) return error.UnsupportedBody;
+                dest.local_storage = true;
+            };
+        }
         if (s.evaluation.depth != 0 and borrow.require_unused.count() != 0) {
             // A void call cannot return a view of the local bytes. The
             // interpreter checks every executed target for descriptor stores,

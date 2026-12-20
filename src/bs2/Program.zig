@@ -7133,6 +7133,8 @@ pub const Signature = struct {
     error_params: std.bit_set.Static(max_parameters),
     va_lists: std.bit_set.Static(max_parameters),
     optional_pointers: std.bit_set.Static(max_parameters),
+    // For *?*T, passing describes the slot and writable_children the pointer in it.
+    optional_pointer_slots: std.bit_set.Static(max_parameters),
     nested_optional_pointers: std.bit_set.Static(max_parameters),
     optional_records: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
@@ -7233,6 +7235,7 @@ pub const Signature = struct {
             .error_params = .empty,
             .va_lists = .empty,
             .optional_pointers = .empty,
+            .optional_pointer_slots = .empty,
             .nested_optional_pointers = .empty,
             .optional_records = .empty,
             .discarded = .empty,
@@ -9084,6 +9087,7 @@ pub const Signature = struct {
         if (!a.error_params.eql(b.error_params)) return false;
         if (!a.va_lists.eql(b.va_lists)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
+        if (!a.optional_pointer_slots.eql(b.optional_pointer_slots) or !a.writable_children.eql(b.writable_children)) return false;
         if (!a.nested_optional_pointers.eql(b.nested_optional_pointers)) return false;
         if (!a.optional_records.eql(b.optional_records)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
@@ -11097,6 +11101,13 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
+                    if (!c_abi and (ptr.passing == .writable or ptr.passing == .read_only)) {
+                        const child = try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
+                        if (child != .record and child != .incomplete) return error.UnsupportedSignature;
+                        sig.optional_pointer_slots.set(index);
+                        sig.writable_children.setValue(index, ptr.passing == .writable);
+                        break :blk child;
+                    }
                     var elem = try Element.sliceType(ptr);
                     elem.slice.optional = true;
                     break :blk elem;

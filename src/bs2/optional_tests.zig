@@ -9,6 +9,65 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory method writes an optional record pointer through a reference" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime Key: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Item = struct { key: Key };
+        \\        fn find(_: *Self, root: ?*Item, out: *?*Item) ?*Item {
+        \\            out.* = null;
+        \\            if (root) |item| out.* = item;
+        \\            return root;
+        \\        }
+        \\        fn run(self: *Self, root: *Item) u8 {
+        \\            var out: ?*Item = undefined;
+        \\            const found = self.find(root, &out);
+        \\            if (found != out) return 1;
+        \\            const key = out.?.key;
+        \\            _ = self.find(null, &out);
+        \\            if (out != null) return 2;
+        \\            return key;
+        \\        }
+        \\    };
+        \\}
+        \\const T = Table(u8);
+        \\const ItemType = T.Item;
+        \\export fn start() u8 {
+        \\    var items: [1]ItemType = undefined;
+        \\    items[0].key = 42;
+        \\    var table = T{};
+        \\    return table.run(&items[0]);
+        \\}
+    , "start", 42);
+}
+
+test "optional record pointer references preserve slot constness, payload type and lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Node = struct { n: u8 }; ";
+    const tail = "export fn start() u8 { var slot: ?*Node = null; set(&slot); return 42; }";
+    try tests.checkSource(&s, head ++
+        "fn read(p: *const ?*Node) ?*Node { return p.*; }" ++
+        "fn set(p: *?*Node) void { p.* = read(p); }" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "fn set(p: *const ?*Node) void { p.* = null; }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "fn clear(p: *?*Node) void { p.* = null; }" ++
+        "fn set(p: *const ?*Node) void { clear(p); }" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        "fn set(p: *?*const Node) void { p.* = null; }" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+        "fn set(p: *?*Node) void { var node: Node = undefined; p.* = &node; }" ++ tail, "start"));
+    const save = head ++ "fn save(p: *?*Node, node: *Node) void { p.* = node; }";
+    try testing.expectError(error.UnsupportedBody, s.compile(save ++
+        "fn set(p: *?*Node) void { var node: Node = undefined; save(p, &node); }" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(save ++
+        "fn set(p: *?*Node) void { var node: Node = undefined; var tmp: ?*Node = null; save(&tmp, &node); p.* = tmp; }" ++ tail, "start"));
+}
+
 test "a factory entry forwards its optional sibling pointer to the parent method" {
     var s = Session.init(gpa);
     defer s.deinit();
