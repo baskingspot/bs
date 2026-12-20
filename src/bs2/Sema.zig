@@ -52940,10 +52940,12 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             if (dest == s.return_ptr) try s.copyToFreshArray(to, from, layout.size) else try s.snapshotStorage(to, from, layout);
             continue;
         }
-        if (field.ty == .many and field.default_body != null) {
-            // A value receiver can inspect the length without reading an
-            // undefined data pointer. Preserve its initialization state.
-            try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
+        if (field.default_body != null and (field.ty == .many or
+            (field.ty == .slice and try s.files.by_path.get(record.ty.file).?.program.undefinedDefault(field.default_body.?))))
+        {
+            // Copying a record need not read an undefined pointer or slice.
+            const word = (Program.Scalar{ .integer = usize_type }).layout();
+            try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), if (field.ty == .slice) try word.array(2) else word);
             continue;
         }
         if (field.ty == .error_void_storage or (field.ty == .error_union and field.ty.error_union.layout.size == Program.ErrorSet.layout.size)) {
@@ -60543,7 +60545,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // A value break supplies a peer of the payload. A handler whose
         // statements all exit can still end with a synthetic void break.
         if (use == .binding and valueTarget(p, body) == @backingInt(block) and try p.result(body) != .void_value) {
-            if (try p.result(cond.yes) != unwrap.payload or call.ty != .error_scalar or call.nominalPayload()) return error.UnsupportedBody;
+            const optional_record = call.ty == .error_record and call.ty.error_record.wrapper == .optional;
+            if (try p.result(cond.yes) != unwrap.payload or (!optional_record and (call.ty != .error_scalar or call.nominalPayload()))) return error.UnsupportedBody;
             const handler = p.tree.nodeData(node).node_and_node[1];
             const recovery = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;
             if (p.tag(recovery) != .block or p.data(recovery).pl_node.src_node.toAbsolute(s.baseline) != handler) return error.UnsupportedBody;
@@ -60600,18 +60603,40 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
 // Only the failure edge executes the labeled block. Join its writes and
 // its break value together, reading the call's payload only on success.
 fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: Inst.Index, stmts: []const Ast.Node.Index, result: Program.Result, depth: u32) !Local {
-    const wide = payload.call.ty == .error_wide;
-    var ty: Program.Scalar = if (wide) .{ .integer = payload.call.ty.error_wide.payload.integer } else payload.call.ty.error_scalar.payload;
-    var high: ir.Ref = undefined;
     const incoming = s.variables;
     const pending = s.early_returns.items.len;
-    const recovered = blk: {
+    const value = blk: {
         if (failed == .runtime) s.variables = try incoming.clone(s.arena);
         s.runtime_depth += @intFromBool(failed == .runtime);
         defer s.runtime_depth -= @intFromBool(failed == .runtime);
         const outer = s.variables.count();
         defer s.variables.shrinkRetainingCapacity(outer);
-        const value = try s.valueBlock(block, stmts, result, depth) orelse return error.UnsupportedBody;
+        break :blk try s.valueBlock(block, stmts, result, depth) orelse return error.UnsupportedBody;
+    };
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+    const left = s.variables;
+    if (failed == .runtime) s.variables = incoming;
+    if (payload.call.ty == .error_record) {
+        if (value != .null_value or failed == .known) return error.UnsupportedBody;
+        // The failed call has no initialized record. Carry the absent tag
+        // and a dummy address together, just as for a skipped poll.
+        const absent = try s.coerce(.{ .literal = 1 }, usize_type);
+        const empty = try s.coerce(.{ .literal = 0 }, usize_type);
+        const yes = try s.endArm(absent);
+        try s.beginElse(failed.runtime);
+        try s.bindPayload(payload.ref, payload.call);
+        var optional = s.locals.get(payload.ref).?.optional_union;
+        const no = try s.endArm(optional.value);
+        var plan = try assignment_join.plan(incoming, left, incoming);
+        try s.mergeDefinitions(failed.runtime, yes, no, &plan, &.{ .{ absent, optional.value }, .{ empty, optional.result_ptr.? } });
+        optional.value = try s.merge(failed.runtime, yes, no, .qword);
+        optional.result_ptr = try s.merge(failed.runtime, yes, no, .qword);
+        return .{ .optional_union = optional };
+    }
+    const wide = payload.call.ty == .error_wide;
+    var ty: Program.Scalar = if (wide) .{ .integer = payload.call.ty.error_wide.payload.integer } else payload.call.ty.error_scalar.payload;
+    var high: ir.Ref = undefined;
+    const recovered = blk: {
         if (wide) {
             const pair = try s.wideOperand(value, ty.integer);
             high = pair.hi;
@@ -60621,10 +60646,7 @@ fn catchRecovery(s: *Sema, failed: Edge, payload: ValueBranch.Payload, block: In
             ty = .{ .integer = try ty.integer.peer(value.integer.value.ty) };
         break :blk try s.payloadBits(try Program.Payload.fromScalar(ty), value);
     };
-    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     if (failed == .known) return if (wide) pairLocal(.none, ty.integer, recovered, high) else .typed(ty, recovered);
-    const left = s.variables;
-    s.variables = incoming;
     const yes = try s.endArm(recovered);
     try s.beginElse(failed.runtime);
     var plan = try assignment_join.plan(incoming, left, incoming);
@@ -62768,9 +62790,15 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         break :guard try s.compare(.neq, guarded, zero, byte);
     } else poll: {
-        if (s.inline_depth != 0) if (condition_ref.toIndex()) |i| if (p.tag(i) == .is_non_null) {
+        if (condition_ref.toIndex()) |i| if (p.tag(i) == .is_non_null) {
             const source = p.data(i).un_node.operand;
-            if (source.toIndex()) |j| if (p.tag(j) == .@"try") break :poll try s.guardedOptional(null, source, &poll_failure);
+            if (source.toIndex()) |j| {
+                if (s.inline_depth != 0 and p.tag(j) == .@"try") break :poll try s.guardedOptional(null, source, &poll_failure);
+                if (p.tag(j) == .block and !s.locals.contains(source)) {
+                    const node = p.data(j).pl_node.src_node.toAbsolute(s.baseline);
+                    if (isCapture(p.tree, node) and try s.capturedCatch(node, source, result, 0, .{ .binding = null })) return error.UnsupportedBody;
+                }
+            }
         };
         break :poll try s.conditionBranch(block, condition_ref, 0);
     };

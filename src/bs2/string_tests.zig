@@ -664,6 +664,30 @@ test "a module can shadow an embedded sibling for one revision" {
     }
 }
 
+test "local row slice in an anonymous array with an undefined byte default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { a, b };
+        \\export fn start() usize {
+        \\    const Row = struct { kind: Kind, value: []const u8 = undefined, err: ?anyerror = null };
+        \\    const cases = [_]struct { data: []const u8, rows: []const Row, err: ?anyerror = null }{
+        \\        .{ .data = "a", .rows = &[_]Row{} },
+        \\        .{ .data = "xyz", .rows = &[_]Row{ .{ .kind = .a, .value = "!" }, .{ .kind = .b, .err = error.Bad } } },
+        \\    };
+        \\    var sum: usize = 0;
+        \\    for (cases) |case| {
+        \\        sum += case.data.len;
+        \\        for (case.rows) |row| {
+        \\            if (row.err != null) { sum += 5; continue; }
+        \\            sum += row.value[0];
+        \\        }
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
 test "named record projects an embedded file with a sibling table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

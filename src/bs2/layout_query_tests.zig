@@ -1287,6 +1287,27 @@ test "a non-type sibling array element fails only when the layout is needed" {
     try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn start() usize { return @sizeOf(R); }", "start"));
 }
 
+test "fixed array result resolves the sibling length in its declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = struct {
+        \\    const size = 3;
+        \\    fn make() [size]u8 {
+        \\        var out: [size]u8 = undefined;
+        \\        out[2] = 39;
+        \\        return out;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    const size = 8;
+        \\    const data = Packet.make();
+        \\    if (data.len == size) return 1;
+        \\    return data.len + data[2];
+        \\}
+    , "start", 42);
+}
+
 test "named array results follow element and length edits with unchanged total size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4150,6 +4150,62 @@ test "labeled record break skips the loop exhaustion error" {
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(4); }", "start", 77);
 }
 
+test "captured while catch recovers with null only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { id: u32 };
+        \\fn next(n: *u32) error{Bad,Other}!?Item {
+        \\    n.* += 1;
+        \\    if (n.* == 2) return error.Other;
+        \\    if (n.* == 3) return null;
+        \\    return .{ .id = 15 };
+        \\}
+        \\fn run(seed: u32) u32 {
+        \\    var n = seed;
+        \\    var failure: ?anyerror = null;
+        \\    var sum: u32 = 0;
+        \\    while (next(&n) catch |err| done: {
+        \\        failure = err;
+        \\        break :done null;
+        \\    }) |item| { sum += item.id; }
+        \\    if (failure) |err| {
+        \\        if (err != error.Other) return 0;
+        \\        sum += 22;
+        \\    }
+        \\    return sum + n;
+        \\}
+        \\export fn start() u32 { return run(0) + run(2); }
+    , "start", 42);
+}
+
+test "captured while catch exits through either handler arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { id: u32 };
+        \\fn next(n: u32) error{Bad}!?Item {
+        \\    if (n == 1) return error.Bad;
+        \\    return null;
+        \\}
+        \\fn run(n: u32, expected: ?anyerror) !u32 {
+        \\    while (next(n) catch |err| {
+        \\        if (expected) |e| {
+        \\            if (e != err) return 0;
+        \\            return 30;
+        \\        } else return err;
+        \\    }) |_| {}
+        \\    return 5;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = run(1, error.Bad) catch return 1;
+        \\    const b = run(1, null) catch 7;
+        \\    const c = run(0, null) catch return 2;
+        \\    return a + b + c;
+        \\}
+    , "start", 42);
+}
+
 test "a catch return in the while condition exits before the body's switch" {
     var s = Session.init(gpa);
     defer s.deinit();

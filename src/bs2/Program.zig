@@ -1564,6 +1564,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .single = one }
         else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
+                if (slice == .slice and context == null and try p.undefinedDefault(body)) break :blk slice;
                 if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
                     if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
                     if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
@@ -10410,6 +10411,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const len = len: {
+                if (@TypeOf(resolver) != @TypeOf(null) and array.named_len) break :len try resolver.namedDimension(array.len);
                 if (@TypeOf(resolver) != @TypeOf(null) and context != null) if (array.len.toIndex()) |root| {
                     if (generic.captureSlot(p.zir, root) != null) break :len try resolver.resultDimension(decl, root, &.{});
                 };
