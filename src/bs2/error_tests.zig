@@ -8209,6 +8209,26 @@ test "an inline short circuit joins nested try errors before the caller catches 
     }
 }
 
+test "try reports the inferred set or anyerror at the propagation site" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\!void { return error.B; }
+        \\fn pass() error{A}!void { try get(); }
+        \\export fn start() u8 { pass() catch return 42; return 0; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() " ++ body, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'error{A}!void', found '@typeInfo(@typeInfo(@TypeOf(root.get)).@\"fn\".return_type.?).error_union.error_set'", d.reason.lowering);
+    try testing.expectEqual(27, d.location.column);
+    try testing.expectEqualStrings("'error.B' not a member of destination error set", d.notes[0].message);
+    try testing.expectEqualStrings("function return type declared here", d.notes[1].message);
+    try testing.expectEqual(19, d.notes[1].location.column);
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() anyerror" ++ body, "start"));
+    try testing.expectEqualStrings("expected type 'error{A}!void', found 'anyerror'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("global error set cannot cast into a smaller set", s.diagnostic.?.notes[0].message);
+}
+
 test "nested try checks the enclosing function's error set before passing an argument" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -8218,7 +8238,8 @@ test "nested try checks the enclosing function's error set before passing an arg
         \\inline fn check() error{Other}!void { consume(try read()); }
         \\test { try check(); }
     ));
-    try testing.expectEqualStrings("'error.Bad' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("expected type 'error{Other}!void', found 'error{Bad}'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("'error.Bad' not a member of destination error set", s.diagnostic.?.notes[0].message);
 }
 
 test "interpreter checks both sides of the private error result convention" {
@@ -8389,7 +8410,11 @@ test "named generic errors replay both sides of try and recheck unchanged leaf b
         try testing.expectError(error.TypeMismatch, compile(&fresh, edit[0]));
         try testing.expectError(error.TypeMismatch, compile(&s, edit[0]));
         try testing.expectEqual(edit[2], s.diagnostic.?.location.line);
-        try testing.expectFmt(s.diagnostic.?.reason.lowering, "'error.{s}' not a member of destination error set", .{edit[1]});
+        // At `try` the missing member explains the type mismatch. At a
+        // direct error return it is still the primary diagnostic.
+        const d = s.diagnostic.?;
+        const member = if (edit[2] == 8) d.notes[0].message else d.reason.lowering;
+        try testing.expectFmt(member, "'error.{s}' not a member of destination error set", .{edit[1]});
         try testing.expectEqualStrings(fresh.diagnostic.?.reason.lowering, s.diagnostic.?.reason.lowering);
     }
     // Rebind into the new ZIR, then remove an unused member. Only the

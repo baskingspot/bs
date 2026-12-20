@@ -13620,22 +13620,24 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     if (call.ty != .error_void and call.ty != .error_scalar) return s.ignoredResult(node, call.ty);
     if (call.ty.errors() != null) return error.TypeMismatch;
 
-    // Both inferred sets and anyerror use an open status at runtime.
+    const set = try s.inferredSetName(call) orelse "anyerror";
+    const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
+    const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
+    const payload = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch;
+    return s.typeDiagnostic(node, "error union of type '{s}!{s}' is ignored", .{ set, payload }, &.{"consider using 'try', 'catch', or 'if'"});
+}
+
+// Both inferred sets and anyerror use an open status at runtime.
+fn inferredSetName(s: *Sema, call: Emitted) !?[]const u8 {
     const decl = s.bindings.items[call.binding orelse return error.TypeMismatch].decl;
     const p = &decl.file.program;
     const body = decl.decl.value_body orelse return error.TypeMismatch;
     const func = (p.result(body) catch return error.TypeMismatch).toIndex() orelse return error.TypeMismatch;
     if (!Program.generic.isRegular(p.zir, func) and p.tag(func) != .func_fancy) return error.TypeMismatch;
-    var set: []const u8 = "anyerror";
-    if (p.zir.getFnInfo(func).inferred_error_set) {
-        if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
-        const prefix = try decl.file.typePrefix(s.arena);
-        set = try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
-    }
-    const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
-    const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
-    const payload = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch;
-    return s.typeDiagnostic(node, "error union of type '{s}!{s}' is ignored", .{ set, payload }, &.{"consider using 'try', 'catch', or 'if'"});
+    if (!p.zir.getFnInfo(func).inferred_error_set) return null;
+    if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
+    const prefix = try decl.file.typePrefix(s.arena);
+    return try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
 }
 
 fn ignoredPayload(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
@@ -52071,9 +52073,41 @@ fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Nod
         const binding = &s.bindings.items[call.binding orelse return error.TypeMismatch];
         if (binding.decl.instance.len != 0 or binding.decl.enclosing != null) return error.TypeMismatch;
         binding.dependency.inferred_source = binding.decl.source();
-        break :blk try set.missingInferred(&binding.decl.file.program, binding.decl.decl);
+        break :blk set.missingInferred(&binding.decl.file.program, binding.decl.decl) catch |err| {
+            if (try s.inferredSetName(call) != null) return err;
+            return s.propagationMismatch(dest, call, node, null);
+        };
     };
-    if (missing) |name| return s.missingError(s.file.program.tree.nodeToSpan(node), name);
+    if (missing) |name| return s.propagationMismatch(dest, call, node, name);
+}
+
+// `try` returns the error alone, not the callee's success payload.
+fn propagationMismatch(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Node.Index, missing: ?[]const u8) !void {
+    const tree = s.file.program.tree;
+    const scalar: ?Program.Scalar = switch (dest) {
+        .error_void => .void_value,
+        .error_scalar => |e| if (e.packed_decl == null and s.return_enum == null) e.payload else null,
+        else => null,
+    };
+    if (tree.nodeTag(node) != .@"try" or scalar == null) {
+        return s.missingError(tree.nodeToSpan(node), missing orelse return error.TypeMismatch);
+    }
+    const set = dest.errors().?.explicit();
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
+    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+    const payload = try s.typeSpelling(try scalarTypeValue(scalar.?));
+    const src: error_sets.Set = if (call.ty.errors()) |declared|
+        declared.explicit()
+    else if (missing) |name| .{ .members = &.{name} } else .all;
+    const from = if (call.ty.errors() == null and missing != null)
+        try s.inferredSetName(call) orelse return error.TypeMismatch
+    else
+        try s.errorSetName(src);
+    const notes = try src.mismatchNotes(set, s.evaluation.scratch);
+    const err = s.typeDiagnostic(node, "expected type '{s}!{s}', found '{s}'", .{ try s.errorSetName(set), payload, from }, notes);
+    if (err == error.TypeMismatch) try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "function return type declared here");
+    return err;
 }
 
 // An immutable coercion to E!?T has a known success status, even when
