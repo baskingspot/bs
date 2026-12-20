@@ -4554,7 +4554,24 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     if (function.receiver) |r| {
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
-        const local = try s.constantRecord(function.file.declaration(function.index), r.initializer, r.path[0..last], reached, origin);
+        const root = function.file.declaration(function.index);
+        // A forwarding type function has no literal struct for Files to bind.
+        // Resolve its captures before treating the call as a value constructor.
+        if (last == 0 and root.decl.type_body == null and !s.replaying) {
+            const before = reached.items.len;
+            const bound = PointerLayout.bindFactory(s, root.file, null, r.initializer, reached) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => null,
+            };
+            if (bound) |t| if (t.params.len == 2) {
+                const factory = try t.forwardedInstance(s, root.file, null, r.initializer, reached);
+                const e = try s.factoryScope(t.file, factory);
+                origin.* = .empty;
+                return s.resolve(.decl(r.path[last]), .{ .factory = &e }, reached, origin, null);
+            };
+            reached.shrinkRetainingCapacity(before);
+        }
+        const local = try s.constantRecord(root, r.initializer, r.path[0..last], reached, origin);
         if (local != .record) return error.TypeMismatch;
         const record = local.record;
         out.* = record;
@@ -42623,6 +42640,25 @@ const PointerLayout = struct {
         params: []const Inst.Index,
         argument: []const Inst.Index,
 
+        fn forwardedInstance(target: BoundFactory, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Factory {
+            const ty = try elementType(target.argument, s, file, scope, i, reached);
+            const arg: Program.Argument = if (ty.ref.toIndex() == null) .{ .type_arg = .{ .ref = ty.ref } } else blk: {
+                const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
+                const kind = ty.file.program.data(inst).extended.opcode;
+                if (kind == .union_decl) {
+                    try checkFactory(&ty.file.program.zir, inst);
+                    break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
+                }
+                if (kind != .struct_decl) return error.UnsupportedSignature;
+                // A slice descriptor needs only the identity. Resolve its stride
+                // on the first element access, after the owner layout is complete.
+                var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
+                _ = try params.incompleteType(ty.container(s.files, inst));
+                break :blk .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
+            };
+            return .init(.{ .file = target.index }, target.owner, target.params, try s.evaluation.symbols.dupe(Program.Argument, &.{ arg, .null_enum }));
+        }
+
         fn elementType(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Files.MemberType {
             const p = &file.program;
             const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
@@ -43240,24 +43276,9 @@ const PointerLayout = struct {
         const target = try bindFactory(s, file, scope, i, reached);
         const callee = &target.file.program;
         if (target.params.len == 2) {
-            const ty = try BoundFactory.elementType(target.argument, s, file, scope, i, reached);
-            const arg: Program.Argument = if (ty.ref.toIndex() == null) .{ .type_arg = .{ .ref = ty.ref } } else blk: {
-                const inst = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
-                const kind = ty.file.program.data(inst).extended.opcode;
-                if (kind == .union_decl) {
-                    try checkFactory(&ty.file.program.zir, inst);
-                    break :blk .{ .inline_union = .{ .file = ty.file, .index = inst } };
-                }
-                if (kind != .struct_decl) return error.UnsupportedSignature;
-                // A slice descriptor needs only the identity. Resolve its stride
-                // on the first element access, after the owner layout is complete.
-                var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
-                _ = try params.incompleteType(ty.container(s.files, inst));
-                break :blk .{ .inline_struct = .{ .declared = .{ .file = ty.file, .inst = inst } } };
-            };
             // The materialized global and its captures must live as long as the layout read.
             const factory = try s.evaluation.symbols.create(Program.Factory);
-            factory.* = .init(.{ .file = target.index }, target.owner, target.params, try s.evaluation.symbols.dupe(Program.Argument, &.{ arg, .null_enum }));
+            factory.* = try target.forwardedInstance(s, file, scope, i, reached);
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, target.owner, null);
             const layout = try factoryFields(s, ns, factory, reached);
             factory.record = try layout.materialize(s, ns, .global);

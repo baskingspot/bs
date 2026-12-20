@@ -266,6 +266,25 @@ test "factory aliases supply the namespace for declaration literals and initiali
     , "start", 50);
 }
 
+test "a forwarded factory alias binds its static constructor without a receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { other };
+        \\fn List(comptime T: type) type { return Inner(T, null); }
+        \\fn Inner(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("bad");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: T,
+        \\        fn init(n: T) Self { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\const A = List(u8);
+        \\export fn start() u8 { const a = A.init(37); return a.n; }
+    , "start", 37);
+}
+
 test "a generic method takes a writable slice of its captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
