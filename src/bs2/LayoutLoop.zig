@@ -154,7 +154,7 @@ test "layout loop trims the incoming path and stops at pointers and the work bou
         \\const Leaf = struct { back: ?*Head };
         \\const A = struct { next: ?B };
         \\const B = union { previous: A };
-    , &failure);
+    , .{ .first = &failure });
     defer p.deinit();
     var walk: LayoutLoop = .{};
     try testing.expect(walk.visit(&p, "Leaf", 0) == null);

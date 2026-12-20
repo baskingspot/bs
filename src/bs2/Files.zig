@@ -186,7 +186,7 @@ pub const File = struct {
         return true;
     }
 
-    fn parse(gpa: Allocator, path: []const u8, input: Input, files: *const Files, failure: *?Diagnostic) !*File {
+    fn parse(gpa: Allocator, path: []const u8, input: Input, files: *const Files, failure: Program.Diagnostics) !*File {
         const modules = &files.modules;
         var arena = std.heap.ArenaAllocator.init(gpa);
         const file = arena.allocator().create(File) catch |err| {
@@ -225,7 +225,7 @@ pub const File = struct {
                 const span = file.program.importSite(literal);
                 var d = Diagnostic.at(path, file.program.lines.location(span.main).?, .{ .lowering = message });
                 d.span = .{ .start = span.start, .main = span.main, .end = span.end };
-                failure.* = try d.clone(gpa);
+                failure.first.* = try d.clone(gpa);
                 return error.UnsupportedImport;
             };
             file.imports.putAssumeCapacity(literal, resolved);
@@ -1429,7 +1429,7 @@ pub const Retry = struct {
     }
 };
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, previous: *const Files, failure: *?Diagnostic) !void {
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, previous: *const Files, failure: Program.Diagnostics) !void {
     if (files.missing) |need| {
         files.missing = null;
         if (need.kind == .bytes) {
@@ -1462,10 +1462,10 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     // Ownership follows syntactic imports, even unused ones. A new graph can
     // move a module without changing any cached logical import targets.
     if (modules.count() > 1 and import_path.library(path) == null) {
-        if (files.observed == 1) try files.claim(gpa, arena, modules, path, failure);
+        if (files.observed == 1) try files.claim(gpa, arena, modules, path, failure.first);
         for (file.program.imports) |literal| {
             const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
-            try files.claim(gpa, arena, modules, target, failure);
+            try files.claim(gpa, arena, modules, target, failure.first);
         }
     }
     // Only demand pulls files from library namespaces. Loading std.zig

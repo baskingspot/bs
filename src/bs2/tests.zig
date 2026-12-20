@@ -2759,6 +2759,46 @@ test "compile logs discard a partial unit on embed retry and keep earlier units"
     try testing.expectEqual(1, s.diagnostic.?.notes.len);
 }
 
+test "mixed frontend errors keep their notes and publish atomically" {
+    const Scenario = struct {
+        fn run(a: Allocator) !void {
+            var s = Session.init(a);
+            defer s.deinit();
+            s.collect_object_errors = true;
+            _ = try s.request("obj.zig", null);
+            _ = s.supply(
+                \\export fn f(n: u8) void { _ = @intCast(n); }
+                \\export fn g() void { _ = unknown; }
+                \\export fn h() void { var n: u8 = 1; _ = n; }
+            ) catch |err| {
+                try testing.expect(s.state == .idle);
+                if (err == error.OutOfMemory) {
+                    try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+                    return err;
+                }
+                try testing.expectEqual(error.Lowering, err);
+                try testing.expect(s.diagnosticAt(2) != null and s.diagnosticAt(3) == null);
+                var buf: [512]u8 = undefined;
+                var w = Io.Writer.fixed(&buf);
+                for (0..3) |i| try s.diagnosticAt(i).?.write(&w);
+                try testing.expectEqualStrings(
+                    "obj.zig:1:31: error: @intCast must have a known result type\n" ++
+                        "obj.zig:1:31: note: use @as to provide explicit result type\n" ++
+                        "obj.zig:2:26: error: use of undeclared identifier 'unknown'\n" ++
+                        "obj.zig:3:26: error: local variable is never mutated\n" ++
+                        "obj.zig:3:26: note: consider using 'const'\n",
+                    w.buffered(),
+                );
+                return;
+            };
+            return error.ExpectedDiagnostic;
+        }
+    };
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{});
+}
+
 test "failed object checks skip unavailable files without losing later diagnostics" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

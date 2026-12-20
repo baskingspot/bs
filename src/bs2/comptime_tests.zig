@@ -3268,7 +3268,7 @@ test "integer vector lanes share wrapper graphs but pay for every source call" {
     defer files.releaseExcept(gpa, &.empty);
     try files.enqueue(a, Files.root);
     var diagnostic: ?Diagnostic = null;
-    try files.observe(gpa, a, .{ .bytes = source }, &.empty, &diagnostic);
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
     const file = files.by_path.get(Files.root).?;
     const start = file.declaration(file.program.decls.getIndex("start").?);
     for (2..4) |remaining| {
@@ -3344,7 +3344,7 @@ test "inferred integer repeats and calls spend the same quota in source order" {
         defer files.releaseExcept(gpa, &.empty);
         try files.enqueue(a, Files.root);
         var diagnostic: ?Diagnostic = null;
-        try files.observe(gpa, a, .{ .bytes = source }, &.empty, &diagnostic);
+        try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
         const file = files.by_path.get(Files.root).?;
         const start = file.declaration(file.program.decls.getIndex("start").?);
         var evaluation = Comptime.init(gpa, a, a);

@@ -550,7 +550,7 @@ const Snapshot = struct {
             const a = s.arena.allocator();
             try s.files.enqueue(a, path);
             const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
-            try s.files.observe(session.gpa, a, .{ .bytes = bytes }, previous, &session.diagnostic);
+            try s.files.observe(session.gpa, a, .{ .bytes = bytes }, previous, .{ .first = &session.diagnostic });
         }
         const index = s.files.by_path.getIndex(path).?;
         try queue.reach(s, index, .main_struct_inst, null);
@@ -696,7 +696,7 @@ const Snapshot = struct {
                 const path = import_path.test_allocator;
                 try s.files.enqueue(a, path);
                 const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
-                try s.files.observe(session.gpa, a, .{ .bytes = @embedFile("test_allocator.zig") }, previous, &session.diagnostic);
+                try s.files.observe(session.gpa, a, .{ .bytes = @embedFile("test_allocator.zig") }, previous, .{ .first = &session.diagnostic });
                 const file = s.files.by_path.get(path).?;
                 const name: []const u8 = if (io)
                     (if (env) "setupIoEnv" else "setupIo")
@@ -1986,7 +1986,13 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             files.root_module = try arena.dupe(u8, files.modules.keys()[0]);
         } else if (files.is_test) files.root_module = "test";
     }
-    try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
+    files.observe(s.gpa, arena, input, previous, .{
+        .first = &s.diagnostic,
+        .extra = if (s.collect_object_errors and d.snapshot.output == .object and d.selection == null) &s.extra_diagnostics else null,
+    }) catch |err| {
+        if (err == error.OutOfMemory) s.clearDiagnostic();
+        return err;
+    };
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     // Unchanged Zig sources say nothing about this revision's embedded or ZON bytes.
@@ -2006,7 +2012,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
             // The identical prefix includes main and its parameter aliases.
             // Replay the same specialization without requesting a host file.
             const source = previous.by_path.values()[files.observed].program.tree.source;
-            try files.observe(s.gpa, arena, .{ .bytes = source }, previous, &s.diagnostic);
+            try files.observe(s.gpa, arena, .{ .bytes = source }, previous, .{ .first = &s.diagnostic });
         }
         if (d.queue) |*q| q.work.deinit(q.gpa);
         d.snapshot.release(previous);
@@ -2035,7 +2041,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
-        try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, &s.diagnostic);
+        try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, .{ .first = &s.diagnostic });
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
     if (try queue.logs.finish(queue.scratch)) |log| {
@@ -2107,7 +2113,7 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
     }
     try s.extra_diagnostics.ensureUnusedCapacity(s.gpa, 1);
     s.extra_diagnostics.appendAssumeCapacity(try d.clone(s.gpa));
-    return 1 + s.extra_diagnostics.items.len == 16;
+    return 1 + s.extra_diagnostics.items.len == Program.Diagnostics.limit;
 }
 
 fn clearDiagnostic(s: *Session) void {

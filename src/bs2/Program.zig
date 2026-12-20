@@ -79,10 +79,18 @@ const LocalRecords = struct {
     signature_members: std.AutoHashMapUnmanaged(SignatureMember, ?Inst.Index) = .empty,
 };
 
+/// The caller owns each cloned diagnostic, including any completed before
+/// an allocation failure. Without extra storage only the first is reported.
+pub const Diagnostics = struct {
+    pub const limit = 16;
+
+    first: *?Diagnostic,
+    extra: ?*std.ArrayList(Diagnostic) = null,
+};
+
 /// Pool small frontend allocations with the file. Bound the temporary storage
 /// retained there: larger allocations still return to the GPA as parsing goes.
-/// On Syntax or Lowering the caller owns failure via Diagnostic.deinit(gpa).
-pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
+pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: Diagnostics) !Program {
     const backing = try arena.create(std.heap.BufferFirstAllocator);
     backing.* = .init(try arena.alloc(u8, 4096), gpa);
     const syntax = backing.allocator();
@@ -127,7 +135,9 @@ pub fn parseZon(gpa: Allocator, path: []const u8, bytes: [:0]const u8, failure: 
     if (notes.len != 0) {
         for (notes, first.getNotes(&zoir)) |*note, item| note.* = zonMessage(tree, lines, &zoir, item);
     }
-    return frontendError(gpa, path, tree.errors.len != 0, zonMessage(tree, lines, &zoir, first), notes, failure);
+    const syntax = tree.errors.len != 0;
+    failure.* = try frontendDiagnostic(path, syntax, zonMessage(tree, lines, &zoir, first), notes).clone(gpa);
+    return if (syntax) error.Syntax else error.Lowering;
 }
 
 fn zonMessage(tree: Ast, lines: LineIndex, zoir: *const frontend.Zoir, item: anytype) Diagnostic.Note {
@@ -168,8 +178,8 @@ fn frontendMessage(lines: LineIndex, span: Ast.Span, text: []const u8) Diagnosti
     };
 }
 
-fn frontendError(gpa: Allocator, path: []const u8, syntax: bool, first: Diagnostic.Note, notes: []const Diagnostic.Note, failure: *?Diagnostic) error{ Syntax, Lowering, OutOfMemory } {
-    const d: Diagnostic = .{
+fn frontendDiagnostic(path: []const u8, syntax: bool, first: Diagnostic.Note, notes: []const Diagnostic.Note) Diagnostic {
+    return .{
         .file = path,
         .location = first.location,
         .span = first.span,
@@ -177,25 +187,33 @@ fn frontendError(gpa: Allocator, path: []const u8, syntax: bool, first: Diagnost
         .reason = if (syntax) .{ .syntax = first.message } else .{ .lowering = first.message },
         .notes = notes,
     };
-    failure.* = d.clone(gpa) catch return error.OutOfMemory;
-    return if (syntax) error.Syntax else error.Lowering;
 }
 
-pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *const Syntax, failure: *?Diagnostic) !Program {
+pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *const Syntax, failure: Diagnostics) !Program {
     const tree = parsed.tree;
     const zir = parsed.zir;
     const lines = if (parsed.indexes) |idx| idx.lines else try LineIndex.init(arena, tree.source);
     if (zir.hasCompileErrors()) {
         const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
-        const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
-        const notes = try arena.alloc(Diagnostic.Note, first.notesLen(zir));
-        if (first.notes != 0) {
-            const block = zir.extraData(Inst.Block, first.notes);
-            for (notes, zir.extra[block.end..][0..notes.len]) |*note, index| {
-                note.* = zigMessage(tree, lines, zir, zir.extraData(Inst.CompileErrors.Item, index).data);
+        const syntax = tree.errors.len != 0;
+        const count = if (failure.extra != null) @min(errors.data.items_len, Diagnostics.limit) else 1;
+        if (failure.extra) |extra| try extra.ensureUnusedCapacity(gpa, count - 1);
+        var cursor = errors.end;
+        for (0..count) |n| {
+            const item = zir.extraData(Inst.CompileErrors.Item, cursor);
+            cursor = item.end;
+            const primary = zigMessage(tree, lines, zir, item.data);
+            const notes = try arena.alloc(Diagnostic.Note, item.data.notesLen(zir));
+            if (item.data.notes != 0) {
+                const block = zir.extraData(Inst.Block, item.data.notes);
+                for (notes, zir.extra[block.end..][0..notes.len]) |*note, index| {
+                    note.* = zigMessage(tree, lines, zir, zir.extraData(Inst.CompileErrors.Item, index).data);
+                }
             }
+            const d = try frontendDiagnostic(file_path, syntax, primary, notes).clone(gpa);
+            if (n == 0) failure.first.* = d else failure.extra.?.appendAssumeCapacity(d);
         }
-        return frontendError(gpa, file_path, tree.errors.len != 0, zigMessage(tree, lines, zir, first), notes, failure);
+        return if (syntax) error.Syntax else error.Lowering;
     }
     var p: Program = .{
         .file_path = file_path,
@@ -10061,7 +10079,7 @@ test "only a bare member falls back to the file inside a container" {
         \\const imported = lib.value;
         \\const literal = @import("lib.zig").value;
         \\const deep = lib.inner.value;
-    , &failure);
+    , .{ .first = &failure });
     defer p.deinit();
     const box = (try p.result(p.decls.get("Box").?.value_body.?)).toIndex().?;
     const other = (try p.result(p.decls.get("Other").?.value_body.?)).toIndex().?;

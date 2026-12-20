@@ -42111,7 +42111,7 @@ test "reified result storage resolves projected types at their declarations" {
     defer files.releaseExcept(gpa, &.empty);
     try files.enqueue(a, Files.root);
     var diagnostic: ?Diagnostic = null;
-    try files.observe(gpa, a, .{ .bytes = source }, &.empty, &diagnostic);
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, .{ .first = &diagnostic });
     const file = files.by_path.get(Files.root).?;
     const p = &file.program;
     var evaluation = Comptime.init(gpa, a, a);
