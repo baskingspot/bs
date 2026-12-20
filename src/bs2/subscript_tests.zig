@@ -1067,6 +1067,32 @@ test "undefined slice defaults stay uninitialized until the descriptor is writte
     try testing.expectError(error.Uninitialized, s.begin(head ++ "const r: Feature = .{ .n = n };" ++ tail, "start"));
 }
 
+test "namespace slices freeze inferred record constructors in the declaring scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = extern struct {
+        \\    flag: u64, n: u64,
+        \\    inline fn make(T: type, value: T, n: u64) Entry {
+        \\        return .{ .flag = @intFromBool(value), .n = n };
+        \\    }
+        \\};
+        \\const Other = extern struct { flag: u64, n: u64 };
+        \\const Table = struct {
+        \\    const entries: []const Entry = &.{ .make(bool, false, 39),
+    ;
+    const tail =
+        \\    };
+        \\};
+        \\fn read(rows: []const Entry) u64 { return rows[0].n + rows[1].flag + rows[1].n; }
+        \\export fn start() u64 { return read(Table.entries); }
+    ;
+    try tests.checkSource(&s, head ++ ".make(bool, true, 2)" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ ".make(bool, false, 8)" ++ tail, "start", 47);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other{ .flag = 1, .n = 2 }" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ ".make(bool, true, 2)" ++ tail, "start", 42);
+}
+
 test "imported extern record array literals initialize packed fields and defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

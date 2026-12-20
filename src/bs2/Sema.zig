@@ -16738,7 +16738,16 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         return packed_value;
     };
     const ty = type_ref.toIndex() orelse return null;
-    if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
+    const rows = if (p.tag(ty) == .ptr_type) blk: {
+        if (bound.field != null or bound.receiver != null or symbol != null) return null;
+        const initializer = (p.scalarBody(decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+        const refs = try aggregate.referenceOperands(&p.zir, initializer) orelse return null;
+        if (refs.len == 0) return null;
+        const ptr = try pointer.decode(&p.zir, type_ref) orelse return null;
+        if (ptr.passing != .slice or ptr.elem.toIndex() == null) return null;
+        break :blk .{ .refs = refs, .child = ptr.elem };
+    } else null;
+    if (rows == null and p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
     // A packed sibling's integer alias belongs to unprojectedConstant, even
     // when the file also declares a record with that name.
     if (bound.owner) |container| if (isPacked(p, container.toRef()) and p.tag(ty) == .decl_val) {
@@ -16794,6 +16803,24 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         break :blk Files.Decl{ .file = bound.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
     };
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
+    if (rows) |slice| {
+        // The slice annotation supplies the namespace for each .init(...).
+        // Freeze the rows contiguously so the slice never points into a frame.
+        const row = try params.nestedRecord(slice.child) orelse try params.fileRecord(slice.child, .value) orelse return null;
+        if (row.hasBorrow(.any)) return null;
+        try s.visit(walk.reached.items);
+        _ = try s.observeRecord(row);
+        const bytes = try s.symbols.alloc(u8, (try row.layout.array(slice.refs.len)).size);
+        const stride = row.layout.size;
+        for (slice.refs, 0..) |ref, index| {
+            const frozen = try s.frozenReceiver(owner, ref.toIndex() orelse return error.TypeMismatch, row);
+            try writeFrozenRecord(bytes[index * stride ..][0..stride], frozen);
+        }
+        const elem: Program.Element = .{ .record = row };
+        const ptr = try s.frozenArrayAddress(elem, bytes);
+        const len = try s.coerce(.{ .literal = slice.refs.len }, usize_type);
+        return .{ .sequence = .{ .elem = elem, .array = false, .ptr = ptr, .len = len } };
+    }
     const record = try params.nestedRecord(type_ref) orelse try params.fileRecord(type_ref, .value) orelse factory: {
         if (bound.index == null or decl.type_body == null or p.tag(ty) != .decl_val) break :factory null;
         const initializer = (try p.result(decl.value_body orelse return null)).toIndex() orelse break :factory null;
