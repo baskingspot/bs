@@ -4547,7 +4547,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             // @field captures its type operand by reference, @typeInfo by value.
             if (capture == .decl_ref or (p.data(owner).extended.opcode == .enum_decl and namespace.container(&p.zir, decl) == owner)) {
                 try p.checkDecl(decl);
-                return .{ .enum_type = try s.factoryEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
+                return try s.factoryMemberType(s.file, parent.*, decl) orelse error.UnsupportedCapture;
             }
             if (enclosing.factory != null and namespace.container(&p.zir, decl) == owner and p.data(owner).extended.opcode == .struct_decl)
                 return .{ .record_type = .{ .record = try s.factoryLayout(&enclosing), .symbol = enclosing.prefix } };
@@ -26638,6 +26638,11 @@ fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_sets.Set {
 }
 
 fn factoryEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl) !?*const Enum {
+    const value = try s.factoryMemberType(file, scope, decl) orelse return null;
+    return if (value == .enum_type) value.enum_type else null;
+}
+
+fn factoryMemberType(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: Program.Decl) !?Local {
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const p = &file.program;
     const root = (try p.result(decl.value_body.?)).toIndex() orelse return null;
@@ -26646,7 +26651,7 @@ fn factoryEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl
     // Each specialization owns its constant. Repeated parameter lookups in
     // this lowering share its evaluation and the original dependency reads.
     const key = try scope.memberSymbol(s.arena, p.zir.nullTerminatedString(decl.name));
-    if (s.factory_enums.get(key)) |ty| return ty;
+    if (s.factory_enums.get(key)) |ty| return .{ .enum_type = ty };
     if (declared) {
         if (scope.factory == null or scope.factory_file != file) return null;
         const parent = try s.arena.create(Program.Enclosing);
@@ -26656,14 +26661,12 @@ fn factoryEnum(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl
         try s.checkBackingBody(file, info.arg_baseline_src_node, info.tag_type_body);
         const ty = try s.declaredEnum(.{ .file = file, .index = root, .capture = .{ .scope = child } }, null);
         try s.factory_enums.put(s.arena, key, ty);
-        return ty;
+        return .{ .enum_type = ty };
     }
     _ = try p.scalarBody(decl.value_body.?);
-    const result = try s.scopedTypeCall(file, scope, decl, root, 0);
-    const value = result orelse return null;
-    if (value != .enum_type) return null;
-    try s.factory_enums.put(s.arena, key, value.enum_type);
-    return value.enum_type;
+    const value = try s.scopedTypeCall(file, scope, decl, root, 0) orelse return null;
+    if (value == .enum_type) try s.factory_enums.put(s.arena, key, value.enum_type);
+    return value;
 }
 
 fn localReifiedEnum(s: *Sema, owner: Inst.Index, name: []const u8) !?*const Enum {
