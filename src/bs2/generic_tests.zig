@@ -6859,6 +6859,24 @@ test "dependent field calls pass inferred wide types to the type function" {
     , "start", 255);
 }
 
+test "inline for calls distinct generic functions in array order across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const add = @import("lib.zig").add;
+        \\fn twice(x: anytype) u8 { return x * 2; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 5;
+        \\    inline for (ops) |op| n = op(n);
+        \\    return n;
+        \\}
+        \\const ops = &[_]fn (anytype) u8{
+    ;
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub fn add(x: anytype) u8 { return x + 3; }" };
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = source ++ "add, twice };" }, lib }, "start", 16);
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = source ++ "twice, add };" }, lib }, "start", 13);
+}
+
 test "indexed functions follow index and initializer edits before specialization" {
     const functions =
         \\fn first(x: anytype) u8 { return x + 1; }

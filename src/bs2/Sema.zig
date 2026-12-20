@@ -6355,7 +6355,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         }
         if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl, null)) |value| return value;
         if (try p.constantArray(decl)) |array| {
-            if (array.pointer) if (try functionPointerArray(p, array.init.ty)) |proto| {
+            if (array.pointer) if (try referencedFunctionArray(p, array.init.ty)) |proto| {
                 var child = try s.tableScope(ordinal, decl);
                 defer s.resumeOutput(&child);
                 const elements = try child.functionElements(array.init, proto);
@@ -39881,7 +39881,7 @@ fn declaredFunctions(s: *Sema, index: usize) !?Local {
     s.baseline = decl.src_node;
     defer s.baseline = baseline;
     const functions = if (array.pointer)
-        try s.functionElements(array.init, try functionPointerArray(p, array.init.ty) orelse return null)
+        try s.functionElements(array.init, try referencedFunctionArray(p, array.init.ty) orelse return null)
     else
         try s.functionArray(array.init) orelse return null;
     if (decl.type_body) |body| if (try p.result(body) != array.init.ty) return error.UnsupportedSignature;
@@ -39938,10 +39938,10 @@ fn functionPrototype(p: *const Program, ref: Inst.Ref) !?Inst.Index {
     return if (p.tag(proto) == .func) proto else null;
 }
 
-fn functionPointerArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
+fn referencedFunctionArray(p: *const Program, ty: Inst.Ref) !?Inst.Index {
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
     const elem = (try p.arrayType(ty)).elem_type.toIndex() orelse return null;
-    if (p.tag(elem) != .ptr_type) return null;
+    if (p.tag(elem) != .ptr_type) return functionPrototype(p, elem.toRef());
     const ptr = p.data(elem).ptr_type;
     if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return null;
     return functionPrototype(p, try pointer.plainChild(&p.zir, ptr));
@@ -40008,7 +40008,7 @@ fn functionElement(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, p
         const found = try s.caller.lookup(try p.declName(operand));
         if (found != .file) return error.ExpectedFunction;
         const bound = s.file.declaration(found.file);
-        if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
+        if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) break :blk try s.functionArgument(operand, 0);
         if (bound.decl.linkage == .@"export") {
             const sig = try s.declSignature(bound);
             try s.functionMismatch(operand.toIndex().?, expected, try s.callbackPrototype(&sig), .bare);
