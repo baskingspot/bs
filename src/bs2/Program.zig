@@ -7539,6 +7539,17 @@ pub const Signature = struct {
                 const ty = try value.integer();
                 return if (p.tag(i) == .bit_size_of) ty.bits() else if (ty == zero_bit) 0 else (Scalar{ .integer = ty }).layout().size;
             },
+            .shl => {
+                const bin = p.storeOperands(i);
+                // A typed left operand can discard high bits at its own width.
+                const lhs = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.OutOfRange;
+                var count = bin.rhs;
+                if (count.toIndex()) |rhs| if (p.tag(rhs) == .as_shift_operand) {
+                    count = p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data.operand;
+                };
+                const shift = try dimension(instance, p, params, count, depth + 1);
+                return std.math.shlExact(u64, lhs, std.math.cast(u6, shift) orelse return error.Overflow);
+            },
             .div, .div_exact, .add, .mul => {
                 const bin = p.storeOperands(i);
                 const lhs = try dimension(instance, p, params, bin.lhs, depth + 1);

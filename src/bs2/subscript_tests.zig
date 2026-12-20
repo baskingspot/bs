@@ -10,6 +10,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "shifted array dimensions preserve nested record width and length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Table = union(enum) {
+        \\    rows: []const Row, byte: u8,
+        \\    const Row = struct { symbol: u8, baseline: u16, bits: u8 };
+        \\};
+        \\fn fill(rows: *[
+    ;
+    const suffix =
+        \\]Table.Row) usize {
+        \\    rows[rows.len - 1] = .{ .symbol = 9, .baseline = 513, .bits = 7 };
+        \\    return rows.len * @sizeOf(Table.Row);
+        \\}
+        \\export fn start() usize {
+        \\    var entries: [64]Table.Row = undefined;
+        \\    const bytes = fill(&entries);
+        \\    return bytes + entries[63].baseline;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "1 << 6" ++ suffix, "start", 769);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "3 << 5" ++ suffix, "start"));
+    inline for (.{ "1 << 64", "2 << 63" }) |dim| {
+        try testing.expectError(error.Overflow, s.begin(prefix ++ dim ++ suffix, "start"));
+    }
+}
+
 test "a method lends an array of sibling records to a slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

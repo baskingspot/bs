@@ -814,6 +814,7 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
             } else if (zir.instructions.items(.tag)[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
         },
         .extended => if (captureSlot(zir, i) == null) return error.UnsupportedSignature,
+        .shl, .typeof_log2_int_type, .as_shift_operand => {},
         .int, .int_type, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .div, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
     };
