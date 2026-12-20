@@ -13,6 +13,18 @@ pub const Callback = @import("Callback.zig");
 
 const Sentinel = union(enum) { zero, parameter: usize };
 
+const ChoiceArm = union(enum) {
+    ref: Inst.Ref,
+    type_of: usize,
+
+    pub fn resolve(arm: ChoiceArm) Type {
+        return switch (arm) {
+            .ref => |ref| .{ .ref = ref },
+            .type_of => |slot| .{ .type_of = slot },
+        };
+    }
+};
+
 /// Indices count source parameters, including comptime arguments.
 pub const Type = union(enum) {
     ref: Inst.Ref,
@@ -33,7 +45,7 @@ pub const Type = union(enum) {
         many: bool = false,
     },
     type_of: usize,
-    choice: struct { parameter: usize, yes: Inst.Ref, no: Inst.Ref },
+    choice: struct { parameter: usize, type_is: ?Inst.Ref = null, yes: ChoiceArm, no: ChoiceArm },
     type_call: Call,
     tag_member: struct { root: Inst.Ref, parameter: usize, member: []const u8, slice: enum { none, constant, mutable } },
     computed_slice: struct { child: Call, writable: bool },
@@ -918,6 +930,16 @@ fn choiceArm(zir: Zir, block: Inst.Index, arm: []const Inst.Index) Error!Inst.Re
     return br.operand;
 }
 
+fn choiceType(zir: Zir, block: Inst.Index, arm: []const Inst.Index, params: []const Inst.Index) Error!ChoiceArm {
+    if (arm.len == 1) return .{ .ref = try choiceArm(zir, block, arm) };
+    if (arm.len != 3 or zir.instructions.items(.tag)[@backingInt(arm[0])] != .typeof_builtin) return error.UnsupportedSignature;
+    const cast = zir.instructions.get(@backingInt(arm[1]));
+    if (cast.tag != .as_node or try choiceArm(zir, block, arm[2..]) != arm[1].toRef()) return error.UnsupportedSignature;
+    const as = zir.extraData(Inst.As, cast.data.pl_node.payload_index).data;
+    if (as.dest_type != .type_type or as.operand != arm[0].toRef()) return error.UnsupportedSignature;
+    return .{ .type_of = try typeOfParameter(zir, arm[0], params) };
+}
+
 fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
@@ -997,17 +1019,30 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .int_type, .decl_val, .error_set_decl => return .{ .ref = body[0].toRef() },
         .block => {
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
-            if (block.data.body_len != 1) return error.UnsupportedSignature;
-            const step = zir.instructions.get(@backingInt(zir.bodySlice(block.end, 1)[0]));
+            const steps = zir.bodySlice(block.end, block.data.body_len);
+            if (steps.len != 1 and steps.len != 3) return error.UnsupportedSignature;
+            const step = zir.instructions.get(@backingInt(steps[steps.len - 1]));
             if (step.tag != .condbr) return error.UnsupportedSignature;
             const branch = zir.extraData(Inst.CondBr, step.data.pl_node.payload_index);
+            const yes = try choiceType(zir, last, zir.bodySlice(branch.end, branch.data.then_body_len), params);
+            const no = try choiceType(zir, last, zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len), params);
+            if (steps.len == 3) {
+                const cmp = zir.instructions.get(@backingInt(steps[1]));
+                if (zir.instructions.items(.tag)[@backingInt(steps[0])] != .typeof_builtin or branch.data.condition != steps[1].toRef()) return error.UnsupportedSignature;
+                if (cmp.tag != .cmp_eq and cmp.tag != .cmp_neq) return error.UnsupportedSignature;
+                const bin = zir.extraData(Inst.Bin, cmp.data.pl_node.payload_index).data;
+                const ty = if (bin.lhs == steps[0].toRef()) bin.rhs else if (bin.rhs == steps[0].toRef()) bin.lhs else return error.UnsupportedSignature;
+                if (@backingInt(ty) > @backingInt(Inst.Ref.enum_literal_type)) return error.UnsupportedSignature;
+                return .{ .choice = .{
+                    .parameter = try typeOfParameter(zir, steps[0], params),
+                    .type_is = ty,
+                    .yes = if (cmp.tag == .cmp_eq) yes else no,
+                    .no = if (cmp.tag == .cmp_eq) no else yes,
+                } };
+            }
             const condition = try direct(branch.data.condition, params);
             if (condition != .parameter) return error.UnsupportedSignature;
-            return .{ .choice = .{
-                .parameter = condition.parameter,
-                .yes = try choiceArm(zir, last, zir.bodySlice(branch.end, branch.data.then_body_len)),
-                .no = try choiceArm(zir, last, zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len)),
-            } };
+            return .{ .choice = .{ .parameter = condition.parameter, .yes = yes, .no = no } };
         },
         .block_inline => {
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);

@@ -21880,6 +21880,7 @@ const NamedParams = struct {
         const arg = instance[index];
         return switch (arg) {
             .literal => .{ .type_value = .{ .ref = .comptime_int_type } },
+            .float_literal => .{ .type_value = .{ .ref = .comptime_float_type } },
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
@@ -67187,13 +67188,13 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         }
         if (try s.equalImports(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
     }
-    const left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
+    var left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
     if (left == .function_pointer and (op == .eq or op == .neq)) {
         const rhs = try s.callbackArgument(bin.rhs, try s.callbackPeer(left.function_pointer.signature), depth + 1);
         if (left.function_pointer.ptr == rhs) return .{ .scalar = .{ .known = op == .eq } };
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
-    const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    var right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
     try s.checkComparison(cmp, op, bin, left, right);
     if (left == .undef or right == .undef) {
         const target = if (left == .undef) left.undef else right.undef;
@@ -67260,6 +67261,15 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
             lane.* = try s.edgeValue(try s.scalarComparison(cmp, op, a, b));
         }
         return .{ .lanes = lanes };
+    }
+    if ((left == .float_vector and right.integerVector()) or (right == .float_vector and left.integerVector())) {
+        // Vector peers must accommodate the whole integer range, even for known lanes.
+        var peers: VectorPeers = .{};
+        try peers.add(vectorLen(left), s.vectorElement(left).scalar.peer());
+        try peers.add(vectorLen(right), s.vectorElement(right).scalar.peer());
+        const elem = (try Program.Scalar.fromPeers(peers.lanes)).?;
+        left = try s.coerceLanes(left, peers.len.?, elem);
+        right = try s.coerceLanes(right, peers.len.?, elem);
     }
     if (left == .float_vector and right == .float_vector) {
         if (left.float_vector.len != right.float_vector.len) return error.TypeMismatch;
@@ -75547,8 +75557,14 @@ const CallArguments = struct {
         return true;
     }
 
-    fn selectType(a: *const CallArguments, s: *Sema, sig: *const Program.Signature, choice: @FieldType(Program.generic.Type, "choice"), ordinary: bool) !Program.generic.Type {
+    fn selectType(a: *const CallArguments, named: *const NamedParams, sig: *const Program.Signature, choice: @FieldType(Program.generic.Type, "choice"), ordinary: bool) !Program.generic.Type {
+        const s = named.sema;
         const index = choice.parameter;
+        if (choice.type_is) |ty| {
+            const actual = try named.inferredType(s, sig.instance, index);
+            if (actual != .type_value) return error.UnsupportedSignature;
+            return if (primitiveKey(&named.file.program, actual.type_value) == ty) choice.yes.resolve() else choice.no.resolve();
+        }
         const bits = switch (sig.instance[index]) {
             .value_arg => |arg| if (arg.ty == .boolean and arg.value == .bits) arg.value.bits else return error.TypeMismatch,
             .fixed => blk: {
@@ -75563,7 +75579,7 @@ const CallArguments = struct {
             },
             else => return error.UnsupportedSignature,
         };
-        return .{ .ref = if (bits != 0) choice.yes else choice.no };
+        return if (bits != 0) choice.yes.resolve() else choice.no.resolve();
     }
 
     // Evaluate and type-check even when this argument has no ABI word.
@@ -78662,6 +78678,7 @@ const ArgumentBinding = struct {
         // turn the operands into loads before the result can fold.
         if (value == .float_vector and s.evaluation.depth != 0 and switch (g.result) {
             .type_of => |n| n == index,
+            .type_call => true,
             .peers => |q| std.mem.findScalar(Inst.Ref, q.refs, q.params[index].toRef()) != null,
             else => false,
         }) {
@@ -79576,7 +79593,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (spec) |g| {
             var param = g.params[index];
             if (param.ty == .choice) {
-                param.ty = try frame.selectType(s, &sig, param.ty.choice, ordinary);
+                param.ty = try frame.selectType(&named, &sig, param.ty.choice, ordinary);
                 inline_only = true;
             }
             if (param.ty == .slice) slice_param: {
@@ -80124,7 +80141,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (callee.tag(expr) == .call) try s.checkReturnedTypeCall(i, decl, expr);
     };
     if (spec) |*g| if (g.result == .choice) {
-        g.result = try frame.selectType(s, &sig, g.result.choice, ordinary);
+        g.result = try frame.selectType(&named, &sig, g.result.choice, ordinary);
         inline_only = true;
     };
     var kind: std.meta.Tag(CallResult) = result: {
@@ -80278,6 +80295,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (ty == .type_value and ty.type_value.is(.comptime_int_type)) {
                 kind = .literal;
+            } else if (ty == .type_value and ty.type_value.is(.comptime_float_type)) {
+                kind = .float_literal;
             } else if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
                 if (ordinary) inline_only = true;
@@ -81592,7 +81611,8 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     child.optional_literal_result = kind == .optional_literal;
     child.widened_result = kind == .widened_bytes;
     child.reflected_list_result = kind == .field_names or kind == .field_types;
-    if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
+    if (kind == .float_literal) child.extended_result = .comptime_float_type;
+    if (kind == .extended_float) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
     const depth = child.evaluation.depth;
     if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
     defer child.evaluation.depth = depth;
@@ -81958,7 +81978,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         .{ .optional_literal = try child.optionalLiteral(operand, 0) }
     else
         .{ .literal = try child.comptimeInteger(try child.infer(operand, 0, null)) };
-    if (result == .type_value and result.type_value != .vector and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .packed_pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.is(.void_type) and !result.type_value.extendedFloat()) {
+    if (result == .type_value and result.type_value != .vector and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .packed_pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.is(.comptime_float_type) and !result.type_value.is(.void_type) and !result.type_value.extendedFloat()) {
         errdefer {
             const ret = p.data(last).un_node.src_node.toAbsolute(child.baseline);
             if (p.tree.nodeData(ret).opt_node.unwrap()) |expr| child.failed_expr = .{ .file = decl.file, .node = expr };

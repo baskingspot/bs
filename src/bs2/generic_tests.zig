@@ -7710,6 +7710,36 @@ test "a qualified result factory branches on a constant enum method" {
     , "start", 37);
 }
 
+test "conditional result promotes integer literals and preserves typed arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(x: anytype) if (@TypeOf(x) == comptime_int) comptime_float else @TypeOf(x) {
+        \\    return x * 2.0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@TypeOf(twice(-3)) != comptime_float or twice(-3) != -6.0) return 1;
+        \\    const y = twice(@as(f32, -0.25));
+        \\    if (@TypeOf(y) != f32 or y != -0.5) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "computed result can return the comptime float argument type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Result(T: type) type { return switch (@typeInfo(T)) { .int => u8, else => T }; }
+        \\fn root(x: anytype) Result(@TypeOf(x)) { return @sqrt(x); }
+        \\export fn start() u8 {
+        \\    const y = root(0.0625);
+        \\    if (@TypeOf(y) != comptime_float or y != 0.25) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "computed result follows the scalar or vector shape of a runtime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

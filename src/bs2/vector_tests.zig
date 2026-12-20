@@ -1398,6 +1398,29 @@ test "comptime wide and byte vector comparisons keep individual bool lanes" {
     }
 }
 
+test "mixed vector comparisons use the lane type range in computed results" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const mask = @Vector(2, f32){ 0, 1 } < @Vector(2, i32){ 1, 0 };
+        \\    return @intFromBool(mask[0]);
+        \\}
+    , "start"));
+    try tests.checkSource(&s,
+        \\fn Mask(T: type) type { return @Vector(@typeInfo(T).vector.len, bool); }
+        \\inline fn below(x: anytype) Mask(@TypeOf(x)) {
+        \\    return @Vector(3, i8){ 0, -1, 1 } < x;
+        \\}
+        \\fn check() u8 {
+        \\    const v = below(@Vector(3, f32){ -0.0, -0.5, -1.0 });
+        \\    if (v[0] or !v[1] or v[2]) return 1;
+        \\    return 21;
+        \\}
+        \\export fn start() u8 { return check() + comptime check(); }
+    , "start", 42);
+}
+
 test "comptime float vector comparisons preserve operand order and unordered lanes" {
     // In lane order: less, equal (signed zeros), greater, unordered.
     inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 8, 12, 4, 11, 6, 2 }) |op, expected| {
