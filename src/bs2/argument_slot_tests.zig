@@ -6,6 +6,31 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "function diagnostics skip compatible pointer parameters and recheck comptime stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn inspect(_: *const i32, _: bool) void {}
+        \\export fn start() u8 {
+        \\    _ = @as(fn (*i32, f32) void, inspect);
+        \\    return 42;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("parameter 1 'bool' cannot cast into 'f32'", s.diagnostic.?.notes[0].message);
+    const body =
+        \\export fn start() u8 {
+        \\    comptime var f: fn (noalias *i32) void = undefined;
+        \\    f = visit;
+        \\    if (f != visit) @compileError("wrong function");
+        \\    return 42;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin("fn visit(_: *i32) void {}\n" ++ body, "start"));
+    try testing.expectEqual(4, s.diagnostic.?.location.line);
+    try testing.expectEqualStrings("regular parameter 0 cannot cast into a noalias parameter", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, "fn visit(noalias _: *i32) void {}\n" ++ body, "start", 42);
+}
+
 test "C signatures diagnose the first incompatible slot at the declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
