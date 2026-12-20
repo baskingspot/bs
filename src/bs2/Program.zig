@@ -2906,6 +2906,12 @@ pub const Element = union(enum) {
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
         }
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
+        // The packed carrier includes a presence byte. Its word alignment
+        // is not a requirement on the address of an optional element.
+        if (e == .scalar and e.scalar == .optional) return .{
+            .size = e.scalar.layout().size,
+            .alignment = e.scalar.optional.scalar().layout().alignment,
+        };
         if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .named_address or e == .optional_record_address or e == .const_indirect or e == .optional_address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
@@ -6325,6 +6331,7 @@ pub const Factory = struct {
             const child: Scalar = switch (ty) {
                 .ref => |r| if (r == .void_type) .void_value else try Scalar.fromElementRef(r),
                 .small => |int| .{ .integer = int },
+                .optional => |payload| (try optionalScalarElement(payload)).scalar,
                 else => return error.UnsupportedSignature,
             };
             return .{ .single = .scalar(child, ptr.passing) };
@@ -8786,6 +8793,7 @@ pub const Signature = struct {
         const child = if (slice.parameter) |i| blk: {
             const elem = sig.instance[i];
             if (elem == .type_arg and slice.sentinel == null) {
+                if (elem.type_arg == .optional) break :blk (try optionalScalarElement(elem.type_arg.optional)).scalar;
                 if (elem.type_arg.wordPair()) |int| break :blk Scalar{ .integer = int };
                 if (elem.type_arg.extendedFloat()) return .{ .elem = .{ .extended = elem.type_arg.ref }, .passing = pointer.Passing.forSlice(!slice.writable, false) };
             }

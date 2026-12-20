@@ -16008,6 +16008,63 @@ test "a factory method distinguishes an absent result from a present null intege
     , "start", 42);
 }
 
+test "a factory returns a fallible pointer to an optional integer element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn init(items: []T) @This() { return .{ .items = items }; }
+        \\        fn at(self: @This(), i: usize) error{Bad}!*T {
+        \\            if (i >= self.items.len) return error.Bad;
+        \\            return &self.items[i];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var a = [_]?u32{ 9, null };
+        \\    const list = List(?u32).init(&a);
+        \\    const ptr = list.at(1) catch return 1;
+        \\    ptr.* = 33;
+        \\    return a[0].? + a[1].?;
+        \\}
+    , "start", 42);
+}
+
+test "reflecting a slice of optional integers preserves its pointer attributes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime T: type) type {
+        \\    const info = @typeInfo(T).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn identity(x: anytype) View(@TypeOf(x)) { return x; }
+        \\fn read(memory: anytype) usize {
+        \\    const p = @typeInfo(@TypeOf(memory)).pointer;
+        \\    if (p.size != .slice or p.child != ?u32) @compileError("wrong child");
+        \\    if (!p.attrs.@"const") @compileError("expected const");
+        \\    return p.attrs.@"align".? + memory.len;
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_]?u32{ null, 42 };
+        \\    return forward(?u32, &a);
+        \\}
+        \\fn pass(comptime T: type, x: []T) error{Bad}![]align(@alignOf(T)) T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(x.ptr);
+        \\    return ptr[0..x.len];
+        \\}
+        \\fn forward(comptime T: type, a: []T) usize {
+        \\    const natural: []T = pass(T, a) catch unreachable;
+        \\    const view: []align(1)
+    ;
+    const tail = " ?u32 = natural; return read(identity(view)); }";
+    try tests.checkSource(&s, head ++ " const" ++ tail, "start", 3);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ tail, "start"));
+    try testing.expectEqualStrings("expected const", s.diagnostic.?.reason.lowering);
+}
+
 test "a factory passes optional integer elements to an inferred slice parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

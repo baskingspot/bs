@@ -22812,6 +22812,10 @@ pub const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
+            if (ptr.size == .slice and ptr.sentinel == null and ptr.child == .optional) {
+                _ = try Program.optionalScalarElement(ptr.child.optional);
+                return .{ .slice = try params.sema.reflectedSliceType(ptr) };
+            }
             if (ptr.sentinel == null and ptr.size == .slice and (ptr.child.is(.void_type) or ptr.child.wordPair() != null or ptr.child.extendedFloat() or
                 (ptr.child == .ref and Program.floatWidth(ptr.child.ref) != null))) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
@@ -29803,6 +29807,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                                 if (child == .type_value) if (child.type_value.wordPair()) |int| break :aggregate_elem .{ .scalar = .{ .integer = int } };
                                 if (child == .type_value and child.type_value == .ref) if (Program.floatWidth(child.type_value.ref)) |width|
                                     break :aggregate_elem .{ .scalar = .{ .float = width } };
+                                if (child == .type_value and child.type_value == .optional) {
+                                    const payload = child.type_value.optional;
+                                    const element = try Program.optionalScalarElement(payload);
+                                    // A byte allocation only reserves @sizeOf(T) per element.
+                                    if ((try payload.optionalLayout()).size != element.layout().size) return error.UnsupportedSignature;
+                                    break :aggregate_elem element;
+                                }
                                 if (child == .type_value and child.type_value == .single_pointer and !child.type_value.single_pointer.optional)
                                     break :aggregate_elem .{ .address = try child.type_value.single_pointer.addressElement() };
                                 if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
@@ -37063,16 +37074,18 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     }
     if (use == .borrow and seq.elem == .scalar and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional()) {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
-        if (proof.allow_zero or !(seq.array or seq.array_ptr)) return error.UnsupportedExpression;
-        const offset = s.knownInt(operand) orelse return error.RuntimeArgument;
-        const len = try seq.fixedLen(s);
+        if (proof.allow_zero) return error.UnsupportedExpression;
+        const remaining = if (seq.array or seq.array_ptr) blk: {
+            const offset = s.knownInt(operand) orelse return error.RuntimeArgument;
+            break :blk try seq.fixedLen(s) -| offset;
+        } else 0;
         return .{ .scalar = .{
             .ptr = try s.elementPtr(seq, index),
             .ty = seq.elem.scalar,
             .writable = writableElement(seq, target.lhs),
             .alignment = proof.alignment,
             .local_storage = seq.local_storage,
-            .remaining = @intCast(len -| offset),
+            .remaining = @intCast(remaining),
         } };
     }
     if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or
@@ -70752,7 +70765,8 @@ const PointerPeer = struct {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk .{ .pointer = try peer.elem.slice.info() };
         } else blk: {
-            if (peer.elem != .scalar or peer.elem.scalar == .optional) return error.UnsupportedSignature;
+            if (peer.elem != .scalar) return error.UnsupportedSignature;
+            if (peer.elem.scalar == .optional and (peer.facts.size() != .slice or peer.facts.sentinel != null)) return error.UnsupportedSignature;
             if (peer.facts.len) |len| break :blk .{ .array = .{ .ty = .{ .len = len, .elem = peer.elem.scalar }, .sentinel = peer.facts.sentinel } };
             break :blk try scalarTypeValue(peer.elem.scalar);
         };
