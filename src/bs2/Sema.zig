@@ -64054,7 +64054,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 if (peer == .enum_literal) continue;
                 nullable = nullable or peer == .optional_enum;
                 const e = if (peer == .optional_enum) peer.optional_enum.ty else enumOfValue(peer) orelse return error.TypeMismatch;
-                if (ty != null and ty != e) return error.TypeMismatch;
+                if (ty) |prev| if (!prev.sameType(e)) return error.TypeMismatch;
                 ty = e;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
@@ -72499,9 +72499,13 @@ const ArgumentBinding = struct {
             const address = r.borrow != .none or r.writer == arg;
             if (address and r.field_alignment != null) return error.UnsupportedSignature;
             if (address and declared_inline) ctx.inline_only.* = true;
-            // A zero-sized context needs no snapshot. Keep its borrowed factory
-            // in the expansion rather than requesting a persistent type symbol.
-            if (!address and r.ty.layout.size == 0 and r.ty.factory != null and borrowsScope(r.ty.factory.?)) return named.inlineLocal(index, value);
+            // A borrowed factory has no persistent type symbol. Expand
+            // with a by-value snapshot unless the context is empty.
+            if (!address and r.ty.factory != null and borrowsScope(r.ty.factory.?)) {
+                if (r.ty.layout.size == 0) return named.inlineLocal(index, value);
+                op.inferred = .{ .record = r };
+                return .fixed;
+            }
             if (!address) op.inferred = .{ .record = r };
             return .{ .inferred_record = .{
                 .ty = try s.recordTypeArgument(r.ty) orelse if (address) return error.UnsupportedSignature else return .fixed,

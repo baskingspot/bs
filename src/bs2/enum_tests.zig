@@ -2518,6 +2518,32 @@ test "a method on a comptime result returns its factory's optional enum" {
     try tests.checkSource(&s, head ++ "9}); const x: E" ++ tail, "start", 9);
 }
 
+test "a generic helper compares a factory method result with its declared enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum { first, second };
+        \\const Other = enum { first, second };
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        item: V,
+        \\        fn get(self: @This()) ?V { return self.item; }
+        \\    };
+        \\}
+        \\fn same(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return @as(T, a) == @as(T, b);
+        \\}
+        \\fn check(box: anytype) bool { return same(E.second, box.get().?); }
+        \\export fn start() u8 {
+        \\    const box = Box(
+    ;
+    const tail = " }; return if (check(box)) 42 else 1; }";
+    try tests.checkSource(&s, head ++ "E){ .item = .second" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other){ .item = .second" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "E){ .item = .first" ++ tail, "start", 1);
+}
+
 test "returned structs borrow enum identities through a forwarding factory" {
     var s = Session.init(gpa);
     defer s.deinit();
