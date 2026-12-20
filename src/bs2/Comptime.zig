@@ -631,17 +631,28 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
             const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
             const target = if (call.target) |token| blk: {
                 const index: ir.Ref = @truncate(token);
-                if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) return error.InvalidRef;
+                if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) {
+                    if (graph.call_sites.get(&caller.body.values[call.site])) |site| {
+                        const tree = &site.file.program.tree;
+                        var buf: [1]Node = undefined;
+                        var builtin_buf: [2]Node = undefined;
+                        const callee = if (tree.fullCall(&buf, site.node)) |expr| expr.ast.fn_expr else tree.builtinCallParams(&builtin_buf, site.node).?[1];
+                        parent.report(site.file, tree.nodeToSpan(callee), .{ .lowering = "unable to resolve comptime value" });
+                        try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
+                    }
+                    return error.RuntimeArgument;
+                }
                 break :blk index;
             } else try caller.target(call.site);
-            const decl = graph.decls.values()[target];
-            if (decl.decl.linkage == .@"extern") {
+            const bound = graph.decls.values()[target];
+            if (bound == null or bound.?.decl.linkage == .@"extern") {
                 if (graph.call_sites.get(&caller.body.values[call.site])) |site| {
                     parent.diagnostic = Sema.sourceDiagnostic(site.file, site.file.program.tree.nodeToSpan(site.node), .{ .lowering = "comptime call of extern function" });
                     try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], requirement);
                 }
                 return error.ComptimeExtern;
             }
+            const decl = bound.?;
             const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = call.arguments });
             if (!slot.found_existing) {
                 // The machine reuses its argument staging area on resume.
@@ -809,7 +820,8 @@ const Graph = struct {
     outputs: Outputs = .{ .returned = false },
     guarded: bool = false,
     stores_descriptor: bool = false,
-    decls: std.array_hash_map.String(Files.Decl) = .empty,
+    // @extern function addresses have a symbol but no Zig declaration.
+    decls: std.array_hash_map.String(?Files.Decl) = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
@@ -969,6 +981,7 @@ const Graph = struct {
         const a = g.arena;
         const ctx = sema.evaluation;
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
+        for (sema.indirect_sites.items) |site| try g.call_sites.put(a, &body.values[site.ref], site.location);
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;
@@ -992,7 +1005,13 @@ const Graph = struct {
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
                     .call => ir.Program.functionToken(try g.functionIndex(decl)),
-                    .extern_address, .math => unreachable,
+                    .extern_address => |symbol| blk: {
+                        if (!binding.dependency.function_address) return error.ComptimeExtern;
+                        const slot = try g.decls.getOrPut(a, try a.print(":extern:{s}", .{symbol.name}));
+                        if (!slot.found_existing) slot.value_ptr.* = null;
+                        break :blk ir.Program.functionToken(@intCast(slot.index));
+                    },
+                    .math => unreachable,
                     .global => |global| blk: {
                         if (global.read_only and global.storage == .direct and global.ty == .scalar and global.ty.scalar == .integer and global.operand != .undef) {
                             const input = try g.inputs.getOrPut(a, decl.symbol);

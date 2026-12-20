@@ -2272,6 +2272,7 @@ values: std.ArrayList(ir.Value),
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 failures: std.ArrayList(DeferredError),
+indirect_sites: std.ArrayList(struct { ref: ir.Ref, location: Failure }) = .empty,
 bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
@@ -3879,6 +3880,18 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
 // Only rebase a found value on the way back out of the scope walk. Debug
 // otherwise reserves the scratch for every capture kind at every level.
 fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
+    if (local == .function_pointer) {
+        var fp = local.function_pointer;
+        const value = outer.values.items[fp.ptr];
+        if (value.kind == .data) {
+            const dep = outer.bindings.items[value.kind.data].dependency;
+            if (dep.kind == .extern_address) return .{ .function_pointer = try s.externPointer(dep.kind.extern_address.name, fp.signature) };
+        }
+        // Integer addresses must not impersonate interpreter function tokens.
+        if (value.kind == .constant and value.kind.constant > std.math.maxInt(u32)) return error.RuntimeArgument;
+        fp.ptr = try s.captureWord(value);
+        return .{ .function_pointer = fp };
+    }
     if (local == .factory) for (local.factory.factory.?.args) |arg| {
         if (arg == .record_slice) return local;
     };
@@ -4375,7 +4388,7 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         const scope = if (binding == .sibling) e.container() else null;
         binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(body[0].toRef()));
     } else return error.NameTooDeep;
-    try s.checkAlignmentDecl(file, method.decl);
+    try s.checkDeclAttributes(file, method.decl);
     try p.checkDecl(method.decl);
     return .{
         .file = file,
@@ -4695,7 +4708,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     }
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
         error.UnsupportedDeclaration, error.OutOfRange => {
-            try s.checkFailedAlignment(origin.*);
+            try s.checkFailedDecl(origin.*);
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => {
@@ -4827,7 +4840,7 @@ fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Name
     return s.files.bindScoped(.scalar, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
         else => {
-            try s.checkFailedAlignment(origin);
+            try s.checkFailedDecl(origin);
             return null;
         },
     };
@@ -4879,17 +4892,35 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             break :blk member;
         },
     };
-    try s.checkAlignmentDecl(s.file, bound.decl);
+    try s.checkDeclAttributes(s.file, bound.decl);
     try s.file.program.checkDecl(bound.decl);
     return s.dataBinding(target, .lexical, order, bound, .empty, null);
 }
 
-fn checkFailedAlignment(s: *Sema, origin: Files.Origin) !void {
+fn checkFailedDecl(s: *Sema, origin: Files.Origin) !void {
     const d = origin.failed_decl orelse return;
-    try s.checkAlignmentDecl(d.file, d.file.program.decls.values()[d.index]);
+    try s.checkDeclAttributes(d.file, d.file.program.decls.values()[d.index]);
 }
 
-fn checkAlignmentDecl(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+fn checkDeclAttributes(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    if (decl.lib_name != .empty) {
+        const p = &file.program;
+        const name = p.zir.nullTerminatedString(decl.lib_name);
+        const target = backend.target(s.files.abi, s.files.cpu);
+        const library: ?[]const u8 = if (std.zig.target.isLibCLibName(&target, name))
+            "libc"
+        else if (std.zig.target.isLibCxxLibName(&target, name))
+            "libc++"
+        else if (std.mem.eql(u8, name, "unwind"))
+            "libunwind"
+        else
+            null;
+        if (library) |lib| {
+            const tok = p.tree.nodeMainToken(decl.src_node) - 1;
+            s.report(file, p.tree.tokenToSpan(tok), .{ .lowering = try s.evaluation.scratch.print("dependency on {s} must be explicitly specified in the build command", .{lib}) });
+            return error.UnsupportedDeclaration;
+        }
+    }
     const issue = try file.program.alignmentIssue(decl) orelse return;
     return s.alignmentFailure(file, issue.node, issue.reason);
 }
@@ -5119,7 +5150,7 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
             };
         };
     }
-    if (decl.type_body == null) if (builtinExtern(p, ref)) |idx| return s.externAddress(idx, depth);
+    if (decl.type_body == null) if (builtinExtern(p, ref)) |idx| return s.externAddress(idx, depth, decl.src_node);
     var lane: ?Program.TypeValue = null;
     var instructions = body[0 .. body.len - 1];
     if (ref.toIndex()) |idx| if (p.tag(idx) == .vector_type) {
@@ -6387,7 +6418,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
     s.beginFunction();
-    try s.checkAlignmentDecl(s.file, decl);
+    try s.checkDeclAttributes(s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
     for (s.caller.instance) |arg| if (arg == .inline_enum) {
@@ -9026,7 +9057,7 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             var origin: Files.Origin = .empty;
             break :blk s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
                 error.UnsupportedDeclaration, error.OutOfRange => {
-                    try s.checkFailedAlignment(origin);
+                    try s.checkFailedDecl(origin);
                     return err;
                 },
                 // Let ordinary scalar binding report the offending name at
@@ -11189,7 +11220,7 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
             .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
             .missing => return s.pathFailure(error.MissingMember, file, expr, .empty),
         };
-        try s.checkAlignmentDecl(file, bound.decl);
+        try s.checkDeclAttributes(file, bound.decl);
         try p.checkDecl(bound.decl);
         return bound;
     }
@@ -13923,6 +13954,12 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, expr);
+    if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
+        if (try s.fileExtern(index, 0)) |value| {
+            try s.visit(walk.reached.items);
+            return value;
+        }
+    };
     if (bound.field) |name| if (bound.decl.type_body == null) {
         try s.visit(walk.reached.items);
         if (bound.isTypeId()) return s.enumValue(i, (try s.infoUnion()).tag.?, .{ .enum_literal = name });
@@ -16538,7 +16575,7 @@ const NamedParams = struct {
         const name = if (issue.decl) |decl| try s.containerName(file, decl.index) else p.tree.getNodeSource(node);
         const prefix: []const u8 = if (position == .result) "return type" else "parameter of type";
         const msg = try s.evaluation.symbols.print("{s} '{s}' not allowed in function with calling convention 'x86_64_sysv'", .{ prefix, name });
-        try s.reportExternIssue(file, span, msg, issue);
+        try s.reportExternIssue(file, span, msg, issue, null);
         return error.UnsupportedSignature;
     }
 
@@ -20102,13 +20139,13 @@ fn validateExternField(s: *Sema, file: *const Files.File, inst: Inst.Index, owne
             break :blk if (direct) try arena.print("{s}__{s}_{d}", .{ base, decl.kind, anonymous }) else base;
         } else p.tree.getNodeSource(node);
         const message = try arena.print("extern {s}s cannot contain fields of type '{s}'", .{ kind, name });
-        try s.reportExternIssue(file, p.tree.nodeToSpan(node), message, issue);
+        try s.reportExternIssue(file, p.tree.nodeToSpan(node), message, issue, null);
         if (direct and p.data(inst).extended.opcode == .struct_decl) return error.TypeMismatch;
         return error.UnsupportedUnionType;
     }
 }
 
-fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message: []const u8, issue: ExternIssue) !void {
+fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message: []const u8, issue: ExternIssue, element: ?Ast.Node.Index) !void {
     const arena = s.evaluation.symbols;
     const tree = &file.program.tree;
     var d = sourceDiagnostic(file, span, .{ .lowering = message });
@@ -20146,6 +20183,7 @@ fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message:
         why = try arena.print("{s} type '{s}' is not extern compatible", .{ label, tree.getNodeSource(arg) });
     };
     var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    if (element) |child| try notes.append(arena, sourceNote(&d, file, span, try arena.print("pointer element type '{s}' is not extern compatible", .{tree.getNodeSource(child)})));
     for ([_]?[]const u8{ why, hint }) |text| if (text) |msg| {
         try notes.append(arena, .{ .file = null, .location = reason.location, .span = reason.span, .message = msg });
     };
@@ -24685,7 +24723,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
             if (opcode == .@"asm") return s.assembly(i, depth);
-            if (opcode == .builtin_extern) return s.externAddress(i, depth);
+            if (opcode == .builtin_extern) return s.externAddress(i, depth, null);
             if (opcode == .c_va_arg) return s.vaArg(i);
             if (opcode == .error_return_trace) return s.errorReturnTrace();
             if (opcode == .cmpxchg) return s.lowerCmpxchg(i, depth);
@@ -24865,7 +24903,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 else => {},
             };
             if (try s.optionalCallbackValue(cast.dest_type, cast.operand, depth)) |value| return value;
-            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) if (try s.localCallbackType(dest)) |sig| return .{ .function_pointer = .{
+            if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) if (try s.localCallbackType(dest, cast.operand)) |sig| return .{ .function_pointer = .{
                 .signature = sig,
                 .ptr = try s.callbackArgument(cast.operand, sig, depth),
             } };
@@ -27536,8 +27574,25 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
     return result;
 }
 
-fn localCallbackType(s: *Sema, dest: Inst.Index) !?*const Program.Signature {
+fn localCallbackType(s: *Sema, dest: Inst.Index, operand: Inst.Ref) !?*const Program.Signature {
     const p = &s.file.program;
+    const ty = p.data(dest).ptr_type;
+    // An integer address can form a mutable function pointer. A Zig
+    // function declaration still requires a const pointer.
+    if (ty.flags.is_mutable and operand.toIndex() != null and p.tag(operand.toIndex().?) == .ptr_from_int) {
+        const extra = p.zir.extraData(Inst.PtrType, ty.payload_index);
+        const child = extra.data.elem_type.toIndex() orelse return null;
+        const proto = try p.functionCallback(child, null, s.arena, null) orelse return null;
+        var flags = ty.flags;
+        flags.is_mutable = false;
+        flags.has_align = false;
+        if (ty.size != .one or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+        if (!ty.flags.has_align) return proto;
+        const sig = try s.arena.create(Program.Signature);
+        sig.* = proto.*;
+        sig.code_alignment = try s.explicitAlignment(p.zir.refSlice(extra.end, 1)[0]);
+        return sig;
+    }
     return p.callbackType(dest, null) catch |err| {
         if (err != error.IncompleteResult) return err;
         var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
@@ -27630,8 +27685,18 @@ fn externPointer(s: *Sema, symbol: []const u8, sig: *const Program.Signature) !F
     return .{ .signature = sig, .ptr = try s.dataAddress(binding) };
 }
 
-fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
-    if (s.evaluation.depth != 0) return error.ComptimeExtern;
+fn fileExtern(s: *Sema, index: usize, depth: u32) !?Local {
+    const p = &s.file.program;
+    const decl = p.decls.values()[index];
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    const body = decl.value_body orelse return null;
+    const i = builtinExtern(p, p.result(body) catch return null) orelse return null;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    return try s.externAddress(i, depth, decl.src_node);
+}
+
+fn externAddress(s: *Sema, i: Inst.Index, depth: u32, owner: ?Ast.Node.Index) !Local {
     const p = &s.file.program;
     const bin = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
     const ptr = (try p.typeOperand(bin.lhs)).toIndex() orelse return error.UnsupportedSignature;
@@ -27640,10 +27705,29 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if ((ty.size != .one and ty.size != .many) or ty.flags.is_allowzero or ty.flags.is_volatile or ty.flags.has_sentinel or
         ty.flags.has_align or ty.flags.has_addrspace or ty.flags.has_bit_range) return error.UnsupportedSignature;
     const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
+    const node = bin.node.toAbsolute(owner orelse s.baseline);
+    var declaration: ?ExternIssue.Declaration = null;
+    const issue: ?ExternIssue = if (externSourceType(p, null, ptr.toRef(), &declaration)) |ty_info| blk: {
+        if (ty_info != .callback) break :blk null;
+        if (!ty_info.callback.explicit_convention) break :blk .{ .reason = .missing_convention, .decl = null };
+        if (!ty_info.callback.is_const) break :blk .{ .reason = .mutable_callback, .decl = null };
+        break :blk null;
+    } else externIssue(p, null, child, .field);
+    if (issue) |problem| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const arg = (p.tree.builtinCallParams(&buf, node) orelse return error.UnsupportedSignature)[0];
+        const span = p.tree.nodeToSpan(arg);
+        const a = s.evaluation.scratch;
+        const msg = try a.print("extern symbol cannot have type '{s}'", .{p.tree.getNodeSource(arg)});
+        const elem = if (p.tree.fullPtrType(arg)) |pt| pt.ast.child_type else null;
+        try s.reportExternIssue(s.file, span, msg, problem, if (problem.reason == .mutable_callback) null else elem);
+        return error.UnsupportedSignature;
+    }
+    const options = try s.symbolOptions(bin.rhs, depth, if (ty.size == .many) .many_reference else .reference, if (owner != null) node else null);
     if (ty.size == .many) {
+        if (s.evaluation.depth != 0) return error.ComptimeExtern;
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const elem = try query.element(child);
-        const options = try s.symbolOptions(bin.rhs, depth, .many_reference);
         const address = try s.dataAddress(s.inlineData(.{ .extern_address = .{ .name = options.name, .weak = options.weak } }));
         if (options.weak) return .{ .optional_single = .{
             .ty = .{ .child = elem, .passing = .forMany(!ty.flags.is_mutable, false), .nested = false },
@@ -27653,14 +27737,14 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     const value = try s.infer(child, depth + 1, null);
     if (value == .type_value) {
+        if (s.evaluation.depth != 0) return error.ComptimeExtern;
         const elem: Program.Element = if (value.type_value.is(.anyopaque_type))
             .{ .incomplete = null }
         else
             .{ .scalar = try value.type_value.scalar() };
-        const symbol = try s.externName(bin.rhs, depth);
         return (FieldAddress{
             .elem = elem,
-            .ptr = try s.dataAddress(s.inlineData(.{ .extern_address = .{ .name = symbol } })),
+            .ptr = try s.dataAddress(s.inlineData(.{ .extern_address = .{ .name = options.name } })),
             .writable = ty.flags.is_mutable,
             .local = false,
         }).value();
@@ -27686,7 +27770,7 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
         sig.passing[index] = .value;
         sig.setElement(index, .{ .scalar = scalar });
     }
-    return .{ .function_pointer = try s.externPointer(try s.externName(bin.rhs, depth), sig) };
+    return .{ .function_pointer = try s.externPointer(options.name, sig) };
 }
 
 fn exportMember(s: *Sema, scope: Program.Enclosing, inst: Inst.Index) !void {
@@ -27729,7 +27813,7 @@ fn exportMember(s: *Sema, scope: Program.Enclosing, inst: Inst.Index) !void {
     const bytes = try s.arena.alloc(u8, layout.size);
     constant_data.writeBits(bytes, value.kind.constant);
     const symbol = try s.symbols.print(":member:{s}:{d}:{s}", .{ scope.prefix, @backingInt(owner), name });
-    const options = try s.symbolOptions(exp.options, 0, .definition);
+    const options = try s.symbolOptions(exp.options, 0, .definition, null);
     const addr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{}, .symbol = symbol, .public = options } }));
     try s.exported_members.put(s.arena, index, .{ .value = .{ .ty = int, .ref = ref, .address = addr }, .enumeration = enumeration });
     s.export_count += 1;
@@ -27746,7 +27830,7 @@ fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     const p = &s.file.program;
     const decl = p.decls.values()[index];
     if (decl.linkage != .@"extern" or p.isFunctionDecl(decl)) return null;
-    try s.checkAlignmentDecl(s.file, decl);
+    try s.checkDeclAttributes(s.file, decl);
     if (decl.lib_name != .empty or decl.is_threadlocal or decl.align_body != null or decl.linksection_body != null or decl.addrspace_body != null) return error.UnsupportedDeclaration;
     if (s.evaluation.depth != 0) return error.ComptimeExtern;
     const body = decl.type_body orelse return error.UnsupportedDeclaration;
@@ -27803,7 +27887,7 @@ fn exportFunction(s: *Sema, inst: Inst.Index, depth: u32) !void {
     if (bound.decl.linkage != .normal or owner.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
     const func = (try owner.result(bound.decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (Program.generic.isRegular(owner.zir, func)) return error.UnsupportedSignature;
-    const options = try s.symbolOptions(exp.options, depth, .definition);
+    const options = try s.symbolOptions(exp.options, depth, .definition, null);
     try s.queueFunctionExport(&bound, options);
 }
 
@@ -27829,7 +27913,7 @@ fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
     if (p.tag(ptr) == .decl_ref) {
         const name = try p.declName(exp.exported);
         const found = try s.caller.lookup(name);
-        const options = try s.symbolOptions(exp.options, depth, .definition);
+        const options = try s.symbolOptions(exp.options, depth, .definition, null);
         if (found != .file or (p.isFunctionDecl(p.decls.values()[found.file]) and p.decls.values()[found.file].linkage == .normal)) {
             var binding = try s.bindFunctionAddress(.decl(name), .lexical, .infer);
             if (!binding.dependency.kind.call.c_abi) return error.UnsupportedSignature;
@@ -27854,18 +27938,14 @@ fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
     const addr = local.integer.value.address orelse return error.UnsupportedDeclaration;
     const kind = s.values.items[addr].kind;
     if (kind != .data) return error.RuntimeArgument;
-    const options = try s.symbolOptions(exp.options, depth, .definition);
+    const options = try s.symbolOptions(exp.options, depth, .definition, null);
     const binding = &s.bindings.items[kind.data].dependency.kind;
     if (binding.* != .literal_aggregate or binding.literal_aggregate.public != null) return error.UnsupportedDeclaration;
     binding.literal_aggregate.public = options;
     s.export_count += 1;
 }
 
-fn externName(s: *Sema, ref: Inst.Ref, depth: u32) ![]const u8 {
-    return (try s.symbolOptions(ref, depth, .reference)).name;
-}
-
-fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, reference, many_reference }) !SymbolOptions {
+fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, reference, many_reference }, initializer: ?Ast.Node.Index) !SymbolOptions {
     const p = &s.file.program;
     const options = (try p.typeOperand(ref)).toIndex() orelse return error.UnsupportedExpression;
     var fields: [@typeInfo(std.lang.ExternOptions).@"struct".field_names.len]aggregate.InitField = undefined;
@@ -27878,6 +27958,14 @@ fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, re
             name = try s.externString(field.operand, depth + 1) orelse return error.TypeMismatch;
         } else if (use != .definition and std.mem.eql(u8, field.name, "library_name")) {
             if (try s.externString(field.operand, depth + 1) != null) return error.UnsupportedLibrary;
+        } else if (use != .definition and (std.mem.eql(u8, field.name, "is_thread_local") or std.mem.eql(u8, field.name, "is_dll_import"))) {
+            const enabled = try p.typeOperand(field.operand);
+            if (enabled == .bool_false) continue;
+            if (enabled != .bool_true) return error.UnsupportedExpression;
+            const span = p.tree.nodeToSpan(initializer orelse return error.UnsupportedExpression);
+            s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
+            try s.addNote(&s.diagnostic.?, s.file, span, "initializer of container-level variable must be comptime-known");
+            return error.ComptimeExtern;
         } else if (use == .many_reference and std.mem.eql(u8, field.name, "visibility")) {
             if (!std.mem.eql(u8, try literalName(p, field.operand), "hidden")) return error.UnsupportedLinkage;
         } else if (std.mem.eql(u8, field.name, "linkage")) {
@@ -27906,6 +27994,10 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
+    if (p.tag(i) == .decl_val) {
+        const found = try s.caller.lookup(try p.declName(ref));
+        if (found == .file) return s.fileExtern(found.file, depth);
+    }
     if (error_flow.isCall(p.tag(i)) or builtinExtern(p, ref) != null or p.tag(i) == .as_node or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .optional_payload_unsafe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
@@ -27947,6 +28039,14 @@ fn recordCallbackCast(s: *Sema, sig: *const Program.Signature, direct: bool) !vo
 
 fn callbackFromInt(s: *Sema, op: Inst.Index, sig: *const Program.Signature, depth: u32, optional: bool) !ir.Ref {
     try s.recordCallbackCast(sig, false);
+    if (s.evaluation.depth != 0 and s.query_depth == 0 and s.address_bits == .none) {
+        const rhs = s.file.program.storeOperands(op).rhs;
+        const ptr = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
+        const n = s.knownInt(.typed(usize_type, ptr)) orelse return error.RuntimeArgument;
+        if (n > std.math.maxInt(u32)) return error.RuntimeArgument;
+        try s.checkAddress(ptr, sig.codeAlignmentBytes(), optional);
+        return ptr;
+    }
     return s.addressFromInt(op, sig.codeAlignmentBytes(), depth, optional);
 }
 
@@ -62338,7 +62438,7 @@ fn externArgument(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
     if (try s.findLocal(arg)) |local| return if (local == .extern_function) local.extern_function else null;
     if (p.tag(idx) == .deref) {
         const source = builtinExtern(p, p.data(idx).un_node.operand) orelse return null;
-        const value = try s.externAddress(source, depth);
+        const value = try s.externAddress(source, depth, null);
         return if (value == .function_pointer) value.function_pointer else error.TypeMismatch;
     }
     const field = namespace.projection(&p.zir, arg) orelse return null;
@@ -65277,6 +65377,10 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     }
     const saved = try s.callTrace(call, args, sig.result);
     const raw = try s.callValue(callee.ptr, sig, &frame);
+    if (s.evaluation.depth != 0 and s.query_depth == 0) try s.indirect_sites.append(s.arena, .{
+        .ref = raw,
+        .location = .{ .file = s.file, .node = s.file.program.data(call).pl_node.src_node.toAbsolute(s.baseline) },
+    });
     if (!sig.c_abi and sig.count == 2 and params.unions[1] != null and sig.passing[1] == .value and output.result_ptr != null) s.message_call = raw;
     // Trailing union addresses implement by-value arguments. A pointer to
     // a different local would have the same IR shape but a different lifetime.
@@ -66030,7 +66134,12 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (try s.localCallee(ref, depth)) |value| {
             switch (value) {
                 .extern_function, .function_pointer => |fp| {
-                    if (forced) return error.UnsupportedExpression;
+                    if (forced) {
+                        const kind = s.values.items[fp.ptr].kind;
+                        if (kind == .data and s.bindings.items[kind.data].dependency.kind == .extern_address)
+                            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "inline call of extern function" });
+                        return error.UnsupportedExpression;
+                    }
                     const result = try s.indirectCall(fp, i, args, depth, call_context);
                     return result;
                 },
@@ -66156,7 +66265,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (failure == error.ExpectedFunction and scope == .local and !forced and receiver == null) {
                 const member = try s.localMember(scope.local, target.start.decl);
                 if (member.kind == .@"const" and member.type_body == null) if (builtinExtern(p, try p.result(member.value_body.?))) |rhs| {
-                    const value = try s.externAddress(rhs, depth);
+                    const value = try s.externAddress(rhs, depth, member.src_node);
                     if (value != .function_pointer) return error.TypeMismatch;
                     const result = try s.indirectCall(value.function_pointer, i, args, depth, call_context);
                     return result;
@@ -67091,7 +67200,7 @@ fn checkVarArg(s: *Sema, op: CallOperand, value: Local) !void {
     const issue = extern_type.check(.parameter, ty) orelse return;
     const name = if (value == .void_value) "void" else try s.typeSpelling(.{ .small = value.integer.value.ty });
     const message = try s.evaluation.symbols.print("cannot pass '{s}' to variadic function", .{name});
-    try s.reportExternIssue(s.file, s.file.program.tree.nodeToSpan(op.node(s)), message, .{ .reason = issue });
+    try s.reportExternIssue(s.file, s.file.program.tree.nodeToSpan(op.node(s)), message, .{ .reason = issue }, null);
     return error.TypeMismatch;
 }
 
@@ -67104,6 +67213,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const scope = resolved.scope;
     const action = resolved.action;
     const forced = action == .expand;
+    if (forced and decl.decl.linkage == .@"extern") {
+        s.report(s.file, p.tree.nodeToSpan(p.data(i).pl_node.src_node.toAbsolute(s.baseline)), .{ .lowering = "inline call of extern function" });
+        return error.UnsupportedExpression;
+    }
     const view = resolved.view;
     var reached = resolved.reached;
     var receiver = resolved.receiver;
@@ -68521,6 +68634,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.arguments = from.arguments;
     s.blocks = from.blocks;
     s.failures = from.failures;
+    s.indirect_sites = from.indirect_sites;
     s.bindings = from.bindings;
     s.queries = from.queries;
     s.imports = from.imports;

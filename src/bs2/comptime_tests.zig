@@ -2973,6 +2973,53 @@ test "an extern reached through a computed branch fails only when executed" {
     try testing.expectEqual(0, s.state.building.units.get("main").?.relocations.len);
 }
 
+test "indirect comptime calls diagnose only the executed target across edits" {
+    const prefix =
+        \\const outside = @extern(*const fn () callconv(.c) u8, .{ .name = "external" });
+        \\fn calc(x: u8) u8 { return x + 1; }
+        \\fn choose(x: u8) u8 {
+        \\    const fp: *align(1) fn () u8 = @ptrFromInt(17);
+        \\    return if (calc(x) == 42) 19 else if (calc(x) == 7) outside() else fp();
+        \\}
+        \\
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const good = prefix ++ "export fn main() u8 { return comptime choose(41); }";
+    try tests.checkSource(&s, good, "main", 19);
+    try testing.expectError(error.ComptimeExtern, s.begin(prefix ++ "export fn main() u8 { return comptime choose(6); }", "main"));
+    const external = s.diagnostic.?;
+    try testing.expectEqualStrings("comptime call of extern function", external.reason.lowering);
+    try testing.expectEqual(5, external.location.line);
+    try testing.expectEqual(64, external.location.column);
+    try testing.expectEqual(2, external.notes.len);
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "export fn main() u8 { return comptime choose(3); }", "main"));
+    const pointer = s.diagnostic.?;
+    try testing.expectEqualStrings("unable to resolve comptime value", pointer.reason.lowering);
+    try testing.expectEqual(5, pointer.location.line);
+    try testing.expectEqual(72, pointer.location.column);
+    try testing.expectEqual(2, pointer.notes.len);
+    try testing.expectEqualStrings("called at comptime from here", pointer.notes[0].message);
+    try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", pointer.notes[1].message);
+    try tests.checkSource(&s, good, "main", 19);
+}
+
+test "file extern options and element types are checked on demand" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const use = "\nexport fn main() u8 { _ = p; return 0; }";
+    const invalid = "const p = @extern(*fn (u8) u8, .{ .name = \"bad\" });";
+    try tests.checkSource(&s, invalid ++ "\nexport fn main() u8 { if (false) _ = p; return 0; }", "main", 0);
+    try testing.expectError(error.UnsupportedSignature, s.begin(invalid ++ use, "main"));
+    try testing.expectEqual(19, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("extern function must specify calling convention", s.diagnostic.?.notes[1].message);
+    const head = "const p = @extern(*i32, .{ .name = \"data\", .is_thread_local = ";
+    try testing.expectError(error.ComptimeExtern, s.begin(head ++ "true });" ++ use, "main"));
+    try testing.expectEqualStrings("initializer of container-level variable must be comptime-known", s.diagnostic.?.notes[0].message);
+    try s.begin(head ++ "false });" ++ use, "main");
+    try testing.expectEqual(null, s.diagnostic);
+}
+
 test "comptime scalar operands prune an invalid expression without sharing the first call's values" {
     const prefix =
         \\fn guarded(x: u8, valid: bool) u8 {
