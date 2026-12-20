@@ -3698,6 +3698,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             const node = p.data(value).pl_node.src_node.toAbsolute(s.baseline);
             const statements = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
             block_value = try s.valueBlock(value, statements, .plain_void, 0) orelse return error.UnsupportedBody;
+        } else if (request.record_default != null and s.localOwner() != field_owner) {
+            // Constructor arguments capture locals in the declaring struct's
+            // scope. Nested declarations have no local ordinal of their own.
+            if (parent.localOrdinal(field_owner.?) catch null) |ordinal|
+                s.caller.enclosing = try parent.localScope(ordinal);
         }
     }
     const call: CallResult = if ((struct_field or field_kind == .union_decl) and block_value == null)
@@ -22889,7 +22894,11 @@ pub const NamedParams = struct {
         const p = &params.file.program;
         if (params.file != s.file) return error.UnsupportedSignature;
         const capture = p.zir.getStructDecl(owner).captures[p.data(ref.toIndex().?).extended.small].unwrap();
-        if (capture == .instruction and p.tag(capture.instruction) == .extended) return params.capturedUnion(capture.instruction, "");
+        if (capture == .instruction and p.tag(capture.instruction) == .extended) {
+            if (p.data(capture.instruction).extended.opcode == .struct_decl)
+                return .{ .record = try s.bodyRecord(capture.instruction) orelse return error.UnsupportedSignature };
+            return params.capturedUnion(capture.instruction, "");
+        }
         if (capture != .decl_val) return error.UnsupportedSignature;
         const name = p.zir.nullTerminatedString(capture.decl_val);
         if (params.global_fields) if (params.enclosing) |scope| {

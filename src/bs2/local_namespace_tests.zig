@@ -175,6 +175,19 @@ test "local record defaults compare factory specializations by type" {
     const tail = ").init(42) }; const ctx = Context{}; return ctx.item.raw; }";
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ "u8" ++ tail }, lib }, "start", 42);
     try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = head ++ "i8" ++ tail }, lib }, "start"));
+
+    const nested =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const n = 21;
+        \\    const Context = struct { item: lib.Cell(u8) = lib.Cell(u8).init(n) };
+        \\    const Pair = struct { a: Context = .{}, b: Context = .{} };
+        \\    var pair = Pair{};
+        \\    pair.a.item.raw += 1;
+        \\    return pair.a.item.raw + pair.b.item.raw;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = nested }, lib }, "start", 43);
 }
 
 test "local record defaults permit a nested record initialized later" {
