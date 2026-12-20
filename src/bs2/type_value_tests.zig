@@ -10068,13 +10068,17 @@ test "typed union member constant projects a slice of nested records" {
         \\    items: []const Item,
         \\    other: []const Item,
         \\    const Item = struct { id: u8 };
-        \\    const sample: Catalog = .{ .items = &[2]Catalog.Item{ .{ .id = 7 }, .{ .id = 31 } } };
+        \\    const sample: Catalog = .{ .items = &[2]Catalog.Item{ .{ .id = 7 }, .{ .id =
+    ;
+    const suffix =
+        \\    } } };
         \\};
         \\fn second(items: []const Catalog.Item) u8 { return items[1].id; }
         \\export fn start() u8 { return second(Catalog.sample.
     ;
-    try tests.checkSource(&session, prefix ++ "items); }", "start", 31);
-    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "other); }", "start"));
+    try tests.checkSource(&session, prefix ++ "31" ++ suffix ++ "items); }", "start", 31);
+    try tests.checkSource(&session, prefix ++ "46" ++ suffix ++ "items); }", "start", 46);
+    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "46" ++ suffix ++ "other); }", "start"));
 }
 
 test "constant union projections check every initializer and keep the selected variant" {
