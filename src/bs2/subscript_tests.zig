@@ -4120,6 +4120,33 @@ test "specialized headers lay out many pointers and slices of a captured struct"
     , "start", 40);
 }
 
+test "many pointer results preserve a captured record's stride and writability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\first: u32,
+        \\last: u32,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        items: [*]T,
+        \\        fn edit(self: @This()) [*]T { return self.items; }
+        \\        fn view(self: @This()) [*]const T { return self.items; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var rows = [_]@This(){ .{ .first = 1, .last = 2 }, .{ .first = 5, .last = 42 } };
+        \\    const table: Table(@This()) = .{ .items = &rows };
+        \\    table.
+    ;
+    const tail =
+        \\()[1].last += 7;
+        \\    return @intCast(table.view()[1].last);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "edit" ++ tail, "start", 49);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "view" ++ tail, "start"));
+}
+
 test "extern headers keep named many pointers one word wide and preserve their borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
