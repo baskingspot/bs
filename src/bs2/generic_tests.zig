@@ -103,6 +103,29 @@ test "a specialized argument reads an array dimension through a captured namespa
     try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, lib }, "start"));
 }
 
+test "a nested method result preserves the row width of an aliased array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = [2]u8;
+        \\const Context = struct { value: u32 };
+        \\fn Factory(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct {
+        \\            value: T,
+        \\            table: [3]Row = undefined,
+        \\            fn init(ctx: Context) Entry { return .{ .value = ctx.value }; }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const e = Factory(u32).Entry.init(.{ .value = 42 });
+        \\    return e.value + @sizeOf(@TypeOf(e));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 54);
+}
+
 test "a nested method result uses a sibling record with an aliased type parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

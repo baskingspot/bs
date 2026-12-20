@@ -22313,6 +22313,11 @@ pub const NamedParams = struct {
             }
             if (i != null and p.tag(i.?) == .array_type) break :blk try query.element(array.elem_type);
             const element_type = try query.resolveType(array.elem_type, 0);
+            if (element_type == .array) {
+                const row: Program.Element.Row = .{ .leaf = element_type.array.ty, .rows = null, .sentinel = element_type.array.sentinel };
+                try row.validate();
+                break :blk .{ .row = row };
+            }
             if (element_type == .layout_int and element_type.layout_int.bits() == 128)
                 break :blk query.wideElement(element_type.layout_int);
             const scalar = try element_type.scalar();
