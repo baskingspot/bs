@@ -138,6 +138,33 @@ test "a method returns a record array sized by a comptime sum" {
     }, "start", 42);
 }
 
+test "a factory method takes a pointer to rows named by a sibling array alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const grid = @import("grid.zig");
+        \\export fn start() u8 {
+        \\    const rows = [2][3]u8{ .{ 1, 2, 3 }, .{ 5, 7, 19 } };
+        \\    return grid.Wide.last(2, &rows);
+        \\}
+    ;
+    const grid =
+        \\fn Grid(comptime width: usize) type {
+        \\    return struct {
+        \\        const Row = [width]u8;
+        \\        pub fn last(comptime n: usize, rows: *const [n]Row) u8 {
+        \\            return rows[n - 1][width - 1];
+        \\        }
+        \\    };
+        \\}
+        \\pub const Wide = Grid(3);
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "grid.zig", .bytes = grid },
+    }, "start", 19);
+}
+
 test "a comptime anytype factory captures a struct from a namespace path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

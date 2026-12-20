@@ -22418,7 +22418,10 @@ pub const NamedParams = struct {
                         if (ty == .type_value) return .{ .integer = ty.type_value.wordPair() orelse try ty.type_value.integer() };
                     }
                 };
-                if (try params.memberSignatureType(f, ref, .parameter)) |ty| return .{ .integer = ty.wordPair() orelse try ty.integer() };
+                if (try params.memberSignatureType(f, ref, .parameter)) |ty| {
+                    if (ty == .array and ty.array.sentinel == null) return .{ .array = ty.array.ty };
+                    return .{ .integer = ty.wordPair() orelse try ty.integer() };
+                }
                 if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
                 if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
                     if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
@@ -22587,7 +22590,7 @@ pub const NamedParams = struct {
             // Calls in a selected arm need its captures, including reified
             // union types. Leave those aliases to armAlias.
             .call, .field_call => if (role != .parameter or f.selected) return null,
-            .array_type => if (role == .integer or role == .parameter) return null,
+            .array_type => if (role == .integer) return null,
             .field_ptr_load => {
                 if (role == .array) return null;
                 const arg = try params.projectedArgument(f, decl) orelse return null;
