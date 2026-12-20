@@ -3758,7 +3758,7 @@ test "loop switch initializes nested return fields only on success" {
     , "probe", 42);
 }
 
-test "loop initializes a nested field through a writable parameter" {
+test "loop initializes a nested field through a writable parameter or local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const types =
@@ -3783,14 +3783,14 @@ test "loop initializes a nested field through a writable parameter" {
         \\    return r.child.?.inner.n + r.guard;
         \\}
     , "probe", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+    try tests.checkSource(&s, types ++
         \\fn fill(count: u8) u8 {
         \\    var p = R{ .child = null, .guard = 39 };
     ++ body ++
         \\    return p.child.?.inner.n + p.guard;
         \\}
         \\export fn probe() u8 { return fill(3); }
-    , "probe"));
+    , "probe", 42);
 }
 
 test "loop writes a reflected field through a nested borrow only on a match" {

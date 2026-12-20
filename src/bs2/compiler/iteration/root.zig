@@ -650,8 +650,14 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .block => {
-                if (scope != .runtime_body) continue;
-                const node = z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body);
+                if (scope == .step) continue;
+                const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                const node = z.data(inst).pl_node.src_node.toAbsolute(baseline);
+                if (scopeStatement(tree, node, statements[n..])) {
+                    n += 1;
+                    continue;
+                }
+                if (scope == .inline_body) continue;
                 if (destructureBlock(tree, node, statements[n..])) {
                     // The block writes the destinations directly. Sema matches
                     // each binding against the stores on every exit.
@@ -664,7 +670,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                         pos += 2;
                     }
                     n += 1;
-                } else if (scopeStatement(tree, node, statements[n..]) or discardedOrelse(tree, node, statements[n..])) n += 1;
+                } else if (discardedOrelse(tree, node, statements[n..])) n += 1;
                 continue;
             },
             .compile_error => {

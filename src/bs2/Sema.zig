@@ -44224,9 +44224,9 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
     // An empty literal uses a constant aligned pointer. A zero-length
     // subslice alone does not rule out a borrow from another frame.
     const empty_literal = s.values.items[seq.ptr].kind == .constant and s.knownInt(.typed(usize_type, seq.len)) == 0;
-    // A pointer loaded from a record has no table identity. Count the
-    // write as publication rather than claiming a private output slot.
-    if (slot.ownership == .field or (child.optional and slot.ownership != .owned)) {
+    // A field or a parameter receiving an unrelated slice cannot prove
+    // a private output slot. Count the write as publication.
+    if (slot.ownership == .field or (slot.table == .parameters and !same_table) or (child.optional and slot.ownership != .owned)) {
         if (seq.local_storage) return error.UnsupportedBody;
         if (operand != .null_value and !empty_literal and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
     } else if (slot.ownership != .owned and !same_table and !empty_literal and !s.isDataAddress(seq.ptr)) {
@@ -56953,7 +56953,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
         const ptr = try s.fieldPtr(field.ptr, field.offset);
         try s.initRecordAt(.{ .ty = child, .ptr = ptr }, inst, components);
         return s.storePresence(ptr, child.layout, .{ .known = true });
-    } else if (field.ty == .record and s.locals.get(field.base).? == .incomplete_pointer) {
+    } else if (field.ty == .record and (s.locals.get(field.base).? == .incomplete_pointer or !field.ty.record.hasBorrow(.any))) {
         const ptr = try s.fieldPtr(field.ptr, field.offset);
         return s.initRecordAt(.{ .ty = field.ty.record, .ptr = ptr, .borrow = .writable }, inst, components);
     } else if (field.ty == .tagged) {
@@ -63128,7 +63128,7 @@ pub fn loopBorrowedField(s: *const Sema, ref: Inst.Ref) bool {
         return p.tag(source) == .@"try";
     };
     return switch (obj) {
-        .record => |r| r.borrow == .writable,
+        .record => |r| r.writable(root),
         .incomplete_pointer => |ptr| ptr.writable and !ptr.optional,
         else => false,
     };
@@ -76628,9 +76628,9 @@ const CallArguments = struct {
                     a.local.data = true;
                 },
                 .slice => |child| {
-                    if (child.optional) if (s.sliceAliasAddress(arg)) |addr| {
+                    if (child.optional or writable) if (s.sliceAliasAddress(arg)) |addr| {
                         const cursor = s.cursorAt(addr.base) orelse return error.TypeMismatch;
-                        if (addr.part != .whole or (writable and !addr.writable) or !cursor.optional or !cursor.elem.same(child.element()) or cursor.field_alignment != child.alignment or
+                        if (addr.part != .whole or (writable and !addr.writable) or cursor.optional != child.optional or !cursor.elem.same(child.element()) or cursor.field_alignment != child.alignment or
                             cursor.passing != pointer.Passing.forSlice(!child.writable, child.sentinel != null) or cursor.sequenceType().sentinel() != child.sentinel) return error.TypeMismatch;
                         a.inputs[slot] = cursor.slot;
                         a.local.data = a.local.data or cursor.local_storage;

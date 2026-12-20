@@ -8,6 +8,60 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dependent slice output through a generic pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(T: type, out: *T, input: []const u8) error{Bad}!void {
+        \\    out.* = input;
+        \\}
+        \\fn read(T: type, input: []const u8) error{Bad}!T {
+        \\    var value: T = undefined;
+        \\    try fill(T, &value, input);
+        \\    return value;
+        \\}
+        \\export fn start() usize { return (read([]const u8, "abc") catch return 0).len; }
+    , "start", 3);
+}
+
+test "loop replaces a nested record in a local variable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { flag: bool = false, code: usize = 3 };
+        \\const State = struct { options: Options = .{} };
+        \\export fn start() usize {
+        \\    var state: State = .{};
+        \\    var n: usize = 0;
+        \\    for ([2]bool{ true, false }) |b| {
+        \\        state.options = .{ .flag = b };
+        \\        n += state.options.code + @intFromBool(state.options.flag);
+        \\        state.options.code = 9;
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 7);
+}
+
+test "nested statement blocks inside runtime and inline loops" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(n: *usize, b: bool) error{Bad}!void { n.* += if (b) @as(usize, 5) else 2; }
+        \\fn run() error{Bad}!usize {
+        \\    var n: usize = 0;
+        \\    for ([2]bool{ true, false }) |b| {
+        \\        { try add(&n, b); }
+        \\    }
+        \\    inline for (.{ true, false }) |b| {
+        \\        { try add(&n, b); }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize { return run() catch 0; }
+    , "start", 14);
+}
+
 test "generic array helper forwards a sentinel array without iterating its sentinel" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
