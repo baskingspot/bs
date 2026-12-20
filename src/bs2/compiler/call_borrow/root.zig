@@ -271,6 +271,20 @@ pub const LocalArguments = struct {
 
 pub const Inputs = std.bit_set.Static(ir.max_arguments);
 
+// A static address alone is insufficient: a mutable global can contain
+// caller-owned pointers. String storage has no such outgoing references.
+pub fn staticInputs(values: []const ir.Value, args: []const ir.Ref, bindings: anytype) Inputs {
+    var result: Inputs = .empty;
+    for (args, 0..) |arg, slot| switch (values[arg].kind) {
+        .constant => result.set(slot),
+        .data => |index| if (bindings[index].dependency.kind == .string) {
+            result.set(slot);
+        },
+        else => {},
+    };
+    return result;
+}
+
 // Integer casts lose provenance, but a leaf with only stack writes and a
 // narrow result has nowhere to publish a pointer. For calls, distinguish a
 // closed frame lending its own storage from a helper linking those inputs.

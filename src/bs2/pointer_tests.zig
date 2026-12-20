@@ -10229,6 +10229,42 @@ test "an expanded writer with a local handle rechecks escaping addresses" {
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded writer can publish static inputs only while every caller supplies them" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Writer = struct {
+        \\    n: u8,
+        \\    inline fn send(w: *Writer, h: Handle, data: []const u8) void {
+        \\        put(w, h, data);
+        \\    }
+        \\};
+        \\var saved: usize = 0;
+        \\fn put(w: *Writer, h: Handle, data: []const u8) void {
+        \\    const src: *Writer = @ptrCast(@alignCast(h.ctx));
+        \\    w.n = src.n + data[0];
+        \\}
+        \\fn run(data: []const u8) u8 {
+        \\    var w = Writer{ .n = 0 };
+        \\    var sink = Writer{ .n = 7 };
+        \\    var bytes = [_]u8{data[0]};
+        \\    while (w.n == 0) w.send(.{ .ctx = &sink }, &bytes);
+        \\    saved = @intFromPtr(data.ptr);
+        \\    return w.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const first = run("#");
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return first + run(\"!\"); }", "start", 82);
+    const edit = head ++ "var bytes = [_]u8{33}; return first + run(&bytes); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded loop forwards bytes but cannot publish the writer through a handle" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };

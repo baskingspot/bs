@@ -1572,6 +1572,23 @@ const Snapshot = struct {
         return Frame.solve(scratch, s.arena.child_allocator, nodes);
     }
 
+    // Recheck all call sites, including reused ones. A private function
+    // may publish a literal even when its signature also accepts stack data.
+    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs) bool {
+        if (std.mem.findScalar(u8, name, ':') == null or s.units.getPtr(name).?.aliases.items.len != 0) return false;
+        if (s.entry) |entry| if (std.mem.eql(u8, entry, name)) return false;
+        for (s.data.values()) |data| for (data.pointers) |ptr| {
+            if (std.mem.eql(u8, ptr.target, name)) return false;
+        };
+        var found = false;
+        for (s.units.values()) |*u| for (u.bindings(), u.relocations) |*dep, r| {
+            if (!std.mem.eql(u8, r.target, name)) continue;
+            if (r.kind != .call or !slots.subsetOf(dep.static_inputs)) return false;
+            found = true;
+        };
+        return found;
+    }
+
     // Recheck the resolved graph, including reused callers. A body edit
     // can turn a consumer into a setter without changing its signature.
     fn checkRetention(s: *Snapshot, session: *Session, scratch: Allocator, queue: *const Queue) !void {
@@ -1595,9 +1612,13 @@ const Snapshot = struct {
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
                 const closed = if (u.retention.check_frame != null) frame.closed() else !frame.unknown and !frame.loan_escapes;
-                if (!closed or (lent.count() != 0 and frame.published(null).intersectWith(lent).count() != 0)) {
-                    if (live == null) live = try s.runtimeSymbols(scratch, queue);
-                    if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                const published = if (lent.count() == 0) lent else frame.published(null).intersectWith(lent);
+                if (!closed or published.count() != 0) {
+                    if (!closed or !s.staticCallers(name, published)) {
+                        if (live == null) live = try s.runtimeSymbols(scratch, queue);
+                        if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                    }
+                    // A linked object can introduce callers outside the Zig graph.
                     _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
                 }
             }
