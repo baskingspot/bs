@@ -60083,16 +60083,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(try s.widePresence(value));
     }
     if (result == .wide or result == .extended or result == .error_wide) {
-        if (result == .wide and !result.wide.isWordPair()) {
-            const src = try s.wordPointer(.{ .integer = result.wide }, try s.indirectInput(.{ .layout_int = result.wide }, ref, depth + 1));
-            try s.copyToFreshArray(s.return_ptr.?, src, Program.wordBytes(result.wide));
-            return s.endReturn(s.return_ptr.?);
-        }
         const payload: Program.Result.WidePayload = switch (result) {
             .wide => |int| .{ .integer = int },
             .extended => |ty| .{ .extended = ty },
             else => result.error_wide.payload,
         };
+        if (payload.child().indirectInt()) |int| {
+            const src = try s.wordPointer(.{ .integer = int }, try s.indirectInput(payload.child(), ref, depth + 1));
+            try s.copyToFreshArray(s.return_ptr.?, src, Program.wordBytes(int));
+            return s.endReturn(if (result == .error_wide) try s.coerce(.{ .literal = 0 }, byte) else s.return_ptr.?);
+        }
         const value = switch (payload) {
             .integer => |int| try s.wideValue(ref, depth + 1, int),
             .extended => |ty| blk: {
@@ -64515,6 +64515,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 }
 
 fn loadWidePayload(s: *Sema, ptr: ir.Ref, payload: Program.Result.WidePayload) !Local {
+    if (payload.child().indirectInt() != null) return indirectLocal(payload.child(), ptr);
     return switch (payload) {
         .integer => |int| s.loadWide(ptr, int),
         .extended => |ty| s.loadExtended(ptr, ty),

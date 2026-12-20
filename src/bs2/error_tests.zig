@@ -4633,6 +4633,26 @@ test "fallible word pairs preserve signed sums, high bits and failure status" {
     , "start", 42);
 }
 
+test "fallible indirect integer results preserve every word on success and propagate errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime T: type, x: T, ok: bool) error{Bad}!T {
+        \\    if (!ok) return error.Bad;
+        \\    return x;
+        \\}
+        \\fn check(ok: bool) error{Bad}!u8 {
+        \\    const n = try choose(u256, (1 << 232) + 42, ok);
+        \\    if (n != (1 << 232) + 42) return 1;
+        \\    return @truncate(n);
+        \\}
+        \\export fn start() u8 {
+        \\    if ((check(false) catch 3) != 3) return 2;
+        \\    return check(true) catch 4;
+        \\}
+    , "start", 42);
+}
+
 test "fallible wide reads preserve both words and remap errors through inline and private calls" {
     var s = Session.init(gpa);
     defer s.deinit();

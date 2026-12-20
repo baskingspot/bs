@@ -4323,7 +4323,8 @@ pub const Result = union(enum) {
         return switch (r) {
             .wide => |int| .{ .size = if (int.isWordPair()) 8 else wordBytes(int), .alignment = 8 },
             .extended => .{ .size = 8, .alignment = 8 }, // high word
-            .optional_wide, .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
+            .optional_wide => .{ .size = 16, .alignment = 8 },
+            .error_wide => |e| .{ .size = @intCast(e.payload.child().indirectStride()), .alignment = 8 },
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
             .array => |a| a.layout(),
@@ -8309,13 +8310,13 @@ pub const Signature = struct {
             };
             return;
         }
-        if (spec.wrapper == .plain) if (sig.boundType(p, spec.result)) |bound| {
-            if (bound == .array and bound.array.sentinel == null) {
+        if (spec.wrapper != .optional) if (sig.boundType(p, spec.result)) |bound| {
+            if (spec.wrapper == .plain and bound == .array and bound.array.sentinel == null) {
                 sig.result = .{ .array = .fixed(bound.array.ty) };
                 return;
             }
             if (bound.indirectInt()) |int| {
-                sig.result = .{ .wide = int };
+                sig.result = if (spec.wrapper == .plain) .{ .wide = int } else .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } };
                 return;
             }
         };
@@ -9056,7 +9057,7 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
         .error_scalar => |v| .{ .error_scalar = .{ .payload = v.payload, .packed_decl = v.packed_decl, .errors = set } },
         .error_vector => |v| .{ .error_vector = .{ .payload = v.payload, .errors = set } },
         .scalar => |scalar| try Result.errorScalar(scalar, set),
-        .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } } else error.UnsupportedSignature,
+        .wide => |int| .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } },
         .extended => |ty| .{ .error_wide = .{ .payload = .{ .extended = ty }, .errors = set } },
         else => error.UnsupportedSignature,
     };
@@ -9689,7 +9690,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try Result.errorVector(try p.literalVector(i), set);
         if (p.typeValue(ty.payload).extendedFloat()) break :blk .{ .error_wide = .{ .payload = .{ .extended = ty.payload }, .errors = set } };
-        if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } };
+        const payload_type = p.typeValue(ty.payload);
+        if (payload_type == .layout_int and payload_type.layout_int.bits() > 64) break :blk .{ .error_wide = .{ .payload = .{ .integer = payload_type.layout_int }, .errors = set } };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
             .tuple_decl => {
                 const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node);
