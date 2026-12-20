@@ -8490,6 +8490,32 @@ test "a computed tuple resolves a pointed-to record with an imported field" {
     try tests.checkFiles(&s, &files, "start", 47);
 }
 
+test "an expanded void call borrows a copied context alongside options only until return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct { n: u8 };
+        \\const Context = struct { ptr: *anyopaque, state: *State, buf: []u8 };
+        \\const Options = struct { n: u8 };
+        \\var saved: usize = 0;
+        \\inline fn call(ctx: anytype, opt: Options) error{Bad}!void { return run(ctx, opt); }
+        \\export fn start() u8 {
+        \\    var state = State{ .n = 0 };
+        \\    var buf = [_]u8{40};
+        \\    call(Context{ .ptr = &state, .buf = &buf, .state = &state }, .{ .n = 2 }) catch return 0;
+        \\    return state.n;
+        \\}
+        \\fn run(ctx: Context, opt: Options) error{Bad}!void {
+        \\    if (opt.n == 0) return error.Bad;
+    ;
+    const tail = "ctx.state.n = ctx.buf[0] + opt.n; }";
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    inline for (.{ "ctx.ptr", "ctx.buf.ptr" }) |ptr| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(" ++ ptr ++ "); " ++ tail, "start"));
+        try tests.checkSource(&s, head ++ tail, "start", 42);
+    }
+}
+
 test "an expanded method borrows a copied handle and a tuple record pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

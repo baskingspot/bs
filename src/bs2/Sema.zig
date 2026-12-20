@@ -79540,6 +79540,9 @@ const CallArguments = struct {
                 };
                 const handle = s.values.items[a.inputs[source]].kind;
                 if (handle != .alloc and handle != .parameter) continue;
+                // A copied context can travel with other by-value records.
+                // Void calls have no hidden result slot to account for.
+                if (arg.local and a.recordSnapshots(s, result) == .values) return .frame;
                 // A spread tuple copies the handle but only loads its sibling
                 // pointers. Check both the copies and incoming tuple on replay.
                 if (handle == .alloc and tuple and arg.local and !a.local.data and a.records.items.len == a.layout.count) return .frame;
@@ -79625,9 +79628,9 @@ const CallArguments = struct {
         return .records;
     }
 
-    // The result slot and by-value records account for the whole call.
+    // By-value records and any result slot account for the whole call.
     // Follow the actual fields copied out of each snapshot in the frame.
-    fn recordSnapshots(a: *const CallArguments, s: *const Sema) enum { none, values, tuple_loan } {
+    fn recordSnapshots(a: *const CallArguments, s: *const Sema, result: Program.Result) enum { none, values, tuple_loan } {
         if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return .none;
         var slots: call_borrow.Inputs = .empty;
         var local = false;
@@ -79648,7 +79651,7 @@ const CallArguments = struct {
             if (s.values.items[a.inputs[slot]].kind != .alloc) return .none;
             local = true;
         }
-        if (slots.count() + 1 != a.layout.count) return .none;
+        if (slots.count() + @as(usize, @intFromBool(result.indirectLayout() != null)) != a.layout.count) return .none;
         if (tuple) return .tuple_loan;
         return if (local) .values else .none;
     }
@@ -81490,7 +81493,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
             const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
             const slot_result = sig.result == .error_single and sig.result.error_single.payload.child == .address;
-            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s) else .none;
+            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s, sig.result) else .none;
             if (snapshots != .none) {
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;
@@ -85629,7 +85632,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         ((sig.result == .error_record and sig.result.error_record.payload.hasBorrow(.record_address)) or
             (sig.result == .error_tagged and sig.result.error_tagged.payload.has_slice) or
             (sig.result == .optional_record and sig.result.optional_record.hasBorrow(.record_address)) or
-            (sig.result == .record and frame.recordSnapshots(s) == .values)))
+            (sig.result == .record and frame.recordSnapshots(s, sig.result) == .values)))
     {
         if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
         result_borrow.local = false;
