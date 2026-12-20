@@ -30939,6 +30939,14 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
+        .array => |a| {
+            const child = try s.typeSpelling(try scalarTypeValue(a.ty.elem));
+            if (a.sentinel) |bits| {
+                if (a.ty.elem != .integer) return error.UnsupportedExpression;
+                return s.arena.print("[{d}:{d}]{s}", .{ a.ty.len, decode(a.ty.elem.integer, bits), child });
+            }
+            return s.arena.print("[{d}]{s}", .{ a.ty.len, child });
+        },
         .vector => |v| return s.arena.print("@Vector({d}, {s})", .{ v.len, try s.typeSpelling(v.lane.child()) }),
         .tuple_record => |r| return s.containerName(s.files.by_path.get(r.file) orelse return error.UnsupportedExpression, r.inst),
         .ref => |ref| {

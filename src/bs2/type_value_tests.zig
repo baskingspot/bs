@@ -2507,6 +2507,30 @@ test "a generic in another file names a pointer child from a test-local namespac
     if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
 }
 
+test "type name spells array children across generic argument edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(ptr: anytype, expected: []const u8) u8 {
+        \\    switch (@typeInfo(@TypeOf(ptr))) {
+        \\        .pointer => |info| {
+        \\            const actual = @typeName(info.child) ++ "@";
+        \\            if (expected.len != actual.len) return 1;
+        \\            for (expected, 0..) |b, i| if (actual[i] != b) return 2;
+        \\            return 0;
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const value:
+    ;
+    inline for (.{ "[3]u8", "[12]i16", "[4:0]u8", "[3]u8" }) |name| {
+        const program = source ++ " " ++ name ++ " = undefined; return check(&value, \"" ++ name ++ "@\"); }";
+        try tests.checkSource(&s, program, "start", 0);
+    }
+}
+
 test "type name borrows immutable scalar, pointer and prototype spellings" {
     var s = Session.init(gpa);
     defer s.deinit();
