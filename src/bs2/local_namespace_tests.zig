@@ -872,6 +872,30 @@ test "lazy defaults retain packed field identity and independent constructor val
     , "start", 702);
 }
 
+test "assignment resolves a declaration literal in an anonymous field across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Box = struct {
+        \\    state: struct {
+        \\        n: u8,
+        \\        const ready: @This() = .{ .n =
+    ;
+    const tail =
+        \\        };
+        \\    },
+        \\};
+        \\fn change(box: *Box) void { box.state = .ready; }
+        \\export fn start() u8 {
+        \\    var box: Box = .{ .state = .{ .n = 5 } };
+        \\    change(&box);
+        \\    return box.state.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "42" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "17" ++ tail, "start", 17);
+}
+
 test "record declaration literals replay their own members and static results" {
     const prefix =
         \\export fn start() u8 {

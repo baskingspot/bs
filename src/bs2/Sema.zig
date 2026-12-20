@@ -40667,9 +40667,20 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
                 break :blk p.decls.getIndex(name) orelse return error.MissingMember;
             }
             if (record.name.len == 0) {
+                const annotation = decl.type_body orelse return error.TypeMismatch;
+                if (try p.isThisBody(annotation)) {
+                    // An inline field type has no symbol of its own. Track the
+                    // enclosing declaration while @This() binds to record.inst.
+                    var stack: [64]Inst.Index = undefined;
+                    const chain = namespace.ancestry(&p.zir, .main_struct_inst, record.inst, &stack, .lexical) orelse return error.UnknownNamespace;
+                    const id = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), chain[0]) orelse return error.UnknownNamespace;
+                    const root = p.decls.getIndex(p.zir.nullTerminatedString(id)) orelse return error.MissingMember;
+                    symbol = file.symbols[root];
+                    break :blk root;
+                }
                 // A selector arm has no declaring name. Its member's type
                 // annotation must resolve back to this exact arm.
-                const ty = try p.declName(try p.result(decl.type_body orelse return error.TypeMismatch));
+                const ty = try p.declName(try p.result(annotation));
                 const i = p.decls.getIndex(ty) orelse return error.TypeMismatch;
                 symbol = file.symbols[i];
                 break :blk i;
