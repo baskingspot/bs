@@ -87206,6 +87206,11 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         const r = value.struct_type.record;
         if (r.symbol) |symbol| return .{ .record_type = .{ .record = r.ty, .symbol = symbol } };
     }
+    if (value == .nominal_type and value.nominal_type.factory == null) {
+        if (value.nominal_type.structDeclaration()) |d| {
+            if (d.schema().captures.len == 0) return .{ .inline_struct = .{ .declared = d } };
+        }
+    }
     if (value == .struct_type and value.struct_type == .declared and value.struct_type.declared.schema().captures.len == 0)
         return .{ .inline_struct = value.struct_type };
     if (value == .namespace_ref) {

@@ -21625,6 +21625,29 @@ test "factory aliases project a type from a parameter record" {
     try tests.checkFiles(&s, &files, "start", 40);
 }
 
+test "factory methods call a namespace captured from a parameter record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Params = struct { module: type };
+        \\fn Box(comptime params: Params) type {
+        \\    const a = params.module;
+        \\    return struct {
+        \\        fn get(x: u8) u8 { return a.transform(x); }
+        \\    };
+        \\}
+        \\const B = Box(.{ .module = @import("ops.zig") });
+        \\export fn start() u8 { return B.get(7); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "ops.zig", .bytes = "pub fn transform(x: u8) u8 { return x * 6; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub fn transform(x: u8) u8 { return x + 6; }";
+    try tests.checkFiles(&s, &files, "start", 13);
+}
+
 test "generic vector matrix pointers retain both dimensions and access mode" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
