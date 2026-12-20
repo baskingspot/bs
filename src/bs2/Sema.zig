@@ -312,20 +312,6 @@ const Pointer = struct {
         return .{ .scalar = .{ .integer = self.ty } };
     }
 
-    fn address(self: Pointer) !Program.Element.Address {
-        return .init(self.ty, try pointer.Passing.forSingle(self.writable, self.is_volatile).qualified(self.allow_zero));
-    }
-
-    fn combine(self: *Pointer, other: Pointer) !void {
-        if (self.field_alignment != other.field_alignment or self.record_writer != other.record_writer) return error.UnsupportedSignature;
-        const ty = try (try self.address()).peer(try other.address());
-        self.allow_zero = ty.passing.allowZero();
-        self.writable = ty.passing.writableSingle();
-        self.is_volatile = ty.passing.isVolatile();
-        self.local_storage = self.local_storage or other.local_storage;
-        self.remaining_bytes = @min(self.remaining_bytes, other.remaining_bytes);
-    }
-
     fn coerceTo(self: Pointer, dest: Program.Result.Single) !Pointer {
         if (self.allow_zero and !dest.allow_zero) return error.TypeMismatch;
         if (dest.child != .scalar or dest.child.scalar != .integer) return error.TypeMismatch;
@@ -21674,9 +21660,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (value == .qualified_address) {
                     var peer = value.qualified_address.peer;
-                    if (peer.size() != .many and peer.size() != .c) return error.UnsupportedExpression;
-                    if (flags.volatile_cast) peer.is_volatile = false;
-                    if (flags.const_cast) peer.writable = true;
+                    if (peer.facts.size() != .many and peer.facts.size() != .c) return error.UnsupportedExpression;
+                    if (flags.volatile_cast) peer.facts.is_volatile = false;
+                    if (flags.const_cast) peer.facts.writable = true;
                     return peer.addressValue(value.qualified_address.ptr);
                 }
                 if (flags.volatile_cast) return error.UnsupportedExpression;
@@ -21825,16 +21811,16 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const info = payload.pointer_info;
                     const addr = source.qualified_address;
                     var peer = addr.peer;
-                    if (peer.size() != .many or info.size != .many or info.sentinel != peer.sentinel or
+                    if (peer.facts.size() != .many or info.size != .many or info.sentinel != peer.facts.sentinel or
                         !std.meta.eql(info.child, try scalarTypeValue(peer.elem.scalar))) return error.UnsupportedExpression;
-                    if (peer.is_volatile and !info.attrs.is_volatile and !ptr.flags.volatile_cast) return error.TypeMismatch;
-                    if (!peer.writable and !info.attrs.is_const and !ptr.flags.const_cast) return error.TypeMismatch;
-                    try checkAlignment(peer.elem, peer.alignment, info.attrs.alignment);
-                    if (peer.allow_zero and !info.attrs.allow_zero) try s.rejectAddress(.eq, addr.ptr);
-                    peer.allow_zero = info.attrs.allow_zero;
-                    peer.alignment = info.attrs.alignment;
-                    peer.is_volatile = info.attrs.is_volatile;
-                    peer.writable = !info.attrs.is_const;
+                    if (peer.facts.is_volatile and !info.attrs.is_volatile and !ptr.flags.volatile_cast) return error.TypeMismatch;
+                    if (!peer.facts.writable and !info.attrs.is_const and !ptr.flags.const_cast) return error.TypeMismatch;
+                    try checkAlignment(peer.elem, peer.facts.alignment, info.attrs.alignment);
+                    if (peer.facts.allow_zero and !info.attrs.allow_zero) try s.rejectAddress(.eq, addr.ptr);
+                    peer.facts.allow_zero = info.attrs.allow_zero;
+                    peer.facts.alignment = info.attrs.alignment;
+                    peer.facts.is_volatile = info.attrs.is_volatile;
+                    peer.facts.writable = !info.attrs.is_const;
                     return peer.addressValue(addr.ptr);
                 }
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
@@ -21981,7 +21967,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     }, depth + 1);
                     if (value.slice_ptr.extent != null) return error.UnsupportedExpression;
                     var peer = try PointerPeer.from(s, value);
-                    peer.is_volatile = true;
+                    peer.facts.is_volatile = true;
                     return .{ .qualified_address = .{ .ptr = value.slice_ptr.ptr, .peer = peer } };
                 }
                 if (ty.size == .slice and ty.flags.has_align and !ty.flags.has_sentinel) {
@@ -23790,7 +23776,7 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     s.caller.enclosing = null;
     if (slice) {
         const result = try s.lowerSubscript(root, depth + 1);
-        if (result == .qualified_address and result.qualified_address.peer.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
+        if (result == .qualified_address and result.qualified_address.peer.facts.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
         if (result != .sequence or !result.sequence.array_ptr or try s.staticAddress(result.sequence.ptr) == null) return error.RuntimeArgument;
         return result;
     }
@@ -27642,17 +27628,17 @@ fn laneAddress(s: *Sema, seq: Sequence, lhs: Inst.Ref, index: ir.Ref) !@FieldTyp
 
 fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !Pointer {
     const peer = addr.peer;
-    const len = peer.len orelse return error.UnsupportedExpression;
-    if (!peer.is_volatile or peer.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
+    const len = peer.facts.len orelse return error.UnsupportedExpression;
+    if (!peer.facts.is_volatile or peer.facts.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
     const index = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
-    try s.checkBound(index, if (peer.sentinel != null) .lte else .lt, try s.coerce(.{ .literal = len }, usize_type));
+    try s.checkBound(index, if (peer.facts.sentinel != null) .lte else .lt, try s.coerce(.{ .literal = len }, usize_type));
     return .{
         .ty = peer.elem.scalar.integer,
         .ptr = try s.indexPtr(addr.ptr, index, peer.elem.layout().size),
-        .writable = peer.writable,
+        .writable = peer.facts.writable,
         .is_volatile = true,
-        .field_alignment = s.offsetProof(peer.alignment, false, peer.elem, index).alignment,
-        .local_storage = peer.local_storage,
+        .field_alignment = s.offsetProof(peer.facts.alignment, false, peer.elem, index).alignment,
+        .local_storage = peer.facts.local_storage,
     };
 }
 
@@ -27660,7 +27646,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .qualified_address) {
-        if (use != .borrow and !base.qualified_address.peer.writable) return error.TypeMismatch;
+        if (use != .borrow and !base.qualified_address.peer.facts.writable) return error.TypeMismatch;
         return .{ .integer = try s.volatileElement(base.qualified_address, target.rhs, depth) };
     }
     if (base == .record and base.record.ty.kind == .tuple and use == .store) {
@@ -37216,12 +37202,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (base == .qualified_address and op == .slice_end) {
         var addr = base.qualified_address;
         const peer = &addr.peer;
-        if (!peer.is_volatile or peer.size() != .many or peer.sentinel != null or !peer.elem.same(.byte)) return error.UnsupportedExpression;
+        if (!peer.facts.is_volatile or peer.facts.size() != .many or peer.facts.sentinel != null or !peer.elem.same(.byte)) return error.UnsupportedExpression;
         const start = try s.expression(start_ref, depth + 1, usize_type);
         const end = try s.expression(op.slice_end.end, depth + 1, usize_type);
         if (s.knownInt(start) != 0) return error.UnsupportedExpression;
-        peer.len = std.math.cast(u32, s.knownInt(end) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
-        peer.sizes = .initOne(.one);
+        peer.facts.len = std.math.cast(u32, s.knownInt(end) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
+        peer.facts.kind = .array;
         return .{ .qualified_address = addr };
     }
     if (base != .sequence and base != .slice_ptr) return error.TypeMismatch;
@@ -48734,8 +48720,8 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
 fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref) !Sequence {
     // Array pointers carry their bound in the type, even on a null edge.
     // Define a shared length after the join, outside either arm's scope.
-    const len = if (peer.len) |bound| bound else s.knownInt(.typed(usize_type, a.len.?));
-    const fixed = peer.len != null or (len != null and len == s.knownInt(.typed(usize_type, b.len.?)));
+    const len = if (peer.facts.len) |bound| bound else s.knownInt(.typed(usize_type, a.len.?));
+    const fixed = peer.facts.len != null or (len != null and len == s.knownInt(.typed(usize_type, b.len.?)));
     if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
     const ptr = try s.merge(split, yes, no, .qword);
     const length = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword);
@@ -48748,12 +48734,12 @@ fn joinedSequence(a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, w
         .ptr = ptr,
         .len = len,
         .array = false,
-        .array_ptr = peer.len != null,
-        .allow_zero = peer.allow_zero,
-        .alignment = peer.alignment,
-        .sentinel = peer.sentinel,
-        .writer = if (peer.writable) writer else .none,
-        .local_storage = peer.local_storage,
+        .array_ptr = peer.facts.len != null,
+        .allow_zero = peer.facts.allow_zero,
+        .alignment = peer.facts.alignment,
+        .sentinel = peer.facts.sentinel,
+        .writer = if (peer.facts.writable) writer else .none,
+        .local_storage = peer.facts.local_storage,
         .table = if (a.table == b.table) a.table else null,
     };
 }
@@ -52096,8 +52082,8 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         return .{ .known = (a.binding == b.binding) == (op == .eq) };
     }
     if ((op == .eq or op == .neq) and left == .sequence and right == .sequence and left.sequence.array_ptr and right.sequence.array_ptr) {
-        const peer = try (try PointerPeer.from(s, left)).combine(try PointerPeer.from(s, right));
-        if (peer.len == null) return error.TypeMismatch;
+        const peer = try PointerPeers.pair(s, left, right);
+        if (peer.facts.len == null) return error.TypeMismatch;
         return s.compare(op, left.sequence.ptr, right.sequence.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and (left == .optional_single or right == .optional_single)) {
@@ -52108,7 +52094,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     }
     if (left == .slice_ptr or right == .slice_ptr) {
         if ((left.isC() and right == .pointer) or (right.isC() and left == .pointer)) {
-            _ = try (try PointerPeer.from(s, left)).combine(try PointerPeer.from(s, right));
+            _ = try PointerPeers.pair(s, left, right);
             return s.compare(op, left.addressBits(), right.addressBits(), usize_type);
         }
         if (left.isC() and right == .integer) return s.compare(op, left.slice_ptr.ptr, try s.cAddress(right.integer), usize_type);
@@ -53019,63 +53005,56 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     return null;
 }
 
-// Neither null nor an empty tuple supplies an element type. Resolve the
-// typed peers first: a later C pointer can absorb null in either order.
 const PointerPeers = struct {
-    resolved: ?PointerPeer = null,
-    has_null: bool = false,
-    tuple: bool = false,
-    empty_tuple: bool = false,
-    comptime_tuple: bool = false,
+    rules: pointer_type.Peers = .{},
+    elem: ?Program.Element = null,
+    storage: PointerPeer.Storage = .{},
+
+    fn pair(s: *Sema, left: Local, right: Local) !PointerPeer {
+        var peers: PointerPeers = .{};
+        try peers.add(s, left);
+        try peers.add(s, right);
+        return peers.result();
+    }
 
     fn addQuery(peers: *PointerPeers, s: *Sema, value: Local) !void {
         if (value == .undefined_value) return;
         if (value != .optional_single) return peers.add(s, value);
         const v = value.optional_single;
         if (!v.integerPeer()) return error.UnsupportedSignature;
-        // Resolve access and alignment on the payload, without unwrapping
-        // the value. A null peer must still produce an optional type.
-        try peers.add(s, v.payload());
-        peers.resolved.?.optional = true;
+        var next = try PointerPeer.from(s, v.payload());
+        next.facts.optional = true;
+        try peers.include(next);
     }
 
     fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
         if (value == .null_value) {
-            peers.has_null = true;
+            peers.rules.has_null = true;
             return;
         }
         if (value == .empty_tuple_ptr) {
-            peers.empty_tuple = true;
+            peers.rules.tuple = .empty;
             return;
         }
-        if (value == .tuple_pointer) {
-            peers.tuple = true;
-            if (!value.tuple_pointer.local_storage) peers.comptime_tuple = true;
+        if (value == .tuple_pointer) peers.rules.addTuple(value.tuple_pointer.local_storage);
+        try peers.include(try PointerPeer.from(s, value));
+    }
+
+    fn include(peers: *PointerPeers, next: PointerPeer) !void {
+        if (peers.elem) |elem| {
+            if (!elem.same(next.elem)) return error.TypeMismatch;
+            if (peers.storage.record_writer != next.storage.record_writer) return error.UnsupportedSignature;
+            peers.storage.remaining_bytes = @min(peers.storage.remaining_bytes, next.storage.remaining_bytes);
+        } else {
+            peers.elem = next.elem;
+            peers.storage = next.storage;
         }
-        const next = try PointerPeer.from(s, value);
-        peers.resolved = if (peers.resolved) |prev| try prev.combine(next) else next;
+        peers.rules.add(next.facts, .fromByteUnits(alignmentBytes(next.elem, null)));
     }
 
     fn result(peers: PointerPeers) !PointerPeer {
-        var peer = peers.resolved orelse return error.TypeMismatch;
-        if (peer.needs_c and !peer.sizes.contains(.c)) return error.TypeMismatch;
-        if (peers.has_null and pointer_type.nullPeer(peer.size()) != .zero_address) {
-            if (peer.allow_zero and !peer.optional) return error.TypeMismatch;
-            peer.optional = true;
-        }
-        if (peer.optional and (peer.size() == .many or peer.size() == .c)) return error.TypeMismatch;
-        if (peers.tuple or peers.empty_tuple) {
-            // &.{} contributes a zero length even when the only typed peer
-            // is an array pointer. A bare pointer supplies no length.
-            if (peer.addressOnly() or (!peers.empty_tuple and !peer.sizes.contains(.slice))) return error.TypeMismatch;
-            peer.len = null;
-            peer.sentinel = null;
-            peer.writable = false;
-            // An all-comptime tuple has alignment one, even when its
-            // materialized elements have a stricter natural alignment.
-            if ((peers.empty_tuple or peers.comptime_tuple) and peer.alignment != null) peer.alignment = .@"1";
-        }
-        return peer;
+        const facts = try peers.rules.result();
+        return .{ .elem = peers.elem.?, .facts = facts, .storage = peers.storage };
     }
 
     const Arm = struct {
@@ -53110,42 +53089,46 @@ const PointerPeers = struct {
     }
 };
 
-// Keep unequal array bounds distinct from an actual slice until all peers
-// are known: a later many pointer accepts both arrays, but not a slice.
 const PointerPeer = struct {
-    // .one in sizes denotes an array pointer, which can decay to a slice.
-    single: ?Pointer = null,
-    // A single element and a many pointer need a C pointer in the peer set.
-    needs_c: bool = false,
-    is_volatile: bool = false,
-    optional: bool = false,
     elem: Program.Element,
-    allow_zero: bool,
-    sizes: std.EnumSet(pointer.Size),
-    len: ?u32,
-    writable: bool,
-    sentinel: ?u64,
-    alignment: ?std.mem.Alignment,
-    local_storage: bool,
+    facts: pointer_type.Peers.Peer,
+    storage: Storage = .{},
 
-    fn fromSingle(p: Pointer) PointerPeer {
-        return .{ .single = p, .elem = p.element(), .sizes = .{}, .allow_zero = p.allow_zero, .is_volatile = p.is_volatile, .len = null, .writable = p.writable, .sentinel = null, .alignment = p.field_alignment, .local_storage = p.local_storage };
-    }
+    const Storage = struct {
+        record_writer: ?Inst.Ref = null,
+        undefined_bytes: u8 = 0,
+        remaining_bytes: u32 = 0,
+    };
 
     fn from(s: *Sema, value: Local) !PointerPeer {
         if (value == .qualified_address) return value.qualified_address.peer;
-        if (value == .pointer) return fromSingle(value.pointer);
+        if (value == .pointer) {
+            const p = value.pointer;
+            return .{
+                .elem = p.element(),
+                .facts = .{
+                    .kind = .single,
+                    .writable = p.writable,
+                    .is_volatile = p.is_volatile,
+                    .allow_zero = p.allow_zero,
+                    .alignment = p.field_alignment,
+                    .local_storage = p.local_storage,
+                },
+                .storage = .{ .record_writer = p.record_writer, .undefined_bytes = p.undefined_bytes, .remaining_bytes = p.remaining_bytes },
+            };
+        }
         if (value == .undef and value.undef == .array_pointer) {
             const a = value.undef.array_pointer;
             return .{
                 .elem = .{ .scalar = a.ty.elem },
-                .sizes = .initOne(.one),
-                .allow_zero = a.allow_zero,
-                .len = a.ty.len,
-                .writable = a.mode == .writable,
-                .sentinel = a.sentinel,
-                .alignment = a.alignment,
-                .local_storage = false,
+                .facts = .{
+                    .kind = .array,
+                    .allow_zero = a.allow_zero,
+                    .len = a.ty.len,
+                    .writable = a.mode == .writable,
+                    .sentinel = a.sentinel,
+                    .alignment = a.alignment,
+                },
             };
         }
         const ptr = switch (value) {
@@ -53153,103 +53136,67 @@ const PointerPeer = struct {
             .sequence, .optional_slice, .tuple_pointer => |seq| if (!seq.array) seq.many(s) else return error.TypeMismatch,
             else => return error.TypeMismatch,
         };
-        const size_tag: pointer.Size = if (value.peerSequence()) |seq|
-            (if (seq.array_ptr) .one else .slice)
+        const kind: pointer_type.Peers.Kind = if (value.peerSequence()) |seq|
+            (if (seq.array_ptr) .array else .slice)
         else if (ptr.is_c) .c else .many;
         return .{
             .elem = ptr.elem,
-            .optional = value == .optional_slice,
-            .sizes = .initOne(size_tag),
-            .allow_zero = ptr.allow_zero,
-            .len = if (size_tag == .one) try value.peerSequence().?.fixedLen(s) else null,
-            .writable = ptr.writable,
-            .sentinel = ptr.sentinel,
-            .alignment = ptr.alignment,
-            .local_storage = ptr.local_storage,
+            .facts = .{
+                .optional = value == .optional_slice,
+                .kind = kind,
+                .allow_zero = ptr.allow_zero,
+                .len = if (kind == .array) try value.peerSequence().?.fixedLen(s) else null,
+                .writable = ptr.writable,
+                .sentinel = ptr.sentinel,
+                .alignment = ptr.alignment,
+                .local_storage = ptr.local_storage,
+            },
         };
-    }
-
-    fn combine(a: PointerPeer, b: PointerPeer) !PointerPeer {
-        if (!a.elem.same(b.elem)) return error.TypeMismatch;
-        const sizes = a.sizes.unionWith(b.sizes);
-        if (sizes.contains(.slice) and (sizes.contains(.many) or sizes.contains(.c))) return error.TypeMismatch;
-        if (sizes.contains(.one) and sizes.contains(.c)) return error.TypeMismatch;
-        if (a.single != null and b.single != null) {
-            var single = a.single.?;
-            try single.combine(b.single.?);
-            var peer = fromSingle(single);
-            peer.optional = a.optional or b.optional;
-            return peer;
-        }
-        if (a.single orelse b.single) |single| {
-            if (sizes.contains(.one) or sizes.contains(.slice)) return error.TypeMismatch;
-            if (single.record_writer != null) return error.UnsupportedSignature;
-        }
-        return .{
-            .elem = a.elem,
-            .optional = a.optional or b.optional,
-            .sizes = sizes,
-            .needs_c = a.needs_c or b.needs_c or a.single != null or b.single != null,
-            .is_volatile = a.is_volatile or b.is_volatile,
-            .allow_zero = a.allow_zero or b.allow_zero,
-            .len = if (a.len == b.len) a.len else null,
-            .writable = a.writable and b.writable,
-            .local_storage = a.local_storage or b.local_storage,
-            .sentinel = if (a.sentinel == b.sentinel) a.sentinel else null,
-            .alignment = if (a.alignment == b.alignment) a.alignment else .fromByteUnits(@min(alignmentBytes(a.elem, a.alignment), alignmentBytes(b.elem, b.alignment))),
-        };
-    }
-
-    fn size(peer: PointerPeer) pointer.Size {
-        if (peer.sizes.contains(.c)) return .c;
-        if (peer.sizes.contains(.many)) return .many;
-        return if (peer.len != null) .one else .slice;
-    }
-
-    fn addressOnly(peer: PointerPeer) bool {
-        return peer.single != null or peer.size() == .many or peer.size() == .c;
     }
 
     fn addressValue(peer: PointerPeer, ptr: ir.Ref) Local {
-        if (peer.single) |single| {
-            var result = single;
-            result.ptr = ptr;
-            return .{ .pointer = result };
-        }
-        if (peer.is_volatile) {
-            var resolved = peer;
-            resolved.sizes = .initOne(peer.size());
-            return .{ .qualified_address = .{ .ptr = ptr, .peer = resolved } };
-        }
+        if (peer.facts.kind == .single) return .{ .pointer = .{
+            .ptr = ptr,
+            .ty = peer.elem.scalar.integer,
+            .writable = peer.facts.writable,
+            .is_volatile = peer.facts.is_volatile,
+            .allow_zero = peer.facts.allow_zero,
+            .field_alignment = peer.facts.alignment,
+            .local_storage = peer.facts.local_storage,
+            .record_writer = peer.storage.record_writer,
+            .remaining_bytes = peer.storage.remaining_bytes,
+            .undefined_bytes = peer.storage.undefined_bytes,
+        } };
+        if (peer.facts.is_volatile) return .{ .qualified_address = .{ .ptr = ptr, .peer = peer } };
         return .{ .slice_ptr = .{
             .elem = peer.elem,
             .ptr = ptr,
-            .writable = peer.writable,
-            .is_c = peer.size() == .c,
-            .allow_zero = peer.allow_zero and peer.size() != .c,
-            .sentinel = peer.sentinel,
-            .alignment = peer.alignment,
-            .local_storage = peer.local_storage,
+            .writable = peer.facts.writable,
+            .is_c = peer.facts.size() == .c,
+            .allow_zero = peer.facts.allow_zero and peer.facts.size() != .c,
+            .sentinel = peer.facts.sentinel,
+            .alignment = peer.facts.alignment,
+            .local_storage = peer.facts.local_storage,
         } };
     }
 
     fn typeValue(peer: PointerPeer) !Local {
         const child: Program.TypeValue = if (peer.elem == .address) blk: {
             const addr = peer.elem.address;
-            if (peer.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
+            if (peer.facts.len != null or !addr.optional or !addr.passing.isMany() or addr.passing.acceptsZero()) return error.UnsupportedSignature;
             break :blk .{ .optional_many = try .fromPassing(addr.child orelse return error.UnsupportedSignature, addr.passing, null) };
         } else blk: {
             if (peer.elem != .scalar or peer.elem.scalar == .optional) return error.UnsupportedSignature;
-            if (peer.len) |len| break :blk .{ .array = .{ .ty = .{ .len = len, .elem = peer.elem.scalar }, .sentinel = peer.sentinel } };
+            if (peer.facts.len) |len| break :blk .{ .array = .{ .ty = .{ .len = len, .elem = peer.elem.scalar }, .sentinel = peer.facts.sentinel } };
             break :blk try scalarTypeValue(peer.elem.scalar);
         };
-        const info = try pointer.Reflection.init(child, peer.size(), .{
-            .is_const = !peer.writable,
-            .is_volatile = peer.is_volatile,
-            .allow_zero = peer.allow_zero,
-            .alignment = peer.alignment,
-        }, if (peer.len == null) peer.sentinel else null);
-        return if (peer.optional) .{ .optional_pointer_type = info } else pointerTypeValue(info);
+        const info = try pointer.Reflection.init(child, peer.facts.size(), .{
+            .is_const = !peer.facts.writable,
+            .is_volatile = peer.facts.is_volatile,
+            .allow_zero = peer.facts.allow_zero,
+            .alignment = peer.facts.alignment,
+        }, if (peer.facts.len == null) peer.facts.sentinel else null);
+        return if (peer.facts.optional) .{ .optional_pointer_type = info } else pointerTypeValue(info);
     }
 };
 
@@ -53679,37 +53626,40 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const array_pointer = local == .undef and local.undef == .array_pointer;
         if (((local == .pointer or local == .optional_single or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
             if (index != singletons) return error.TypeMismatch;
-            var pointers: PointerPeers = .{ .has_null = nulls != 0 };
+            var pointers: PointerPeers = .{ .rules = .{ .has_null = nulls != 0 } };
             try pointers.addQuery(s, local);
             for (args[index + 1 ..]) |other| {
                 try pointers.addQuery(s, try s.addressOperand(try s.queryOperand(other)));
             }
             const peer = try pointers.result();
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            if (peer.single) |single| {
-                var ptr_type = (try s.localShape(.{ .pointer = single })).?;
-                ptr_type.type_value.single_pointer.optional = peer.optional;
-                return ptr_type;
-            }
-            if (peer.elem == .row and peer.elem.row.rows == null and !peer.optional) {
+            if (peer.facts.kind == .single) return .{ .type_value = .{ .single_pointer = .{
+                .child = .{ .scalar = peer.elem.scalar },
+                .optional = peer.facts.optional,
+                .writable = peer.facts.writable,
+                .is_volatile = peer.facts.is_volatile,
+                .allow_zero = peer.facts.allow_zero,
+                .alignment = peer.facts.alignment,
+            } } };
+            if (peer.elem == .row and peer.elem.row.rows == null and !peer.facts.optional) {
                 const attrs: pointer.Attributes = .{
-                    .is_const = !peer.writable,
-                    .is_volatile = peer.is_volatile,
-                    .allow_zero = peer.allow_zero,
-                    .alignment = peer.alignment,
+                    .is_const = !peer.facts.writable,
+                    .is_volatile = peer.facts.is_volatile,
+                    .allow_zero = peer.facts.allow_zero,
+                    .alignment = peer.facts.alignment,
                 };
-                if (peer.len) |len| {
-                    if (peer.sentinel != null or peer.size() != .one) return error.UnsupportedSignature;
+                if (peer.facts.len) |len| {
+                    if (peer.facts.sentinel != null or peer.facts.size() != .one) return error.UnsupportedSignature;
                     return .{ .inline_array_type = .{ .elem = peer.elem, .len = len, .attrs = attrs } };
                 }
-                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.size(), attrs, peer.sentinel));
+                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = peer.elem.row.sentinel } }, peer.facts.size(), attrs, peer.facts.sentinel));
             }
-            if ((peer.elem == .record or peer.elem == .union_storage) and !peer.optional and peer.sentinel == null) {
-                return aggregatePointerType(peer.elem, peer.size(), peer.len, .{
-                    .is_const = !peer.writable,
+            if ((peer.elem == .record or peer.elem == .union_storage) and !peer.facts.optional and peer.facts.sentinel == null) {
+                return aggregatePointerType(peer.elem, peer.facts.size(), peer.facts.len, .{
+                    .is_const = !peer.facts.writable,
                     .is_volatile = false,
-                    .allow_zero = peer.allow_zero,
-                    .alignment = peer.alignment,
+                    .allow_zero = peer.facts.allow_zero,
+                    .alignment = peer.facts.alignment,
                 });
             }
             return peer.typeValue();
@@ -63446,7 +63396,7 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
 
 fn volatileArray(s: *Sema, value: Local) !Local {
     var peer = try PointerPeer.from(s, value);
-    peer.is_volatile = true;
+    peer.facts.is_volatile = true;
     return peer.addressValue(value.sequence.ptr);
 }
 
@@ -70415,7 +70365,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         const undef = s.armOperand(case.arm.result) == .undef;
         if (optional == null and (undef or case.arm.result == .null_value)) {
             if (error_codes != null or identities != null) return error.TypeMismatch;
-            if (undef and sequences.resolved != null) return error.TypeMismatch;
+            if (undef and sequences.elem != null) return error.TypeMismatch;
             nulls += @intFromBool(!undef);
             const ref = if (undef) try s.add(undefined) else try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
             arm.* = .{ .split = split, .yes = try s.endArm(ref), .undef = undef, .is_null = !undef };
@@ -70447,7 +70397,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             try s.beginElse(split);
             continue;
         }
-        if (sequences.resolved != null or (index == nulls and value.pointerPeer())) {
+        if (sequences.elem != null or (index == nulls and value.pointerPeer())) {
             if (!value.pointerPeer()) return error.TypeMismatch;
             if (value == .sequence) writer = value.sequence.writer;
             const seq = try sequences.arm(s, value);
@@ -70614,15 +70564,15 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             if (other != .packed_value or !std.meta.eql(ty.def, other.packed_value.ty.def)) return error.TypeMismatch;
             break :fallback .{ Program.Scalar{ .integer = ty.carrier }, other.packed_value.ref };
         }
-        if (sequences.resolved != null or (arms.len == nulls and other.pointerPeer())) {
+        if (sequences.elem != null or (arms.len == nulls and other.pointerPeer())) {
             if (!other.pointerPeer() and other != .null_value) return error.TypeMismatch;
             if (other == .sequence) writer = other.sequence.writer;
-            sequences.has_null = nulls != 0;
+            sequences.rules.has_null = nulls != 0;
             var tail = try sequences.arm(s, other);
             const joined = try sequences.result();
-            if (joined.single != null and joined.optional) return error.UnsupportedExpression;
-            const address_only = joined.addressOnly();
-            if (!address_only and joined.is_volatile) return error.UnsupportedExpression;
+            if (joined.facts.kind == .single and joined.facts.optional) return error.UnsupportedExpression;
+            const address_only = joined.facts.addressOnly();
+            if (!address_only and joined.facts.is_volatile) return error.UnsupportedExpression;
             var seq: Sequence = undefined;
             var it = std.mem.reverseIterator(arms);
             while (it.next()) |arm| {
@@ -70637,7 +70587,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
                 tail = .sequence(seq);
             }
             if (address_only) return joined.addressValue(tail.ptr);
-            return if (joined.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
+            return if (joined.facts.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
         }
         if (float) |target| {
             const width = Program.floatWidth(target).?;
@@ -71074,7 +71024,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, tail: []const Ast.
     s.variables = incoming;
     if (slice) |a| {
         const peer = try pointers.result();
-        if (plan.len != 0 or peer.optional or peer.addressOnly() or peer.is_volatile) return error.UnsupportedBody;
+        if (plan.len != 0 or peer.facts.optional or peer.facts.addressOnly() or peer.facts.is_volatile) return error.UnsupportedBody;
         const writer = s.value_block.?.toRef();
         if (pending == s.early_returns.items.len) return .{ .sequence = try s.mergeSequence(split, yes, try s.endArm(right), a, other, peer, writer) };
         // A failed try in the fallback exits before either slice word is used.
@@ -71867,10 +71817,10 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const b = try pointers.arm(s, other);
         const peer = try pointers.result();
         const no = try s.endArm(b.ptr);
-        if (peer.addressOnly()) return peer.addressValue(try s.merge(split, yes, no, .qword));
-        if (peer.is_volatile) return error.UnsupportedExpression;
+        if (peer.facts.addressOnly()) return peer.addressValue(try s.merge(split, yes, no, .qword));
+        if (peer.facts.is_volatile) return error.UnsupportedExpression;
         const seq = try s.mergeSequence(split, yes, no, a, b, peer, i.toRef());
-        if (peer.optional) return if (success_set == null) .{ .optional_slice = seq } else error.UnsupportedExpression;
+        if (peer.facts.optional) return if (success_set == null) .{ .optional_slice = seq } else error.UnsupportedExpression;
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };
     }

@@ -172,6 +172,12 @@ pub fn nullPeer(size: Size) enum { zero_address, optional } {
     return if (size == .c) .zero_address else .optional;
 }
 
+pub const Peers = @import("Peers.zig");
+
+test {
+    _ = Peers;
+}
+
 pub const Attributes = struct { is_const: bool, is_volatile: bool, allow_zero: bool, alignment: ?std.mem.Alignment = null };
 
 /// File-independent type of an integer slice, many pointer or C pointer.
