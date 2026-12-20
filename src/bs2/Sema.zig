@@ -43023,6 +43023,15 @@ fn fieldNameValue(s: *Sema, fields: Program.StructFields, index: usize) !Local {
     return name;
 }
 
+fn fieldNameTable(s: *Sema, fields: Program.StructFields) !Sequence {
+    var tree: LiteralTree = .{};
+    _ = try tree.reserve(s.arena, @max(1, fields.len() * 16), 8);
+    for (0..fields.len()) |index| try tree.stringDescriptor(s.arena, @intCast(index * 16), try s.fieldName(fields, index));
+    var elem = string_element;
+    elem.slice.sentinel = 0;
+    return .{ .elem = elem, .array = false, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = fields.len() }, usize_type) };
+}
+
 fn tupleLen(obj: Local) usize {
     return if (obj == .tuple) obj.tuple.values.len else obj.tuple_storage.fields.len;
 }
@@ -44603,6 +44612,15 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
         if (base == .name_rows) return .{ .field_names = base.name_rows[try s.tupleIndex(start_ref, depth, base.name_rows.len)] };
+        if (base == .field_names) {
+            const fields = base.field_names;
+            const operand = try s.expression(start_ref, depth + 1, usize_type);
+            if (s.knownInt(operand)) |index| return s.fieldNameValue(fields, try subscript.knownIndex(index, fields.len()));
+            const seq = try s.fieldNameTable(fields);
+            const index = try s.coerce(operand, usize_type);
+            try s.checkBound(index, .lt, seq.len);
+            return s.elementValue(seq, index, i.toRef());
+        }
         if (ReflectedList.from(base)) |list| return list.at(s, s.tupleIndex(start_ref, depth, list.len()) catch |err| return s.selectionFailure(i, base, err));
     }
     if (base == .indirect_vector_slot and op == .elem_ptr_node) return .{ .lane_ptr = try base.indirect_vector_slot.borrow(s, i.toRef(), start_ref, depth) };
@@ -74899,15 +74917,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
     if (target.passing.isSlice()) {
-        if (value == .field_names) {
-            const fields = value.field_names;
-            var tree: LiteralTree = .{};
-            _ = try tree.reserve(s.arena, @max(1, fields.len() * 16), 8);
-            for (0..fields.len()) |index| try tree.stringDescriptor(s.arena, @intCast(index * 16), try s.fieldName(fields, index));
-            var elem = string_element;
-            elem.slice.sentinel = 0;
-            return .{ .sequence = .{ .elem = elem, .array = false, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = fields.len() }, usize_type) } };
-        }
+        if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
 
         if (value == .union_array and target.elem == .union_storage) {
             const view = value.union_array;

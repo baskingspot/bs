@@ -162,6 +162,23 @@ test "tuple borrows a returned record slice from its enclosing namespace" {
     , "start", 42);
 }
 
+test "reflected field names support checked dynamic indexing across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn name(i: usize) [:0]const u8 { return @typeInfo(E).@"enum".field_names[i]; }
+        \\fn read() u8 {
+        \\    var n: u8 = 0;
+        \\    for (0..3) |i| n += @intCast(name(i).len);
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return name(1)[1] + (comptime read()); }
+    ;
+    try tests.checkSource(&s, "const E = enum { a, long, z };" ++ body, "start", 117);
+    try tests.checkSource(&s, "const E = enum { a, ab, z };" ++ body, "start", 102);
+    try testing.expectError(error.IndexOutOfBounds, s.begin("const E = enum { a, ab };" ++ body, "start"));
+}
+
 test "undefined slice defaults stay uninitialized until the descriptor is written" {
     var s = Session.init(gpa);
     defer s.deinit();
