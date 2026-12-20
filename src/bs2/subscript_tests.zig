@@ -4843,13 +4843,49 @@ test "generic optional tuples preserve both slice bounds and element widths" {
     , "start"));
 }
 
+test "destructure suggests unwrapping only for destructurable payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ .{ "struct { u8, u16 }", 2 }, .{ "u32", 1 } }) |case| {
+        const source = "export fn start() u8 { const T = " ++ case[0] ++ "; const x: anyerror!T = error.Failed;\n    _, _ = x; return 0; }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("type 'anyerror!" ++ case[0] ++ "' cannot be destructured", d.reason.lowering);
+        try testing.expectEqual(12, d.location.column);
+        try testing.expectEqual(case[1], d.notes.len);
+        try testing.expectEqual(10, d.notes[0].location.column);
+        try testing.expectEqualStrings("result destructured here", d.notes[0].message);
+        if (case[1] == 2) try testing.expectEqualStrings("consider using 'try', 'catch', or 'if'", d.notes[1].message);
+    }
+}
+
+test "destructure reports the inferred comptime field after a discard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var t = true;
+        \\    _ = &t;
+        \\    _, const a = if (t) .{ 1, .a } else .{ 2, .b };
+        \\    _ = a;
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("value with comptime-only type '@EnumLiteral()' depends on runtime control flow", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(8, s.diagnostic.?.location.column);
+}
+
 test "destructure validates arity before discards, destination types and comptime inputs" {
     var s = Session.init(gpa);
     defer s.deinit();
     const prefix = "export fn main() u8 { ";
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_, _, _ = [_]u8{1,2}; return 0; }", "main"));
+    try testing.expect(s.diagnostic.?.reason == .lowering);
+    try testing.expectEqualStrings("expected 3 elements for destructure, found 2", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = [_]u8{1,2,3}; return a; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = @as(u8, 1); return a; }", "main"));
+    try testing.expectEqualStrings("type 'u8' cannot be destructured", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "const a: u8, _ = .{256, 2}; return a; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = .{1, error.Oops}; return a; }", "main"));
     try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "var a:u8 = 1; comptime var x, const y = .{a, 2}; x += y; a += 1; return x; }", "main"));

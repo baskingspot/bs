@@ -198,6 +198,20 @@ test "a tagged field distinguishes an inactive variant from a null optional payl
     , "start", 42);
 }
 
+test "loop switch peers exclude the break and keep source order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u32 { var n: u32 = 0; while (true) switch (n) {\n0 => n = 1,\n1 => ";
+    const suffix = ",\nelse => break,\n}; return n; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "42" ++ suffix, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("incompatible types: 'void' and 'comptime_int'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqual(3, d.notes[1].location.line);
+    try tests.checkSource(&s, prefix ++ "n = 42" ++ suffix, "start", 42);
+}
+
 test "enum switch returns null, empty and nonempty string literals as optional slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

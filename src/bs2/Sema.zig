@@ -8037,7 +8037,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
-            .validate_destructure => return unsupported,
+            .validate_destructure => {
+                // A block break can supply a single tuple instead of separate stores.
+                _ = try s.validateDestructure(inst, depth);
+                return unsupported;
+            },
             .store_node, .store_to_inferred_ptr, .validate_ptr_array_init, .validate_ptr_struct_init => {
                 // A for expression initializes its own counter even when
                 // nested inside another store or declaration.
@@ -41385,6 +41389,21 @@ fn tupleArm(s: *Sema, stores: TupleStores, nodes: []const Ast.Node.Index, result
     return .{ .vars = live, .guarded = guarded, .exit = if (taken) |flag| try s.armReturns(pending, flag, result.storage(), live) else undefined };
 }
 
+fn checkRuntimeTuple(s: *Sema, nodes: []const Ast.Node.Index, selection: Ast.full.If) !void {
+    const tree = s.file.program.tree;
+    var left: [2]Ast.Node.Index = undefined;
+    var right: [2]Ast.Node.Index = undefined;
+    const a = tree.fullArrayInit(&left, ungroup(tree, selection.ast.then_expr)) orelse return;
+    const b = tree.fullArrayInit(&right, ungroup(tree, selection.ast.else_expr.unwrap() orelse return)) orelse return;
+    if (a.ast.type_expr != .none or b.ast.type_expr != .none or a.ast.elements.len != nodes.len or b.ast.elements.len != nodes.len) return;
+    for (nodes, a.ast.elements, b.ast.elements) |node, lhs, rhs| {
+        const decl = tree.fullVarDecl(node) orelse continue;
+        if (decl.ast.type_node != .none) continue;
+        if (tree.nodeTag(ungroup(tree, lhs)) == .enum_literal and tree.nodeTag(ungroup(tree, rhs)) == .enum_literal)
+            return s.typeDiagnostic(node, "value with comptime-only type '@EnumLiteral()' depends on runtime control flow", .{}, &.{});
+    }
+}
+
 // Every break writes the same result pointers. Publish the bindings only
 // after the SSA scalars and optional pointer stores have joined.
 fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: []const Inst.Index, result: Program.Result, depth: u32) !usize {
@@ -41401,6 +41420,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         else
             .{ .edge = try s.conditionBranch(block, cond.condition, depth) };
         var edge = split.edge;
+        if (edge == .runtime) try s.checkRuntimeTuple(ds.variables, selection);
         if (edge == .runtime and selection.error_token != null) {
             const node = ungroup(p.tree, ds.value_expr);
             if (valueTarget(p, cond.yes) == null) {
@@ -41930,8 +41950,9 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
         try split.bindSuccess(s);
         items = yes[1 .. yes.len - 1];
     }
+    const validation = if (items.len != 0 and p.tag(items[0]) == .validate_destructure) items[0] else null;
     var operand: ?Inst.Ref = null;
-    if (items.len != 0 and p.tag(items[0]) == .validate_destructure) {
+    if (validation != null) {
         const check = p.zir.extraData(Inst.ValidateDestructure, p.data(items[0]).pl_node.payload_index).data;
         if (check.destructure_node.toAbsolute(s.baseline) != stmt or check.expect_len != nodes.len) return error.UnsupportedBody;
         operand = check.operand;
@@ -41965,7 +41986,7 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
             try s.locals.put(s.arena, field.lhs, .{ .pointer = address.integer });
         } else if (!s.variables.contains(field.lhs) and s.pointerLocal(field.lhs) == null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedBody) != .decl_ref) return error.UnsupportedBody;
     }
-    if (operand) |ref| try s.projectDestructure(try s.infer(ref, depth + 1, null), fields);
+    if (validation) |inst| try s.projectDestructure(try s.validateDestructure(inst, depth), fields);
     // The tuple can borrow the destination buffer even when its source
     // bytes are local. Require a read proof only if the copy escapes.
     if (producer) |index| for (fields) |field| {
@@ -41997,16 +42018,51 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
     return end + suffix;
 }
 
-fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldStore) !void {
-    const len: usize = switch (base) {
-        .overflow => 2,
-        .tuple => |tuple| tuple.values.len,
-        .record => |r| if (r.ty.kind == .tuple) r.ty.fields.len else return error.TypeMismatch,
-        .sequence => |seq| if (seq.array and !seq.array_ptr and seq.elem == .scalar) try seq.fixedLen(s) else return error.TypeMismatch,
-        .int_vector, .byte_vector => vectorLen(base),
-        else => return error.TypeMismatch,
+fn validateDestructure(s: *Sema, inst: Inst.Index, depth: u32) !Local {
+    const p = &s.file.program;
+    const data = p.data(inst).pl_node;
+    const check = p.zir.extraData(Inst.ValidateDestructure, data.payload_index).data;
+    const src = p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline));
+    const scratch = s.evaluation.scratch;
+    var hint = false;
+    const message = fail: {
+        if (s.variables.get(check.operand)) |variable| if (variable.error_type) |slot| {
+            const ty = slot.ty;
+            const payload = switch (ty) {
+                .error_scalar => |e| try s.typeSpelling(try scalarTypeValue(e.payload)),
+                .error_record => |e| blk: {
+                    if (e.payload.kind != .tuple or e.wrapper == .optional) return error.TypeMismatch;
+                    hint = true;
+                    break :blk try s.tupleSpelling(try s.parameterFields(e.payload));
+                },
+                else => return error.TypeMismatch,
+            };
+            const set = if (ty.errors()) |errors| try s.errorSetName(errors.explicit()) else "anyerror";
+            break :fail try scratch.print("type '{s}!{s}' cannot be destructured", .{ set, payload });
+        };
+        const base = try s.infer(check.operand, depth + 1, null);
+        const len: usize = switch (base) {
+            .overflow => 2,
+            .tuple => |tuple| tuple.values.len,
+            .record => |r| if (r.ty.kind == .tuple) r.ty.fields.len else return error.TypeMismatch,
+            .sequence => |seq| if (seq.array and !seq.array_ptr and seq.elem == .scalar) try seq.fixedLen(s) else return error.TypeMismatch,
+            .int_vector, .byte_vector => vectorLen(base),
+            else => {
+                const ty = try s.projectionOperand(check.operand, base) orelse return error.TypeMismatch;
+                break :fail try scratch.print("type '{s}' cannot be destructured", .{try s.typeSpelling(ty)});
+            },
+        };
+        if (check.expect_len == len) return base;
+        break :fail try scratch.print("expected {d} elements for destructure, found {d}", .{ check.expect_len, len });
     };
-    if (fields.len != len) return error.TypeMismatch;
+    var d = sourceDiagnostic(s.file, src, .{ .lowering = message });
+    try s.addNote(&d, s.file, p.tree.nodeToSpan(check.destructure_node.toAbsolute(s.baseline)), "result destructured here");
+    if (hint) try s.addNote(&d, s.file, src, "consider using 'try', 'catch', or 'if'");
+    s.diagnostic = d;
+    return error.TypeMismatch;
+}
+
+fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldStore) !void {
     for (fields, 0..) |field, index| {
         if (field.rhs == .none) continue;
         const value: Local = switch (base) {
@@ -56417,6 +56473,11 @@ fn unionTarget(s: *Sema, ref: Inst.Ref) !?UnionTarget {
     };
     if (try s.contextRecordType(try p.typeOperand(bin.rhs))) |record| return .{ .ty = .{ .error_record = .{ .payload = record, .errors = errors } } };
     const payload = try s.typeBinding(bin.rhs);
+    if (payload == .struct_type and payload.struct_type == .tuple) {
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        const record = try params.parameterTuple(i, s.baseline, payload.struct_type.tuple.fields orelse return error.UnsupportedSignature);
+        return .{ .ty = .{ .error_record = .{ .payload = record, .errors = errors } } };
+    }
     if (payload == .optional_record_type) return .{ .ty = .{ .error_record = .{ .payload = payload.optional_record_type, .errors = errors, .wrapper = .optional } } };
     if (payload == .optional_enum_type) {
         const e = payload.optional_enum_type;
@@ -77769,7 +77830,34 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
         }
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
-    return s.statementSwitch(i, node, key, sw, result, depth);
+    return s.statementSwitch(i, node, key, sw, result, depth) catch |err| {
+        if (err == error.UnsupportedBody and s.diagnostic == null and s.knownInt(key) == null)
+            try s.checkSwitchPeers(i, node, sw);
+        return err;
+    };
+}
+
+// Statement lowering may reorder the arms. Diagnose only breaks that supply
+// the switch result, never a break or continue targeting the enclosing loop.
+fn checkSwitchPeers(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, sw: switch_cases.Switch) !void {
+    const p = &s.file.program;
+    var first: ?Ast.Node.Index = null;
+    var first_void = false;
+    for (0..sw.cases.len + 1) |i| {
+        const arm = if (i == sw.cases.len) sw.fallback else sw.cases[i].arm;
+        const end = switch_cases.armEnd(p.zir, block, arm.body);
+        if (end != .live) continue;
+        const is_void = end.live == .void_value;
+        if (!is_void) _ = p.integer(end.live) catch continue;
+        const node = try switch_cases.statement(arm.index, p.tree, stmt);
+        if (first) |prev| {
+            if (first_void == is_void) continue;
+            try s.incompatiblePeers(stmt, .{ prev, node }, if (first_void) .{ "void", "comptime_int" } else .{ "comptime_int", "void" });
+            return error.TypeMismatch;
+        }
+        first = node;
+        first_void = is_void;
+    }
 }
 
 fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch } {
