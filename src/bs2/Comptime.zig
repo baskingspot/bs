@@ -910,6 +910,11 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 var diagnostic = failure.diagnostic;
                 const message: ?[]const u8 = switch (failure.message) {
                     .reached, .assembly => null,
+                    .array_length => |length| {
+                        const mismatch = parent.arrayLengthMismatch(length.site, length.elem, length.expected, slots[length.actual]);
+                        if (mismatch == error.TypeMismatch) try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], null);
+                        return mismatch;
+                    },
                     .invalid_error_code => |code| blk: {
                         diagnostic.reason = .{ .lowering = try ctx.scratch.print("integer value '{d}' represents no error", .{slots[code]}) };
                         break :blk null;

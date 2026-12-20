@@ -4491,6 +4491,35 @@ test "array block snapshots before cleanup and only reads require initialized by
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "a comptime buffer view supplies the exact array length at execution" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\fn fill(text: []const u8, out: []u8) !View {
+        \\    if (text.len > out.len) return error.Full;
+        \\    @memcpy(out[0..text.len], text);
+        \\    return .{ .bytes = out[0..text.len] };
+        \\}
+        \\fn make(comptime text: []const u8) [2]u8 {
+        \\    comptime var buf: [4]u8 = undefined;
+        \\    const view = comptime fill(text, &buf) catch unreachable;
+        \\    return view.bytes[0..view.bytes.len].*;
+        \\}
+    ;
+    const tail =
+        \\export fn start() u8 {
+        \\    const result = comptime make(input);
+        \\    return result[1] - result[0];
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nconst input = \"ab\";\n" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst input = \"a\";\n" ++ tail, "start"));
+    try testing.expectEqualStrings("expected type '[2]u8', found '[1]u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst input = \"abc\";\n" ++ tail, "start"));
+    try testing.expectEqualStrings("expected type '[2]u8', found '[3]u8'", s.diagnostic.?.reason.lowering);
+}
+
 test "an undefined comptime array receives writes through a slice before return" {
     var s = Session.init(gpa);
     defer s.deinit();

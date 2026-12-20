@@ -3252,7 +3252,7 @@ const UnexpectedError = struct { status: ir.Ref, errors: ?Program.ErrorSet, payl
 
 pub const DeferredError = struct {
     const Part = struct { ptr: ir.Ref, len: ir.Ref };
-    const Message = union(enum) { reached, unexpected_error: UnexpectedError, invalid_error_code: ir.Ref, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: []const Part, union_access: UnionAccess, sentinel: SentinelAccess };
+    const Message = union(enum) { reached, unexpected_error: UnexpectedError, invalid_error_code: ir.Ref, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: []const Part, union_access: UnionAccess, sentinel: SentinelAccess, array_length: struct { site: Failure, elem: Program.Scalar, expected: usize, actual: ir.Ref } };
 
     block: usize,
     diagnostic: Diagnostic,
@@ -55685,18 +55685,34 @@ fn initArrayField(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sent
     try s.snapshotArray(dst, src.ptr, elem.scalar, len);
 }
 
+pub fn arrayLengthMismatch(s: *Sema, site: Failure, elem: Program.Scalar, expected: usize, actual: u64) anyerror {
+    const name = try s.typeSpelling(try scalarTypeValue(elem));
+    const scratch = s.evaluation.scratch;
+    return s.typeDiagnosticAt(site.file, site.file.program.tree.nodeToSpan(site.node), "expected type '[{d}]{s}', found '[{d}]{s}'", .{ expected, name, actual, name }, &.{
+        try scratch.print("destination has length {d}", .{expected}),
+        try scratch.print("source has length {d}", .{actual}),
+    });
+}
+
 fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel: ?u64, operand: Inst.Ref, depth: u32) !void {
     const src = try s.arraySource(null, operand, elem, len, sentinel, depth);
-    const actual = try src.fixedLen(s);
-    if (len != actual) {
+    const actual = s.knownInt(.typed(usize_type, src.len));
+    if (actual != len) {
+        if (actual == null and (s.evaluation.depth == 0 or s.query_depth != 0 or !src.array_ptr)) return error.RuntimeArgument;
         if (elem != .scalar or sentinel != null or src.sentinel != null) return error.TypeMismatch;
         const node = expression_site.instruction(s.file.program.zir, s.baseline, operand) orelse return error.TypeMismatch;
-        const name = try s.typeSpelling(try scalarTypeValue(elem.scalar));
-        const scratch = s.evaluation.scratch;
-        return s.typeDiagnostic(node, "expected type '[{d}]{s}', found '[{d}]{s}'", .{ len, name, actual, name }, &.{
-            try scratch.print("destination has length {d}", .{len}),
-            try scratch.print("source has length {d}", .{actual}),
+        const site: Failure = .{ .file = s.file, .node = node };
+        if (actual) |n| return s.arrayLengthMismatch(site, elem.scalar, len, std.math.cast(u32, n) orelse return error.Overflow);
+        // A comptime slice can get its bounds from a preceding interpreted call.
+        // Check the exact extent before copying even when the backing array is larger.
+        const mismatch = try s.runtimeCompare(.neq, src.len, try s.coerce(.{ .literal = len }, usize_type), usize_type);
+        try s.failures.append(s.arena, .{
+            .block = s.blocks.items.len,
+            .diagnostic = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .comptime_error),
+            .message = .{ .array_length = .{ .site = site, .elem = elem.scalar, .expected = len, .actual = src.len } },
         });
+        try s.endTrap();
+        try s.beginElse(mismatch.runtime);
     }
     if (elem == .record) {
         if (src.elem != .record or !src.elem.record.sameType(elem.record)) return error.TypeMismatch;
