@@ -5789,6 +5789,77 @@ test "a checked union factory keeps its scalar argument" {
     , "start", 42);
 }
 
+test "a union factory initializer follows an imported wrapper" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Map = @import("lib.zig").Map;
+        \\export fn start() u8 {
+        \\    var x: Map = .empty;
+        \\    x.n += 1;
+        \\    return x.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Value = union(enum) { table: Map, empty };
+        \\pub const Map = Box(Value);
+        \\fn Box(comptime T: type) type { return Table(T, true); }
+        \\fn Table(comptime T: type, comptime enabled: bool) type {
+        \\    return struct {
+        \\        pub const Element = T;
+        \\        pub const active = enabled;
+        \\        n: u8,
+        \\        pub const empty: @This() = .{ .n = 41 };
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "a union factory iterator indexes its captured many pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { number: u8, empty };
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        items: []const T,
+        \\        const Iter = struct { values: [*]const T };
+        \\        fn iterator(self: @This()) Iter { return .{ .values = self.items.ptr }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]Value{ .empty, .{ .number = 42 } };
+        \\    const table = Table(Value){ .items = &items };
+        \\    return table.iterator().values[1].number;
+        \\}
+    , "start", 42);
+}
+
+test "a union factory payload read snapshots the active record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type { return Storage(T, u8); }
+        \\fn Storage(comptime T: type, comptime N: type) type {
+        \\    return struct {
+        \\        n: N,
+        \\        pub const Element = T;
+        \\        fn read(self: @This()) N { return self.n; }
+        \\    };
+        \\}
+        \\const Byte = Box(Value);
+        \\const Value = union(enum) { item: Byte, empty };
+        \\export fn start() u8 {
+        \\    var v = Value{ .item = .{ .n = 42 } };
+        \\    const x = v.item;
+        \\    v = .empty;
+        \\    return x.read();
+        \\}
+    , "start", 42);
+}
+
 test "a union element lends its factory payload to a method" {
     var s = Session.init(gpa);
     defer s.deinit();

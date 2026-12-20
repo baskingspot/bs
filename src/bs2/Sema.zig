@@ -16565,19 +16565,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 error.OutOfMemory, error.MissingFile => return err,
                 else => break :probe,
             } orelse break :probe;
-            const factory = switch (alias) {
-                .bound => |f| try s.boundFactoryScope(f),
-                .unresolved => |call| blk: {
-                    // Resolve the forwarded union in the file that made the call.
-                    const forwarded = PointerLayout.forwardedUnionScope(s, call.file, call.inst, &reached) catch |err| switch (err) {
-                        error.OutOfMemory, error.MissingFile => return err,
-                        else => break :probe,
-                    };
-                    const e = try s.arena.create(Program.Enclosing);
-                    e.* = forwarded;
-                    break :blk e;
-                },
-            };
+            const factory = try s.resolvedFactoryScope(alias, &reached) orelse break :probe;
             try owner.checkDecl(bound.decl);
             try s.visit(walk.reached.items);
             try s.visit(reached.items);
@@ -19485,6 +19473,22 @@ fn factoryAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.
     const bound = try s.files.bindFactoryAlias(s.arena, file, decl.value_body orelse return null, reached) orelse return null;
     try p.checkDecl(decl);
     return bound;
+}
+
+fn resolvedFactoryScope(s: *Sema, alias: Files.FactoryAliasTarget, reached: *std.ArrayList(Files.Namespace)) !?*Program.Enclosing {
+    if (alias == .bound) {
+        const scope = try s.boundFactoryScope(alias.bound);
+        return scope;
+    }
+    // A forwarded union resolves in the file that made the call.
+    const call = alias.unresolved;
+    const forwarded = PointerLayout.forwardedUnionScope(s, call.file, call.inst, reached) catch |err| switch (err) {
+        error.OutOfMemory, error.MissingFile => return err,
+        else => return null,
+    };
+    const scope = try s.arena.create(Program.Enclosing);
+    scope.* = forwarded;
+    return scope;
 }
 
 fn boundFactoryScope(s: *Sema, bound: Files.BoundFactory) anyerror!*Program.Enclosing {
@@ -39778,9 +39782,12 @@ fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
     if (p.tag(target) != .decl_val) return null;
     if (s.locals.get(ref)) |owner| return if (owner == .factory) owner.factory else null;
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const bound = try s.factoryAlias(s.file, ref, &reached) orelse return null;
+    const decl = p.decls.get(try p.declName(ref)) orelse return null;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const alias = try s.files.factoryAliasTarget(s.arena, s.file, decl.value_body orelse return null, &reached) orelse return null;
+    const scope = try s.resolvedFactoryScope(alias, &reached) orelse return null;
+    try p.checkDecl(decl);
     try s.visit(reached.items);
-    const scope = try s.boundFactoryScope(bound);
     try s.bindConst(ref, .{ .factory = scope });
     return scope;
 }
@@ -49212,7 +49219,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base == .slice_ptr) {
             const many = base.slice_ptr;
             switch (many.elem) {
-                .address, .record, .slice => {},
+                .address, .record, .slice, .union_storage => {},
                 .packed_record => if (op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(try many.indexed(s, lhs, start), lhs, start) },
                 .row => if (op == .elem_ptr_node) return .{ .sequence = try s.rowElement(try many.indexed(s, lhs, start), lhs, start, i.toRef()) },
                 .scalar, .enumeration, .type_value => if (op != .elem_ptr_load) return error.TypeMismatch,

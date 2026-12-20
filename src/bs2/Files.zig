@@ -884,7 +884,7 @@ pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, 
     return if (alias == .bound) alias.bound else null;
 }
 
-const FactoryAliasTarget = union(enum) {
+pub const FactoryAliasTarget = union(enum) {
     bound: BoundFactory,
     unresolved: struct { file: *const File, inst: Inst.Index },
 

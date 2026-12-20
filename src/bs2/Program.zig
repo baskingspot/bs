@@ -6500,18 +6500,20 @@ pub const Factory = struct {
                     else => error.UnsupportedSignature,
                 };
             }
-            if (ptr.passing == .many or ptr.passing == .mutable_many)
-                return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
-            if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+            const many = ptr.passing == .many or ptr.passing == .mutable_many;
+            if (many or ptr.passing == .slice or ptr.passing == .mutable_slice) {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 switch (try f.capture(p, slot)) {
                     .inline_enum, .record_type, .type_arg => {},
                     .inline_union => |u| {
                         if (@TypeOf(resolver) == @TypeOf(null) or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
-                        return .{ .slice = .{ .elem = try resolver.unionElement(u.file, u.index), .writable = ptr.passing == .mutable_slice } };
+                        const elem = try resolver.unionElement(u.file, u.index);
+                        if (many) return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
+                        return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice } };
                     },
                     else => return error.UnsupportedSignature,
                 }
+                if (many) return .{ .many = try f.capturedSlice(p, body[0], field.ty) };
             }
             return f.sliceField(p, body[0], field.ty);
         }
