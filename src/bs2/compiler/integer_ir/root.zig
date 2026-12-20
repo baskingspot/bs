@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const ir = @import("ir");
+const Extrema = @import("types").Extrema;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 
@@ -18,6 +19,11 @@ pub const Operand = union(enum) {
         return .{ .value = .{ .ty = ty, .ref = ref } };
     }
 
+    pub fn extrema(input: Operand, values: []const ir.Value) Extrema {
+        if (input.known(values)) |n| return .known(n, input == .literal);
+        return .runtime(input.value.ty);
+    }
+
     pub fn known(input: Operand, values: []const ir.Value) ?Literal {
         return switch (input) {
             .literal => |n| n,
@@ -29,6 +35,49 @@ pub const Operand = union(enum) {
         };
     }
 };
+
+pub fn commonType(lhs: Operand, rhs: Operand) !?Int {
+    if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
+    if (rhs == .literal) return lhs.value.ty;
+    return try lhs.value.ty.peer(rhs.value.ty);
+}
+
+const Predicate = std.math.CompareOperator;
+pub const Comparison = union(enum) {
+    known: bool,
+    carrier: Int,
+    split: struct { reverse: bool, sign: Predicate, magnitude: Predicate, combine: ir.Op },
+};
+
+pub fn comparison(lhs: Operand, op: Predicate, rhs: Operand, values: []const ir.Value) Comparison {
+    const a = lhs.extrema(values);
+    const b = rhs.extrema(values);
+    if (a.all_known and b.all_known) return .{ .known = std.math.compare(a.inputs.lo, op, b.inputs.lo) };
+    if (a.all_known or b.all_known) {
+        // Ordering is monotone. Equality can change inside the interval.
+        if (op == .eq or op == .neq) {
+            if (a.inputs.hi < b.inputs.lo or b.inputs.hi < a.inputs.lo) return .{ .known = op == .neq };
+        } else {
+            const low = std.math.compare(a.inputs.lo, op, b.inputs.hi);
+            if (low == std.math.compare(a.inputs.hi, op, b.inputs.lo)) return .{ .known = low };
+        }
+    }
+    // Unlike arithmetic, comparisons may widen past both operand types.
+    if (commonType(lhs, rhs) catch null) |ty| return .{ .carrier = ty };
+    if (a.inputs.hull(b.inputs).comparisonType() catch null) |ty| return .{ .carrier = ty };
+
+    // No word covers both ranges. Put the signed operand first: negatives
+    // precede every unsigned value, and otherwise the unsigned order holds.
+    const reverse = lhs.value.ty.signedness() == .unsigned;
+    const pred = if (reverse) op.reverse() else op;
+    const negative = std.math.compare(-1, pred, 0);
+    return .{ .split = .{
+        .reverse = reverse,
+        .sign = if (negative) .lt else .gte,
+        .magnitude = pred,
+        .combine = if (negative) .bit_or else .bit_and,
+    } };
+}
 
 pub fn decode(ty: Int, n: u64) i128 {
     return if (ty.signedness() == .signed) ir.Width.forBits(ty.bits()).?.signedValue(n) else n;
@@ -250,6 +299,54 @@ const Range = struct {
         return .{ .first = first, .last = first + size - 1, .mask = (@as(i128, 1) << carrier) - 1 };
     }
 };
+
+test "integer comparison plans agree with exact order across word and literal boundaries" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = std.math.maxInt(u64) } },
+    };
+    const Sample = struct { ty: ?Int = null, n: Literal, ref: ?ir.Ref = null };
+    const widths = [_]u16{ 0, 1, 7, 8, 9, 16, 31, 32, 63, 64 };
+    const literals = [_]Literal{ std.math.minInt(Literal), -1, 0, 1, 255, 256, 1 << 63, 1 << 64, std.math.maxInt(Literal) };
+    var samples: [literals.len + 2 + widths.len * 2 * 5]Sample = undefined;
+    var inputs: std.ArrayList(Sample) = .initBuffer(&samples);
+    for (literals) |n| inputs.appendAssumeCapacity(.{ .n = n });
+    inputs.appendAssumeCapacity(.{ .ty = .isize, .n = -1, .ref = 2 });
+    inputs.appendAssumeCapacity(.{ .ty = .usize, .n = std.math.maxInt(u64), .ref = 2 });
+    for (widths) |bits| for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| {
+        if (bits == 0 and sign == .signed) continue;
+        const ty = try Int.init(sign, bits);
+        const r = Range.init(ty);
+        for ([_]i128{ r.first, -1, 0, 1, r.last }) |n| {
+            if (n >= r.first and n <= r.last) inputs.appendAssumeCapacity(.{ .ty = ty, .n = n });
+        }
+    };
+    for (inputs.items) |a| for (inputs.items) |b| for (std.enums.values(Predicate)) |op| {
+        const lhs: Operand = if (a.ty) |ty| .typed(ty, a.ref orelse 0) else .{ .literal = a.n };
+        const rhs: Operand = if (b.ty) |ty| .typed(ty, b.ref orelse 1) else .{ .literal = b.n };
+        const plan = comparison(lhs, op, rhs, &values);
+        errdefer std.debug.print("{any} {s} {any}: {any}\n", .{ a, @tagName(op), b, plan });
+        if ((a.ty == null or a.ref != null or a.ty.?.bits() == 0) and
+            (b.ty == null or b.ref != null or b.ty.?.bits() == 0)) try testing.expect(plan == .known);
+        const actual = switch (plan) {
+            .known => |result| result,
+            .carrier => |ty| blk: {
+                const r = Range.init(ty);
+                try testing.expect(a.n >= r.first and a.n <= r.last and b.n >= r.first and b.n <= r.last);
+                break :blk std.math.compare(a.n, op, b.n);
+            },
+            .split => |p| blk: {
+                const x: i64 = @intCast(if (p.reverse) b.n else a.n);
+                const y: u64 = @intCast(if (p.reverse) a.n else b.n);
+                const sign = std.math.compare(x, p.sign, 0);
+                const magnitude = std.math.compare(@as(u64, @bitCast(x)), p.magnitude, y);
+                break :blk try p.combine.eval(.byte, @intFromBool(sign), @intFromBool(magnitude)) != 0;
+            },
+        };
+        try testing.expectEqual(std.math.order(a.n, b.n).compare(op), actual);
+    };
+}
 
 test "folded and runtime arithmetic use the logical range for overflow, wrapping and saturation" {
     var buf: [10]ir.Value = undefined;

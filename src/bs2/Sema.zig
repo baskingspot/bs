@@ -40,6 +40,7 @@ const function_coercion = @import("function_coercion");
 const import_path = @import("import_path");
 const integer_ir = @import("integer_ir");
 const Operand = integer_ir.Operand;
+const commonType = integer_ir.commonType;
 const Typed = integer_ir.Typed;
 const ir = @import("ir");
 const iteration = @import("iteration");
@@ -59930,13 +59931,6 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
     try s.endReturn(try s.coerce(.{ .literal = 0 }, result.storage().integer()));
 }
 
-fn commonType(lhs: Operand, rhs: Operand) !?Int {
-    if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
-    if (rhs == .literal) return lhs.value.ty;
-    const peer = try lhs.value.ty.peer(rhs.value.ty);
-    return peer;
-}
-
 fn directTrap(p: *const Program, body: []const Inst.Index) bool {
     const last = body[body.len - 1];
     return switch (p.tag(last)) {
@@ -62474,34 +62468,18 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if (left != .integer or right != .integer) return error.TypeMismatch;
     const lhs = left.integer;
     const rhs = right.integer;
-    const a = s.extrema(lhs);
-    const b = s.extrema(rhs);
-    if (a.all_known or b.all_known) {
-        // Ordering is monotone. Equality can change inside the interval.
-        const low = std.math.compare(a.inputs.lo, op, b.inputs.hi);
-        const high = std.math.compare(a.inputs.hi, op, b.inputs.lo);
-        if (op == .eq or op == .neq) {
-            if (a.inputs.hi < b.inputs.lo or b.inputs.hi < a.inputs.lo) return .{ .known = op == .neq };
-        } else if (low == high) return .{ .known = low };
-    }
-    const ty = (commonType(lhs, rhs) catch blk: {
-        // Unlike arithmetic, a mixed comparison can use a wider signed carrier.
-        const both = a.inputs.hull(b.inputs);
-        break :blk both.comparisonType() catch {
-            // A signed count and a usize index have no common machine
-            // integer. Negative counts precede every unsigned value.
-            const reverse = lhs.value.ty.signedness() == .unsigned;
-            const pred = if (reverse) op.reverse() else op;
-            const x = try s.coerce(if (reverse) rhs else lhs, .isize);
-            const y = try s.coerce(if (reverse) lhs else rhs, usize_type);
-            const lt = std.math.compare(-1, pred, 0);
-            const sign = try s.edgeValue(try s.compare(if (lt) .lt else .gte, x, try s.coerce(.{ .literal = 0 }, .isize), .isize));
-            const magnitude = try s.edgeValue(try s.compare(pred, x, y, usize_type));
-            const result = try s.binary(if (lt) .bit_or else .bit_and, byte, .typed(byte, sign), .typed(byte, magnitude));
+    switch (integer_ir.comparison(lhs, op, rhs, s.values.items)) {
+        .known => |result| return .{ .known = result },
+        .carrier => |ty| return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty),
+        .split => |plan| {
+            const x = try s.coerce(if (plan.reverse) rhs else lhs, .isize);
+            const y = try s.coerce(if (plan.reverse) lhs else rhs, usize_type);
+            const sign = try s.edgeValue(try s.compare(plan.sign, x, try s.coerce(.{ .literal = 0 }, .isize), .isize));
+            const magnitude = try s.edgeValue(try s.compare(plan.magnitude, x, y, usize_type));
+            const result = try s.binary(plan.combine, byte, .typed(byte, sign), .typed(byte, magnitude));
             return s.compare(.neq, result.value.ref, try s.coerce(.{ .literal = 0 }, byte), byte);
-        };
-    }) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
-    return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
+        },
+    }
 }
 
 // Zig compares known numbers directly, then resolves sign and equality
@@ -79418,11 +79396,6 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
     };
 }
 
-fn extrema(s: *const Sema, operand: Operand) IntegerExtrema {
-    if (s.knownInt(operand)) |n| return .known(n, operand == .literal);
-    return .runtime(operand.value.ty);
-}
-
 const Extrema = Program.Extrema;
 
 // Keep the original bits until all peers have contributed their width. In
@@ -79626,7 +79599,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                     const peer = try s.bindingValue(next, depth + 1);
                     if (op.minimum and op.refs.len == 2 and words.ty.integer.signedness() == .unsigned and peer == .integer and peer.integer == .value) {
                         const projected: Operand = .typed(usize_type, try s.saturatingCount(value, std.math.maxInt(u64)));
-                        const ranges = s.extrema(projected).combine(s.extrema(peer.integer), true);
+                        const ranges = projected.extrema(s.values.items).combine(peer.integer.extrema(s.values.items), true);
                         const to = (try ranges.resultType()).?;
                         const refs = [_]Peer{ .{ .integer = projected }, .{ .integer = peer.integer } };
                         return .{ .integer = .typed(to, try s.integerMinMax(&refs, try ranges.carrier(), to, true)) };
@@ -79683,7 +79656,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                 break :blk .{ .integer = .{ .literal = n } };
             },
             .integer => |n| blk: {
-                integers.include(s.extrema(n));
+                integers.include(n.extrema(s.values.items));
                 break :blk .{ .integer = n };
             },
             else => return s.nonNumericOperand(op, index, value),
@@ -79811,8 +79784,8 @@ fn vectorMinMax(s: *Sema, op: Extrema, inputs: []const Local, args: []Peer, dept
     var ranges: IntegerExtrema = undefined;
     for (vectors, 0..) |v, index| {
         const bounds: IntegerExtrema = if (v.known) blk: {
-            var hull = s.extrema(.typed(v.int.?, v.refs[0]));
-            for (v.refs[1..]) |r| hull = hull.includeLane(s.extrema(.typed(v.int.?, r)));
+            var hull = Operand.typed(v.int.?, v.refs[0]).extrema(s.values.items);
+            for (v.refs[1..]) |r| hull = hull.includeLane(Operand.typed(v.int.?, r).extrema(s.values.items));
             break :blk hull;
         } else .runtime(v.int.?);
         ranges = if (index == 0) bounds else ranges.combine(bounds, op.minimum);
