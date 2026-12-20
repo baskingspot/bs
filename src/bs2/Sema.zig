@@ -9406,12 +9406,19 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (!try components.collect(s.arena, &p.zir, inst)) return unsupported;
                             continue;
                         }
+                        // An optional slot starts absent. AstGen also emits a void
+                        // store for the unreachable fallthrough after the loop.
+                        if (dest.optional and (operands.rhs == .null_value or (operands.rhs == .void_value and label != null))) {
+                            record_exit = null;
+                            continue;
+                        }
                         const src = try s.recordOperand(operands.rhs, dest.value.ty, depth);
                         if (src.borrows_local) return unsupported;
                         try s.copyRecordFields(dest.value.ptr, src);
                     } else if (p.tag(inst) == .validate_ptr_struct_init and aggregate.Stores.destination(&p.zir, inst) == dest.ref) {
                         try s.initRecordAt(dest.value, inst, &components);
                     } else return unsupported;
+                    if (dest.optional) try s.storePresence(dest.value.ptr, dest.value.ty.layout, .{ .known = true });
                     record_exit = null;
                     continue;
                 };
@@ -51524,7 +51531,16 @@ const SelectedInit = union(enum) { stores, local: Local, runtime_switch: Inst.In
 fn optionalBlock(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, body: []const Inst.Index, dest: Inst.Ref, record: *const Program.Record, depth: u32) anyerror!RecordValue {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or body.len < 2 or try p.breakTarget(body[body.len - 1]) != block) return error.UnsupportedBody;
+    if (stmts.len == 0 or body.len < 2 or try p.breakTarget(body[body.len - 1]) != block) return error.UnsupportedBody;
+    const last = stmts[stmts.len - 1];
+    if (p.tree.fullWhile(last)) |loop| {
+        if (!singleBreak(p.tree, loop.ast.else_expr.unwrap() orelse return error.UnsupportedBody)) return error.UnsupportedBody;
+        const slot: RecordValue = .{ .ty = record, .ptr = try s.stackSpace(try record.layout.withPresence(true)) };
+        try s.storePresence(slot.ptr, record.layout, .{ .known = false });
+        if (try s.labeledStatement(block, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .ref = dest, .value = slot, .optional = true })) return error.UnsupportedBody;
+        return (try s.loadOptionalRecord(slot.ptr, record)).optional_record;
+    }
+    if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
     if (p.tree.nodeTag(stmts[0]) == .if_simple) {
         const syntax = p.tree.ifSimple(stmts[0]);
         if (syntax.payload_token != null or !singleBreak(p.tree, syntax.ast.then_expr)) return error.UnsupportedBody;
@@ -62149,6 +62165,16 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (field != null or s.folded_return != null or (target != parent.targets.step and (target != parent.targets.exit or parent.value != null or parent.field != null))) return error.UnsupportedBody;
     }
     if (value != null and updates.fallback != null) updates.exhaustion = &.{};
+    // A final loop shares the label's continuation. Its `else break :label null`
+    // needs no handler: only a payload break changes the slot's presence byte.
+    const record_exit = if (s.catch_label) |label| if (label.target == outer_label) label.record_exit else null else null;
+    if (record_exit) |dest| if (dest.optional and branch_label == null) {
+        const arm = updates.exhaustion;
+        if (arm.len < 2 or p.tag(arm[0]) != .store_node or try p.voidTarget(arm[arm.len - 1]) != outer_label) return error.UnsupportedBody;
+        const store = p.storeOperands(arm[0]);
+        if (store.lhs != dest.ref or store.rhs != .null_value) return error.UnsupportedBody;
+        updates.exhaustion = &.{};
+    };
     const handler = if (updates.exhaustion.len == 0) null else if (syntax) |loop|
         loop.ast.else_expr.unwrap()
     else
@@ -62797,7 +62823,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     closed = try s.closedRepeat(header);
                     break;
                 }
-                if ((branch_label != null and branch_label.?.record_exit != null and iteration.guardedExit(p.tree, node)) or
+                if ((record_exit != null and iteration.guardedExit(p.tree, node)) or
                     (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)))
                 {
                     // An initializer's selected arm also lacks dbg_var_*
@@ -65263,7 +65289,7 @@ const SliceExit = struct {
 // A caught failure runs its cleanups once. Carry the decision through
 // enclosing conditionals and reopen the exit to bypass each outer tail.
 const CatchLabel = struct {
-    const RecordExit = struct { ref: Inst.Ref, value: RecordValue };
+    const RecordExit = struct { ref: Inst.Ref, value: RecordValue, optional: bool = false };
     record_exit: ?RecordExit = null,
     target: Inst.Index,
     base: usize,

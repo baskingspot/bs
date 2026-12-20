@@ -2665,6 +2665,49 @@ test "a record constant distinguishes a null byte slice from an empty one beside
     }
 }
 
+test "while else breaks from a labeled block with an optional anonymous record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn find(n: u64) u64 {
+        \\    const result: ?struct { offset: u64, size: u64 } = search: {
+        \\        var i: u64 = 0;
+        \\        while (i < n) : (i += 1) {
+        \\            if (i == 2) break :search .{ .offset = i, .size = n };
+        \\        } else break :search null;
+        \\    };
+        \\    if (result) |r| return r.offset * 10 + r.size;
+        \\    return 1;
+        \\}
+        \\export fn start() u64 { return find(5) + find(2); }
+    , "start", 26);
+}
+
+test "while else breaks from a fallible iterator with an optional record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn next(n: *u32) !?Pair {
+        \\    n.* += 1;
+        \\    if (n.* == 3) return null;
+        \\    if (n.* > 3) return error.TooFar;
+        \\    return .{ .a = n.*, .b = 20 };
+        \\}
+        \\fn find(target: u32) !u32 {
+        \\    const result: ?struct { offset: u64, size: u64 } = search: {
+        \\        var n: u32 = if (target == 5) 3 else 0;
+        \\        while (try next(&n)) |pair| {
+        \\            if (pair.a == target) break :search .{ .offset = pair.a, .size = pair.b };
+        \\        } else break :search null;
+        \\    };
+        \\    if (result) |r| return @intCast(r.offset * 10 + r.size);
+        \\    return 1;
+        \\}
+        \\export fn start() u32 { return (find(2) catch 99) + (find(4) catch 99) + (find(5) catch 7); }
+    , "start", 48);
+}
+
 test "assign a labeled record or null to an optional field" {
     var s = Session.init(gpa);
     defer s.deinit();
