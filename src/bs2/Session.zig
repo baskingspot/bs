@@ -206,7 +206,7 @@ const Snapshot = struct {
         logs: compile_log.Logs = .{},
         needs_error_table: bool = false,
         needs_error_names: bool = false,
-        panic_use: Sema.PanicUse = .none,
+        panic_use: Sema.PanicUse = .{},
 
         fn startEvaluation(q: *const Queue, scratch: Allocator, symbols: Allocator) Comptime {
             var evaluation = Comptime.init(q.gpa, scratch, symbols);
@@ -217,11 +217,13 @@ const Snapshot = struct {
         fn addUnit(q: *Queue, s: *Snapshot, key: []const u8, unit: Unit) !void {
             try s.units.put(q.gpa, key, unit);
             // A replayed leaf still demands this revision's root handler.
-            if (unit.panic_use != .none and q.panic_use != .call) q.panic_use = unit.panic_use;
+            q.panic_use.safety = q.panic_use.safety or unit.panic_use.safety;
+            q.panic_use.call = q.panic_use.call or unit.panic_use.call;
+            q.panic_use.sentinel = q.panic_use.sentinel or unit.panic_use.sentinel;
         }
 
         fn demandPanic(q: *Queue, s: *Snapshot, session: *Session, scratch: Allocator) !bool {
-            if (q.panic_use == .none or s.files.is_test) return false;
+            if (q.panic_use == Sema.PanicUse{} or s.files.is_test) return false;
             const root = s.files.by_path.values()[0];
             const decl = root.declaration(root.program.decls.getIndex("panic") orelse return false);
             if (!decl.decl.is_pub) return false;
@@ -233,7 +235,7 @@ const Snapshot = struct {
                 return err;
             };
             try q.demand(handler orelse return false, 0);
-            q.panic_use = .none;
+            q.panic_use = .{};
             return true;
         }
 
@@ -659,7 +661,11 @@ const Snapshot = struct {
                 }
                 try queue.follow(s, &sema, &targets);
             }
-            if (failed_check) |err| return err;
+            if (failed_check) |err| {
+                if (session.diagnosticAt(Program.Diagnostics.limit - 1) == null)
+                    try s.remainingFunctions(session, queue, queue.work.values()[s.units.count()..], temporary);
+                return err;
+            }
             // Global initializers own their callback queries, independently
             // of whichever function first reached the data this revision.
             if (queue.tables.items.len != 0) {

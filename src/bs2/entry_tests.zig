@@ -10,6 +10,19 @@ const objects = @import("objects");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a replayed sentinel check requires a generic panic method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "pub const panic = struct { pub fn call(_: []const u8, _: ?usize) noreturn { @trap(); } pub fn sentinelMismatch(";
+    const tail = ") noreturn { @trap(); } }; export fn check(p: *const [3]u8) void { _ = p[0..2 :7]; }";
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supplyAndGenerate(head ++ "_: anytype, _: anytype" ++ tail));
+    gpa.free(try s.finish());
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(head ++ "_: u8, _: u8" ++ tail));
+    try testing.expectEqualStrings("non-generic function cannot cast into a generic function", s.diagnostic.?.notes[0].message);
+}
+
 test "checked arithmetic demands the root panic call signature" {
     var s = Session.init(gpa);
     defer s.deinit();

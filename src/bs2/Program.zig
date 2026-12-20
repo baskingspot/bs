@@ -6463,11 +6463,12 @@ pub const Signature = struct {
     const NestedArray = struct {
         len: u32,
         elem: Element,
+        sentinel: ?u64 = null,
 
         fn intern(shape: NestedArray, cache: *LocalRecords) !*const NestedArray {
             if (cache.arrays.get(shape)) |saved| return saved;
             if (shape.elem == .row) try shape.elem.row.validate();
-            _ = try shape.elem.layout().array(shape.len);
+            _ = try shape.elem.layout().array(try Array.storageCount(shape.len, shape.sentinel));
             const saved = try cache.arena.create(NestedArray);
             saved.* = shape;
             try cache.arrays.put(cache.arena, shape, saved);
@@ -6551,7 +6552,8 @@ pub const Signature = struct {
                 continue;
             }
             // Pointers occupy one INTEGER slot unless an optional adds a tag.
-            if ((sig.passing[i].isSingle() or sig.passing[i].isMany()) and !sig.parameter(i).tagged_optional) continue;
+            const passing = sig.passing[i];
+            if ((passing.isSingle() or passing.isMany() or passing == .const_array or passing == .mutable_array) and !sig.parameter(i).tagged_optional) continue;
             try checkCSlot(try sig.callbackScalarParameter(i));
         }
         if (sig.record_result != null) return;
@@ -8110,6 +8112,7 @@ pub const Signature = struct {
             .alignment = sig.alignments[index],
             .tagged_optional = false,
             .array_len = info.nested_array.len,
+            .sentinel_bits = info.nested_array.sentinel,
         };
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
@@ -8861,6 +8864,26 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
     return .{ .payload = try p.arrayPayload(array, record), .passing = passing, .alignment = alignment };
 }
 
+// Signature literals may include AstGen's coercion to the element type.
+// Never skip a computation in the type body to recover a literal endpoint.
+fn literalSentinel(p: *const Program, prefix: []const Inst.Index, elem: Inst.Ref, sentinel: Inst.Ref) !u64 {
+    var ref = sentinel;
+    for (prefix) |step| switch (p.tag(step)) {
+        .int => {},
+        .as_node => {
+            if (step.toRef() != sentinel) return error.UnsupportedSignature;
+            const cast = p.zir.extraData(Inst.As, p.data(step).pl_node.payload_index).data;
+            if (cast.dest_type != elem) return error.UnsupportedSignature;
+            ref = cast.operand;
+        },
+        else => return error.UnsupportedSignature,
+    };
+    const int = try intType(elem);
+    const end = try p.integer(ref);
+    if (!int.fits(end)) return error.OutOfRange;
+    return std.math.cast(u64, end) orelse error.UnsupportedSignature;
+}
+
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
@@ -8928,6 +8951,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         };
     };
     if (body.len >= 2 and !info.inferred_error_set) {
+        if (!info.ret_ty_is_generic) if (try pointer.terminated(&p.zir, try p.result(body))) |ptr| {
+            if ((!c_abi or ptr.passing.isMany()) and ptr.elem.toIndex() == null and ptr.alignment == null) return .{ .slice = .{
+                .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } },
+                .passing = ptr.passing,
+                .sentinel_bits = try p.literalSentinel(body[0 .. body.len - 2], ptr.elem, ptr.sentinel),
+            } };
+        };
         if (decl.linkage == .normal and !info.ret_ty_is_generic and try p.isConstSelfPointer(body)) {
             return .{ .const_record_ptr = try p.resultRecord(body[0].toRef(), resolver, context) orelse return error.UnsupportedSignature };
         }
@@ -9005,7 +9035,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (body.len == 2 and ref == body[0].toRef() and ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
                 return .{ .single = .init(.{ .incomplete = null }, ptr.passing) };
-            if (!ptr.passing.isC()) return error.UnsupportedSignature;
+            if (!ptr.passing.isMany()) return error.UnsupportedSignature;
             if (body.len == 0 or (body.len == 2 or (body.len == 3 and ptr.elem == body[0].toRef())) and ref == body[body.len - 2].toRef())
                 return .{ .slice = .{ .elem = try p.externType(ptr.elem, ptr.passing), .passing = ptr.passing } };
         }
@@ -9723,8 +9753,32 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         };
+        if (param_body.len >= 2) if (try pointer.terminated(&p.zir, ref)) |ptr| {
+            if (ptr.passing.isMany() and ptr.elem.toIndex() == null and ptr.alignment == null) {
+                var info_ptr = try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null);
+                info_ptr.sentinel = try p.literalSentinel(param_body[0 .. param_body.len - 2], ptr.elem, ptr.sentinel);
+                sig.pointerParameter(index, info_ptr);
+                _ = try sig.place(&layout, index);
+                continue;
+            }
+        };
+        if (param_body.len >= 3 and ref == param_body[param_body.len - 2].toRef() and p.tag(param_body[param_body.len - 3]) == .array_type_sentinel) {
+            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+            if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != param_body[param_body.len - 3].toRef()) return error.UnsupportedSignature;
+            const a = try p.arrayType(ptr.elem);
+            const shape: Signature.NestedArray = .{
+                .elem = .{ .scalar = .{ .integer = try intType(a.elem_type) } },
+                .len = std.math.cast(u32, try p.integer(a.len)) orelse return error.UnsupportedSignature,
+                .sentinel = try p.literalSentinel(param_body[0 .. param_body.len - 3], a.elem_type, a.sentinel),
+            };
+            sig.passing[index] = if (ptr.passing == .writable) .mutable_array else .const_array;
+            sig.nested_arrays.set(index);
+            sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+            _ = try sig.place(&layout, index);
+            continue;
+        }
         if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
-            if (decl.linkage != .normal) return error.UnsupportedSignature;
+            if (decl.linkage != .normal and array.mode == .value) return error.UnsupportedSignature;
             try sig.fixedArrayParameter(index, p, array, resolver);
             _ = try sig.place(&layout, index);
             continue;

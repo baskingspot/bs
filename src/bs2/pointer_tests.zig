@@ -10,6 +10,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array pointer diagnostics preserve child notes and check exports after comptime failures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\export fn a(p: *const [2:7]u8) void { const x: *const [2:0]u8 = p; _ = x; }
+        \\comptime { const p: *const [3:7]u8 = &@splat(1); const x: *const [2]u8 = p; _ = x; }
+        \\export fn b(p: *const [2]u8) void { const x: [*]u8 = p; _ = x; }
+        \\comptime { const x: [:1]const u8 = "abc"; _ = x; }
+    ));
+    const notes = [_][]const u8{
+        "array sentinel '7' cannot cast into array sentinel '0'",
+        "array of length 3 cannot cast into an array of length 2",
+        "cast discards const qualifier",
+        "pointer sentinel '0' cannot cast into pointer sentinel '1'",
+    };
+    for ([_]usize{ 2, 4, 1, 3 }, 0..) |line, i| {
+        const d = s.diagnosticAt(i) orelse return error.MissingDiagnostic;
+        try testing.expectEqual(line, d.location.line);
+        try testing.expectEqualStrings(notes[line - 1], d.notes[if (line <= 2) 1 else 0].message);
+    }
+    try testing.expect(s.diagnosticAt(4) == null);
+}
+
+test "a sentinel splat preserves its endpoint through a slice and can shed it through an array pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(p: *const [3:7]u8) [:7]const u8 { return p; }
+        \\export fn start() u8 {
+        \\    const p: *const [3:7]u8 = &@splat(35);
+        \\    const q: *const [3]u8 = p;
+        \\    const v = view(p);
+        \\    return q[2] + v[v.len];
+        \\}
+    , "start", 42);
+}
+
 test "a returned record gives an indexed byte cast its pointer field type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
