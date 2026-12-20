@@ -359,6 +359,29 @@ test "a nested union alias resolves its qualified tag enum across edits" {
     try tests.checkSource(&s, head ++ "a = 3, b = 28" ++ tail, "start", 70);
 }
 
+test "a pointer field resolves the record in its enclosing namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Other = struct { n: u32 };
+        \\const Outer = struct {
+        \\    const State = struct { n: u32 };
+        \\    const Child = struct { ptr: *State };
+        \\};
+    ;
+    const tail =
+        \\fn read(p: *Input) u32 {
+        \\    const child = Outer.Child{ .ptr = p };
+        \\    return child.ptr.n;
+        \\}
+        \\export fn start() u32 { var state = Input{ .n = 42 }; return read(&state); }
+    ;
+    const good = head ++ "const Input = Outer.State;" ++ tail;
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const Input = Other;" ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "generic slices of a nested union use the qualified enum's dense tag layout" {
     var s = Session.init(gpa);
     defer s.deinit();

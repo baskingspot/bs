@@ -657,8 +657,12 @@ pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.In
     var path = try names.read(&p.zir, ptr.elem, null, &fields);
     if (path.start == .decl) {
         if (path.fields.len == 0 and container != .main_struct_inst) {
-            if (try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl)) |member| {
-                const decl = p.zir.getDeclaration(member);
+            const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl) orelse outer: {
+                const scope = try namespace.lexicalScope(&p.zir, &p.decls, container, path) orelse break :outer null;
+                break :outer try namespace.siblingDecl(&p.zir, scope, path);
+            };
+            if (member) |index| {
+                const decl = p.zir.getDeclaration(index);
                 const child = try p.opaqueDecl(decl) orelse try p.recordDecl(decl);
                 return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
             }

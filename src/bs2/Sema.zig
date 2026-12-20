@@ -40470,9 +40470,16 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
         // A nested pointee may have fields that are only addressable. Keep
         // its declaring namespace without requiring a by-value representation.
         if (use == .value) return error.UnsupportedSignature;
-        const name = namespace.declaringName(zir, zir.typeDecls(record.inst), child) orelse return error.UnsupportedSignature;
+        // A payload can point to a sibling declared by an enclosing union.
+        var parent = record.inst;
+        const name = if (namespace.declaringName(zir, zir.typeDecls(parent), child)) |id| zir.nullTerminatedString(id) else outer: {
+            var parts: [64][]const u8 = undefined;
+            const path = try namespace.containerPath(zir, child, &parts);
+            parent = path.parent;
+            break :outer path.names[path.names.len - 1];
+        };
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-        return params.incompleteType(.{ .file = s.files.by_path.getIndex(record.file).?, .container = child, .parent = record.inst, .name = zir.nullTerminatedString(name) });
+        return params.incompleteType(.{ .file = s.files.by_path.getIndex(record.file).?, .container = child, .parent = parent, .name = name });
     }
     const path = field.target orelse return .{ .record = record };
     // The nested declaration's captures belong to this specialization.
