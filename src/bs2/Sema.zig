@@ -4541,14 +4541,16 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                     if (namespace.structIndex(&p.zir, ref)) |child| return .{ .factory = try s.armScope(parent, decl, child) };
                     if (capture == .decl_val) return try s.findLocal(ref) orelse error.UnsupportedCapture;
                 }
+                if (capture == .decl_ref) if (try Program.Factory.structDecl(p, decl, .layout_only)) |child|
+                    return .{ .factory = try s.armScope(parent, decl, child) };
             }
             // @field captures its type operand by reference, @typeInfo by value.
             if (capture == .decl_ref or (p.data(owner).extended.opcode == .enum_decl and namespace.container(&p.zir, decl) == owner)) {
                 try p.checkDecl(decl);
                 return .{ .enum_type = try s.factoryEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
             }
-            if (enclosing.factory) |f| if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
-                return .{ .record_type = .{ .record = record, .symbol = enclosing.prefix } };
+            if (enclosing.factory != null and namespace.container(&p.zir, decl) == owner and p.data(owner).extended.opcode == .struct_decl)
+                return .{ .record_type = .{ .record = try s.factoryLayout(&enclosing), .symbol = enclosing.prefix } };
             if (try s.memberTypeCall(s.file, parent.*, decl)) |ty| return ty;
             const saved = s.caller.enclosing;
             defer s.caller.enclosing = saved;

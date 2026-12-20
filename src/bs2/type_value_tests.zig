@@ -11,6 +11,30 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory method uses its own record and a sibling namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime n: u8) type {
+        \\    return struct {
+        \\        const Cell = struct {
+        \\            pub fn read() u8 { return n; }
+        \\        };
+        \\        pub const Reader = struct {
+        \\            value: u8,
+        \\            pub fn read() u8 {
+        \\                var r: Reader = undefined;
+        \\                r.value = Cell.read();
+        \\                return r.value;
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(13);
+        \\export fn start() u8 { return A.Reader.read(); }
+    , "start", 13);
+}
+
 test "nested method array parameter captures a parent factory constant" {
     var s = Session.init(gpa);
     defer s.deinit();
