@@ -485,6 +485,29 @@ test "conditional union initializer selects a literal or copies a field" {
     , "start", 41);
 }
 
+test "conditional assignment to a tagged field mixes a bare tag and a payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = union(enum) { ready, remaining: u64 };
+        \\const Item = struct { state: State };
+        \\fn update(item: *Item, len: u64) void {
+        \\    item.state = if (len == 0) .
+    ;
+    const tail =
+        \\ else .{ .remaining = len };
+        \\}
+        \\fn run(n: u64) u64 {
+        \\    var item: Item = .{ .state = .{ .remaining = 91 } };
+        \\    update(&item, n);
+        \\    return switch (item.state) { .ready => 5, .remaining => |v| v };
+        \\}
+        \\export fn start() u64 { return run(0) + run(37); }
+    ;
+    try tests.checkSource(&s, head ++ "ready" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "remaining" ++ tail, "start"));
+}
+
 test "conditional tags assigned to a union field require single-value payloads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

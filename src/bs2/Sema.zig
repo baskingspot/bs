@@ -9194,6 +9194,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
                     continue;
                 }
+                if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign and
+                    ungroup(p.tree, p.tree.nodeData(statements[count]).node_and_node[1]) == node and
+                    p.tree.fullIf(node) != null and discardRhs(p.tree, statements[count]) == null)
+                {
+                    if (try s.fieldAssignmentIf(inst, statements[count], result, depth)) {
+                        count += 1;
+                        continue;
+                    }
+                }
                 if (iteration.discardedOrelse(p.tree, node, statements[count..])) {
                     if (discarded != 0 or store != null) return unsupported;
                     const cond = try p.conditional(inst);
@@ -64682,6 +64691,42 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
         }
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
+}
+
+// AstGen forwards the field pointer into aggregate arms. Each arm contains
+// a complete assignment, with no value or trailing store at the join.
+fn fieldAssignmentIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const node = p.tree.fullIf(ungroup(p.tree, p.tree.nodeData(stmt).node_and_node[1])).?;
+    if (node.payload_token != null) return false;
+    const cond = iteration.Branch.read(p.zir, block) catch return false;
+    var dest: Inst.Ref = .none;
+    for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
+        if (arm.len < 2 or (p.voidTarget(arm[arm.len - 1]) catch return false) != block) return false;
+        const last = arm[arm.len - 2];
+        const ptr = switch (p.tag(last)) {
+            .store_node => p.storeOperands(last).lhs,
+            .validate_ptr_struct_init => aggregate.Stores.destination(&p.zir, last),
+            else => return false,
+        };
+        if (dest != .none and dest != ptr) return false;
+        dest = ptr;
+    }
+    if (s.localProjection(dest) == null) return false;
+    const edge = try s.conditionBranch(block, cond.condition, depth);
+    if (edge == .known) {
+        if (try s.selectedStatements(block, stmt, if (edge.known) cond.yes else cond.no, result, depth)) return error.UnsupportedBody;
+        return true;
+    }
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const left = try s.statementArm(block, stmt, cond.yes, result, depth, null) orelse return error.UnsupportedBody;
+    const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
+    const yes = try s.endArm(operand);
+    try s.beginElse(edge.runtime);
+    const right = try s.statementArm(block, stmt, cond.no, result, depth, null) orelse return error.UnsupportedBody;
+    try s.joinAssignments(edge.runtime, yes, try s.endArm(operand), left, right);
+    return true;
 }
 
 fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, tail: ?Inst.Index) !?Variables {
