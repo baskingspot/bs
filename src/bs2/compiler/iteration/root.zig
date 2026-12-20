@@ -572,7 +572,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     while (pos < body.len) : (pos += 1) {
         if (scope != .step) {
             // Registration has no instruction. Sema checks the action in its scope.
-            while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") n += 1;
+            while (n < statements.len and (tree.nodeTag(statements[n]) == .@"defer" or tree.nodeTag(statements[n]) == .@"errdefer")) n += 1;
         }
         const inst = body[pos];
         const tag = z.tag(inst);

@@ -56661,7 +56661,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
     } else while (pos < parts[0].len) : (pos += 1) {
         const inst = parts[0][pos];
-        while (count < statements.len and p.tree.nodeTag(statements[count]) == .@"defer") : (count += 1) {
+        while (count < statements.len) : (count += 1) {
+            const tag = p.tree.nodeTag(statements[count]);
+            if (tag != .@"defer" and tag != .@"errdefer") break;
             // An assignment immediately before return cannot change the
             // next iteration's inputs. Other exits need a visible effect.
             const registration = statements[count];
@@ -60585,6 +60587,14 @@ fn endAggregateReturn(s: *Sema, result: Program.Result) !void {
 
 fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
+    const base = s.deferred.items.len;
+    const outer = s.exit_defers;
+    const errors = s.error_defers;
+    defer {
+        s.deferred.shrinkRetainingCapacity(base);
+        s.exit_defers = outer;
+        s.error_defers = errors;
+    }
     const p = &s.file.program;
     if (stmts.len == 0 or body.len == 0 or try p.breakTarget(body[body.len - 1]) != target) return error.UnsupportedBody;
     const last = stmts[stmts.len - 1];

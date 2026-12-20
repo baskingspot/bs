@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const backend = @import("backend");
+const cleanups = @import("cleanups");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
@@ -11986,14 +11987,17 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const tail = try iteration.terminalExit(p.tree, p.zir, stmts, parts[0], i, cond.yes[0], produces_value);
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
-    const return_start: ?usize = switch (p.tag(last)) {
+    // An errdefer splits the return into success and failure cleanups.
+    // Match the shared return site but leave the split intact for Sema.
+    const terminal = if (p.tag(last) == .condbr) (try cleanups.conditionalReturn(p.zir, last)).inst else last;
+    const return_start: ?usize = switch (p.tag(terminal)) {
         .ret_node, .@"unreachable" => parts[0].len - 1,
         .ret_load => std.mem.findScalar(Inst.Index, parts[0], p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody) orelse return error.UnsupportedBody,
         else => null,
     };
     const terminates = return_start != null or p.tag(last) == .compile_error;
     if (terminates) {
-        const src = if (p.tag(last) == .@"unreachable") p.data(last).@"unreachable".src_node else p.data(last).un_node.src_node;
+        const src = if (p.tag(terminal) == .@"unreachable") p.data(terminal).@"unreachable".src_node else p.data(terminal).un_node.src_node;
         if (stmts.len == 0 or src.toAbsolute(baseline) != iteration.ungroup(p.tree, stmts[stmts.len - 1])) return error.UnsupportedBody;
     } else if (tail.statements.len == stmts.len) {
         if (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;

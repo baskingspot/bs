@@ -8,6 +8,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned switch prongs keep deferred actions local to their label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(bad: bool) error{Bad}!u8 {
+        \\    if (bad) return error.Bad;
+        \\    return 7;
+        \\}
+        \\fn mark(hits: *u32) void { hits.* += 10; }
+        \\fn pick(n: u8, hits: *u32) error{Bad}!u8 {
+        \\    return switch (n) {
+        \\        1, 2 => blk: {
+        \\            const bad = n == 2;
+        \\            defer mark(hits);
+        \\            break :blk try get(bad);
+        \\        },
+        \\        else => try get(n == 3),
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var hits: u32 = 0;
+        \\    const a = pick(0, &hits) catch return 1;
+        \\    const b = pick(1, &hits) catch return 2;
+        \\    const c = pick(2, &hits) catch 3;
+        \\    const d = pick(3, &hits) catch 4;
+        \\    return hits * 100 + a + b + c + d;
+        \\}
+    , "start", 2021);
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

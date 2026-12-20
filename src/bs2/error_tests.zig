@@ -9,6 +9,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop return runs errdefer only on the failing iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mark(p: *u32) void { p.* += 1; }
+        \\fn get(bad: bool) error{Bad}!u8 { if (bad) return error.Bad; return 7; }
+        \\fn run(n: u8, bad: bool, hits: *u32) error{Bad}!u8 {
+        \\    var i = n;
+        \\    while (i != 0) {
+        \\        i -= 1;
+        \\        errdefer mark(hits);
+        \\        if (i != 0) continue;
+        \\        return get(bad);
+        \\    }
+        \\    return 2;
+        \\}
+        \\export fn start() u32 {
+        \\    var hits: u32 = 0;
+        \\    const a = run(0, true, &hits) catch return 1;
+        \\    const b = run(2, false, &hits) catch return 2;
+        \\    const c = run(3, true, &hits) catch 9;
+        \\    return hits * 100 + a + b + c;
+        \\}
+    , "start", 118);
+}
+
 test "an expanded try in a nested slice break skips both tails on failure" {
     var s = Session.init(gpa);
     defer s.deinit();
