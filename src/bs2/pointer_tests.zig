@@ -10,6 +10,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer field stores can link caller records but cannot publish a callee local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const S = struct { n: usize };
+        \\const R = struct { p: *const usize = undefined };
+        \\export fn start() u8 {
+        \\    var r = R{};
+        \\    var x = S{ .n = 41 };
+        \\    link(&x, &r);
+        \\    x.n += 1;
+        \\    return @intCast(r.p.*);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn link(x: *S, r: *R) void { r.p = &x.n; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn link(x: *S, r: *R) void { var n = x.n; n += 1; r.p = &n; }", "start"));
+}
+
+test "undefined pointer defaults keep the field writable and readable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { p: *const usize = undefined };
+        \\export fn start() u8 {
+        \\    var r = R{};
+        \\    const n: usize = 42;
+        \\    r.p = &n;
+        \\    return @intCast(r.p.*);
+        \\}
+    , "start", 42);
+}
+
 test "aligned byte offset returns a pointer to a fixed array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

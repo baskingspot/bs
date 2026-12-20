@@ -12845,6 +12845,12 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     const to: BitCastType = if (ty == .integer) .{ .integer = ty.integer } else .{ .float = ty.float };
                     try to.checkAt(s, file, baseline, i, bitCastConstant(value));
                 }
+                if (ty == .integer and value == .integer) {
+                    const mask = ty.integer.magnitude().maximum();
+                    const bits = value.integer.number & mask;
+                    const n = if (bits > ty.integer.maximum()) bits | ~mask else bits;
+                    return .{ .integer = .{ .ty = ty.integer, .number = n } };
+                }
                 if (ty == .float and value == .float and ty.float == value.float.width) return value;
                 if (ty == .integer and value == .float and ty.integer.bits() == @backingInt(value.float.width)) {
                     const bits = value.float.bits;
@@ -40095,7 +40101,7 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
     return .{ .record = value };
 }
 
-fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
+fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     if (ty == .single) {
         if (operand == .undef) {
             try s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = .{ .integer = usize_type } });
@@ -40114,7 +40120,7 @@ fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
         try s.storeOptionalSingle(try s.fieldPtr(ptr, offset), value);
         return value.local_storage;
     }
-    return s.storeRecordPointer(ptr, offset, record, ty.record_pointer, operand, depth);
+    return s.storeRecordPointer(ptr, offset, record.?, ty.record_pointer, operand, depth);
 }
 
 fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), operand: Inst.Ref, depth: u32) !bool {
@@ -41704,6 +41710,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const value = try s.factoryDefault(owner, field, child, depth);
             if (overridden) continue;
             try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
+            initialized += 1;
+            continue;
+        }
+        if (field.ty == .single and field.default_body != null) {
+            const owner = &s.files.by_path.get(record.file).?.program;
+            if (field.default_body.?.len != 1 or try owner.result(field.default_body.?) != .undef) return error.UnsupportedBody;
+            if (overridden) continue;
+            _ = try s.storePointerField(ptr, offset + field.offset, record, field.ty, .undef, depth);
             initialized += 1;
             continue;
         }
@@ -47289,6 +47303,16 @@ const PointerLayout = struct {
         array_len: u64 = 0,
         array_alignment: ?std.mem.Alignment = null,
 
+        fn singleInteger(f: Field, p: *const Program) !?Program.Record.FieldType {
+            if (f.underaligned) return null;
+            const i = f.raw.ty.toIndex() orelse return null;
+            if (p.tag(i) != .ptr_type or p.data(i).ptr_type.size != .one) return null;
+            const ptr = try pointer.decode(&p.zir, f.raw.ty) orelse return null;
+            if (ptr.passing != .read_only and ptr.passing != .writable) return null;
+            const child = Program.intType(ptr.elem) catch return null;
+            return .{ .single = .{ .child = .{ .integer = child }, .passing = ptr.passing } };
+        }
+
         fn recordSlice(f: Field, s: *Sema, record: *const Program.Record) !?Program.Record.FieldType {
             if (f.value != .layout_only or f.underaligned) return null;
             const file = s.files.by_path.getIndex(record.file).?;
@@ -47615,6 +47639,9 @@ const PointerLayout = struct {
                     .optional_error, .optional_storage, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
+                    .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
+                        ty = try f.singleInteger(p) orelse .layout_only;
+                    },
                     else => ty = .layout_only,
                 }
             } else if (f.aligned_bytes) |bytes| {
@@ -47623,15 +47650,11 @@ const PointerLayout = struct {
                 if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
-                    const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
-                    const child = Program.intType(ptr.elem) catch null;
-                    ty = if (child != null and !f.underaligned and (ptr.passing == .read_only or ptr.passing == .writable))
-                        .{ .single = .{ .child = .{ .integer = child.? }, .passing = ptr.passing } }
-                    else
-                        p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            else => .layout_only,
-                        };
+                    ty = try f.singleInteger(p) orelse
+                        p.namedPointerField(arena, ns.container, (try pointer.decode(&p.zir, f.raw.ty)).?) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => .layout_only,
+                    };
                 };
             }
             if (mode != .global and ty == .optional_storage) if (f.pointer_alias) |ptr| {
@@ -50630,6 +50653,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             return .{ .base = base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = try s.unionMember(slot, name) };
         }
         const f = try s.pointerField(ptr.identity, name);
+        if (!intermediate and f.value == .layout_only) if (try f.field.singleInteger(&f.file.program)) |single| {
+            if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
+        };
         if (!intermediate and f.field.optional_errors != null) {
             const field = try s.arena.create(PointerField);
             field.* = f;
@@ -51476,6 +51503,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         // Clearing a link cannot publish a borrow through an alias.
         if (field.ty == .record_pointer and store.rhs == .null_value)
             return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
+        if (field.ty == .single and field.record == null) {
+            if (try s.storePointerField(field.ptr, field.offset, null, field.ty, store.rhs, 0)) return error.UnsupportedBody;
+            if (store.rhs != .undef) s.retention.stores_descriptor = true;
+            return;
+        }
         if (field.ty == .record_pointer and field.record == null) {
             const dest = s.locals.get(field.base).?;
             const link = field.ty.record_pointer;

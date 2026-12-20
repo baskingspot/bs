@@ -7844,11 +7844,13 @@ pub const Signature = struct {
                 break :blk try sig.vectorLane(index, v);
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
-            if (param.ty == .ref) if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
-            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl) {
-                const scalar = sig.errorParameter(index);
-                sig.aggregate_info[index] = .{ .error_type = try p.errorParameterType(i, resolver) };
-                break :blk scalar;
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl or p.tag(i) == .optional_type) {
+                if (try p.errorParameterType(i, resolver)) |saved| {
+                    const scalar = sig.errorParameter(index);
+                    sig.aggregate_info[index] = .{ .error_type = saved };
+                    break :blk scalar;
+                }
+                if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {

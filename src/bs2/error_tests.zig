@@ -657,6 +657,19 @@ test "joining a captured error with null remaps only the error into a wider fiel
     , "start", 42);
 }
 
+test "generic parameters preserve optional anyerror identity and absence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(err: ?anyerror, n: anytype) u8 {
+        \\    if (err) |e| return if (e == error.Bad) n else 99;
+        \\    return 2;
+        \\}
+        \\fn forward(err: ?anyerror) u8 { return check(err, @as(u8, 40)); }
+        \\export fn start() u8 { return forward(error.Bad) + forward(null); }
+    , "start", 42);
+}
+
 test "tuple expansion forwards anyerror identity to an inferred parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

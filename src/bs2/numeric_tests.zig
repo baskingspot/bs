@@ -316,6 +316,18 @@ test "bitCast packs array fields across words and preserves a partial top word" 
     try testing.expectError(error.InvalidBitCast, s.begin(head ++ " u161" ++ tail, "start"));
 }
 
+test "integer bitCast in record defaults reinterprets both signs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    a: u8 = @as(u8, @bitCast(@as(i8, -3))),
+        \\    b: i8 = @as(i8, @bitCast(@as(u8, 241))),
+        \\};
+        \\export fn start() u8 { const r = R{}; return r.a +% @as(u8, @intCast(-r.b)); }
+    , "start", 12);
+}
+
 test "bitCast changes the sign padding without changing either logical word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
