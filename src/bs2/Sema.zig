@@ -57,6 +57,7 @@ const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
 const Number = @import("wide_literal").Number;
 
+const bit_cast = @import("bit_cast");
 const BitCastType = @import("BitCast.zig").BitCastType;
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
@@ -15013,28 +15014,14 @@ fn negate(s: *Sema, source: ?Inst.Index, operand: Operand, wrap: bool) !Operand 
     return s.arithmetic(if (source) |i| .{ .inst = i } else null, if (wrap) .subwrap else .sub, .{ .literal = 0 }, operand);
 }
 
-// A vector array has two physical strides. The next vector starts after
-// any register padding, while adjacent lanes use the scalar ABI size.
-const VectorSlots = struct {
-    lane: Program.Scalar,
-    len: u32,
-    size: u32,
+fn vectorArraySlots(v: Program.Vector) !struct { Program.Scalar, bit_cast.VectorSlots } {
+    const lane = try v.storageLane();
+    return .{ lane, .{ .len = v.len, .vector_bytes = (try v.layout()).size, .lane_bytes = lane.layout().size } };
+}
 
-    fn init(v: Program.Vector) !VectorSlots {
-        return .{ .lane = try v.storageLane(), .len = v.len, .size = (try v.layout()).size };
-    }
-
-    fn offset(slots: VectorSlots, index: usize) u32 {
-        return @intCast(index / slots.len * slots.size + index % slots.len * slots.lane.layout().size);
-    }
-};
-
-// Little-endian bitcasts consume the low bits of lane zero first. Array
-// slots and signed carriers can have padding that belongs to no lane.
 const CastBits = struct {
     refs: []const ir.Ref,
-    stride: u16,
-    offset: u16 = 0,
+    cursor: bit_cast.Cursor,
 
     fn needsPacking(input: Local) bool {
         return input.hasLanes() or (input.arrayValue() and switch (input.sequence.elem) {
@@ -15058,7 +15045,7 @@ const CastBits = struct {
             const ptr = try s.wordPointer(.{ .integer = ty }, input);
             const refs = try s.arena.alloc(ir.Ref, Program.wordBytes(ty) / 8);
             for (refs, 0..) |*r, i| r.* = try s.wordAt(ptr, i);
-            return .{ .refs = refs, .stride = 64 };
+            return .{ .refs = refs, .cursor = .{ .stride = 64 } };
         }
         const wide: ?Wide = switch (input) {
             .wide => input.wide,
@@ -15069,7 +15056,7 @@ const CastBits = struct {
         };
         if (wide) |w| {
             if (bits != w.ty.bits()) return error.InvalidBitCast;
-            return .{ .refs = try s.arena.dupe(ir.Ref, &.{ w.lo, w.hi }), .stride = 64 };
+            return .{ .refs = try s.arena.dupe(ir.Ref, &.{ w.lo, w.hi }), .cursor = .{ .stride = 64 } };
         }
         if (input.arrayValue()) {
             const seq = input.sequence;
@@ -15077,14 +15064,14 @@ const CastBits = struct {
             if (seq.elem == .vector or seq.elem == .vector_row) {
                 const v = if (seq.elem == .vector) seq.elem.vector else seq.elem.vector_row.vector;
                 if (seq.elem == .vector_row) len *= seq.elem.vector_row.len;
-                const slots = try VectorSlots.init(v);
-                const stride = try laneBits(slots.lane);
+                const lane, const slots = try vectorArraySlots(v);
+                const stride = try laneBits(lane);
                 if (len * v.len * stride != bits) return error.InvalidBitCast;
                 const refs = try s.arena.alloc(ir.Ref, @intCast(len * v.len));
                 for (refs, 0..) |*r, n| {
-                    r.* = try s.add(.{ .width = slots.lane.storage(), .kind = .{ .load = .{ .ptr = seq.ptr, .offset = slots.offset(n) } } });
+                    r.* = try s.add(.{ .width = lane.storage(), .kind = .{ .load = .{ .ptr = seq.ptr, .offset = slots.offset(n) } } });
                 }
-                return .{ .refs = refs, .stride = stride };
+                return .{ .refs = refs, .cursor = .{ .stride = stride } };
             }
             const lane = switch (seq.elem) {
                 .scalar => |elem| elem,
@@ -15096,7 +15083,7 @@ const CastBits = struct {
             };
             const stride = try laneBits(lane);
             if (len * stride != bits) return error.InvalidBitCast;
-            return .{ .refs = try s.loadLaneRefs(seq.ptr, lane, @intCast(len), false), .stride = stride };
+            return .{ .refs = try s.loadLaneRefs(seq.ptr, lane, @intCast(len), false), .cursor = .{ .stride = stride } };
         }
         if (input.hasLanes()) {
             const stride = try laneBits(s.vectorElement(input).scalar);
@@ -15112,7 +15099,7 @@ const CastBits = struct {
                 },
                 else => unreachable,
             };
-            return .{ .refs = refs, .stride = stride };
+            return .{ .refs = refs, .cursor = .{ .stride = stride } };
         }
         const r = switch (input) {
             .packed_value => |v| if (v.ty.carrier.bits() == bits) v.ref else return error.InvalidBitCast,
@@ -15120,29 +15107,21 @@ const CastBits = struct {
             .float, .bool_vector => |ref| if (@backingInt(s.values.items[ref].width) == bits) ref else return error.InvalidBitCast,
             else => return error.InvalidBitCast,
         };
-        return .{ .refs = try s.arena.dupe(ir.Ref, &.{r}), .stride = @intCast(bits) };
+        return .{ .refs = try s.arena.dupe(ir.Ref, &.{r}), .cursor = .{ .stride = @intCast(bits) } };
     }
 
     fn take(src: *CastBits, s: *Sema, bits: u16) !ir.Ref {
-        var filled: u16 = 0;
+        var parts = src.cursor.take(bits);
         var result: ir.Ref = undefined;
-        while (filled < bits) {
-            const n = @min(bits - filled, src.stride - src.offset);
-            const ref = src.refs[0];
-            const word = try s.coerce(.typed(s.values.items[ref].width.integer(), ref), usize_type);
-            var part = try s.shiftWord(word, .right, .{ .literal = src.offset });
-            // The destination truncates the last part. Only interior padding
-            // can overlap the next lane.
-            if (filled + n < bits and src.stride < @backingInt(s.values.items[ref].width)) {
-                part = try s.wordOp(.bit_and, part, try s.coerce(.{ .literal = ir.lowMask(@intCast(n)) }, usize_type));
+        while (parts.next()) |p| {
+            const ref = src.refs[p.lane];
+            const width = s.values.items[ref].width;
+            const word = try s.coerce(.typed(width.integer(), ref), usize_type);
+            var part = try s.shiftWord(word, .right, .{ .literal = p.right });
+            if (p.mask(@backingInt(width))) |mask| {
+                part = try s.wordOp(.bit_and, part, try s.coerce(.{ .literal = mask }, usize_type));
             }
-            result = if (filled == 0) part else try s.wordOp(.bit_or, result, try s.shiftWord(part, .left, .{ .literal = filled }));
-            filled += n;
-            src.offset += n;
-            if (src.offset == src.stride) {
-                src.refs = src.refs[1..];
-                src.offset = 0;
-            }
+            result = if (p.left == 0) part else try s.wordOp(.bit_or, result, try s.shiftWord(part, .left, .{ .literal = p.left }));
         }
         return result;
     }
@@ -32252,17 +32231,18 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
 
 fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
     if (elem == .vector or elem == .vector_row) {
-        const slots = try VectorSlots.init(if (elem == .vector) elem.vector else elem.vector_row.vector);
-        const bits = try CastBits.laneBits(slots.lane);
+        const v = if (elem == .vector) elem.vector else elem.vector_row.vector;
+        const lane, const slots = try vectorArraySlots(v);
+        const bits = try CastBits.laneBits(lane);
         const per_row = if (elem == .vector) 1 else elem.vector_row.len;
         const lanes = std.math.mul(u64, len, @as(u64, slots.len) * per_row) catch return error.InvalidBitCast;
         const total = std.math.mul(u64, lanes, bits) catch return error.InvalidBitCast;
         var src = try CastBits.init(s, input, total);
         const seq = try s.arrayStorage(elem, len, null);
-        const carrier = if (slots.lane == .integer) slots.lane.integer else try Int.init(.unsigned, bits);
+        const carrier = if (lane == .integer) lane.integer else try Int.init(.unsigned, bits);
         for (0..lanes) |n| {
             const value = try src.scalar(s, carrier);
-            _ = try s.add(.{ .width = slots.lane.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = slots.offset(n), .value = value } } });
+            _ = try s.add(.{ .width = lane.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = slots.offset(n), .value = value } } });
         }
         return .{ .sequence = seq };
     }
@@ -36146,8 +36126,7 @@ fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable
 }
 
 fn initVectorRows(s: *Sema, array: Program.Array, v: Program.Vector, operands: []const Inst.Ref, immutable: bool) !Local {
-    const slots = try VectorSlots.init(v);
-    const lane = slots.lane;
+    const lane, const slots = try vectorArraySlots(v);
     if (array.sentinel != null) return error.UnsupportedSignature;
     if (immutable and lane == .integer and s.evaluation.depth == 0) {
         const storage = try array.layout();

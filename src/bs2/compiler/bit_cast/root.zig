@@ -3,6 +3,69 @@
 const std = @import("std");
 const testing = std.testing;
 
+/// Adjacent lanes use scalar ABI slots. Each vector starts after any tail padding.
+pub const VectorSlots = struct {
+    len: u32,
+    vector_bytes: u32,
+    lane_bytes: u32,
+
+    pub fn offset(slots: VectorSlots, index: usize) u32 {
+        return @intCast(index / slots.len * slots.vector_bytes + index % slots.len * slots.lane_bytes);
+    }
+};
+
+/// Consume logical lanes low bit first. Exhaust each word before taking the next.
+pub const Cursor = struct {
+    stride: u16,
+    lane: usize = 0,
+    offset: u16 = 0,
+
+    pub fn take(src: *Cursor, bits: u16) Word {
+        return .{ .src = src, .bits = bits };
+    }
+
+    const Word = struct {
+        src: *Cursor,
+        bits: u16,
+        filled: u16 = 0,
+
+        pub fn next(word: *Word) ?Part {
+            if (word.filled == word.bits) return null;
+            const src = word.src;
+            const n = @min(word.bits - word.filled, src.stride - src.offset);
+            const part: Part = .{
+                .lane = src.lane,
+                .right = src.offset,
+                .left = word.filled,
+                .bits = n,
+                .interior = word.filled + n < word.bits,
+            };
+            word.filled += n;
+            src.offset += n;
+            if (src.offset == src.stride) {
+                src.lane += 1;
+                src.offset = 0;
+            }
+            return part;
+        }
+    };
+
+    const Part = struct {
+        lane: usize,
+        right: u16,
+        left: u16,
+        bits: u16,
+        interior: bool,
+
+        // Destination truncation discards final padding. Interior sign bits
+        // would overwrite the next lane, even after a partial read.
+        pub fn mask(part: Part, carrier_bits: u16) ?u64 {
+            if (!part.interior or part.right + part.bits >= carrier_bits) return null;
+            return (@as(u64, 1) << @intCast(part.bits)) - 1;
+        }
+    };
+};
+
 pub const Type = union(enum) {
     integer: u16,
     comptime_int,
@@ -55,6 +118,47 @@ pub fn check(to: Type, operand: ?Type) ?Issue {
     const src = from.bits() orelse return .{ .source = if (from.pointerLike() and to == .integer) .intFromPtr else null };
     if (dest != src) return .{ .mismatch = .{ .dest = dest, .src = src } };
     return null;
+}
+
+test "signed carriers regroup like a flat stream of logical bits" {
+    var rng = std.Random.DefaultPrng.init(0xca57);
+    for (1..65) |in| {
+        const carrier: u16 = if (in <= 8) 8 else if (in <= 16) 16 else if (in <= 32) 32 else 64;
+        const ones: u64 = std.math.maxInt(u64);
+        var lanes: [64]u64 = undefined;
+        for (&lanes) |*lane| {
+            const signed: u64 = @bitCast(rng.random().int(i64) >> @intCast(64 - in));
+            lane.* = signed & (ones >> @intCast(64 - carrier));
+        }
+        for (1..65) |out| {
+            errdefer std.debug.print("source width {d}, destination width {d}\n", .{ in, out });
+            // Read in × out bits so every pair ends on a lane boundary.
+            var cursor: Cursor = .{ .stride = @intCast(in) };
+            for (0..in) |i| {
+                var expected: u64 = 0;
+                for (0..out) |bit| {
+                    const pos = i * out + bit;
+                    const one = (lanes[pos / in] >> @intCast(pos % in)) & 1;
+                    expected |= one << @intCast(bit);
+                }
+                var actual: u64 = 0;
+                var word = cursor.take(@intCast(out));
+                while (word.next()) |p| {
+                    var value = lanes[p.lane] >> @intCast(p.right);
+                    if (p.mask(carrier)) |mask| value &= mask;
+                    actual |= value << @intCast(p.left);
+                }
+                try testing.expectEqual(expected, actual & (ones >> @intCast(64 - out)));
+            }
+            try testing.expectEqual(out, cursor.lane);
+            try testing.expectEqual(0, cursor.offset);
+        }
+    }
+}
+
+test "vector slots skip tail padding only between vectors" {
+    const slots: VectorSlots = .{ .len = 3, .vector_bytes = 8, .lane_bytes = 2 };
+    for ([_]u32{ 0, 2, 4, 8, 10, 12, 16 }, 0..) |offset, i| try testing.expectEqual(offset, slots.offset(i));
 }
 
 test "logical widths include sentinels and exclude carrier padding" {
