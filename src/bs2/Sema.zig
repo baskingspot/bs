@@ -52562,6 +52562,7 @@ fn targetFieldType(s: *Sema, owner: *const Program.Record, index: usize, interme
     // Project existing storage without evaluating defaults or rebinding the writer.
     const field = try PointerLayout.recordMember(s, owner, index);
     if (field.underaligned) return error.TypeMismatch;
+    if (field.tagged_union != null) return ty;
     if (field.nested) |ns| return .{ .record = try PointerLayout.valueRecord(s, ns, null) orelse return error.TypeMismatch };
     if (field.value == .record) return field.value;
     return .{ .record = field.factory orelse field.array_view orelse return error.TypeMismatch };
@@ -52590,6 +52591,17 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     const obj = s.locals.get(base) orelse {
         var target = try s.fieldTarget(base, true) orelse return null;
         if (target.pointer_only) return error.TypeMismatch;
+        if (target.ty == .layout_only) {
+            // A nested write projects the active payload in place. It cannot
+            // change the union's active field or bypass its safety tag.
+            if (!intermediate) return error.TypeMismatch;
+            const field = try PointerLayout.recordMember(s, target.record orelse return error.TypeMismatch, target.direct_index orelse return error.TypeMismatch);
+            const u = field.tagged_union orelse return error.TypeMismatch;
+            const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(target.ptr, target.offset), .writable = true };
+            const payload = try s.unionMember(slot, name);
+            if (payload != .record) return error.UnsupportedUnionType;
+            return .{ .base = target.base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = payload };
+        }
         if (target.ty == .tagged) {
             const tagged = target.ty.tagged;
             const index = try tagged.index(name);

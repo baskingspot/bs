@@ -49,6 +49,25 @@ test "loop slice field assignment rechecks which argument backs a fallible resul
     try testing.expectError(error.UnsupportedBody, s.compile(source ++ "return tmp; }", "start"));
 }
 
+test "nested writes through an embedded union check its active field before storing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u8 };
+        \\const U = union { val: R, other: u64 };
+        \\const Q = struct { pad: u64, item: U };
+        \\export fn start() u8 {
+        \\    var q = make();
+        \\    q.item.val.n = 42;
+        \\    return if (q.pad == 3) q.item.val.n else 0;
+        \\}
+        \\fn make() Q { return .{ .pad =
+    ;
+    try tests.checkSource(&s, source ++ " 3, .item = U{ .val = .{ .n = 7 } } }; }", "start", 42);
+    // Skip the payload read so only the write can trap.
+    try tests.checkSource(&s, source ++ " 0, .item = U{ .other = 7 } }; }", "start", error.ReachedUnreachable);
+}
+
 test "pointer field stores can link caller records but cannot publish a callee local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
