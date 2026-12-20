@@ -995,6 +995,34 @@ test "the first matching enum break skips later guards and the error return" {
     , "start", 36);
 }
 
+test "guarded enum breaks skip the fallible calls before a return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { a = 3, b = 7 };
+        \\fn matches(x: u8, n: u8) bool { return x == n; }
+        \\fn miss(x: u8, count: *u8) error{Bad}!void {
+        \\    count.* += 1;
+        \\    if (x == 4) return error.Bad;
+        \\}
+        \\fn parse(x: u8, count: *u8) error{Bad}!u8 {
+        \\    const kind: Kind = pick: {
+        \\        if (matches(x, 1)) break :pick .a;
+        \\        if (matches(x, 2)) break :pick .b;
+        \\        try miss(x, count);
+        \\        return 11;
+        \\    };
+        \\    return @backingInt(kind);
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    if ((parse(1, &count) catch 0) != 3 or (parse(2, &count) catch 0) != 7) return 1;
+        \\    if ((parse(3, &count) catch 0) != 11 or (parse(4, &count) catch 0) != 0) return 2;
+        \\    return count + 40;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime callback must return the declared enum, not just its carrier" {
     var s = Session.init(gpa);
     defer s.deinit();

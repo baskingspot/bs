@@ -8492,19 +8492,20 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             };
         };
     }
-    // `if (c) break :label x; return y;` has the same two arms as
-    // `if (c) break :label x else return y`. Only the break reaches the use.
+    // A chain of guarded breaks can end in statements and a return.
+    // Only the breaks contribute a value to the label.
     guards: {
         if (statements.len < 2 or p.tree.nodeTag(statements[statements.len - 1]) != .@"return") break :guards;
-        for (statements[0 .. statements.len - 1]) |stmt| if (!iteration.guardedExit(p.tree, stmt) or p.tree.ifSimple(stmt).payload_token != null) break :guards;
-        var branch_ast = p.tree.ifSimple(statements[0]);
+        if (!iteration.guardedExit(p.tree, statements[0])) break :guards;
+        const branch_ast = p.tree.ifSimple(statements[0]);
+        if (branch_ast.payload_token != null) break :guards;
         for (body, 0..) |check, pos| {
             if (p.tag(check) != .ensure_result_used) continue;
             const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             const guard = try p.ifBlock(block);
             if (p.tag(guard.action) != .@"break" or try p.breakTarget(guard.action) != inst) break;
             const edge = try s.conditionBranch(block, guard.condition, depth);
-            if (statements.len > 2) {
+            if (iteration.guardedExit(p.tree, statements[1])) {
                 if (depth >= 64) return error.ExpressionTooDeep;
                 if (edge == .known) {
                     if (!edge.known) return s.valueBody(inst, statements[1..], body[pos + 1 ..], result, depth + 1);
@@ -8539,9 +8540,20 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
                 try s.bindConst(inst.toRef(), .{ .enum_value = .{ .ty = tag.ty, .ref = ref } });
                 return s.locals.get(inst.toRef());
             }
-            branch_ast.ast.else_expr = statements[1].toOptional();
-            const cond: iteration.Branch = .{ .condition = guard.condition, .yes = guard.yes, .no = body[pos + 1 ..] };
-            if (!try s.statementBranches(block, branch_ast, cond, .{ .edge = edge }, result, depth)) return error.UnsupportedBody;
+            if (edge == .known and !edge.known) {
+                if (!try s.lowerStatements(statements[1..], body[pos + 1 ..], result, depth + 1)) return error.UnsupportedBody;
+                return s.locals.get(inst.toRef());
+            }
+            if (edge == .runtime) {
+                s.runtime_depth += 1;
+                defer s.runtime_depth -= 1;
+                s.invertBranch(edge.runtime);
+                s.value_block = null;
+                if (try s.lowerArm(block, .{ .statements = statements[1..] }, body[pos + 1 ..], result, depth, null) != null) return error.UnsupportedBody;
+                s.value_block = inst;
+                try s.afterGuard(edge.runtime);
+            }
+            if (!try s.selectedStatements(block, branch_ast.ast.then_expr, guard.yes, result, depth)) return error.UnsupportedBody;
             return s.locals.get(inst.toRef());
         }
     }
