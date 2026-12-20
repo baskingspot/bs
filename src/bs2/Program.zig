@@ -2903,6 +2903,13 @@ pub const Element = union(enum) {
         if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.writable == b.const_indirect.writable and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
+        if (a == .packed_record and b == .packed_record) {
+            const x = a.packed_record;
+            const y = b.packed_record;
+            if (!std.meta.eql(x.decl, y.decl) or !std.meta.eql(x.layout, y.layout) or !std.meta.eql(x.alias, y.alias)) return false;
+            const owner = x.factory orelse return y.factory == null;
+            return owner.sameType(y.factory orelse return false, &x.decl.file.program) catch false;
+        }
         if (a == .error_record and b == .error_record) {
             const x = a.error_record;
             const y = b.error_record;
@@ -2930,6 +2937,7 @@ pub const Element = union(enum) {
     const PackedElement = struct {
         decl: StructFields.Declaration,
         layout: Layout,
+        factory: ?*const Factory = null,
         // A frozen array outlives the evaluator's factory scope. Rebind it
         // from the declaring file rather than retaining scratch pointers.
         alias: ?struct { file: *const Files.File, index: usize } = null,
@@ -4886,7 +4894,7 @@ pub const TypeValue = union(enum) {
     tuple_enum: *const Enum,
     tuple_error_set: error_sets.Set,
     nested_struct: *const StructFields,
-    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
+    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout, factory: ?*const Factory = null },
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment, specialization: ?*const Argument.RecordType = null },
     optional_comptime_int,
     // Reflection can inspect an optional without a runtime payload layout.
@@ -6658,7 +6666,7 @@ pub const Factory = struct {
             if (declaring) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), body[0])) |name| {
                 if (@TypeOf(resolver) != @TypeOf(null) and (ptr.passing == .many or ptr.passing == .mutable_many)) {
                     const child = try parent.memberStruct(p, name) orelse return error.UnsupportedSignature;
-                    return .{ .many = .{ .elem = try resolver.packedChild(child), .passing = ptr.passing } };
+                    return .{ .many = .{ .elem = try resolver.packedChild(child, parent), .passing = ptr.passing } };
                 }
                 if (ptr.passing == .writable or ptr.passing == .read_only) {
                     const member = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;

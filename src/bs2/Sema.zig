@@ -10777,6 +10777,7 @@ const ScalarWalk = struct {
 const NominalType = struct {
     file: *const Files.File,
     index: Inst.Index,
+    factory: ?*const Program.Factory = null,
     pointer_mutable: ?bool = null,
     alignment: ?std.mem.Alignment = null,
     reflected_layout: ?Layout = null,
@@ -23271,10 +23272,12 @@ pub const NamedParams = struct {
         return result;
     }
 
-    pub fn packedChild(params: *NamedParams, child: Inst.Index) !Program.Element {
+    pub fn packedChild(params: *NamedParams, child: Inst.Index, factory: ?*const Program.Factory) !Program.Element {
         if (!isPacked(&params.file.program, child.toRef())) return error.UnsupportedSignature;
         var walk: ScalarWalk = .{};
-        return params.packedStorage(try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk));
+        var elem = try params.packedStorage(try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk));
+        elem.packed_record.factory = factory;
+        return elem;
     }
 
     fn packedStorage(params: *NamedParams, ty: PackedType) !Program.Element {
@@ -32747,7 +32750,15 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
         }
         break :resolve try s.infer(ref, depth, null);
     };
-    if (s.nominalIdentity(value)) |t| if (t.pointer_mutable == null) return s.containerName(t.file, t.index);
+    if (s.nominalIdentity(value)) |t| if (t.pointer_mutable == null) {
+        if (t.factory) |factory| {
+            const zir = &t.file.program.zir;
+            const name = namespace.declaringName(zir, zir.typeDecls(factory.owner), t.index) orelse return error.UnsupportedExpression;
+            const parent = try s.factoryName(t.file, factory, try t.file.typePrefix(s.arena));
+            return s.arena.print("{s}.{s}", .{ parent, zir.nullTerminatedString(name) });
+        }
+        return s.containerName(t.file, t.index);
+    };
     return switch (value) {
         .union_type => |u| s.containerName(u.file, u.owner),
         .function_type => |f| s.functionName(f),
@@ -32784,6 +32795,8 @@ fn specializationName(s: *Sema, arena: Allocator, prefix: []const u8, function: 
             if (r.factory != null or r.reified != null) return error.UnsupportedExpression;
             break :record try s.containerName(s.files.by_path.get(r.file).?, r.inst);
         },
+        .inline_struct => |fields| if (fields == .declared) try s.containerName(fields.declared.file, fields.declared.inst) else return error.UnsupportedExpression,
+        .value_arg => |v| if (v.ty == .integer and v.value == .bits) try s.arena.print("{d}", .{decode(v.ty.integer, v.value.bits)}) else return error.UnsupportedExpression,
         .inline_enum => |e| try s.containerName(e.key.file, e.key.index),
         .inline_union => |u| try s.containerName(u.file, u.index),
         .function => |f| try s.arena.print("(function '{s}')", .{f.name}),
@@ -37726,6 +37739,10 @@ fn aggregateSliceElement(elem: Program.Element) bool {
 fn aggregateChild(elem: Program.Element) !Program.TypeValue {
     if (elem == .address) return Program.Result.Single.init(elem.address.pointee(), elem.address.passing).typeValue();
     if (elem == .slice) return .{ .pointer = try elem.slice.info() };
+    if (elem == .packed_record) {
+        const decl = elem.packed_record.decl;
+        return .{ .tuple_record = .{ .file = decl.file.path, .inst = decl.inst, .layout = elem.layout(), .factory = elem.packed_record.factory } };
+    }
     if (elem == .enumeration) {
         const e = elem.enumeration;
         if (e.key.capture != null or e.key.file.program.tag(e.key.index) != .extended or
@@ -39595,7 +39612,7 @@ pub fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Recor
         const ptr = ty.optional_many;
         const file = s.files.by_path.get(record.file).?;
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-        return .{ .optional_single = .{ .child = try params.packedChild(ptr.child), .passing = ptr.passing, .nested = false } };
+        return .{ .optional_single = .{ .child = try params.packedChild(ptr.child, record.factory), .passing = ptr.passing, .nested = false } };
     }
     if (ty == .slice and ty.slice.optional and ty.slice.elem == .incomplete) {
         // Runtime operations such as indexing need a real stride. Never
@@ -71456,6 +71473,9 @@ const PointerPeer = struct {
         } else if (peer.elem == .slice) blk: {
             if (peer.facts.len != null) return error.UnsupportedSignature;
             break :blk .{ .pointer = try peer.elem.slice.info() };
+        } else if (peer.elem == .packed_record) blk: {
+            if (peer.facts.size() != .many or peer.facts.len != null) return error.UnsupportedSignature;
+            break :blk try aggregateChild(peer.elem);
         } else blk: {
             if (peer.elem != .scalar) return error.UnsupportedSignature;
             if (peer.elem.scalar == .optional and (peer.facts.size() != .slice or peer.facts.sentinel != null)) return error.UnsupportedSignature;
@@ -72422,6 +72442,16 @@ fn singleAddressType(a: Program.Element.Address) Program.TypeValue {
 fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
     if (ty.nested) return null;
     if (ty.passing.isMany()) {
+        if (ty.child == .packed_record and (ty.passing == .many or ty.passing == .mutable_many)) {
+            const peer: PointerPeer = .{ .elem = ty.child, .facts = .{
+                .kind = .many,
+                .optional = true,
+                .writable = ty.writable(),
+                .alignment = ty.alignment,
+            } };
+            const value = try peer.typeValue();
+            return value;
+        }
         if (ty.child != .scalar or ty.child.scalar != .integer) return null;
         const info = try ty.manyInfo();
         return .{ .optional_pointer_type = try .init(try scalarTypeValue(ty.child.scalar), info.size, info.attrs, info.sentinel) };
@@ -75060,7 +75090,7 @@ fn lendCallResult(s: *Sema, ptr: ir.Ref) !bool {
 fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
-        .single, .many, .descriptor_ptr, .context, .optional_context => if (!direct) return false,
+        .single, .many, .optional_many, .descriptor_ptr, .context, .optional_context => if (!direct) return false,
         .record_pointer => |ptr| {
             if (!direct) return false;
             if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;
@@ -81956,7 +81986,7 @@ const ArgumentBinding = struct {
         }
         if (value == .slice_ptr) {
             const elem = value.slice_ptr.elem;
-            if (!param.is_comptime and (elem == .address or elem == .slice or (elem == .scalar and elem.scalar == .optional_context))) {
+            if (!param.is_comptime and (elem == .address or elem == .slice or elem == .packed_record or (elem == .scalar and elem.scalar == .optional_context))) {
                 if (value.slice_ptr.local_storage) frame.local.data = true;
                 return named.inlineLocal(index, value);
             }
@@ -89479,7 +89509,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         if (file != s.file) return error.UnsupportedSignature;
                         return s.tupleDecl(r.inst, 0);
                     }
-                    return .{ .nominal_type = .{ .file = file, .index = r.inst, .reflected_layout = r.layout } };
+                    return .{ .nominal_type = .{ .file = file, .index = r.inst, .reflected_layout = r.layout, .factory = r.factory } };
                 }
                 return .{ .type_value = ptr.child };
             }

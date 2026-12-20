@@ -1752,6 +1752,60 @@ test "forwarding a fallible record distinguishes a local descriptor from its bac
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var bytes = [2]u8{ p[0], 42 }; var r: Reader = .{ .data = &bytes };" ++ tail, "start"));
 }
 
+test "a diagnostic tuple formats a captured record with optional packed metadata" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Meta = packed struct { tag: u7, used: bool };
+        \\        metadata: ?[*]Meta = null,
+        \\        data: [*]T,
+        \\    };
+        \\}
+        \\const View = Table(u8);
+        \\fn read(data: [*]u8, ok: bool) error{Empty}!View {
+        \\    if (!ok) return error.Empty;
+        \\    return .{ .data = data };
+        \\}
+        \\var output = [3]u8{ 0, 0, 0 };
+        \\fn marker(value: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(value))) {
+        \\        .optional => if (value) |p| return marker(p) else return ':',
+        \\        .pointer => |ptr| {
+        \\            const name = @typeName(ptr.child);
+        \\            return name[name.len - 4];
+        \\        },
+        \\        else => @compileError("unexpected metadata type"),
+        \\    }
+        \\}
+        \\fn report(args: anytype) void {
+        \\    output[0] = args[0][0];
+        \\    output[1] = marker(args[1].metadata);
+        \\    output[2] = '0' + args[1].data[1];
+        \\}
+        \\fn check(expected: anyerror, result: anytype) !void {
+        \\    if (result) |v| {
+        \\        report(.{ @errorName(expected), v });
+        \\        return error.Found;
+        \\    } else |err| {
+        \\        if (err != expected) return error.Wrong;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [2]u8{ 2, 7 };
+        \\    check(error.Empty, read(&data, false)) catch return 1;
+        \\    if (output[0] != 0) return 2;
+        \\    check(error.Empty, read(&data, true)) catch |err| {
+        \\        if (err != error.Found) return 3;
+        \\        if (output[0] != 'E' or output[1] != ':' or output[2] != '7') return 4;
+        \\        return 42;
+        \\    };
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "an immediate tuple accepts a record of read-only byte variants" {
     var s = Session.init(gpa);
     defer s.deinit();
