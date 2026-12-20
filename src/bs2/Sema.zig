@@ -40637,8 +40637,22 @@ fn checkArraySpec(s: *Sema, spec: LayoutQuery.ArraySpec, input: Local) !Local {
     if (value.hasLanes() or value == .bool_vector) {
         const len = if (value == .bool_vector) @backingInt(s.values.items[value.bool_vector].width) else vectorLen(value);
         if (spec.len != len) return error.ArrayLengthMismatch;
+        var lanes = value;
+        if (s.comptime_argument and spec.sentinel == null and spec.elem == .scalar and !spec.elem.scalar.zeroBit()) {
+            lanes = try s.coerceLanes(value, len, spec.elem.scalar);
+            const refs: []const ir.Ref = switch (lanes) {
+                .int_vector => |v| v.refs,
+                .float_vector, .bool_lanes => |refs| refs,
+                else => &.{},
+            };
+            if (refs.len != 0) {
+                for (refs) |ref| {
+                    if (s.values.items[ref].kind != .constant) break;
+                } else return s.frozenLanes(spec.elem, refs);
+            }
+        }
         const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
-        try s.storeVector(seq, value);
+        try s.storeVector(seq, lanes);
         return .{ .sequence = seq };
     }
     return s.coerceArrayValue(value, spec);
@@ -91549,13 +91563,11 @@ fn opaqueFactoryField(s: *Sema, record: *const Program.Record, name: []const u8)
 
 // A mixed record need not have a frozen layout. Only lift a complete run of
 // scalar stores from its own straight-line initializer, never a later write.
-fn constantArrayField(s: *Sema, record: RecordValue, field: Program.Record.Field) !?Sequence {
+fn constantFieldLanes(s: *Sema, record: RecordValue, offset: u32, lane: Program.Scalar, len: u32) !?[]const ir.Ref {
     if (record.writer != null or record.borrow != .none or record.ptr >= record.init_end) return null;
-    const a = field.ty.array;
-    if (a.elem != .scalar or a.elem.scalar == .optional or a.elem.scalar.zeroBit() or a.len == 0 or a.sentinel != null) return null;
-    if (a.len >= record.init_end - record.ptr) return null;
-    const size = a.elem.layout().size;
-    const bytes = try s.arena.alloc(u8, size * a.len);
+    if (lane == .optional or lane.zeroBit() or len == 0 or len >= record.init_end - record.ptr) return null;
+    const size = lane.layout().size;
+    const refs = try s.arena.alloc(ir.Ref, len);
     var written: usize = 0;
     for (s.values.items[record.ptr + 1 .. record.init_end]) |v| {
         if (v.kind == .constant) continue;
@@ -91564,13 +91576,21 @@ fn constantArrayField(s: *Sema, record: RecordValue, field: Program.Record.Field
         const value = s.values.items[store.value].kind;
         if (value != .constant) return null;
         const width = @backingInt(v.width) / 8;
-        if (store.offset + width <= field.offset or store.offset >= field.offset + bytes.len) continue;
-        if (store.offset != field.offset + written or width != size) return null;
-        constant_data.writeBits(bytes[written..][0..size], value.constant);
-        written += size;
+        if (store.offset + width <= offset or store.offset >= offset + size * len) continue;
+        if (store.offset != offset + written * size or width != size) return null;
+        refs[written] = store.value;
+        written += 1;
     }
-    if (written != bytes.len) return null;
-    return .{ .elem = a.elem, .array = true, .ptr = try s.frozenArrayAddress(a.elem, bytes), .len = try s.coerce(.{ .literal = a.len }, usize_type) };
+    return if (written == len) refs else null;
+}
+
+fn frozenLanes(s: *Sema, elem: Program.Element, refs: []const ir.Ref) !Local {
+    const size = elem.layout().size;
+    const bytes = try s.arena.alloc(u8, size * refs.len);
+    for (refs, 0..) |ref, i| {
+        constant_data.writeBits(bytes[i * size ..][0..size], s.values.items[ref].kind.constant);
+    }
+    return .{ .sequence = .{ .elem = elem, .array = true, .ptr = try s.frozenArrayAddress(elem, bytes), .len = try s.coerce(.{ .literal = refs.len }, usize_type) } };
 }
 
 fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
@@ -91602,7 +91622,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         } },
         else => error.UnsupportedBody,
     };
-    if (s.comptime_argument and f.ty == .array) if (try s.constantArrayField(record, f)) |seq| return .{ .sequence = seq };
+    if (s.comptime_argument and f.ty == .array) {
+        const a = f.ty.array;
+        if (a.elem == .scalar and a.sentinel == null) {
+            if (try s.constantFieldLanes(record, f.offset, a.elem.scalar, a.len)) |refs| return s.frozenLanes(a.elem, refs);
+        }
+    }
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
         .slice => if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes),
         .optional_tag => |tag| return s.constantOptionalTag(try s.fieldEnum(record.ty, .{ .tag = tag }), optionalTagBits(output, f)),
@@ -91719,7 +91744,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .vector => |v| blk: {
             const ptr = try s.fieldPtr(record.ptr, f.offset);
             if (v.lane.child().is(.bool_type)) break :blk s.loadBoolField(ptr, v.len);
-            if (!v.lane.child().extendedFloat()) break :blk s.loadLanes(ptr, try v.storageLane(), v.len, false);
+            if (!v.lane.child().extendedFloat()) {
+                const lane = try v.storageLane();
+                if (s.comptime_argument) if (try s.constantFieldLanes(record, f.offset, lane, v.len)) |refs| break :blk .lanes(lane, refs);
+                break :blk s.loadLanes(ptr, lane, v.len, false);
+            }
             const view: IndirectVector = .{ .ptr = ptr, .ty = v };
             break :blk .{ .indirect_vector = try view.snapshot(s) };
         },
