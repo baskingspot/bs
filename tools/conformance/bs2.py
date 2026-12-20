@@ -15,9 +15,9 @@ For the separate recursive top-level series:
     zig build coverage-bs2 -- --execute --jsonl --std > isolated-std.jsonl
     python3 tools/conformance/bs2.py --std isolated-std.jsonl > std.jsonl
 
-Only isolated behavior supplements the suite root and namespace tests.
-Isolated std reports missing tests (including nested tests) as failures
-and counts rows outside Zig's selection separately. Both require exact skips.
+Both isolated sweeps supplement namespace tests selected by Zig. Behavior
+also needs its suite root, which is outside the swept directory. Both
+report missing tests as failures and require exact skips.
 """
 
 import argparse
@@ -103,8 +103,11 @@ def read_rows(rows, lines, source):
         rows[key] = row, source
 
 
-def supplement(rows, path, *names):
-    cmd = ["zig", "build", "coverage-bs2", "--", "--execute", "--jsonl", "--file", path, *names]
+def supplement(rows, path, *names, std=False):
+    cmd = ["zig", "build", "coverage-bs2", "--", "--execute", "--jsonl"]
+    if std:
+        cmd.append("--std")
+    cmd.extend(["--file", path, *names])
     read_rows(rows, subprocess.check_output(cmd, text=True).splitlines(), "supplement")
 
 
@@ -194,13 +197,14 @@ def main():
         rows = {}
         with args.isolated.open() as stream:
             read_rows(rows, stream, "isolated")
+        if not args.std:
+            supplement(rows, BEHAVIOR.name)
+        for (path, name), (_, _, nested) in expected.items():
+            if nested and (path, name) not in rows:
+                supplement(rows, path if args.std else f"behavior/{path}", name, std=args.std)
         if args.std:
             unselected = rows.keys() - expected.keys()
         else:
-            supplement(rows, BEHAVIOR.name)
-            for (path, name), (_, _, nested) in expected.items():
-                if nested and (path, name) not in rows:
-                    supplement(rows, f"behavior/{path}", name)
             unselected = set(unselected_tests(files - {path for path, _ in expected}))
     counts = Counter()
     for row in compare(expected, rows, unselected):

@@ -247,17 +247,15 @@ const Root = struct {
         const tests = session.committed.?.tests.?;
         switch (selection) {
             .root_decl => |decl| if (tests.len != 1 or !tests[0].isRoot() or tests[0].decl != decl) return error.DiscoveryMismatch,
+            .nested_name => {
+                if (tests.len != 1 or tests[0].file_index != 0 or
+                    !std.mem.eql(u8, tests[0].name[name_offset..], root.target.?))
+                    return error.DiscoveryMismatch;
+            },
             .filters => {
-                if (root.target) |target| {
-                    // Session filters are substrings and include unnamed tests.
-                    if (tests.len != 1 or tests[0].file_index != 0 or
-                        !std.mem.eql(u8, tests[0].name[name_offset..], target))
-                        return error.DiscoveryMismatch;
-                } else {
-                    var roots: usize = 0;
-                    for (tests) |t| roots += @intFromBool(t.isRoot());
-                    if (roots != count) return error.DiscoveryMismatch;
-                }
+                var roots: usize = 0;
+                for (tests) |t| roots += @intFromBool(t.isRoot());
+                if (roots != count) return error.DiscoveryMismatch;
             },
         }
         if (root.outcomes) |outcomes| {
@@ -463,7 +461,10 @@ const Report = struct {
                     return;
                 };
             }
-            switch (try root.link(null, .{ .filters = &.{target} })) {
+            const stem = Dir.path.stem(path);
+            const tail = std.mem.cutPrefix(u8, target, stem) orelse return error.DiscoveryMismatch;
+            const name = std.mem.cutPrefix(u8, tail, ".") orelse return error.DiscoveryMismatch;
+            switch (try root.link(null, .{ .nested_name = name })) {
                 .linked => {},
                 .blocked => |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1023,6 +1024,38 @@ test "namespace selection requires one exact test, not a substring match" {
     try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig");
     try testing.expectEqualStrings(
         \\{"path":"model.zig","name":"model.Inner.test.same","result":"pass","blocker":null}
+        \\
+    , rows.written());
+}
+
+test "std supplements isolate a nested test even when only the suite reaches its owner" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/model.zig", .data =
+        \\pub const Outer = struct {
+        \\    pub const Inner = struct {
+        \\        test "same" { return error.SkipZigTest; }
+        \\        test "same longer" { @compileError("sibling"); }
+        \\        test {}
+        \\    };
+        \\};
+        \\test { @compileError("root"); }
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rows = Io.Writer.Allocating.init(arena.allocator());
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer, .suite = .standard };
+    defer dependencies.deinit(testing.allocator);
+    for ([_][]const u8{ "model.Outer.Inner.test.same", "model.Outer.Inner.test_0" }) |target| {
+        report.target = target;
+        try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "sub/model.zig");
+    }
+    try testing.expectEqualStrings(
+        \\{"path":"sub/model.zig","name":"model.Outer.Inner.test.same","result":"skip","blocker":null}
+        \\{"path":"sub/model.zig","name":"model.Outer.Inner.test_0","result":"pass","blocker":null}
         \\
     , rows.written());
 }

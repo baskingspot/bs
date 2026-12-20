@@ -45,6 +45,8 @@ pub const TestSelection = union(enum) {
     filters: []const []const u8,
     /// Valid only for the same root source and language that produced this ZIR.
     root_decl: frontend.Zir.Inst.Index,
+    /// Exact namespace and test name within file zero, without the file stem.
+    nested_name: []const u8,
 };
 
 gpa: Allocator,
@@ -313,6 +315,15 @@ const Snapshot = struct {
             const a = s.arena.allocator();
             const tests = switch (selection) {
                 .filters => |filters| try runner.discoverNamespace(a, zir, index, path, container, owner, filters),
+                .nested_name => |name| blk: {
+                    if (index != 0 or owner == null) return;
+                    const offset = path.len - Io.Dir.path.extension(path).len + 1;
+                    const candidates = try runner.discoverNamespace(a, zir, index, path, container, owner, &.{});
+                    for (candidates, 0..) |t, i| {
+                        if (std.mem.eql(u8, t.name[offset..], name)) break :blk candidates[i..][0..1];
+                    }
+                    return;
+                },
                 .root_decl => |decl| blk: {
                     if (index != 0 or owner != null) return;
                     break :blk try runner.discoverRoot(a, zir, path, decl);
@@ -423,6 +434,26 @@ const Snapshot = struct {
         var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
         errdefer queue.work.deinit(queue.gpa);
         try queue.reach(s, 0, .main_struct_inst, null);
+        // An isolated file lacks the suite's references to its named types.
+        // Reach direct containers along the requested path. Computed types
+        // still require actual evaluation of the file's comptime code.
+        if (selection != null and selection.? == .nested_name) {
+            const name = selection.?.nested_name;
+            const zir = &s.files.by_path.values()[0].program.zir;
+            var parent: frontend.Zir.Inst.Index = .main_struct_inst;
+            var rest = name;
+            while (queue.tests.items.len == 0) {
+                for (zir.typeDecls(parent)) |i| {
+                    const decl = zir.getDeclaration(i);
+                    const child = namespace.container(zir, decl) orelse continue;
+                    const tail = std.mem.cutPrefix(u8, rest, zir.nullTerminatedString(decl.name)) orelse continue;
+                    rest = std.mem.cutPrefix(u8, tail, ".") orelse continue;
+                    parent = child;
+                    try queue.reach(s, 0, child, name[0 .. name.len - rest.len - 1]);
+                    break;
+                } else break;
+            }
+        }
         if (selection == null) {
             // Reserve all known roots together. Test discovery instead adds
             // exports one namespace at a time as it reaches files.
@@ -1790,6 +1821,8 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
         const owned = try arena.alloc([]const u8, selection.filters.len);
         for (owned, selection.filters) |*dest, filter| dest.* = try arena.dupe(u8, filter);
         d.selection = .{ .filters = owned };
+    } else if (selection == .nested_name) {
+        d.selection = .{ .nested_name = try d.snapshot.pending.allocator().dupe(u8, selection.nested_name) };
     }
     return path;
 }
