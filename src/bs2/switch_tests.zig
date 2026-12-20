@@ -63,6 +63,27 @@ test "comptime switch continues past an uninhabited union field" {
     , "start", 2);
 }
 
+test "switch on a reflected union tag returns immutable enum slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum(u8)) {
+        \\    a: u8, b: u16,
+        \\    pub const Tag = @typeInfo(U).@"union".tag_type.?;
+        \\};
+        \\const E = enum(u8) { first = 17, second = 25 };
+        \\fn select(t: U.Tag) []const E {
+        \\    return switch (t) { .a => &.{.first}, .b => &.{.second, .first} };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = select(.a);
+        \\    const b = select(.b);
+        \\    if (a.len != 1 or b.len != 2 or b[1] != .first) return 0;
+        \\    return @backingInt(a[0]) + @backingInt(b[0]);
+        \\}
+    , "start", 42);
+}
+
 test "switch captures an inferred optional record pointer from calls and null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

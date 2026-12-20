@@ -17938,15 +17938,28 @@ fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
     };
     if (file != s.file and !decl.is_pub) return error.PrivateFunction;
     try p.checkDecl(decl);
-    if (p.isFunctionDecl(decl)) {
+    const target = alias: {
+        if (scope == null or decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :alias decl;
+        const body = decl.value_body orelse break :alias decl;
+        if (body.len != 2 or p.tag(body[0]) != .decl_val) break :alias decl;
+        break :alias p.nestedAlias(.file, p.zir.typeDecls(ty.index), decl, s.files.platform()) catch |err| switch (err) {
+            error.UnsupportedSignature => decl,
+            else => return err,
+        };
+    };
+    if (p.isFunctionDecl(target)) {
         if (index) |i| return s.demandFunction(file.declaration(i));
-        if (try needsBody(p, decl)) _ = try s.functionQuery(try s.bindFunctionAddress(.decl(name), try s.containerMethodScope(file.path, ty.index), .address));
+        if (try needsBody(p, target)) {
+            const method = try s.containerMethodScope(file.path, ty.index);
+            _ = try s.functionQuery(try s.bindFunctionAddress(.decl(p.zir.nullTerminatedString(target.name)), method, .address));
+        }
         return;
     }
     var walk: ScalarWalk = .{ .container = scope };
     if (decl.type_body == null) if (namespace.container(&p.zir, decl)) |child| {
-        const prefix = if (scope == null) name else try s.arena.print("{s}.{s}", .{ try fileContainerName(file, ty.index), name });
-        try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, child, prefix));
+        var parts: [64][]const u8 = undefined;
+        const prefix = if (scope == null) name else try std.mem.join(s.arena, ".", (try namespace.containerPath(&p.zir, child, &parts)).names);
+        try walk.reached.append(s.arena, .{ .file = s.files.by_path.getIndex(file.path).?, .container = child, .parent = ty.index, .name = prefix });
         return s.visit(walk.reached.items);
     };
     var origin: Files.Origin = .empty;
@@ -17970,8 +17983,9 @@ fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
 fn needsBody(p: *const Program, decl: Program.Decl) !bool {
     const body = decl.value_body orelse return true;
     const func = (try p.result(body)).toIndex() orelse return error.ExpectedFunction;
-    return !Program.generic.hasGenericParameters(p.zir, func) and !Program.generic.isInline(p.zir, func) and
-        !Program.generic.comptimeOnly(p.zir, p.zir.getFnInfo(func).ret_ty_ref);
+    if (Program.generic.hasGenericParameters(p.zir, func) or Program.generic.isInline(p.zir, func)) return false;
+    const info = p.zir.getFnInfo(func);
+    return info.ret_ty_ref == .none or !Program.generic.comptimeOnly(p.zir, info.ret_ty_ref);
 }
 
 fn demandFunction(s: *Sema, bound: Files.Decl) !void {
@@ -24149,9 +24163,18 @@ fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?
     return set;
 }
 
-fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*std.ArrayList(Files.Namespace)) !NamedType {
+fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*std.ArrayList(Files.Namespace)) anyerror!NamedType {
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const def = try s.typeDefinition(owner, target, &reached);
+    const def = s.typeDefinition(owner, target, &reached) catch |err| {
+        if (err != error.UnsupportedSignature or target.fields.len == 0) return err;
+        reached.clearRetainingCapacity();
+        var origin: Files.Origin = .empty;
+        const bound = try s.files.bind(.scalar, s.arena, owner, target, &reached, &origin);
+        _ = try PointerLayout.reflectedOwner(bound) orelse return err;
+        try s.visit(reached.items);
+        const ty = try s.namedUnion(bound.file, bound.owner.?);
+        return .{ .enum_type = ty.tag orelse return error.UnsupportedUnionTag };
+    };
     return s.resolvedType(owner, target, call, def, reached);
 }
 
@@ -45594,8 +45617,8 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
         return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
     }
-    if (s.evaluation.depth == 0 and elem == .record and array.sentinel == null and array.len() != 0) {
-        // Freeze constant record fields, keeping any string descriptors with
+    if (s.evaluation.depth == 0 and (elem == .record or elem == .enumeration) and array.sentinel == null and array.len() != 0) {
+        // Freeze constant tags and record fields, keeping any string descriptors with
         // their anonymous strings. A borrowed pointer must stay in the frame.
         const bindings = s.bindings.items.len;
         var value = try s.initArray(array, null, depth);
@@ -55903,8 +55926,7 @@ const PointerLayout = struct {
         return .{ .layout = layout, .record = record };
     }
 
-    // A union's inferred tag depends on its field count, not the payload layouts.
-    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl, optional: bool, field: ?*Field) !?Layout {
+    fn reflectedOwner(bound: Files.ScalarDecl) !?[]const u8 {
         const owner = bound.owner orelse return null;
         const p = &bound.file.program;
         if (p.data(owner).extended.opcode != .union_decl) return null;
@@ -55915,8 +55937,16 @@ const PointerLayout = struct {
         const name = try p.declName(target);
         if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
         if (namespace.container(&p.zir, p.decls.get(name) orelse return null) != owner) return null;
-        if ((try union_decl.read(&p.zir, owner)).tag != .inferred) return null;
         try p.checkDecl(decl);
+        return name;
+    }
+
+    // A union's inferred tag depends on its field count, not the payload layouts.
+    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl, optional: bool, field: ?*Field) !?Layout {
+        const name = try reflectedOwner(bound) orelse return null;
+        const owner = bound.owner.?;
+        const p = &bound.file.program;
+        if ((try union_decl.read(&p.zir, owner)).tag != .inferred) return null;
         const count = p.zir.getUnionDecl(owner).field_names.len;
         const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
         const layout = integerLayout(s, tag);

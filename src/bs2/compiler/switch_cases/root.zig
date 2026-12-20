@@ -1418,6 +1418,7 @@ const Reader = struct {
             }
         }
         var array = source;
+        var array_type: Inst.Ref = .none;
         const union_init = if (source.toIndex()) |i| blk: {
             const inst = r.zir.instructions.get(@backingInt(i));
             if (inst.tag != .union_init) break :blk null;
@@ -1428,6 +1429,14 @@ const Reader = struct {
             const inst = r.zir.instructions.get(@backingInt(i));
             // `&.{}` carries the expected pointer type on the initializer itself.
             if (inst.tag == .struct_init_empty_ref_result) destination = inst.data.un_node.operand;
+            if (inst.tag == .array_init_ref) {
+                const init = r.zir.extraData(Inst.MultiOp, inst.data.pl_node.payload_index);
+                array_type = @fromBackingInt(r.zir.extra[init.end]);
+                if (array_type.toIndex()) |idx| {
+                    const check = r.zir.instructions.get(@backingInt(idx));
+                    if (check.tag == .validate_array_init_ref_ty) destination = r.zir.extraData(Inst.ArrayInitRefTy, check.data.pl_node.payload_index).data.ptr_ty;
+                }
+            }
             if (inst.tag == .slice_start) array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
             if (inst.tag == .elem_ptr_load) {
                 const lhs = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.lhs;
@@ -1593,6 +1602,7 @@ const Reader = struct {
                 if (tag != .array_init and tag != .array_init_ref and tag != .array_cat) return error.UnsupportedExpression;
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
+            .validate_array_init_ref_ty => if (i.toRef() != array_type) return error.UnsupportedExpression,
             .struct_init_empty_ref_result => if (source != i.toRef()) return error.UnsupportedExpression,
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,

@@ -1979,6 +1979,31 @@ test "reflected declaration addresses reach public imports in declaration order"
     for (selected, expected) |t, name| try testing.expectEqualStrings(name, t.name);
 }
 
+test "reflected nested enum declarations keep the full path and demand ordinary methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("main.zig", &.{});
+    try testing.expectEqualStrings("body.zig", (try s.supply(
+        \\const Outer = struct {
+        \\    pub const E = enum {
+        \\        a,
+        \\        pub const Child = enum { b, test "inner" {} };
+        \\        pub const alias = pred;
+        \\        pub inline fn pred(e: E) bool { return e == .a; }
+        \\        pub fn text() []const u8 { _ = @import("body.zig"); return "abc"; }
+        \\    };
+        \\};
+        \\fn visit(comptime T: type) void {
+        \\    inline for (@typeInfo(T).@"enum".decl_names) |name| _ = &@field(T, name);
+        \\}
+        \\test "root" { visit(Outer.E); }
+    )).?);
+    try testing.expectEqual(null, try s.supply(""));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("main.Outer.E.Child.test.inner", selected[1].name);
+}
+
 test "a scalar read reaches the imported struct's tests without resolving its fields, including on replay" {
     const names = [_][]const u8{ "root.test_0", "lib.test_0", "lib.Box.test_0", "lib.Box.test.inner" };
     var s = Session.init(testing.allocator);
