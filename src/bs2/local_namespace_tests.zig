@@ -29,6 +29,29 @@ test "imported callback invoker resolves local self in the defining file" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "field type constant through a dereferenced pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\tokens: struct {
+        \\    n: u32,
+        \\    pub const empty: @This() = .{ .n = 42 };
+        \\},
+        \\const Box = @This();
+        \\export fn start() u32 {
+        \\    var box: Box = .{ .tokens = .{ .n = 3 } };
+        \\    const p = &box.tokens;
+        \\    p.* = .
+    ;
+    const tail =
+        \\;
+        \\    return box.tokens.n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "empty" ++ tail, "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(source ++ "absent" ++ tail, "start"));
+}
+
 test "local record captures a tagged union with an optional self pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

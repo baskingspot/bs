@@ -84,6 +84,23 @@ test "bitcast assignment infers a packed array element through a field" {
     try testing.expectError(error.InvalidBitCast, s.begin(head ++ " @bitCast(@as(u32, mask))" ++ tail, "probe"));
 }
 
+test "bitcast into indexed packed element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct(u16) { value: u15, flag: bool };
+        \\const Box = struct { items: [2]P };
+        \\fn set(b: *Box, i: usize, bits: u16) void {
+        \\    b.items[i] = @bitCast(bits);
+        \\}
+        \\export fn start() u16 {
+        \\    var b: Box = .{ .items = @splat(.{ .value = 2, .flag = false }) };
+        \\    set(&b, 1, 0x8007);
+        \\    return if (b.items[1].flag) b.items[1].value - b.items[0].value else 0;
+        \\}
+    , "start", 5);
+}
+
 test "partial packed initialization preserves source order and omitted defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

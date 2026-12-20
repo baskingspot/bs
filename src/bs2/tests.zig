@@ -3797,6 +3797,28 @@ test "while without mutable locals selects a scalar exit and types earlier liter
     if (native) try execute(image, .{ .exited = 69 });
 }
 
+test "while result from orelse break and labeled else" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn dec(n: usize) ?usize { return if (n == 0) null else n - 1; }
+        \\fn pick(n: usize) usize {
+        \\    var limit = n;
+        \\    var i: usize = 0;
+        \\    const result = while (i != 2) {
+        \\        limit = dec(limit) orelse break 1;
+        \\        i += 1;
+        \\    } else done: {
+        \\        const left = limit + 3;
+        \\        i += 1;
+        \\        break :done left;
+        \\    };
+        \\    return result * 10 + i;
+        \\}
+        \\export fn start() usize { return pick(1) + pick(4); }
+    , "start", 64);
+}
+
 test "while results keep the enum declaration and tag width across break and else" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

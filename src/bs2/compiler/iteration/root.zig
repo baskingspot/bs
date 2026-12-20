@@ -349,7 +349,12 @@ pub fn exhaustionReturn(tree: Ast, zir: Zir, baseline: Node, target: Inst.Index,
 /// with other effects must instead keep its entire body, including defers.
 pub fn valueFallback(tree: Ast, zir: Zir, other: Node, loop: Inst.Index, exit: Inst.Index) ?Inst.Ref {
     const z: Reader = .{ .zir = zir };
-    _ = singleAction(tree, other) orelse return null;
+    if (singleAction(tree, other) == null) {
+        const operand = z.breakOperand(exit, loop) orelse return null;
+        const block = operand.toIndex() orelse return null;
+        if (z.tag(block) != .block or !tree.isTokenPrecededByTags(tree.nodeMainToken(ungroup(tree, other)), &.{ .identifier, .colon })) return null;
+        return operand;
+    }
     if (z.tag(exit) == .@"unreachable") return .unreachable_value;
     if (z.tag(exit) == .panic) {
         const message = z.data(exit).un_node.operand.toIndex() orelse return null;

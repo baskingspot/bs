@@ -41344,7 +41344,7 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
         var parent: Inst.Index = .main_struct_inst;
         var symbol: []const u8 = undefined;
-        const index = blk: {
+        const index: ?usize = blk: {
             if (record.inst == .main_struct_inst) {
                 symbol = file.path;
                 break :blk p.decls.getIndex(name) orelse return error.MissingMember;
@@ -41356,7 +41356,11 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
                     // enclosing declaration while @This() binds to record.inst.
                     var stack: [64]Inst.Index = undefined;
                     const chain = namespace.ancestry(&p.zir, .main_struct_inst, record.inst, &stack, .lexical) orelse return error.UnknownNamespace;
-                    const id = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), chain[0]) orelse return error.UnknownNamespace;
+                    const id = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), chain[0]) orelse {
+                        // A file-level field has no declaration to recheck on edits.
+                        symbol = file.path;
+                        break :blk null;
+                    };
                     const root = p.decls.getIndex(p.zir.nullTerminatedString(id)) orelse return error.MissingMember;
                     symbol = file.symbols[root];
                     break :blk root;
@@ -41383,7 +41387,7 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
             break :blk root;
         };
         // Layout alone cannot guard a folded initializer across edits.
-        if (file == s.file) try s.reads.append(s.arena, .declSource(p, index)) else try s.visit(&.{});
+        if (file == s.file and index != null) try s.reads.append(s.arena, .declSource(p, index.?)) else try s.visit(&.{});
         return try s.selfRecordConstant(record.inst, decl, .{ .file = file, .record = record, .symbol = symbol, .parent = parent }) orelse error.TypeMismatch;
     }
     const decl = try s.localMember(local orelse return error.UnsupportedExpression, name);
@@ -63853,13 +63857,32 @@ const LoopValue = struct {
                 try s.beginElse(split);
             } else {
                 const pending = s.early_returns.items.len;
-                const value = try v.arm(s, operand);
+                const p = &s.file.program;
+                var buf: [2]Ast.Node.Index = undefined;
+                const statements = if (operand.toIndex()) |i| switch (p.tag(i)) {
+                    .block => p.tree.blockStatements(&buf, p.data(i).pl_node.src_node.toAbsolute(s.baseline)),
+                    else => null,
+                } else null;
+                const incoming = s.variables;
+                const value = if (statements) |body| blk: {
+                    // A labeled else can update loop variables only on exhaustion.
+                    s.variables = try incoming.clone(s.arena);
+                    break :blk try v.join(s, try s.scopedValueBlock(operand.toIndex().?, body, v.depth + 1));
+                } else try v.arm(s, operand);
                 const ty = v.ty orelse return error.UnsupportedExpression;
                 if (pending == s.early_returns.items.len) {
                     const yes = try s.endArm(value);
                     try s.beginElse(split);
-                    v.ref = try s.merge(split, yes, try s.endArm(param), ty.storage());
+                    const no = try s.endArm(param);
+                    if (statements != null) {
+                        const left = s.variables;
+                        s.variables = incoming;
+                        var plan = try assignment_join.plan(incoming, left, incoming);
+                        try s.mergeDefinitions(split, yes, no, &plan, &.{.{ value, param }});
+                    }
+                    v.ref = try s.merge(split, yes, no, ty.storage());
                 } else {
+                    if (statements != null) return error.UnsupportedBody;
                     // Only exhaustion evaluates the fallback. Carry its inline
                     // return past the break join before resuming it.
                     s.values.items[param].width = ty.storage();
