@@ -5774,7 +5774,13 @@ pub const Factory = struct {
     fn capturedPointer(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref, resolver: anytype) !Result {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
-        const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
+        const arg: Argument = blk: {
+            if (@TypeOf(resolver) != @TypeOf(null)) if (f.parent) |parent| {
+                if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), elem)) |name|
+                    break :blk .{ .type_arg = try resolver.factoryAlias(parent, name) };
+            };
+            break :blk try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
+        };
         if (ptr.passing == .many or ptr.passing == .mutable_many) {
             return .{ .slice = .{ .elem = try capturedElement(arg), .passing = ptr.passing } };
         }
@@ -9555,13 +9561,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     if (try p.resultRecord(ptr.elem, resolver, context)) |r|
                         return .{ .slice = .{ .elem = .{ .record = r }, .passing = ptr.passing } };
                 }
-                if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and (named or qualified) and ptr.passing == .slice) {
+                if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and (named or qualified) and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                     const child = try resolver.signatureType(ptr.elem);
                     if (child == .enum_type) {
                         _ = try child.enum_type.runtimeTag();
-                        return .{ .slice = .{ .elem = .{ .enumeration = child.enum_type }, .passing = .slice } };
+                        return .{ .slice = .{ .elem = .{ .enumeration = child.enum_type }, .passing = ptr.passing } };
                     }
-                    if (!named or child != .union_type) return error.UnsupportedSignature;
+                    if (ptr.passing != .slice or !named or child != .union_type) return error.UnsupportedSignature;
                     const elem = try resolver.unionElementType(child.union_type.file, child.union_type.owner);
                     return .{ .slice = .{ .elem = elem, .passing = .slice } };
                 }

@@ -9256,8 +9256,12 @@ const ScalarWalk = struct {
     remaining: usize = 4096,
 
     fn lexical(s: *const Sema) ScalarWalk {
-        const e = s.caller.enclosing orelse return .{};
-        if (e.factory) |f| return .specialization(s.file, f);
+        return .scoped(s.file, s.caller.enclosing);
+    }
+
+    fn scoped(file: *const Files.File, enclosing: ?Program.Enclosing) ScalarWalk {
+        const e = enclosing orelse return .{};
+        if (e.factory) |f| return .specialization(file, f);
         return .{ .container = e.container() };
     }
 
@@ -17608,7 +17612,7 @@ const NamedParams = struct {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
-        var walk: ScalarWalk = .{ .container = if (params.enclosing) |e| e.container() else null };
+        var walk: ScalarWalk = .scoped(params.file, params.enclosing);
         const bound = try s.bindConstant(params.file, path, &walk, null);
         const value = try s.resolveScalar(bound, &walk, 0);
         if (value != .integer) return error.TypeMismatch;
@@ -34088,7 +34092,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     if (runtime_many) {
         if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
     }
-    if (!column and (elem == .slice or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
+    const enum_slice = elem == .enumeration and mode.isSlice() and s.evaluation.depth == 0 and source == .sequence and source.sequence.elem.same(.byte);
+    if (!column and !enum_slice and (elem == .slice or elem == .enumeration or (elem == .union_storage and elem.union_storage.ordinary_file != null))) {
         if (!runtime_many or source.slice_ptr.local_storage or !source.slice_ptr.elem.same(.byte)) return error.UnsupportedExpression;
     }
     if (elem == .record and elem.record.hasBorrow(.any)) {

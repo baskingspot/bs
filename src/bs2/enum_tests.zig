@@ -404,6 +404,22 @@ test "qualified enum slice results retain their stride and tag identity" {
     , "start", 42);
 }
 
+test "a mutable qualified enum slice writes through its byte view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u8) { first = 13, second = 42, _ }; };
+        \\fn view(bytes: []u8) []Node.Index { return @ptrCast(bytes); }
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 13, 7, 19 };
+        \\    const indices = view(data[0..2]);
+        \\    indices[1] = .second;
+        \\    if (indices[0] != .first or indices.len != 2 or data[2] != 19) return 0;
+        \\    return data[1];
+        \\}
+    , "start", 42);
+}
+
 test "a type switch returning an enum keeps the selected capture" {
     var s = Session.init(gpa);
     defer s.deinit();

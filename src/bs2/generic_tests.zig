@@ -134,6 +134,33 @@ test "factory method result initializes a nested field" {
     , "start", 42);
 }
 
+test "nested method returns a slice of the enclosing factory's computed integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Pool(comptime bits: usize) type {
+        \\    return struct {
+        \\        const Size = @Int(.unsigned, bits);
+        \\        const Header = struct {
+        \\            data: [2]u16,
+        \\            fn sizes(h: *Header) []Size { return h.data[0..]; }
+        \\        };
+        \\        fn read(_: @This()) usize {
+        \\            var h = Header{ .data = .{ 17, 25 } };
+        \\            const sizes = h.sizes();
+        \\            return sizes[0] + sizes[1];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const pool: Pool(width) = .{};
+        \\    return pool.read();
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nconst width = 16;", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst width = 15;", "start"));
+}
+
 test "pointer result of a nested factory member keeps the enclosing specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -318,10 +345,12 @@ test "factory nested method captures the index type and result array length" {
         \\                return &self.n;
         \\            }
         \\        };
+        \\        fn read(ptr: *[bound]usize) usize {
+        \\            return ptr.len * 10 + ptr[1];
+        \\        }
         \\        fn run(_: @This()) usize {
         \\            var e: Entry = undefined;
-        \\            const ptr = e.data(1, .last);
-        \\            return ptr.len * 10 + ptr[1];
+        \\            return read(e.data(1, .last));
         \\        }
         \\    };
         \\}
