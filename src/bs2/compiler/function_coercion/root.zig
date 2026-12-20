@@ -5,6 +5,11 @@ const std = @import("std");
 
 const Function = @import("names").Function;
 
+pub fn alignmentNote(arena: std.mem.Allocator, actual: usize, wanted: usize) !?[]const u8 {
+    if (actual >= wanted) return null;
+    return try arena.print("pointer alignment '{d}' cannot cast into pointer alignment '{d}'", .{ actual, wanted });
+}
+
 pub const Comparison = struct {
     wanted: Function,
     actual: Function,

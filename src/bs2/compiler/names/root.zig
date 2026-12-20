@@ -237,6 +237,11 @@ pub const Function = struct {
     inferred_from: ?[]const u8 = null,
     result: []const u8,
 
+    pub fn pointerPrefix(arena: Allocator, alignment: ?std.mem.Alignment) ![]const u8 {
+        const a = alignment orelse return "*const ";
+        return arena.print("*align({d}) const ", .{a.toByteUnits()});
+    }
+
     pub fn spell(f: Function, arena: Allocator) ![]const u8 {
         var out: Io.Writer.Allocating = .init(arena);
         const w = &out.writer;

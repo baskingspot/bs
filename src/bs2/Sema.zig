@@ -26786,9 +26786,10 @@ fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: 
     }
     if (use == .check) {
         const params = try s.callbackParams(use.check.signature);
-        if (use.check.signature.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
         if (named.unsupportedCallback()) return error.TypeMismatch;
-        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false)) {
+        if (use.check.signature.codeAlignmentBytes() > info.signature.codeAlignmentBytes() or
+            !try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false))
+        {
             try s.callbackMismatch(use.check.operand, use.check.signature, &info.signature);
             return error.TypeMismatch;
         }
@@ -33692,7 +33693,7 @@ fn functionElement(s: *Sema, operand: Inst.Ref, expected: *const FunctionType, p
         if (p.tree.nodeTag(bound.decl.src_node) != .fn_decl) return error.ExpectedFunction;
         if (bound.decl.linkage == .@"export") {
             const sig = try s.declSignature(bound);
-            try s.functionMismatch(operand.toIndex().?, expected, try s.callbackPrototype(&sig), false);
+            try s.functionMismatch(operand.toIndex().?, expected, try s.callbackPrototype(&sig), null);
             return error.UnsupportedSignature;
         }
         break :blk try s.fileCallback(bound);
@@ -68065,10 +68066,12 @@ fn callbackMismatch(s: *Sema, operand: Inst.Ref, expected: *const Program.Signat
     const i = operand.toIndex() orelse return;
     const dst = s.callbackPrototype(expected) catch |err| return if (err == error.OutOfMemory) err else {};
     const src = s.callbackPrototype(actual) catch |err| return if (err == error.OutOfMemory) err else {};
-    try s.functionMismatch(i, dst, src, true);
+    try s.functionMismatch(i, dst, src, .{ .wanted = expected, .actual = actual });
 }
 
-fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actual: *const FunctionType, indirect: bool) !void {
+const CallbackPointers = struct { wanted: *const Program.Signature, actual: *const Program.Signature };
+
+fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actual: *const FunctionType, pointers: ?CallbackPointers) !void {
     const p = &s.file.program;
     if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return;
     const scratch = s.evaluation.scratch;
@@ -68086,13 +68089,21 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
             break;
         }
     }
-    const note = try comparison.note(scratch) orelse return;
+    const alignment_note = if (pointers) |ptr|
+        try function_coercion.alignmentNote(scratch, ptr.actual.codeAlignmentBytes(), ptr.wanted.codeAlignmentBytes())
+    else
+        null;
+    const note = alignment_note orelse try comparison.note(scratch) orelse return;
     const from = try comparison.actual.spell(s.arena);
     const to = try comparison.wanted.spell(s.arena);
-    const prefix: []const u8 = if (indirect) "*const " else "";
-    const span = p.tree.tokenToSpan(p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline)));
-    s.report(s.file, span, .{ .lowering = try scratch.print("expected type '{s}{s}', found '{s}{s}'", .{ prefix, to, prefix, from }) });
-    if (indirect) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
+    const dst_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.wanted.code_alignment) else "";
+    const src_prefix = if (pointers) |ptr| try names.Function.pointerPrefix(scratch, ptr.actual.code_alignment) else "";
+    // AstGen folds &name into a decl_ref located at the identifier.
+    const ident = p.data(i).str_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
+    const start = if (p.tag(i) == .decl_ref and ident > 0 and p.tree.tokenTag(ident - 1) == .ampersand) ident - 1 else ident;
+    const span = p.tree.tokensToSpan(start, ident, start);
+    s.report(s.file, span, .{ .lowering = try scratch.print("expected type '{s}{s}', found '{s}{s}'", .{ dst_prefix, to, src_prefix, from }) });
+    if (pointers != null and alignment_note == null) try s.addNote(&s.diagnostic.?, s.file, span, try scratch.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
     try s.addNote(&s.diagnostic.?, s.file, span, note);
 }
 
@@ -68100,7 +68111,7 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
     const actual = try s.functionType(.{ .returned = key });
     if (try expected.same(actual.*, s, i)) return key;
     return s.functionView(key, expected, actual, i) catch |err| {
-        if (err == error.TypeMismatch) try s.functionMismatch(i, expected, actual, false);
+        if (err == error.TypeMismatch) try s.functionMismatch(i, expected, actual, null);
         return err;
     };
 }

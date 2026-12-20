@@ -1242,6 +1242,29 @@ test "callback equality weakens alignment without changing the inferred address 
     if (native) try execute(image, .{ .exited = 7 });
 }
 
+test "callback alignment diagnostics point at the address or implicit argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\comptime { _ = @as(*align(2) const fn () u8, &leaf); }
+        \\fn take(p: *align(8) const fn () u8) u8 { return p(); }
+        \\export fn start() u8 { return take(leaf); }
+    ;
+    inline for (.{ "1", "4" }, .{ "2", "8" }, .{ "&leaf", "leaf" }) |actual, wanted, site| {
+        const source = "fn leaf() align(" ++ actual ++ ") u8 { return 42; }\n" ++ body;
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("expected type '*align(" ++ wanted ++ ") const fn () u8', found '*align(" ++ actual ++ ") const fn () u8'", d.reason.lowering);
+        try testing.expectEqual(std.mem.findLast(u8, source, site).?, d.span.main);
+        try testing.expectEqualStrings(site, source[d.span.start..d.span.end]);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqual(d.span, d.notes[0].span);
+        try testing.expectEqualStrings("pointer alignment '" ++ actual ++ "' cannot cast into pointer alignment '" ++ wanted ++ "'", d.notes[0].message);
+    }
+    try checkSource(&s, "fn leaf() align(8) u8 { return 42; }\n" ++ body, "start", 42);
+}
+
 test "callback alignment cannot increase implicitly or change the prototype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
