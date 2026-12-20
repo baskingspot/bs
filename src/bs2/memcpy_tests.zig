@@ -189,7 +189,7 @@ test "a local descriptor table can split caller storage but cannot publish a loc
     try testing.expectError(error.UnsupportedBody, s.begin(repeat ++ local ++ result, "start"));
 }
 
-test "factory slice append copies a tagged byte view but rejects mutable payloads" {
+test "factory slice append copies plain records and checks borrowed payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
     const api =
@@ -227,6 +227,40 @@ test "factory slice append copies a tagged byte view but rejects mutable payload
     try tests.checkFiles(&s, &files, "start", 44);
     files[0].bytes = root ++ "const Rule = union(enum) { offset: i64, expression: []u8 };";
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+
+    const head =
+        \\const api = @import("api.zig");
+        \\const State = struct { list: api.List(Item) };
+        \\const Raw = struct { items: []Item };
+        \\fn copy(s: *State, items: []const Item) void { s.list.append(items); }
+    ;
+    files[0].bytes = head ++
+        \\const Key = enum(u32) { a = 9, b = 301 };
+        \\const Item = extern struct { key: Key, n: u32 };
+        \\export fn start() u32 {
+        \\    var dst: [2]Item = undefined;
+        \\    var raw: Raw = .{ .items = dst[0..1] };
+        \\    var src = [_]Item{.{ .key = .b, .n = 71 }};
+        \\    copy(@ptrCast(&raw), &src);
+        \\    return @backingInt(dst[1].key) + dst[1].n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 372);
+    files[0].bytes = head ++
+        \\const Item = struct { text: []const u8 };
+        \\fn escape(s: *State) void {
+        \\    var buf = [_]u8{71};
+        \\    var src = [_]Item{.{ .text = &buf }};
+        \\    copy(s, &src);
+        \\}
+        \\export fn start() u8 {
+        \\    var dst: [2]Item = undefined;
+        \\    var raw: Raw = .{ .items = dst[0..1] };
+        \\    escape(@ptrCast(&raw));
+        \\    return dst[1].text[0];
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
 }
 
 test "external byte storage relocates a record with an opaque optional error payload" {

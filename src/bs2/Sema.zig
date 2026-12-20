@@ -48749,7 +48749,10 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
                 }
                 const info = try s.incompleteElementLayout(seq.*);
                 const record = try info.layout.materialize(s, info.ns, .value);
-                if (!record.readOnlyBytes()) return error.UnsupportedBody;
+                if (!record.readOnlyBytes()) for (record.fields) |field| switch (field.ty) {
+                    .scalar, .tag => {},
+                    else => return error.UnsupportedBody,
+                };
                 seq.elem = .{ .record = record };
             }
             break :blk seq.elem;
