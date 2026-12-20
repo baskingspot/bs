@@ -786,6 +786,9 @@ test "assignment diagnoses the immutable destination, not the binding of a writa
         .{ "var buf: []const u8 = \"abc\";", "buf[1]", " = 3;", 4 },
         .{ "const x: u8 = 2; const p = &x;", "p.*", " = 3;", 2 },
         .{ "var p = &@as(u32, 2);", "p.*", " = 3; _ = &p;", 2 },
+        .{ "var p = &false;", "p.*", " = true; _ = &p;", 2 },
+        .{ "var p = &@returnAddress();", "p.*", " = 1; _ = &p;", 2 },
+        .{ "var p = &S{ .n = 2 };", "p.n", " = 3;", 2 },
     }) |case| {
         const source = prefix ++ case[0] ++ "\n" ++ case[1] ++ case[2] ++ " return 0; }";
         if (s.begin(source, "start")) return error.ExpectedDiagnostic else |err| switch (err) {

@@ -2136,12 +2136,18 @@ test "direct imports check each alias and diagnose the defining file after rollb
         .{ "const n: u8 = 256;", error.OutOfRange },
         .{ "const n = true;", error.TypeMismatch },
         .{ "const n = answer;", error.ExpressionTooDeep },
-        .{ "var n: u8 = 21;", error.UnsupportedExpression },
+        .{ "var n: u8 = 21;", error.RuntimeArgument },
     }) |bad| {
         const bytes = try gpa.printSentinel(body ++ "{s}", .{bad[0]}, 0);
         defer gpa.free(bytes);
         try testing.expectError(bad[1], s.beginFiles(&.{ root, .{ .path = "lib.zig", .bytes = bytes } }, "main"));
         try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+        if (bad[1] == error.RuntimeArgument) {
+            const d = s.diagnostic.?;
+            try testing.expectEqualStrings("n", bytes[d.span.start..d.span.end]);
+            try testing.expectEqual(1, d.location.line);
+            try testing.expectEqual(64, d.location.column);
+        }
     }
     const restored = try s.compileFiles(&.{ root, ok }, "main");
     defer gpa.free(restored);

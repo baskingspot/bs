@@ -1955,7 +1955,10 @@ test "root constant checks survive failed edits and reject effects" {
     var s = Session.init(gpa);
     defer s.deinit();
     gpa.free(try s.compile(body ++ "const value: i8 = -128;", "main"));
-    try testing.expectError(error.UnsupportedExpression, s.compile(body ++ "var state: i8 = -128; const value = state;", "main"));
+    try testing.expectError(error.RuntimeArgument, s.compile(body ++ "var state: i8 = -128; const value = state;", "main"));
+    try testing.expectEqualStrings("unable to resolve comptime value", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(37, s.diagnostic.?.location.column);
     try testing.expectError(error.OutOfRange, s.compile(body ++ "const value: i8 = -129;", "main"));
     try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
     try testing.expectEqual(2, s.diagnostic.?.location.line);

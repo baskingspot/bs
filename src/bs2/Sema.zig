@@ -3863,6 +3863,14 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     return true;
                 }
                 if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
+                if (mutableGlobal(p, aggregate.Stores.destination(&p.zir, i))) {
+                    // Result-location initialization writes each component directly.
+                    const first = aggregate.Stores.components(&p.zir, i)[0];
+                    const node = p.data(first).pl_node.src_node.toAbsolute(s.baseline);
+                    try s.runtimeOperation(s.file, node, tree.nodeToSpan(node));
+                    try s.comptimeReason(s.caller, s.baseline);
+                    return error.RuntimeArgument;
+                }
                 try s.assignAggregate(i, &components);
             },
             .set_runtime_safety => try s.checkRuntimeSafety(i, stmt),
@@ -6582,6 +6590,9 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
                 else => {},
             };
         }
+        // Coercion errors take precedence over requiring a constant value.
+        if (!s.replaying and s.diagnostic == null and (err == error.ExpectedName or err == error.UnsupportedExpression or err == error.RuntimeArgument))
+            try s.checkRuntimeInitializer(bound);
         return err;
     } else null;
     if (storage) |g| if (owner == null and g.ty == .record and g.storage == .direct) {
@@ -15535,7 +15546,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
     }
     const bound = try s.bindConstant(s.file, target, &walk, expr);
-    if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) try comptime_reference.check(s, bound.file, bound.decl);
+    if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) {
+        if (bound.index) |index| try s.checkRuntimeInitializer(bound.file.declaration(index));
+        try comptime_reference.check(s, bound.file, bound.decl);
+    }
     if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
         if (try s.fileExtern(index, 0)) |value| {
             try s.visit(walk.reached.items);
@@ -16140,12 +16154,28 @@ fn runtimeBinding(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index) !bool {
 
 fn runtimeDeclValue(owner: Files.Decl, ref: Inst.Ref) !bool {
     const p = &owner.file.program;
-    if (p.tag(ref.toIndex() orelse return false) != .decl_val) return false;
-    return switch (try owner.lookup(try p.declName(ref))) {
-        .file => |idx| p.decls.values()[idx].kind == .@"var",
-        .sibling => |idx| p.zir.getDeclaration(idx).kind == .@"var",
-        .missing => false,
+    const tag = p.tag(ref.toIndex() orelse return false);
+    if (tag != .decl_val and tag != .decl_ref) return false;
+    const decl = switch (try owner.lookup(try p.declName(ref))) {
+        .file => |idx| p.decls.values()[idx],
+        .sibling => |idx| p.zir.getDeclaration(idx),
+        .missing => return false,
     };
+    // Static storage has a link-time address even when its contents can
+    // change. A thread-local address also depends on the executing thread.
+    return if (tag == .decl_ref) decl.is_threadlocal else decl.kind == .@"var";
+}
+
+fn checkRuntimeInitializer(s: *Sema, owner: Files.Decl) !void {
+    const p = &owner.file.program;
+    const body = owner.decl.value_body orelse return;
+    const value = p.result(body) catch return;
+    if (!try runtimeDeclValue(owner, value)) return;
+    const variable = p.tree.fullVarDecl(owner.decl.src_node) orelse return;
+    const node = variable.ast.init_node.unwrap() orelse return;
+    s.report(owner.file, p.tree.nodeToSpan(node), .{ .lowering = "unable to resolve comptime value" });
+    try s.comptimeReason(owner, node);
+    return error.RuntimeArgument;
 }
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
@@ -26866,7 +26896,14 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         .local_storage = false,
                     } };
                 };
-                if (pointerInitializer(p, operand) == .void_value) return .{ .field_address = .{
+                const initial = pointerInitializer(p, operand);
+                if (initial == .bool_true or initial == .bool_false) return .{ .scalar_ptr = .{
+                    .ty = .boolean,
+                    .ptr = try s.integerLiteralAddress(byte, @intFromBool(initial == .bool_true)),
+                    .writable = false,
+                    .local_storage = false,
+                } };
+                if (initial == .void_value) return .{ .field_address = .{
                     .elem = .{ .scalar = .void_value },
                     .ptr = try s.stackScalar(.void_value, null, 1),
                     .writable = false,
@@ -32682,7 +32719,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         if (slot.elem != .scalar or slot.elem.scalar != .integer or slot.field_alignment != null or slot.sentinel_bits != null) return error.UnsupportedSignature;
         value = .{ .field_address = .{ .ptr = slot.slot, .elem = .{ .address = .init(slot.elem.scalar.integer, slot.passing) }, .writable = true, .local = true } };
     }
-    if (value == .pointer or (value == .field_address and value.field_address.elem == .address) or (value == .incomplete_pointer and !value.incomplete_pointer.optional and value.incomplete_pointer.base == null)) {
+    if (value == .pointer or value == .scalar_ptr or (value == .field_address and value.field_address.elem == .address) or (value == .incomplete_pointer and !value.incomplete_pointer.optional and value.incomplete_pointer.base == null)) {
         const ptr = try FieldAddress.fromLocal(value);
         const cursor = try s.newCursor(ptr.elem, .forSingle(ptr.writable, ptr.is_volatile), false);
         cursor.field_alignment = ptr.alignment;
@@ -34903,7 +34940,7 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
         const initial = pointerInitializer(p, p.data(i).un_tok.operand);
         // AstGen can fold @as of an integer into a typed static ref.
         if (initial.toIndex()) |inst| {
-            if (p.tag(inst) != .as_node) return null;
+            if (p.tag(inst) != .as_node and !(p.tag(inst) == .extended and p.data(inst).extended.opcode == .ret_addr)) return null;
         } else {
             _ = p.integer(initial) catch return null;
         }
@@ -35207,6 +35244,10 @@ fn viewFacts(dst: Program.Result.Slice, len: ?u32) pointer_type.Peers.Peer {
     };
 }
 
+fn singleConversionType(s: *Sema, dst: Program.Result.Single) !Conversion.Type {
+    return s.conversionType(dst.child, .{ .kind = .single, .writable = dst.writable, .alignment = dst.alignment, .is_volatile = dst.is_volatile, .allow_zero = dst.allow_zero });
+}
+
 fn singleConversion(s: *Sema, site: Inst.Index, arg: Inst.Ref, depth: u32, dst: Program.Result.Single) !Local {
     if (s.evaluation.depth != 0) if (PointerCast.alignOperand(&s.file.program, arg)) |operand| {
         if (try s.findLocal(operand)) |value| if (value == .target_address) {
@@ -35239,7 +35280,7 @@ fn singleConversion(s: *Sema, site: Inst.Index, arg: Inst.Ref, depth: u32, dst: 
             return s.typeDiagnostic(site_node, "expected pointer type, found '{s}'", .{s.typeSpelling(ty) catch return err}, &.{});
         };
         if (rejected.ref != arg) return err;
-        const to = s.conversionType(dst.child, .{ .kind = .single, .writable = dst.writable, .alignment = dst.alignment, .is_volatile = dst.is_volatile, .allow_zero = dst.allow_zero }) catch return err;
+        const to = s.singleConversionType(dst) catch return err;
         if (err == error.OutOfRange) {
             if (rejected.value.isC() and !dst.allow_zero and s.knownInt(.typed(usize_type, rejected.value.slice_ptr.ptr)) == 0) {
                 s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("null pointer casted to type '{s}'", .{try to.name(s.arena)}) });
@@ -54605,6 +54646,8 @@ fn immutableDestination(s: *Sema, dest: Inst.Ref) bool {
             .missing => false,
         },
         .field_ptr => blk: {
+            if (s.localProjection(dest)) |projection| if (projection.obj == .record_pointer_slot)
+                break :blk !projection.obj.record_pointer_slot.writable(projection.base);
             const field = (s.recordProjection(dest) catch return false) orelse return false;
             break :blk !field.record.writable(referenceBase(p, field.base));
         },
@@ -62777,7 +62820,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 if (value.enum_slot.local_storage) return error.UnsupportedBody;
                 break :blk ptr;
             }
-            const value = try s.singleOperand(ref, single, depth);
+            const value = s.singleOperand(ref, single, depth) catch |err| {
+                if (err != error.TypeMismatch or s.diagnostic != null) return err;
+                const from = try PointerMismatch.constantAddress(s, ref) orelse return err;
+                const to = s.singleConversionType(single) catch return err;
+                return s.explainPointer(node, .{ .from = from, .to = to }, null, err);
+            };
             // The return register carries interpreter pointers without a provenance tag.
             if (value == .target_address) return error.RuntimeArgument;
             if (single.child.scalar != .integer) {

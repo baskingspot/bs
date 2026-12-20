@@ -162,6 +162,54 @@ test "constant record table constructors charge one branch per call" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ tests.repeat(row, 1000) ++ tail, "start"));
 }
 
+test "constant references distinguish a static address from its contents and a thread address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const storage = "var cell: u8 = 42;\n";
+    const read = "const ref = &cell;\nexport fn start() u8 { return ref.*; }";
+    try tests.checkSource(&s, storage ++ read, "start", 42);
+    inline for (.{
+        storage ++ "const copy = cell;\nexport fn start() u8 { return copy; }",
+        "threadlocal " ++ storage ++ read,
+        "threadlocal " ++ storage ++ "threadlocal var ref: *u8 = &cell;\nexport fn start() u8 { return ref.*; }",
+    }) |source| {
+        try testing.expectError(error.RuntimeArgument, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("unable to resolve comptime value", d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqualStrings("initializer of container-level variable must be comptime-known", d.notes[0].message);
+    }
+    try tests.checkSource(&s, storage ++ read, "start", 42);
+}
+
+test "constant references preserve the literal child type through a global alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tail = " = 42; const ref = &n; fn get() *const u8 { return ref; } export fn start() u8 { return get().*; }";
+    try testing.expectError(error.TypeMismatch, s.begin("const n" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '*const u8', found '*const comptime_int'", d.reason.lowering);
+    try testing.expectEqualStrings("function return type declared here", d.notes[1].message);
+    try tests.checkSource(&s, "const n: u8" ++ tail, "start", 42);
+}
+
+test "comptime store into global record fails at the first field value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Pair = struct { x: u8, y: u8 };
+        \\var pair: Pair = undefined;
+        \\comptime { pair = .{ .y = 17, .x = 23 }; }
+        \\export fn start() u8 { return 0; }
+    ;
+    try testing.expectError(error.RuntimeArgument, s.begin(source, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("17", source[d.span.start..d.span.end]);
+    try testing.expectEqualStrings("operation is runtime due to this operand", d.notes[0].message);
+    try testing.expectEqualStrings("'comptime' keyword forces comptime evaluation", d.notes[1].message);
+}
+
 test "comptime store follows the executed pointer and both suspended calls" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -150,6 +150,30 @@ fn mismatch(s: *Sema, node: Ast.Node.Index, dest: Inst.Ref, arg: Inst.Ref) !bool
     return true;
 }
 
+// A literal has no runtime storage. Taking its address preserves the
+// comptime child type even if a later use demands a fixed-width integer.
+pub fn constantAddress(s: *Sema, ref: Inst.Ref) !?Conversion.Type {
+    const p = &s.file.program;
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const found = try s.caller.lookup(try p.declName(ref));
+    if (found != .file) return null;
+    const alias = p.decls.values()[found.file];
+    if (alias.type_body != null) return null;
+    const ptr = try p.staticPointer(alias) orelse return null;
+    const child = p.decls.get(p.declName(ptr.address) catch return null) orelse return null;
+    const scalar = p.scalarInit(child, null) catch return null;
+    if (scalar.ty) |ty| if (!ty.is(.comptime_int_type)) return null;
+    switch (scalar.operand) {
+        .zero, .one, .negative_one => {},
+        else => {
+            var i = scalar.operand.toIndex() orelse return null;
+            if (p.tag(i) == .negate) i = p.data(i).un_node.operand.toIndex() orelse return null;
+            if (p.tag(i) != .int and p.tag(i) != .int_big) return null;
+        },
+    }
+    return .{ .ptr = .{ .kind = .single, .writable = false }, .elem = "comptime_int", .natural = 1 };
+}
+
 pub fn call(s: *Sema, i: Inst.Index) !bool {
     const p = &s.file.program;
     if (p.tag(i) != .call) return false;
