@@ -8281,6 +8281,10 @@ pub const Signature = struct {
     }
 
     pub fn typeArgument(sig: *const Signature, param: generic.Parameter) bool {
+        if (param.ty == .type_of and !param.optional) return switch (sig.instance[param.ty.type_of]) {
+            .type_arg, .record_type, .record_pointer_type, .inline_struct, .inline_enum, .inline_union, .factory_type, .inline_callback_type => true,
+            else => false,
+        };
         return param.isTypeArgument() or (param.ty == .parameter and sig.boundToType(param.ty.parameter));
     }
 

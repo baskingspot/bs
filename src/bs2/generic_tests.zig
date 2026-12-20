@@ -713,6 +713,19 @@ test "instantiation diagnostics check use of types returned by captured union me
     try testing.expectEqual(9, d.location.line);
 }
 
+test "dependent TypeOf parameters bind distinct type values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn widths(expected: anytype, actual: @TypeOf(expected)) u32 {
+        \\    return 10 * @bitSizeOf(expected) + @bitSizeOf(actual);
+        \\}
+        \\export fn start() u32 {
+        \\    return widths(enum(u3) { a }, enum(u5) { b }) + widths(u4, u7);
+        \\}
+    , "start", 82);
+}
+
 test "instantiation diagnostics point to the dependent parameter before ABI erasure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
