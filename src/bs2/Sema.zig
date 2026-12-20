@@ -39552,6 +39552,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 const p = &s.file.program;
                 const initializer = init_field.operand.toIndex() orelse return error.UnsupportedBody;
+                if (info.array_view) |view| {
+                    if (info.underaligned) return error.UnsupportedBody;
+                    if ((try s.initRecordElement(ptr, offset + field.offset, view, init_field.operand, try s.arena.alloc(aggregate.InitField, view.fields.len), stores, depth + 1)).local) return error.UnsupportedBody;
+                    continue;
+                }
                 const child = info.factory orelse return error.UnsupportedBody;
                 if (p.tag(initializer) == .struct_init) {
                     const literal = try s.readStruct(p, initializer);
@@ -39934,13 +39939,15 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 }
                 continue;
             }
-            const child = info.factory orelse info.default_factory orelse return error.UnsupportedBody;
             if (body.len == 2 and owner.tag(body[0]) == .struct_init_empty_result and try owner.result(body) == body[0].toRef()) {
+                const child = info.factory orelse info.default_factory orelse info.array_view orelse return error.UnsupportedBody;
+                if (info.underaligned) return error.UnsupportedBody;
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, child, &.{}, null, depth + 1)) borrows_local = true;
                 initialized += 1;
                 continue;
             }
+            const child = info.factory orelse info.default_factory orelse return error.UnsupportedBody;
             const value = try s.factoryDefault(owner, field, child, depth);
             if (overridden) continue;
             try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
@@ -39996,6 +40003,31 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
             }
             if (!overridden) initialized += 1;
+            continue;
+        }
+        if (field.ty == .array_storage) {
+            const info = try PointerLayout.recordMember(s, record, index);
+            const child = info.element_view orelse return error.UnsupportedBody;
+            const owner = &s.files.by_path.get(record.file).?.program;
+            const body = field.default_body.?;
+            const rhs = (try owner.result(body)).toIndex() orelse return error.UnsupportedBody;
+            if (info.underaligned or owner.tag(rhs) != .splat) return error.UnsupportedBody;
+            const operand = owner.splatOperand(owner.storeOperands(rhs).rhs).toIndex() orelse return error.UnsupportedBody;
+            if (owner.tag(operand) != .struct_init_empty_result) return error.UnsupportedBody;
+            for (body) |step| switch (owner.tag(step)) {
+                .splat_op_result_ty, .struct_init_empty_result, .as_node, .splat, .break_inline => {},
+                else => return error.UnsupportedBody,
+            };
+            if (owner != &s.file.program) try s.visit(&.{});
+            if (overridden) continue;
+            const elem: Program.Element = .{ .record = child };
+            const fill = try s.recordInit(elem, &.{}, null, depth + 1);
+            if (info.array_len != 0) {
+                const dst = try s.fieldPtr(ptr, offset + field.offset);
+                const len = try s.coerce(.{ .literal = info.array_len }, usize_type);
+                try s.storeSplat(.{ .ptr = dst, .len = len, .elem = elem, .array = true }, fill.record.ptr);
+            }
+            initialized += 1;
             continue;
         }
         if (field.ty == .optional_records and !field.ty.optional_records.wrapped) {
@@ -45190,6 +45222,7 @@ const PointerLayout = struct {
         // Inline enum arguments belong to scratch. Use this view only
         // during lowering, never in a saved signature.
         array_view: ?*const Program.Record = null,
+        element_view: ?*const Program.Record = null,
         // Defer the prototype until a load or store demands more than layout.
         callback_alias: ?struct { program: *const Program, child: Inst.Index, optional: bool } = null,
         underaligned: bool = false,
@@ -45216,6 +45249,7 @@ const PointerLayout = struct {
 
         fn namedArrayElement(f: Field, s: *Sema, ns: Files.Namespace, use: NamedUse) anyerror!?Program.Element {
             if (f.underaligned) return error.TypeMismatch;
+            if (f.element_view) |elem| return if (use == .view) .{ .record = elem } else null;
             const file = s.files.by_path.values()[ns.file];
             const array = try file.program.arrayType(f.raw.ty);
             const elem = try namedElement(s, ns, array.elem_type, use) orelse return null;
@@ -45430,7 +45464,7 @@ const PointerLayout = struct {
             var ty = f.value;
             // Callers need the borrow even when they only forward a result.
             // An opaque array can still be initialized to undefined.
-            if (ty == .array_storage) {
+            if (ty == .array_storage and f.element_view == null) {
                 const elem = f.namedArrayElement(s, ns, if (mode == .value) .view else .copy) catch |err| switch (err) {
                     error.OutOfMemory, error.MissingFile => return err,
                     else => null,
@@ -47583,7 +47617,7 @@ const PointerLayout = struct {
 
     // A sibling factory's declaration isn't a file-level symbol. Bind its
     // parameters by ZIR identity, and keep the layout local to this call.
-    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, view: *?*const Program.Record, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const member, const call = try siblingCall(p, ns.container, ref) orelse return null;
@@ -47607,7 +47641,7 @@ const PointerLayout = struct {
             .array => |a| if (a.elem != .scalar) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
-        if (field) |dest| dest.array_view = try layout.materialize(s, child, .value);
+        view.* = try layout.materialize(s, child, .value);
         return layout.layout;
     }
 
@@ -47647,7 +47681,7 @@ const PointerLayout = struct {
                 const specialized = if (order != .auto) null else if (tag == .field_call)
                     try specializedLayout(s, file, walk.container, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
                 else
-                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, &reached);
+                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), &field.array_view, &reached);
                 layout.* = specialized orelse blk: {
                     field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                     break :blk field.factory.?.layout;
@@ -47700,7 +47734,7 @@ const PointerLayout = struct {
                     layout.* = try elem.layout().array(len);
                 } else {
                     // An undefined array of named elements needs only its extent.
-                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, null, &reached);
+                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, &field.element_view, &reached);
                     const elem = specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
                     layout.* = try elem.array(len);
                     field.array_len = len;

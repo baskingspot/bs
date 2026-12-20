@@ -30,6 +30,32 @@ test "a named extern union honors reduced alignment inside an imported record" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "record splats and direct fields initialize each specialized extent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ false, true }) |defaults| {
+        const fields = if (defaults)
+            "slots: [3]Level(2) = @splat(.{}), single: Level(3) = .{},"
+        else
+            "slots: [3]Level(2), single: Level(3),";
+        const init = if (defaults) "" else ".slots = @splat(.{}), .single = .{},";
+        try tests.checkSource(&s, "const Tree = struct {" ++ fields ++
+            \\    mark: u8,
+            \\    fn Level(comptime n: usize) type {
+            \\        return struct { x: [1 << n]u16 = @splat(1) };
+            \\    }
+            \\};
+        ++ "fn make() !Tree { return .{ " ++ init ++ " .mark = 39 }; }" ++
+            \\export fn start() u8 {
+            \\    var v = make() catch return 0;
+            \\    v.mark += 1;
+            \\    const b: [*]const u8 = @ptrCast(&v);
+            \\    return v.mark + b[22] + b[38];
+            \\}
+        , "start", 42);
+    }
+}
+
 test "a partial record copy preserves bytes in both sibling factory specializations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
