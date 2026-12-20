@@ -86248,6 +86248,31 @@ fn switchGuard(s: *Sema, split: ir.Ref, exit: Inst.Index) !void {
     try s.beginElse(split);
 }
 
+const RecordPeers = struct {
+    ty: ?*const Program.Record = null,
+    optional: bool = false,
+    borrows_local: bool = false,
+
+    fn selected(peers: RecordPeers, first_concrete: bool, value: Local) bool {
+        return peers.ty != null or (first_concrete and (value == .optional_record or (value == .record and value.record.borrow == .none)));
+    }
+
+    fn arm(peers: *RecordPeers, s: *Sema, value: Local) !ir.Ref {
+        peers.optional = peers.optional or value != .record;
+        const r = switch (value) {
+            .null_value => return s.coerce(.{ .literal = 0 }, usize_type),
+            .record => |r| r,
+            .optional_record => |r| r,
+            else => return error.TypeMismatch,
+        };
+        if (r.borrow != .none) return error.TypeMismatch;
+        if (peers.ty) |ty| if (!ty.sameType(r.ty)) return error.TypeMismatch;
+        peers.ty = r.ty;
+        peers.borrows_local = peers.borrows_local or r.borrows_local;
+        return s.recordArgument(r);
+    }
+};
+
 fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, context: ArmContext, captured: ?UnionExpression) anyerror!Local {
     var sw = original;
     defer s.endSwitchCapture(sw);
@@ -86315,6 +86340,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var aggregate_join: ?AggregateJoin = null;
     var sequences: PointerPeers = .{};
     var pointers: RecordPointerPeers = .{};
+    var records: RecordPeers = .{};
     var writer: Inst.Ref = .none;
     var local_pointer = false;
     var address_join = if (context == .scalar and arg_type == null)
@@ -86352,6 +86378,11 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
+        if (records.selected(index == nulls, value)) {
+            arm.* = .{ .split = split, .yes = try s.endArm(try records.arm(s, value)) };
+            try s.beginElse(split);
+            continue;
+        }
         if (pointers.address != null or (index == 0 and value == .record and value.record.borrow != .none)) {
             arm.* = .{ .split = split, .yes = try s.endArm(try pointers.arm(s, value)) };
             try s.beginElse(split);
@@ -86549,6 +86580,18 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             break :fallback .{ Program.Scalar{ .optional = .{ .integer = e.tag } }, try s.coerce(.{ .literal = 1 }, usize_type) };
         const fallback = try context.value(s, sw.fallback.result, depth + 1);
         const other = if (has_null) try s.nullPeer(fallback) else fallback;
+        if (records.selected(arms.len == nulls, other)) {
+            if (s.early_returns.items.len != pending) return error.UnsupportedExpression;
+            var ptr = try records.arm(s, other);
+            var it = std.mem.reverseIterator(arms);
+            while (it.next()) |arm| {
+                if (arm.undef) return error.UnsupportedExpression;
+                if (arm.is_null) s.values.items[s.blocks.items[arm.yes].exit.jump.value] = try s.constant(0, usize_type);
+                ptr = try s.merge(arm.split, arm.yes, try s.endArm(ptr), .qword);
+            }
+            const joined: RecordValue = .{ .ty = records.ty.?, .ptr = ptr, .borrows_local = records.borrows_local };
+            return if (records.optional or nulls != 0) .{ .optional_record = joined } else .{ .record = joined };
+        }
         if (record) |ty| {
             if (other != .packed_value or !std.meta.eql(ty.def, other.packed_value.ty.def)) return error.TypeMismatch;
             break :fallback .{ Program.Scalar{ .integer = ty.carrier }, other.packed_value.ref };

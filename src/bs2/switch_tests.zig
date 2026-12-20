@@ -73,6 +73,27 @@ test "returned switch prongs keep deferred actions local to their label" {
     , "start", 2021);
 }
 
+test "switch joins optional records, null and a concrete fallback by nominal identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Mode = enum { a, b, c, d };
+        \\fn maybe(flag: bool) ?R { if (flag) return .{ .n = 10 }; return null; }
+        \\export fn start() u8 { return get(.a, true) + get(.b, true) + get(.c, false) + get(.d, true); }
+        \\fn get(m: Mode, flag: bool) u8 {
+        \\    const r = switch (m) {
+        \\        .a => maybe(flag),
+        \\        .b => null,
+        \\        .c => if (flag) maybe(true) else null,
+        \\        .d =>
+    ;
+    const tail = "{ .n = 20 }, } orelse R{ .n = 1 }; return r.n; }";
+    try tests.checkSource(&s, source ++ " R" ++ tail, "start", 32);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ tail, "start"));
+}
+
 test "switch captures a qualified enum from an optional union slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
