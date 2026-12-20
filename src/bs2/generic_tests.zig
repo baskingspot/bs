@@ -310,18 +310,18 @@ test "a nested extern factory copy preserves a nominal tag" {
     defer s.deinit();
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
-            \\const Value = @import("lib.zig").Cell;
-            \\const Inner = extern struct { state: Value(State), const State = enum(u32) { idle, busy = 42 }; };
-            \\const Outer = struct { inner: Inner };
-            \\fn wrap(arg: Inner) Outer { return .{ .inner = arg }; }
-            \\export fn start() u8 {
-            \\    const o = wrap(.{ .state = .init(.busy) });
-            \\    const bytes: [*]const u8 = @ptrCast(&o);
-            \\    return bytes[0];
-            \\}
+        \\const Value = @import("lib.zig").Cell;
+        \\const Inner = extern struct { state: Value(State), const State = enum(u32) { idle, busy = 42 }; };
+        \\const Outer = struct { inner: Inner };
+        \\fn wrap(arg: Inner) Outer { return .{ .inner = arg }; }
+        \\export fn start() u8 {
+        \\    const o = wrap(.{ .state = .init(.busy) });
+        \\    const bytes: [*]const u8 = @ptrCast(&o);
+        \\    return bytes[0];
+        \\}
         },
         .{ .path = "lib.zig", .bytes =
-            \\pub fn Cell(comptime T: type) type { return extern struct { raw: T, pub fn init(x: T) @This() { return .{ .raw = x }; } }; }
+        \\pub fn Cell(comptime T: type) type { return extern struct { raw: T, pub fn init(x: T) @This() { return .{ .raw = x }; } }; }
         },
     }, "start", 42);
 }

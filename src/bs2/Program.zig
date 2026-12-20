@@ -8938,7 +8938,10 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
     const i = ref.toIndex() orelse return null;
     if (optional) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
         const arg = try c.factory.capture(p, slot);
-        if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return try resolver.enumResult(arg.inline_enum, true);
+        if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) {
+            const captured = try resolver.enumResult(arg.inline_enum, true);
+            return captured;
+        }
         if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice)
             return .{ .optional_slice = Result.fromSlice(arg.type_arg.pointer).slice };
     };

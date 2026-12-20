@@ -69651,7 +69651,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     };
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
     if (named.packed_result) |ty| if (!sig.result.fallible()) return .{ .inline_packed = ty.local(value) };
-    if (named.result) |ty| if (!sig.result.fallible()) return try CallResult.enumResult(s, ty, sig.result, value, output.result_ptr);
+    if (named.result) |ty| if (!sig.result.fallible()) {
+        const captured = try CallResult.enumResult(s, ty, sig.result, value, output.result_ptr);
+        return captured;
+    };
     return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local and !prove_reads, .address_only = result_borrow.address_only, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
 }
 
