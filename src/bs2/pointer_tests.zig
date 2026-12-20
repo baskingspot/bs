@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned record gives an indexed byte cast its pointer field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { word: *u32, bytes: []align(4) u8, bias: u32 = 7 };
+        \\fn make(bytes: []align(4) u8, offset: usize) View {
+        \\    return View{ .word = @ptrCast(
+    ;
+    const tail =
+        \\    ), .bytes = bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [8]u8 align(4) = @splat(0);
+        \\    const view = make(&bytes, 4);
+        \\    view.word.* = 35;
+        \\    return @intCast(view.bias + view.bytes[4]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "@alignCast(&bytes[offset])" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "&bytes[offset]" ++ tail, "start"));
+}
+
 test "generic borrow of an integer call result evaluates the call once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

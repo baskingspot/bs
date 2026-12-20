@@ -22564,6 +22564,11 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
             if (value == .optional_present) return value.optional_present.*;
+            if (value == .default_ptr) return .{ .incomplete_pointer = .{
+                .identity = null,
+                .ptr = try s.defaultAddress(value.default_ptr),
+                .writable = false,
+            } };
             if (value == .many_constant) {
                 const ptr = value.many_constant.ty;
                 if (value.many_constant.value == .address and value.many_constant.value.address == 0) return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
@@ -29876,11 +29881,7 @@ const PointerCast = struct {
         if (source == .default_ptr) {
             const field = source.default_ptr;
             if (target != .single_pointer or writable or is_volatile or alignment != null or !std.meta.eql(try field.ty.scalar(), child)) return error.TypeMismatch;
-            const fixed = field.fixed orelse return error.TypeMismatch;
-            const layout = child.layout();
-            const bytes = try s.arena.alloc(u8, layout.size);
-            constant_data.writeBits(bytes, @intCast(fixed.bits & child.storage().mask()));
-            const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+            const ptr = try s.defaultAddress(field);
             return .{ .pointer = .{ .ptr = ptr, .ty = child.integer, .writable = false, .local_storage = false } };
         }
         // A fixed byte array proves the runtime load fits without relying on
@@ -35282,9 +35283,9 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     if (ty == .single) {
-        const value = try s.singleArgument(operand, depth, .scalar(ty.single.pointee().scalar, ty.single.passing));
-        try s.storeWord(ptr, usize_type, offset, value.ptr);
-        return value.local_storage;
+        const value = try s.coerceSingle(operand, depth, .scalar(ty.single.pointee().scalar, ty.single.passing));
+        try s.storeWord(ptr, usize_type, offset, value.pointer.ptr);
+        return value.pointer.local_storage;
     }
     if (ty == .optional_single) {
         const value = try s.optionalSingleValue(ty.optional_single, operand, depth);
@@ -41752,10 +41753,14 @@ const PointerLayout = struct {
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
                     const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
-                    ty = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => .layout_only,
-                    };
+                    const child = Program.intType(ptr.elem) catch null;
+                    ty = if (child != null and !f.underaligned and (ptr.passing == .read_only or ptr.passing == .writable))
+                        .{ .single = .init(child.?, ptr.passing) }
+                    else
+                        p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => .layout_only,
+                        };
                 };
             }
             if (mode != .global and ty == .optional_storage) if (f.pointer_alias) |ptr| {
@@ -67206,6 +67211,16 @@ fn publicNames(s: *Sema, zir: *const frontend.Zir, decls: []const Inst.Index) !L
     return .{ .field_names = .{ .anonymous = .{ .labels = public.items } } };
 }
 
+fn defaultAddress(s: *Sema, field: TupleField) !ir.Ref {
+    const scalar = try field.ty.scalar();
+    const fixed = field.fixed orelse return error.TypeMismatch;
+    const layout = scalar.layout();
+    if (fixed != .bits or layout.size > @sizeOf(u64)) return error.UnsupportedExpression;
+    const bytes = try s.arena.alloc(u8, layout.size);
+    constant_data.writeBits(bytes, @intCast(fixed.bits & scalar.storage().mask()));
+    return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+}
+
 const RecordAttributes = struct {
     owner: Program.StructFields.Declaration,
     index: usize,
@@ -67290,19 +67305,35 @@ const RecordAttributes = struct {
             if (bytes.len != ptr.ty.len) return error.TypeMismatch;
             return .{ .optional_literal_string = bytes };
         }
+        if (ty == .pointer and ty.pointer.size == .slice) {
+            const slice = Program.Result.fromSlice(ty.pointer).slice;
+            const seq = if (body) |initializer| blk: {
+                const i = (try p.scalarBody(initializer)).toIndex() orelse return error.TypeMismatch;
+                if (p.tag(i) != .str) return error.UnsupportedExpression;
+                const value = try s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
+                break :blk try s.coerceSequence(.none, value.sequence, slice);
+            } else try s.optionalSliceValue(slice, .null_value, 0);
+            return .{ .inline_optional = .{ .optional_slice = seq } };
+        }
         const scalar = try ty.scalar();
         const payload = try Program.Payload.fromScalar(scalar);
-        const ref = try p.scalarBody(body orelse return .{ .optional_scalar = .{ .ty = payload, .bits = null } });
+        const bits = if (body) |initializer| try a.defaultBits(s, scalar, initializer) else null;
+        return .{ .optional_scalar = .{ .ty = payload, .bits = bits } };
+    }
+
+    fn defaultBits(a: RecordAttributes, s: *Sema, scalar: Program.Scalar, body: []const Inst.Index) !u64 {
+        if (scalar.layout().size > @sizeOf(u64)) return error.UnsupportedSignature;
+        const ref = try a.owner.file.program.scalarBody(body);
         var walk: ScalarWalk = .{ .container = .{ .owner = a.owner.inst, .scope = .file } };
         const baseline = a.owner.schema().fields_baseline_src_node;
         const value = try s.coerceScalar(try s.scalarExpr(a.owner.file, ref, &walk, 0, baseline), scalar);
         try s.visit(walk.reached.items);
-        return .{ .optional_scalar = .{ .ty = payload, .bits = switch (value) {
+        return switch (value) {
             .integer => |n| @intCast(n.number & scalar.storage().mask()),
             .boolean => |b| @intFromBool(b),
             .float => |f| f.bits,
             else => unreachable,
-        } } };
+        };
     }
 };
 
@@ -67900,7 +67931,15 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = attr.alignment };
         if (std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = 0 }, byte) };
     }
-    if ((obj == .reified_attrs or obj == .tuple_attrs) and std.mem.eql(u8, name, "default_value_ptr")) {
+    if ((obj == .reified_attrs or obj == .tuple_attrs or obj == .record_attrs) and std.mem.eql(u8, name, "default_value_ptr")) {
+        if (obj == .record_attrs) if (obj.record_attrs.field().default_body) |body| {
+            const ty = try obj.record_attrs.fieldType(s);
+            if (ty != .type_value) return error.UnsupportedSignature;
+            const scalar = try ty.type_value.scalar();
+            _ = try Program.Payload.fromScalar(scalar);
+            const bits = try obj.record_attrs.defaultBits(s, scalar, body);
+            return .{ .default_ptr = .{ .ty = ty.type_value, .fixed = .{ .bits = bits } } };
+        };
         if (obj == .reified_attrs and obj.reified_attrs.default != null) return .{ .default_ptr = reifiedDefault(obj.reified_attrs) };
         if (obj == .tuple_attrs and obj.tuple_attrs.fixed != null) return .{ .default_ptr = obj.tuple_attrs };
         return .{ .optional_single = try s.nullSingle(.{ .child = .{ .incomplete = null }, .passing = .read_only, .nested = false }) };

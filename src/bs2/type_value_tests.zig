@@ -1819,6 +1819,38 @@ test "tuple concatenation with a record array preserves its element identity" {
     , "start", 0);
 }
 
+test "record reflection distinguishes missing slices and sentinel string defaults across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    if (info.field_attrs[1].defaultValue(info.field_types[1]) != null) return 1;
+        \\    const text = info.field_attrs[0].defaultValue(info.field_types[0]).?;
+        \\    if (text[text.len] != 0) return 2;
+        \\    return text[1];
+        \\}
+    ;
+    try tests.checkSource(&s, "const R = struct { text: [:0]const u8 = \"zig\", missing: []const u8 };" ++ source, "start", 'i');
+    try tests.checkSource(&s, "const R = struct { text: [:0]const u8 = \"bar\", missing: []const u8 };" ++ source, "start", 'a');
+}
+
+test "record default pointers reflect edits to the default expression's dependency" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u16 = amount, missing: u16 };
+        \\export fn start() u16 {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    if (info.field_attrs[1].default_value_ptr != null) return 1;
+        \\    const ptr: *const u16 = @ptrCast(@alignCast(info.field_attrs[0].default_value_ptr.?));
+        \\    return ptr.*;
+        \\}
+    ;
+    try tests.checkSource(&s, "const amount = 393;" ++ source, "start", 393);
+    try tests.checkSource(&s, "const amount = 0;" ++ source, "start", 0);
+}
+
 test "record reflection reads typed defaults in field order across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
