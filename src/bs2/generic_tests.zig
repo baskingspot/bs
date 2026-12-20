@@ -6960,6 +6960,22 @@ test "reflected argument tuples preserve integer and local record pointers throu
         try tests.checkSource(&s, head ++ run ++ start ++ "var" ++ tail, "start", 49);
         try testing.expectError(error.TypeMismatch, s.compile(head ++ run ++ start ++ "const" ++ tail, "start"));
     }
+    const slices = head ++ erased ++
+        \\fn read(bytes: []const u8, dest: *usize) void {
+        \\    dest.* += bytes.len + bytes[0];
+        \\}
+        \\fn terminated(bytes: [:0]const u8, dest: *usize) void {
+        \\    dest.* += bytes.len + bytes[1];
+        \\}
+    ++ start ++
+        \\    var n: usize = 1;
+        \\    run(read, .{ "A", &n });
+        \\    if (n != 67) return 0;
+        \\    run(terminated, .{ "xyz", &n });
+        \\    return n;
+        \\}
+    ;
+    try tests.checkSource(&s, slices, "start", 191);
     const mixed = head ++ erased ++
         \\const Input = struct { n: usize, bias: u8 };
         \\const Other = struct { n: usize, bias: u8 };

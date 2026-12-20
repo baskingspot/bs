@@ -1663,7 +1663,7 @@ const TupleStorage = struct {
                 if (field.ty != .pointer or field.ty.pointer.size != .slice) return error.UnsupportedExpression;
                 const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] + 8, .numeric_field = true } } });
                 var seq: Sequence = .sliceValue(Program.Result.fromSlice(field.ty.pointer).slice, .none, ptr, len);
-                seq.local_storage = t.local_slices.len != 0 and t.local_slices[index];
+                seq.local_storage = t.erased or (t.local_slices.len != 0 and t.local_slices[index]);
                 return .{ .sequence = seq };
             }
             if (field.ty == .pointer and field.ty.pointer.size != .slice) {
@@ -87746,6 +87746,11 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
                         // Reflected parameters already resolved caller-local pointees.
                         const member = (param orelse break :typed_tuple).fields[index].ty;
                         if (member != .record_pointer and member != .enum_pointer) break :typed_tuple;
+                        break :blk member;
+                    },
+                    .pointer => blk: {
+                        const member = (param orelse break :typed_tuple).fields[index].ty;
+                        if (member != .slice and member != .sentinel_slice) break :typed_tuple;
                         break :blk member;
                     },
                     .single_pointer => |one| NamedParams.tupleSingle(one) catch break :typed_tuple,
