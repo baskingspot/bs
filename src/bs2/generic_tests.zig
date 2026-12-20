@@ -13803,6 +13803,39 @@ test "expanded slice result with a copied handle and local tuple checks publicat
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]);" ++ tail, "start"));
 }
 
+test "expanded fallible record checks byte loans across loop iterations and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct { value: u32 };
+        \\var count: u8 = 5;
+        \\var saved: usize = 0;
+        \\fn read(h: Handle) u8 {
+        \\    const n: *u8 = @ptrCast(h.ctx);
+        \\    return n.*;
+        \\}
+        \\export fn start() u32 { return run(.{ .ctx = &count }); }
+        \\fn run(h: Handle) u32 {
+        \\    var bytes = [_]u8{ 5, 9 };
+        \\    var sum: u32 = 0;
+        \\    for (0..2) |i| {
+        \\        if (make(h, bytes[i..])) |item| {
+        \\            sum += item.value;
+        \\        } else |err| {
+        \\            if (err == error.Denied) sum += 20;
+        \\        }
+        \\    }
+        \\    return sum;
+        \\}
+        \\inline fn make(h: Handle, bytes: []const u8) error{Denied}!Item {
+        \\    if (bytes[0] == read(h)) return error.Denied;
+    ;
+    const tail = "return .{ .value = bytes[0] }; }";
+    try tests.checkSource(&s, head ++ tail, "start", 29);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(bytes.ptr);" ++ tail, "start"));
+}
+
 test "comptime forwarding binds tuple words after all parameters" {
     try checkRevisions(&.{.{
         \\fn pick(xs: anytype, n: u8) u8 {

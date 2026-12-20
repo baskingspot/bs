@@ -73313,8 +73313,11 @@ const CallArguments = struct {
     fn contextLoan(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, pending: *const PendingExpansion) enum { none, bytes, frame } {
         const result = pending.sig.result;
         const has_receiver = pending.has_receiver;
-        if (result != .plain_void and result != .error_void) return .none;
         if (proof.required.count() != 1) return .none;
+        // A copied handle can receive local bytes even on a loop back edge.
+        // Check the resolved frame when the result cannot carry a borrow out.
+        if (a.lendsBytes(result)) return .frame;
+        if (result != .plain_void and result != .error_void) return .none;
         // A copied handle can lend its local context to another handle.
         // Check the whole frame, including calls and loop back edges.
         for (a.records.items) |arg| {
@@ -73428,6 +73431,18 @@ const CallArguments = struct {
         const arg = a.records.items[0];
         if (!arg.local or arg.writable or arg.value_slot != 0 or arg.ty == null) return false;
         for (proof.values) |v| if (v.kind == .call and v.kind.call.target != null) return false;
+        return true;
+    }
+
+    fn lendsBytes(a: *const CallArguments, result: Program.Result) bool {
+        if (a.local.table or a.local.writable_table or a.local_scalar or a.local_bytes.count() == 0) return false;
+        if (!a.local_bytes.subsetOf(a.read_only_bytes)) return false;
+        if (result.recordPayload()) |record| {
+            if (record.publishesBorrow()) return false;
+        } else if (result != .plain_void and result != .error_void) return false;
+        for (a.records.items) |arg| {
+            if (arg.local or arg.value_slot == null or arg.ty == null or arg.temporary_slot != null) return false;
+        }
         return true;
     }
 
