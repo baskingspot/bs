@@ -98,6 +98,53 @@ test "a sibling factory alias selects a specialized method across edits" {
     try tests.checkFiles(&s, &files, "start", 33);
     files[0].bytes = record ++ "u32" ++ end;
     try tests.checkFiles(&s, &files, "start", 37);
+    const nested =
+        \\const Context = struct { code: u8 };
+        \\pub fn Make(comptime T: type) type { return Table([]const u8, T, Context, count); }
+        \\fn Table(comptime K: type, comptime V: type, comptime C: type, comptime n: u8) type {
+        \\    return struct {
+        \\        const Entry = Storage(V, K, C, n);
+        \\        item: Entry,
+        \\        ctx: C,
+        \\        value: u8,
+        \\        pub fn init() @This() { return .{ .item = .{ .data = 5 }, .ctx = .{ .code = 2 }, .value = Entry.width() }; }
+        \\    };
+        \\}
+        \\fn Storage(comptime A: type, comptime B: type, comptime C: type, comptime limit: u8) type {
+        \\    if (limit == 0) @compileError("zero");
+        \\    return struct {
+        \\        data: A,
+        \\        fn width() u8 { return 2 * @sizeOf(A) + @sizeOf(B) + @sizeOf(C) + limit; }
+        \\    };
+        \\}
+        \\const count =
+    ;
+    files[1].bytes = nested ++ "13;";
+    try tests.checkFiles(&s, &files, "start", 38);
+    files[1].bytes = nested ++ "0;";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+    files[1].bytes = nested ++ "15;";
+    files[0].bytes = record ++ "u16" ++ end;
+    try tests.checkFiles(&s, &files, "start", 36);
+}
+
+test "zero argument sibling aliases distinguish factories and constructed receivers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8, fn read(self: Item) u8 { return self.n; } };
+        \\fn make() Item { return .{ .n = 19 }; }
+        \\const Outer = struct { const item = make(); fn get() u8 { return item.read(); } };
+        \\export fn start() u8 { return Outer.get(); }
+    , "start", 19);
+    try tests.checkSource(&s,
+        \\fn make() type {
+        \\    if (@sizeOf(u8) != 1) @compileError("unexpected size");
+        \\    return struct { fn read() u8 { return 23; } };
+        \\}
+        \\const Outer = struct { const Item = make(); fn get() u8 { return Item.read(); } };
+        \\export fn start() u8 { return Outer.get(); }
+    , "start", 23);
 }
 
 test "nested imported factory alias retains the method selector" {

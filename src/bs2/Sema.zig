@@ -5471,7 +5471,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         },
         error.UnsupportedExpression, error.ExpectedNamespace => {
             if (target.fields.len == 1) if (try namespace.siblingDecl(&p.zir, walk.container, target)) |index| {
-                if (try s.siblingFactoryScope(s.file, walk.container.?, p.zir.getDeclaration(index), reached)) |e| {
+                if (try s.siblingFactoryScope(s.file, walk.container.?, walk.factory(s.file), p.zir.getDeclaration(index), reached)) |e| {
                     origin.* = .empty;
                     return s.resolve(.decl(target.fields[0]), .{ .factory = &e }, reached, origin, null);
                 }
@@ -51770,8 +51770,23 @@ const PointerLayout = struct {
     }
 
     fn storage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
+        return fieldStorage(s, file, enclosing, null, ref, field, depth, reached);
+    }
+
+    fn fieldStorage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, factory: ?*const Program.Factory, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         var scope = enclosing;
         const p = &file.program;
+        if (factory) |f| if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+            const arg = try f.capture(p, slot);
+            if (arg == .type_arg and arg.type_arg == .ref and arg.type_arg.ref.toIndex() == null)
+                return storage(s, file, null, arg.type_arg.ref, field, depth, reached);
+            if (arg == .inline_struct and arg.inline_struct == .declared) {
+                const ty = arg.inline_struct.declared;
+                const owner = s.files.by_path.getIndex(ty.file.path).?;
+                return recordStorage(s, .init(owner, ty.inst, null), field, depth, reached);
+            }
+            return error.UnsupportedSignature;
+        };
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
             const resolved = try errorStorage(s, file, scope, i, depth, reached);
             const set = resolved.set;
@@ -51955,7 +51970,7 @@ const PointerLayout = struct {
                 const call = (try p.result(body)).toIndex() orelse break :factory_alias;
                 const output = if (field) |f| &f.sibling_factory else null;
                 if (p.tag(call) == .call) {
-                    const e = try s.siblingFactoryScope(file, scope.?, alias, reached) orelse break :factory_alias;
+                    const e = try s.siblingFactoryScope(file, scope.?, factory, alias, reached) orelse break :factory_alias;
                     const owner = s.files.by_path.getIndex(e.factory_file.?.path).?;
                     return siblingLayout(s, .init(owner, e.owner, null), e, output, reached);
                 }
@@ -52962,7 +52977,7 @@ const PointerLayout = struct {
 
     const ForwardedType = struct { param: Inst.Ref, value: Program.Argument };
 
-    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
+    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
         const p = &file.program;
         const callee = &target.file.program;
         var site: Program.generic.Site = .declaration;
@@ -52977,12 +52992,17 @@ const PointerLayout = struct {
                 if (param.ty != .ref) return error.UnsupportedSignature;
                 const ty = try callee.typeValue(param.ty.ref).scalar();
                 if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
-                var walk: ScalarWalk = .{ .container = scope };
+                var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };
                 const value = try s.scalarExpr(file, try p.scalarResult(argument, ref), &walk, 0, .root);
                 try reached.appendSlice(s.arena, walk.reached.items);
                 arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = try s.scalarBits(value, ty) } } };
                 continue;
             }
+            if (outer) |f| if (argument.len == 2 and ref == argument[0].toRef()) if (Program.generic.captureSlot(p.zir, argument[0])) |slot| {
+                arg.* = try f.capture(p, slot);
+                if (arg.* != .type_arg and arg.* != .inline_struct and arg.* != .record_type) return error.TypeMismatch;
+                continue;
+            };
             if (forwarded_type) |binding| if (argument.len == 1 and ref == binding.param) {
                 arg.* = binding.value;
                 continue;
@@ -53043,7 +53063,7 @@ const PointerLayout = struct {
         const args = try mixedArguments(s, wrapper.file, null, inner, target.file.declaration(target.index), .{
             .param = info.param_body[0].toRef(),
             .value = arg,
-        }, reached);
+        }, null, reached);
         return .{ target.file, try target.file.program.returnedStruct(target.index, args) orelse return error.UnsupportedSignature };
     }
 
@@ -53133,7 +53153,7 @@ const PointerLayout = struct {
         if (element != null or c.data.flags.args_len > 2) {
             const instance = if (element) |arg| try typeInstance(s, target.file, target.index, &.{arg}) else mixed: {
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
-                break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, reached);
+                break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, null, reached);
             };
             var factory = if (element == null) blk: {
                 const mark = s.values.items.len;
@@ -53876,7 +53896,7 @@ const PointerLayout = struct {
                     if (p.tag(idx) == .decl_val and try namespace.siblingDecl(&p.zir, scope, .decl(try p.declName(f.ty))) == null)
                         scope = .{ .owner = ns.parent, .scope = .file };
                 };
-                layout.* = try storage(s, file, scope, f.ty, field, depth, &reached);
+                layout.* = try fieldStorage(s, file, scope, factory, f.ty, field, depth, &reached);
                 // A sibling enum needs the record's qualified name for replay.
                 if (field.enumeration) |e| if (field.value == .layout_only and e.tag.bits() <= 64 and ns.name != null and p.tag(f.ty.toIndex().?) == .decl_val) {
                     const nested = p.nestedField(decl.decls, ns.name.?, try p.declName(f.ty)) catch |err| switch (err) {
@@ -54419,28 +54439,41 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     return s.callInitializer(s.file.declaration(found.file));
 }
 
-fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Container, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?Program.Enclosing {
+fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Container, enclosing: ?*const Program.Factory, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?Program.Enclosing {
     const p = &source.program;
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
     if (body.len != 4 or p.tag(body[2]) != .call) return null;
     const call = Program.generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
     if (try names.lookup(&p.zir, &p.decls, container, call.name) != .file) return null;
+    // Leave a value constructor's dependencies and diagnostics to siblingReceiver.
+    var probe: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
-    const target = try s.files.bind(.factory, s.arena, source, .decl(call.name), reached, &origin);
+    const target = s.files.bind(.factory, s.arena, source, .decl(call.name), &probe, &origin) catch |err| switch (err) {
+        error.MissingFile, error.OutOfMemory => return err,
+        else => return null,
+    };
     const callee = &target.file.program;
     const wrapper = target.file.declaration(target.index);
     if (wrapper.decl.linkage != .normal) return null;
     const info = callee.zir.getFnInfo((try callee.result(wrapper.decl.value_body.?)).toIndex().?);
     if (info.ret_ty_ref != .type_type) return null;
+    try reached.appendSlice(s.arena, probe.items);
     try p.checkDecl(decl);
-    const args = try PointerLayout.mixedArguments(s, source, container, call, wrapper, null, reached);
+    const outer = if (enclosing != null and enclosing.?.owner == container.owner) enclosing else null;
+    const args = try PointerLayout.mixedArguments(s, source, container, call, wrapper, null, outer, reached);
     if (try callee.returnedStruct(target.index, args)) |factory| return try s.factoryAliasScope(target.file, factory);
     // The wrapper supplies fixed arguments, but the returned struct owns the method.
-    _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
-    const inner = try PointerLayout.tailCall(callee, info);
-    const file, const factory = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
-    return try s.factoryAliasScope(file, factory);
+    if (args.len == 1) if (PointerLayout.tailCall(callee, info) catch null) |inner| {
+        _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
+        const file, const factory = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
+        return try s.factoryAliasScope(file, factory);
+    };
+    // Evaluate guards before accepting the returned namespace.
+    const mark = s.values.items.len;
+    defer s.values.shrinkRetainingCapacity(mark);
+    const factory = try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
+    return try s.factoryAliasScope(target.file, factory);
 }
 
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
