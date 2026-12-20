@@ -193,6 +193,53 @@ test "a factory method borrows an optional pointer array slot or a field" {
     }
 }
 
+test "a slice iterator returns optional pointers to linked records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Iterator(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        index: usize,
+        \\        fn init(items: []T) Self {
+        \\            return Self{
+        \\                .items = items,
+        \\                .index = last: {
+        \\                    if (items.len == 0) break :last 0;
+        \\                    var pair = [_]usize{ 0, items.len };
+        \\                    while (pair[1] > 1) {
+        \\                        const old = pair;
+        \\                        pair = [_]usize{ old[1] - 1, old[0] };
+        \\                    }
+        \\                    break :last pair[0];
+        \\                },
+        \\            };
+        \\        }
+        \\        fn next(self: *Self) ?*T {
+        \\            if (self.index >= self.items.len) return null;
+        \\            defer self.index += 1;
+        \\            return &self.items[self.index];
+        \\        }
+        \\    };
+        \\}
+        \\const Node = struct { key: u8, parent: ?*Node };
+        \\const It = Iterator(Node);
+        \\export fn start() u8 {
+        \\    var items: [2]Node = undefined;
+        \\    var it = It.init(&items);
+        \\    const child = it.next().?;
+        \\    child.key = 42;
+        \\    if (it.next() != null) return 1;
+        \\    return items[1].key;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "an optional pointer fallback in a loop rechecks both links" {
     var s = Session.init(gpa);
     defer s.deinit();

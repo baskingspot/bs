@@ -2534,6 +2534,7 @@ folded_return: ?*?Inst.Ref = null,
 folded_record_owner: ?Inst.Index = null,
 local_type_node: ?Ast.Node.Index = null,
 value_block: ?Inst.Index = null,
+value_label: ?*const ValueArm.Label = null,
 value_base: usize,
 catch_label: ?*CatchLabel = null,
 aggregate_label: ?struct { owner: Inst.Index, tail: []const Inst.Index } = null,
@@ -9188,6 +9189,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (try s.valueBlock(inst, nested, result, depth) == null) return true;
                     continue;
                 }
+                // A by-value return evaluates its initializer fields in order.
+                if (count == statements.len and store == null and p.tag(body[body.len - 1]) == .ret_node) {
+                    const operand = p.data(body[body.len - 1]).un_node.operand;
+                    if (operand.toIndex()) |literal| if (p.tag(literal) == .struct_init) {
+                        for ((try s.readStruct(p, literal)).fields) |field| {
+                            if (field.operand == inst.toRef()) break;
+                        } else return unsupported;
+                        continue;
+                    };
+                }
                 if (store != null or count >= statements.len or statements[count] != node) return unsupported;
                 // A labeled block has an explicit ensure_result_used below.
                 if (p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) continue;
@@ -9792,7 +9803,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             const edge = try s.conditionBranch(block, guard.condition, depth);
                             if (edge == .known and !edge.known) continue;
                             const selected = p.data(guard.action).@"break".operand;
-                            const value = if (edge == .known) try s.infer(selected, depth + 1, null) else try s.breakFallback(edge.runtime, selected, null, statements[count..], body[index + 1 ..], result, depth);
+                            const value = if (edge == .known) try s.infer(selected, depth + 1, s.breakScalar()) else try s.breakFallback(edge.runtime, selected, null, statements[count..], body[index + 1 ..], result, depth);
                             try s.bindConst(target.toRef(), value);
                             return true;
                         }
@@ -35829,7 +35840,7 @@ const ElementAddress = union(enum) {
 };
 
 // A store can use an unaligned address. A *T borrow promises natural alignment.
-const ElementUse = enum { store, field_store, borrow, init_record, switch_capture };
+const ElementUse = enum { store, field_store, borrow, return_address, init_record, switch_capture };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
@@ -35897,7 +35908,11 @@ fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: 
 }
 
 fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purpose: ElementUse) !ElementAddress {
-    const use: ElementUse = if (purpose == .field_store) .store else purpose;
+    const use: ElementUse = switch (purpose) {
+        .field_store => .store,
+        .return_address => .borrow,
+        else => purpose,
+    };
     if (use == .store) if (try s.recordProjection(target.lhs)) |proj| {
         if (proj.field.ty == .vector and proj.field.ty.vector.lane.child().is(.bool_type)) {
             const index, _ = try s.laneIndex(access, target.rhs, depth, proj.field.ty.vector.len);
@@ -36110,7 +36125,9 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             if (base == .sequence and !seq.array) {
                 const writable = writableElement(seq, target.lhs);
                 if (underaligned(seq.elem, seq.alignment) or (use == .store and !writable)) return error.TypeMismatch;
-                if (use == .store or (use == .borrow and !writable))
+                // A direct return gives the caller its own storage back,
+                // without creating a writable alias in this frame.
+                if (use == .store or (use == .borrow and !writable) or purpose == .return_address)
                     return .{ .field = .{ .ptr = try s.elementPtr(seq, index), .elem = seq.elem, .writable = writable, .local = false } };
             }
             // Taking the address of a named array field's element does not
@@ -56271,8 +56288,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (store.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
         if (seq.elem == .vector or seq.elem == .wide_integer) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
-        if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load or error_flow.isCall(s.file.program.tag(rhs)))
-            return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
+        if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| {
+            const tag = s.file.program.tag(rhs);
+            if (tag == .load or tag == .array_init or error_flow.isCall(tag))
+                return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
+        };
     };
     const base_ref = s.pointerBase(store.lhs);
     if (s.locals.get(base_ref)) |dest| if (dest == .tuple_storage) {
@@ -65925,7 +65945,15 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(ptr);
     }
     if (result == .optional_single or result == .error_optional_single) {
-        const ptr = try s.optionalSingleValue(if (result == .optional_single) result.optional_single else result.error_optional_single.payload, ref, depth);
+        const ty = if (result == .optional_single) result.optional_single else result.error_optional_single.payload;
+        const ptr = ptr: {
+            if (ty.child == .record and ty.passing.isSingle() and !ty.tagged() and !s.locals.contains(ref)) if (s.elementTarget(ref)) |target| {
+                const addr = try s.checkedElement(ref, target, depth, .return_address);
+                if (addr != .field) return error.TypeMismatch;
+                break :ptr try s.coerceOptionalPointer(ty, addr.field.value(), false);
+            };
+            break :ptr try s.optionalSingleValue(ty, ref, depth);
+        };
         if (ptr.local_storage) {
             const receiver = if (result == .optional_single) s.packedLink(ptr.ptr) else null;
             if (receiver) |shift| {
@@ -92125,10 +92153,15 @@ fn guardedBreaks(s: *Sema, target: Inst.Index, guards: []const Ast.Node.Index, b
     return error.UnsupportedExpression;
 }
 
+fn breakScalar(s: *const Sema) ?Program.Scalar {
+    const label = s.value_label orelse return null;
+    return if (label.target == s.value_block) label.scalar else null;
+}
+
 fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.Bin, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    const first = if (@TypeOf(selected) == Local) selected else try s.infer(selected, depth + 1, null);
+    const first = if (@TypeOf(selected) == Local) selected else try s.infer(selected, depth + 1, s.breakScalar());
     var pointers: PointerPeers = .{};
     const slice = if (first == .sequence and !first.sequence.array) try pointers.arm(s, first) else null;
     const word: struct { Program.Scalar, ir.Ref } = switch (first) {
@@ -92448,6 +92481,9 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             };
         }
         const label: ValueArm.Label = .{ .target = i, .depth = depth, .scalar = arg_type, .slice = slice };
+        const outer_label = s.value_label;
+        s.value_label = &label;
+        defer s.value_label = outer_label;
         // Both explicit breaks bypass AstGen's synthetic void break. An
         // assignment result location also coerces that unreachable void.
         if (breakPair(p.tree, stmts)) {
