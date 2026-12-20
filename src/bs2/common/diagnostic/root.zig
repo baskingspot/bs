@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Location = @import("source").Location;
+pub const ArgumentCount = @import("ArgumentCount.zig");
 
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
@@ -35,7 +36,7 @@ pub const Reason = union(enum) {
     found_bool: Integer,
     found_type: Integer,
     found_string: struct { expected: Integer, len: usize },
-    argument_count: struct { expected: u8, found: u8 },
+    argument_count: ArgumentCount,
     lookup: struct { err: LookupError, name: []const u8 },
     syntax: []const u8,
     lowering: []const u8,
@@ -265,7 +266,7 @@ pub const Diagnostic = struct {
             .found_bool => |t| try w.print("expected type '{f}', found 'bool'\n", .{t}),
             .found_type => |t| try w.print("expected type '{f}', found 'type'\n", .{t}),
             .found_string => |v| try w.print("expected type '{f}', found '*const [{d}:0]u8'\n", .{ v.expected, v.len }),
-            .argument_count => |n| try w.print("expected {d} argument{s}, found {d}\n", .{ n.expected, if (n.expected == 1) "" else "s", n.found }),
+            .argument_count => |n| try w.print("{s}expected {s}{d} argument(s), found {d}\n", .{ if (n.member) "member function " else "", if (n.variadic) "at least " else "", n.expected, n.found }),
             .lookup => |r| switch (r.err) {
                 error.PrivateFunction => try w.print("'{s}' is not marked 'pub'\n", .{r.name}),
                 error.UnknownFunction => try w.print("unknown function '{s}'\n", .{r.name}),

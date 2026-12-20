@@ -16,6 +16,7 @@ const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const comptime_call = @import("comptime_call");
+const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
 const Reason = @import("diagnostic").Reason;
@@ -62289,7 +62290,7 @@ const CallOperands = struct {
     immediate_concat: ?Inst.Bin = null,
     values: []const Local = &.{},
 
-    fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, expected: u8, skip: u8, depth: u32) !void {
+    fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, sig: *const Program.Signature, member: bool, decl: ?Files.Decl, depth: u32) !void {
         const len = if (args.tuple) |ref| blk: {
             const value = try s.infer(ref, depth + 1, null);
             if (value != .tuple) return error.TypeMismatch;
@@ -62297,10 +62298,11 @@ const CallOperands = struct {
             if (args.values.len > Program.max_parameters) return error.UnsupportedSignature;
             break :blk args.values.len;
         } else args.refs.len;
-        if (len + skip != expected) {
+        if (ArgumentCount.mismatch(sig.count, @intCast(len), member, sig.variadic and decl != null)) |counts| {
             const p = &s.file.program;
-            const node = p.data(call).pl_node.src_node.toAbsolute(s.baseline);
-            s.report(s.file, p.tree.tokenToSpan(p.tree.firstToken(node)), .{ .argument_count = .{ .expected = expected, .found = @intCast(len + skip) } });
+            const node = s.memberNode(call) orelse p.data(call).pl_node.src_node.toAbsolute(s.baseline);
+            s.report(s.file, p.tree.nodeToSpan(node), .{ .argument_count = counts });
+            if (decl) |d| try s.addNote(&s.diagnostic.?, d.file, d.file.program.tree.nodeToSpan(d.decl.src_node), "function declared here");
             return error.ArgumentCount;
         }
     }
@@ -63748,7 +63750,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         } else if (!s.returnsErrorIdentity() or (!ctx.propagate and !ctx.forward_error)) return error.UnsupportedSignature;
     }
     const first_binding = s.bindings.items.len;
-    try args.prepare(s, call, sig.count, 0, depth);
+    try args.prepare(s, call, sig, false, null, depth);
     var frame: CallArguments = .{};
     for (0..sig.count) |index| {
         const span = try sig.place(&frame.layout, index);
@@ -64670,9 +64672,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (s.diagnostic != null) return failure;
             if (failure == error.UnknownFunction and p.tag(i) == .field_call and receiver != null and target.start == .decl) {
                 if (s.recordOwner(receiver.?.ty)) |owner| {
-                    const container = s.containerName(owner.file, owner.index) catch |e| return if (e == error.OutOfMemory) e else failure;
-                    try s.missingMethod(i, target.start.decl, container);
-                    if (s.diagnostic != null) try s.structNote(owner);
+                    try s.missingRecordMethod(i, owner, target.start.decl);
                     return failure;
                 }
             }
@@ -65575,6 +65575,39 @@ fn argumentFailure(s: *Sema, i: Inst.Index, decl: Files.Decl, index: usize, skip
     return err;
 }
 
+fn recordReceiver(s: *Sema, sig: *const Program.Signature, ty: *const Program.Record) ?Program.Parameter {
+    if (sig.count == 0 or !sig.runtime(0) or sig.callbacks.isSet(0) or sig.named_params.isSet(0)) return null;
+    var first = sig.parameter(0);
+    if (first.tagged_optional) return null;
+    if (sig.error_params.isSet(0)) {
+        const dest = sig.aggregate_info[0].error_type orelse return null;
+        if (dest.* != .error_record) return null;
+        first.elem = .{ .record = dest.error_record.payload };
+    }
+    if (first.elem == .incomplete) {
+        if (first.passing != .writable and first.passing != .read_only) return null;
+        const ns = s.incomplete_types.get(first.elem.incomplete orelse return null) orelse return null;
+        if (!ns.identifies(s.files, ty)) return null;
+    } else if (first.elem != .record or !first.elem.record.sameType(ty) or first.passing == .slice) return null;
+    return first;
+}
+
+fn missingRecordMethod(s: *Sema, i: Inst.Index, owner: NominalType, name: []const u8) !void {
+    const container = s.containerName(owner.file, owner.index) catch |err| return if (err == error.OutOfMemory) err else {};
+    try s.missingMethod(i, name, container);
+    if (s.diagnostic != null) try s.structNote(owner);
+}
+
+fn notMember(s: *Sema, i: Inst.Index, ty: *const Program.Record, decl: Files.Decl, target: names.Path) anyerror {
+    const owner = s.recordOwner(ty) orelse return error.TypeMismatch;
+    const name = if (target.fields.len != 0) target.fields[target.fields.len - 1] else if (target.start == .decl) target.start.decl else return error.TypeMismatch;
+    try s.missingRecordMethod(i, owner, name);
+    if (s.diagnostic != null) {
+        try s.addNote(&s.diagnostic.?, decl.file, decl.file.program.tree.nodeToSpan(decl.decl.src_node), try s.evaluation.scratch.print("'{s}' is not a member function", .{name}));
+    }
+    return error.TypeMismatch;
+}
+
 // A null result leaves a fully prepared inline body in storage.pending.
 fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, args: *CallOperands, storage: *CallStorage, resolved: *const ResolvedCall) anyerror!?CallResult {
     const p = &s.file.program;
@@ -65658,17 +65691,22 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         } else expansion = info;
     }
     const skip: u8 = @intFromBool(receiver != null or namespace_receiver != null);
-    if (sig.variadic) {
-        if ((!ordinary and s.query_depth == 0) or builtin_call or skip != 0) return error.UnsupportedSignature;
-        if (args.refs.len < sig.count) return error.ArgumentCount;
-    } else {
+    // Resolve concrete methods before counting explicit arguments. Generic
+    // receivers get their parameter only after specialization below.
+    const first_record = if (receiver != null and spec == null)
+        s.recordReceiver(&sig, receiver.?.ty) orelse return s.notMember(i, receiver.?.ty, decl, target)
+    else
+        null;
+    if (skip > sig.count) return error.TypeMismatch;
+    if (sig.variadic and ((!ordinary and s.query_depth == 0) or builtin_call or skip != 0)) return error.UnsupportedSignature;
+    {
         if (args.tuple) |ref| if (ref.toIndex()) |cat| {
             if (spec == null and s.evaluation.depth == 0 and s.query_depth == 0 and (sig.result == .plain_void or sig.result == .error_void) and
                 p.tree.nodeTag(args.nodes[0]) == .array_cat and p.tag(cat) == .array_cat)
                 args.immediate_concat = p.storeOperands(cat);
         };
         defer args.immediate_concat = null;
-        try args.prepare(s, i, sig.count, skip, depth);
+        try args.prepare(s, i, &sig, skip != 0, decl, depth);
     }
     // Infer and emit each argument once. Nested calls precede the outer
     // relocation, even when their result determines the instance.
@@ -65850,19 +65888,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             instance[0] = .fixed;
             try sig.specialize(callee, decl.decl, param, 0, &named);
         };
-        if (!sig.runtime(0) or sig.callbacks.isSet(0)) return error.TypeMismatch;
-        var first = sig.parameter(0);
-        if (first.tagged_optional) return error.TypeMismatch;
-        if (sig.error_params.isSet(0)) {
-            const dest = sig.aggregate_info[0].error_type orelse return error.TypeMismatch;
-            if (dest.* != .error_record) return error.TypeMismatch;
-            first.elem = .{ .record = dest.error_record.payload };
-        }
-        if (first.elem == .incomplete) {
-            if (first.passing != .writable and first.passing != .read_only) return error.TypeMismatch;
-            const ns = s.incomplete_types.get(first.elem.incomplete orelse return error.TypeMismatch) orelse return error.TypeMismatch;
-            if (!ns.identifies(s.files, obj.ty)) return error.TypeMismatch;
-        } else if (first.elem != .record or !first.elem.record.sameType(obj.ty) or first.passing == .slice) return error.TypeMismatch;
+        const first = first_record orelse s.recordReceiver(&sig, obj.ty) orelse return s.notMember(i, obj.ty, decl, target);
         const writable = first.passing == .writable or first.passing == .mutable_c;
         if (writable and !receiver_writable) return error.TypeMismatch;
         if (first.passing != .value) try checkAlignment(.{ .record = obj.ty }, obj.field_alignment, first.alignment);

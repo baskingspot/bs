@@ -3083,7 +3083,11 @@ test "a failed replay diagnoses the outer call before its arguments" {
         try testing.expectError(error.ArgumentCount, session.beginFiles(&.{ root, after }, "answer"));
         const diag = session.diagnostic.?;
         try testing.expectEqualStrings("root.zig", diag.file);
-        try testing.expectEqual(64, diag.location.column);
+        try testing.expectEqual(67, diag.location.column);
+        try testing.expectEqual(1, diag.notes.len);
+        try testing.expectEqualStrings("lib.zig", diag.notes[0].file.?);
+        try testing.expectEqual(5, diag.notes[0].location.column);
+        try testing.expectEqualStrings("function declared here", diag.notes[0].message);
         try testing.expectEqual(0, diag.reason.argument_count.expected);
         try testing.expectEqual(1, diag.reason.argument_count.found);
     }

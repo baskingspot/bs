@@ -6,6 +6,30 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "method signature edits check receiver identity before explicit arity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Other = struct { x: u8 };\nconst S = struct { x: u8,\n    pub fn get(";
+    const tail = ") u8 { return 42; }\n};\nexport fn start() u8 {\n    var s = S{ .x = 1 };\n    return s.get();\n}";
+    try tests.checkSource(&s, head ++ "_: *S" ++ tail, "start", 42);
+    inline for (.{ "_: *S, _: bool", "_: u8", "_: *Other, _: bool", "" }) |params| {
+        const member = comptime std.mem.startsWith(u8, params, "_: *S");
+        try testing.expectError(if (member) error.ArgumentCount else error.TypeMismatch, s.begin(head ++ params ++ tail, "start"));
+        var text: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer text.deinit();
+        try s.diagnostic.?.write(&text.writer);
+        try testing.expectEqualStrings(if (member)
+            "root.zig:7:13: error: member function expected 1 argument(s), found 0\n" ++
+                "root.zig:3:9: note: function declared here\n"
+        else
+            "root.zig:7:13: error: no field or member function named 'get' in 'root.S'\n" ++
+                "root.zig:2:11: note: struct declared here\n" ++
+                "root.zig:3:9: note: 'get' is not a member function\n", text.written());
+    }
+    try tests.checkSource(&s, head ++ "_: *const S" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "_: S" ++ tail, "start", 42);
+}
+
 test "function diagnostics skip compatible pointer parameters and recheck comptime stores" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
