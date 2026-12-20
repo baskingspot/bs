@@ -30,6 +30,27 @@ test "a discarded catch switch can break from a guarded value block" {
     , "start", 42);
 }
 
+test "union switch expression captures the whole union on an else return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { ok: u8, bad: u16, empty };
+        \\fn other(x: U) u8 { return switch (x) { .bad => |n| @intCast(n), else => 3 }; }
+        \\fn make(x: u8) U {
+        \\    if (x == 0) return .empty;
+        \\    if (x > 10) return .{ .bad = x };
+        \\    return .{ .ok = x };
+        \\}
+        \\fn read(x: u8) u8 {
+        \\    const n = switch (make(x)) { .ok => |v| v, else => |u| { return other(u); } };
+        \\    return n + 10;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(5) + read(21) + read(0);
+        \\}
+    , "start", 39);
+}
+
 test "a union switch arm yields a record from a catch switch or returns its mapped error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -26,6 +26,26 @@ test "plain array call fills an error union success payload" {
     , "start", 13);
 }
 
+test "try passes the argument record type to a declaration literal call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn init(n: u8) error{Bad}!Item {
+        \\        if (n == 0) return error.Bad;
+        \\        return .{ .n = n };
+        \\    }
+        \\};
+        \\fn read(item: Item) u8 { return item.n; }
+        \\fn run(n: u8) error{Bad}!u8 { return read(try .init(n)); }
+        \\export fn start() u8 {
+        \\    if (run(0)) |_| return 1 else |_| {}
+        \\    return run(43) catch 2;
+        \\}
+    , "start", 43);
+}
+
 test "mutable catch binding can leave an outer label across a value block" {
     var s = Session.init(gpa);
     defer s.deinit();

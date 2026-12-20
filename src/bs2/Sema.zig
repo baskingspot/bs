@@ -54966,6 +54966,10 @@ fn recordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, elem: Program.Element,
             return .{ .ty = ty, .ptr = ptr, .borrows_local = src.local and ty.hasBorrow(.any) };
         };
     };
+    // AstGen uses the enclosing call as the result type of `try .init(...)`.
+    const previous = s.contextual_record;
+    defer s.contextual_record = previous;
+    s.contextual_record = .{ .target = call.toRef(), .ty = elem.record };
     return s.recordOperand(arg, elem.record, depth);
 }
 
@@ -97834,6 +97838,9 @@ const UnionExpression = struct {
         const item = arm.capture_item orelse return;
         const index = @divExact(@intFromPtr(item) - @intFromPtr(sw.ranges.ptr), @sizeOf(switch_cases.Range));
         const active = u.arms[index];
+        if (active.selection.whole_union) {
+            return s.locals.put(s.arena, sw.capture.?.ref, try s.unionCopy(u.source.slot));
+        }
         // Read only the active member's bytes before widening to the peer.
         const name = u.fields.keys()[active.field];
         if (arm.capture_by_ref) {
@@ -97857,7 +97864,7 @@ fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct
     const tag = try slot.ty.switchTag(s, owner);
     const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
     const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
-    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
+    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref) return error.UnsupportedExpression;
     const sw = try s.unionCases(owner, arms, .{ .enumeration = tag });
     const key = try s.enumValue(owner, tag, .{ .union_slot = slot });
     return .{ .typed(tag.tag, key.enum_value.ref), sw, .{ .source = .{ .slot = slot }, .fields = &slot.ty.fields, .arms = arms } };
