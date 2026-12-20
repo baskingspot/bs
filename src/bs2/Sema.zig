@@ -95464,6 +95464,12 @@ fn typeId(local: Local) !std.lang.TypeId {
         .pointer_info, .reflected_pointer, .function_pointer_type, .record_pointer_type => return .pointer,
         .error_set, .inferred_set => return .error_set,
         .error_union_type => return .error_union,
+        .factory => |scope| return switch (scope.factory_file.?.program.data(scope.owner).extended.opcode) {
+            .struct_decl => .@"struct",
+            .union_decl => .@"union",
+            .enum_decl => .@"enum",
+            else => error.TypeMismatch,
+        },
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
         .optional_pointer_type, .optional_union_type, .optional_record_type, .optional_tagged_type, .optional_enum_type => return .optional,

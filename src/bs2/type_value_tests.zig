@@ -3641,6 +3641,21 @@ test "a reflected union method returns its enclosing union through @This" {
     , "start", 42);
 }
 
+test "a type factory reflects a parameter method result across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn ItemOf(comptime T: type) type { return struct { value: T }; }
+        \\fn Box(comptime T: type) type {
+        \\    const Item = @typeInfo(@TypeOf(T.init)).@"fn".return_type.?;
+        \\    return struct { item: Item };
+        \\}
+        \\export fn probe() usize { return @sizeOf(Box(Source)); }
+    ;
+    try tests.checkSource(&s, "const Source = struct { pub fn init() ItemOf(u8) { unreachable; } };" ++ body, "probe", 1);
+    try tests.checkSource(&s, "const Source = struct { pub fn init() ItemOf(u32) { unreachable; } };" ++ body, "probe", 4);
+}
+
 test "function type queries follow prototype edits and defer inferred error sets" {
     var s = Session.init(gpa);
     defer s.deinit();
