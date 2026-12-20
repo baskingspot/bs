@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "aligned byte offset returns a pointer to a fixed array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn row(ptr: [*]u8) *[2]usize {
+        \\    return @ptrCast(@alignCast(ptr + 8));
+        \\}
+        \\export fn start() usize {
+        \\    var data = [_]usize{ 4, 13, 29 };
+        \\    const r = row(@ptrCast(&data));
+        \\    return r[0] + r[1];
+        \\}
+    , "start", 42);
+}
+
 test "publishing a nested counter does not publish the neighboring slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

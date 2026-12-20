@@ -3891,6 +3891,8 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                     try p.checkDecl(decl);
                     return .{ .enum_type = try s.factoryReifiedEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
                 }
+                if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
+                    return .{ .record_type = .{ .record = record, .symbol = s.caller.enclosing.?.prefix } };
                 if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if ((try p.result(decl.value_body.?)).toIndex()) |root| if (p.tag(root) == .call or p.tag(root) == .field_call) {
                         try p.checkDecl(decl);
@@ -3904,8 +3906,10 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                 if (try s.selectedCaptureDecl(decl)) |ref| return try s.findLocal(ref) orelse error.UnsupportedCapture;
                 if (try s.declaredFieldList(.{ .sibling = index }, 0)) |list| return list;
                 if (parent.factory) |outer| {
-                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = parent.* };
-                    return .{ .type_value = try params.factoryAlias(outer, name) };
+                    var walk: ScalarWalk = .{};
+                    const value = try s.factoryScalar(s.file, outer, decl, &walk, 0);
+                    try s.visit(walk.reached.items);
+                    return s.scalarLocal(value);
                 }
             }
         }
@@ -19349,8 +19353,22 @@ const NamedParams = struct {
         return .{ .scalar = .{ .integer = try ty.runtimeTag() } };
     }
 
+    fn nestedFactoryRecord(params: *NamedParams, parent: Program.Enclosing, owner: Inst.Index) anyerror!?*const Program.Record {
+        const factory = parent.factory orelse return null;
+        const p = &params.file.program;
+        if (namespace.structIndex(&p.zir, owner.toRef()) == null or isPacked(p, owner.toRef())) return null;
+        const name = namespace.declaringName(&p.zir, p.zir.typeDecls(parent.owner), owner) orelse return null;
+        return factory.memberRecord(params.sema.symbols, p, p.zir.nullTerminatedString(name), params);
+    }
+
     pub fn capturedRecord(params: *NamedParams, slot: u16) !?*const Program.Record {
         const scope = params.enclosing orelse return null;
+        if (scope.factory_parent) |parent| {
+            const zir = &params.file.program.zir;
+            if (scope.parent == parent.owner and namespace.capturedSelf(zir, zir.typeDecls(parent.owner), scope.owner, slot)) {
+                if (try params.nestedFactoryRecord(parent.*, scope.owner)) |record| return record;
+            }
+        }
         if (scope.parent != null) if (try params.siblingStructAt(scope.owner, slot)) |child| return params.sema.bodyRecord(child);
         return scope.capturedRecord(&params.file.program, slot);
     }
@@ -19892,6 +19910,12 @@ const NamedParams = struct {
         const ty = try s.packedNamespace(ns) orelse return null;
         const result = try params.packedStorage(ty);
         return result;
+    }
+
+    pub fn packedChild(params: *NamedParams, child: Inst.Index) !Program.Element {
+        if (!isPacked(&params.file.program, child.toRef())) return error.UnsupportedSignature;
+        var walk: ScalarWalk = .{};
+        return params.packedStorage(try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk));
     }
 
     fn packedStorage(params: *NamedParams, ty: PackedType) !Program.Element {
@@ -25466,7 +25490,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (s.variables.contains(ptr)) return s.loadVariable(ptr);
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (try s.packedTarget(ptr, 0)) |target| return target.load(s);
-            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector or proj.field.ty == .wide or proj.field.ty == .extended) {
+            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector or proj.field.ty == .wide or proj.field.ty == .extended or proj.field.ty == .many) {
                 return s.recordField(proj.record, proj.field, proj.base, ptr);
             };
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
@@ -33813,7 +33837,8 @@ const PointerCast = struct {
         // the layout of an enclosing record. Comptime checks the allocation.
         const bytes = target == .single_pointer and source == .sequence and !source.sequence.array and source.sequence.elem.same(.byte);
         const extern_view = target == .single_pointer and source == .record and source.record.ty.kind == .@"extern";
-        const byte_ptr = target == .single_pointer and source == .slice_ptr and source.slice_ptr.elem.same(.byte) and !source.slice_ptr.allow_zero and !target.single_pointer.allow_zero;
+        const allow_zero = if (target == .single_pointer) target.single_pointer.allow_zero else target.array_pointer.allow_zero;
+        const byte_ptr = source == .slice_ptr and source.slice_ptr.elem.same(.byte) and !source.slice_ptr.allow_zero and !allow_zero;
         const scalar_view = target == .array_pointer and source == .pointer;
         const array_view = target == .array_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.{ .scalar = child });
         const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or (!source.pointer.is_volatile and source.pointer.undefined_bytes == 0));
@@ -33880,7 +33905,6 @@ const PointerCast = struct {
         }
         ptr.field_alignment = alignment;
         ptr.is_volatile = is_volatile;
-        const allow_zero = if (target == .single_pointer) target.single_pointer.allow_zero else target.array_pointer.allow_zero;
         if (ptr.allow_zero and !allow_zero) try s.rejectAddress(.eq, ptr.ptr);
         ptr.allow_zero = allow_zero;
         ptr.ty = child.integer;
@@ -34597,11 +34621,8 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
     if (ty == .optional_many and use == .access) {
         const ptr = ty.optional_many;
         const file = s.files.by_path.get(record.file).?;
-        if (!isPacked(&file.program, ptr.child.toRef())) return error.UnsupportedBody;
-        var walk: ScalarWalk = .{};
-        const child = try s.packedType(.{ .file = file, .ref = ptr.child.toRef() }, &walk);
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-        return .{ .optional_single = .{ .child = try params.packedStorage(child), .passing = ptr.passing, .nested = false } };
+        return .{ .optional_single = .{ .child = try params.packedChild(ptr.child), .passing = ptr.passing, .nested = false } };
     }
     if (ty == .slice and ty.slice.optional and ty.slice.elem == .incomplete) {
         // Runtime operations such as indexing need a real stride. Never
@@ -36618,6 +36639,9 @@ fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
             }
         }
         const e = s.caller.enclosing orelse return error.UnknownNamespace;
+        if (e.factory_parent) |outer| {
+            if (namespace.declaringName(zir, zir.typeDecls(outer.owner), owner) != null) break :blk outer.*;
+        }
         if (s.query_depth != 0) for (namespace.captures(zir, e.owner), 0..) |capture, slot| {
             const item = capture.unwrap();
             if (item != .instruction or item.instruction != owner) continue;
@@ -36644,6 +36668,11 @@ fn childMethodScope(s: *Sema, parent: Program.Enclosing, owner: Inst.Index) !Pro
         .parent = parent.owner,
         .factory = null,
         .factory_file = s.file,
+        .factory_parent = if (parent.factory != null) blk: {
+            const outer = try s.symbols.create(Program.Enclosing);
+            outer.* = parent;
+            break :blk outer;
+        } else null,
     };
 }
 
@@ -63647,7 +63676,10 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
         .float => |w| .{ .float = w },
         else => error.UnsupportedBody,
     };
-    if (try s.fieldTarget(ptr, false)) |field| return fieldResultType(field.ty);
+    if (try s.fieldTarget(ptr, false)) |field| {
+        if (field.ty == .many and p.tag(dest) == .extended) return .{ .integer = usize_type };
+        return fieldResultType(field.ty);
+    }
     if (s.pointerAt(ptr)) |value| return .{ .integer = value.ty };
     if (s.variables.get(ptr)) |value| return value.ty;
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();
@@ -63784,6 +63816,15 @@ fn namedPointerCall(s: *Sema, ty: pointer.Type, call: Inst.Index) !?Local {
     const child = try params.nestedSelfPointer(elem) orelse try params.pointerIdentity(elem);
     if (child != .incomplete or child.isOpaque()) return null;
     const ns = s.incomplete_types.get(child.incomplete.?) orelse return error.UnsupportedSignature;
+    if (s.caller.enclosing) |outer| if (ns.parent == outer.owner and s.files.by_path.values()[ns.file] == s.file) {
+        if (try params.nestedFactoryRecord(outer, ns.container)) |record| {
+            var value = s.locals.get(call.toRef()) orelse try s.contextualCall(call, 0, .{ .container_type = .{ .file = s.file, .ref = ns.container.toRef() } });
+            if (value != .record or value.record.borrow == .none or !record.sameType(value.record.ty)) return error.TypeMismatch;
+            if (ty.passing == .writable and value.record.borrow != .writable) return error.TypeMismatch;
+            if (ty.passing == .read_only) value.record.borrow = .read_only;
+            return value;
+        }
+    };
     var value = s.locals.get(call.toRef()) orelse try s.contextualCall(call, 0, .{ .pointer_namespace = ns });
     if (value == .record and ty.passing == .read_only) {
         if (value.record.borrow == .none or !ns.identifies(s.files, value.record.ty)) return error.TypeMismatch;

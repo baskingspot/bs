@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "while guard starts with an inlined iterator loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn next(n: *usize) ?usize {
+        \\    while (n.* > 0) {
+        \\        n.* -= 1;
+        \\        if (n.* % 2 == 1) return n.*;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() usize {
+        \\    var n: usize = 6;
+        \\    var sum: usize = 0;
+        \\    while (next(&n)) |i| sum += i;
+        \\    return sum;
+        \\}
+    , "start", 9);
+}
+
 test "mutable orelse break bypasses the payload loop on null" {
     var s = Session.init(gpa);
     defer s.deinit();

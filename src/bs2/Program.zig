@@ -5989,8 +5989,23 @@ pub const Factory = struct {
         }
         if (body.len == 3) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            if (f.parent) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), body[0])) |name| {
+                if (@TypeOf(resolver) != @TypeOf(null) and (ptr.passing == .many or ptr.passing == .mutable_many)) {
+                    const child = try parent.memberStruct(p, name) orelse return error.UnsupportedSignature;
+                    return .{ .many = .{ .elem = try resolver.packedChild(child), .passing = ptr.passing } };
+                }
+                if (ptr.passing == .writable or ptr.passing == .read_only) {
+                    const member = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
+                    if (try p.isThisAlias(member)) return .{ .record_pointer = .{
+                        .target = null,
+                        .captured = parent.record orelse return error.UnsupportedSignature,
+                        .writable = ptr.passing == .writable,
+                    } };
+                }
+            };
             if (ptr.passing == .writable or ptr.passing == .read_only) {
-                if (ptr.elem == body[0].toRef()) if (try f.capturedArray(p, ptr.elem)) |row| return .{ .record_pointer = .{
+                if (try f.capturedArray(p, ptr.elem)) |row| return .{ .record_pointer = .{
                     .target = null,
                     .writable = ptr.passing == .writable,
                     .array_len = row.row.leaf.len,
@@ -9397,7 +9412,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         };
         if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
-            const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
+            const len = len: {
+                if (@TypeOf(resolver) != @TypeOf(null) and context != null) if (array.len.toIndex()) |root| {
+                    if (generic.captureSlot(p.zir, root) != null) break :len try resolver.resultDimension(decl, root, &.{});
+                };
+                break :len try Signature.dimension(&.{}, p, array.params, array.len, 0);
+            };
             if (array.mode == .value) return .{ .array = try Signature.arrayResult(&.{}, p, array, len, resolver) };
             const ty = try Signature.fixedArrayLen(&.{}, p, array, len, null);
             return .{ .single = Result.arrayPointer(ty, array.mode) };
@@ -10165,6 +10185,10 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             // A nested union captures its own declaration by name, not by parameter slot.
             if (@TypeOf(resolver) != @TypeOf(null) and f.parent != null and p.data(f.owner).extended.opcode == .union_decl and try f.isSelf(p, ref))
                 break :arg Argument{ .inline_union = .{ .file = resolver.file, .index = f.owner } };
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and decl.linkage == .normal and param_body.len == 2 and ref == param_body[0].toRef()) {
+                if (f.parent) |parent| if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), param_body[0])) |name|
+                    break :arg Argument{ .type_arg = try resolver.factoryAlias(parent, name) };
+            }
             break :arg try f.capturedParameter(p, param_body);
         }) |arg| {
             if (arg == .void_value or (arg == .type_arg and arg.type_arg.is(.void_type))) {

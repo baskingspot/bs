@@ -134,6 +134,30 @@ test "factory method result initializes a nested field" {
     , "start", 42);
 }
 
+test "pointer result of a nested factory member keeps the enclosing specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = struct {
+        \\            value: T,
+        \\            fn from(addr: *Entry) *Entry { return addr; }
+        \\        };
+        \\        fn run(_: @This()) usize {
+        \\            var e: Entry = .{ .value = 42 };
+        \\            const got: *Entry = .from(&e);
+        \\            return got.value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const t: Table(usize) = .{};
+        \\    return t.run();
+        \\}
+    , "start", 42);
+}
+
 test "file constant passes a returned comparator as a comptime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -164,6 +188,148 @@ test "factory method takes a captured single pointer by value" {
         \\    return n;
         \\}
     , "start", 42);
+}
+
+test "nested iterator captures a many pointer to its parent factory's packed type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: usize };
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        const Metadata = packed struct {
+        \\            used: u1, tag: u7,
+        \\            fn isUsed(self: Metadata) bool { return self.used == 1; }
+        \\        };
+        \\        metadata: ?[*]Metadata = null,
+        \\        const Values = Fields(V);
+        \\        fn Fields(comptime T: type) type {
+        \\            return struct {
+        \\                len: usize, metadata: [*]const Metadata, items: [*]T,
+        \\                fn next(self: *@This()) ?*T {
+        \\                    if (self.len == 0) return null;
+        \\                    if (self.metadata[0].isUsed()) return &self.items[0];
+        \\                    return null;
+        \\                }
+        \\            };
+        \\        }
+        \\        fn values(self: @This()) Values {
+        \\            if (self.metadata) |m| return .{ .len = 1, .metadata = m, .items = undefined };
+        \\            return .{ .len = 0, .metadata = undefined, .items = undefined };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const Map = Table(Entry);
+        \\    const t: Map = .{};
+        \\    var it = t.values();
+        \\    return if (it.next() == null) 0 else 1;
+        \\}
+    , "start", 0);
+}
+
+test "iterator advances a many pointer field by the captured element size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cursor(comptime T: type) type {
+        \\    return struct {
+        \\        items: [*]T,
+        \\        fn next(self: *@This()) ?*T {
+        \\            const item = &self.items[0];
+        \\            self.items += 1;
+        \\            return item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var items = [_]u32{13, 29};
+        \\    var it: Cursor(u32) = .{ .items = &items };
+        \\    const a = it.next().?;
+        \\    const b = it.next().?;
+        \\    return a.* + b.*;
+        \\}
+    , "start", 42);
+}
+
+test "nested iterator points to the parent factory's Self alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: V,
+        \\        const Iterator = struct { table: *const Self, index: usize = 0 };
+        \\        fn iterator(self: *const Self) Iterator { return .{ .table = self }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const t: Table(usize) = .{ .value = 42 };
+        \\    return t.iterator().table.value;
+        \\}
+    , "start", 42);
+}
+
+test "factory nested method reads its parent's specialized scalar bound" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { limit: usize };
+        \\fn Table(comptime config: Config) type {
+        \\    return struct {
+        \\        const bound = config.limit;
+        \\        const Entry = struct {
+        \\            n: usize,
+        \\            fn count(self: *Entry) usize {
+        \\                var len: usize = 0;
+        \\                while (len < bound and len < self.n) len += 1;
+        \\                return len + @sizeOf(Entry) + @alignOf(Entry);
+        \\            }
+        \\        };
+        \\        fn run(_: @This()) usize {
+        \\            var e: Entry = .{ .n = 8 };
+        \\            return e.count();
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const t: Table(.{ .limit = 5 }) = .{};
+        \\    const u: Table(.{ .limit = 10 }) = .{};
+        \\    return t.run() * 10 + u.run();
+        \\}
+    , "start", 234);
+}
+
+test "factory nested method captures the index type and result array length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { first, last };
+        \\const Config = struct { limit: usize };
+        \\fn Table(comptime config: Config) type {
+        \\    return struct {
+        \\        const bound = config.limit;
+        \\        const Index = @Int(.unsigned, config.limit);
+        \\        const Entry = struct {
+        \\            n: [bound]usize,
+        \\            fn data(self: *Entry, i: Index, kind: Kind) *[bound]usize {
+        \\                self.n[i] = @backingInt(kind);
+        \\                return &self.n;
+        \\            }
+        \\        };
+        \\        fn run(_: @This()) usize {
+        \\            var e: Entry = undefined;
+        \\            const ptr = e.data(1, .last);
+        \\            return ptr.len * 10 + ptr[1];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const t: Table(.{ .limit = 5 }) = .{};
+        \\    return t.run();
+        \\}
+    , "start", 51);
 }
 
 test "factory nested header stores many pointers to captured records" {
