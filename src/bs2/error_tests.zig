@@ -73,6 +73,33 @@ test "an inferred method catch can propagate or break past the payload use" {
     , "start", 35);
 }
 
+test "a forwarded fallible slice checks the receiver's backing storage after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Inner = struct {
+        \\    bytes: []const u8,
+        \\    fn view(self: *Inner) error{Empty}![]const u8 {
+        \\        if (self.bytes.len == 0) return error.Empty;
+        \\        return
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\};
+        \\const Outer = struct { inner: Inner };
+        \\fn read() ![]const u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    var o: Outer = .{ .inner = .{ .bytes = &a } };
+        \\    return o.inner.view();
+        \\}
+        \\export fn start() u8 { const v = read() catch return 1; return v[1]; }
+    ;
+    try tests.checkSource(&s, head ++ " \"outside\"" ++ tail, "start", 'u');
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ " self.bytes" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " \"safe\"" ++ tail, "start", 'a');
+}
+
 test "target builtins are checked only in reached bodies" {
     var s = Session.init(gpa);
     defer s.deinit();

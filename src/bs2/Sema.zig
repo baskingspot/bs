@@ -64990,6 +64990,17 @@ const CallArguments = struct {
         return a.inputs[0..a.layout.count];
     }
 
+    // The frame proof follows the receiver and everything reachable from
+    // it. No other argument may contribute a local address to the result.
+    fn lendsDescriptor(a: *const CallArguments) bool {
+        if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar or a.receiver_address_only) return false;
+        if (a.records.items.len == 0) return false;
+        const first = a.records.items[0];
+        if (!first.owned or !first.local_address or !first.local) return false;
+        for (a.records.items[1..]) |arg| if (arg.local or arg.local_address) return false;
+        return true;
+    }
+
     // Only the receiver address may be local. Its contents and all other
     // arguments must already have passed the ordinary lifetime checks.
     fn lendsReceiver(a: *const CallArguments) bool {
@@ -69105,13 +69116,19 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         return err;
     };
     var result_borrow = output.borrow;
+    const can_lend = result_borrow.local and runtime_result and
+        s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
+        result_borrow.recovered_inputs.count() == 0;
+    if (can_lend and sig.result == .error_slice and receiver != null and !s.in_loop and
+        output.result_ptr != null and output.result_ptr == s.return_ptr and frame.lendsDescriptor())
+    {
+        try s.lendStorage(.{ .descriptor = frame.inputs[0] });
+        result_borrow.local = false;
+    }
     // Both an expanded constructor and a separate call can fill the same
     // indirect result. Defer the lifetime decision to the caller's frame
     // analysis, which follows stores through helpers on every revision.
-    if (result_borrow.local and runtime_result and sig.result == .error_record and
-        s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
-        result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, &sig))
-    {
+    if (can_lend and sig.result == .error_record and frame.lendsInlineStorage(s, &sig)) {
         // Only the records supplied to this constructor can lend their
         // inline arrays. An unrelated local can escape in the same frame.
         for (frame.records.items) |arg| {
