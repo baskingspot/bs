@@ -6823,6 +6823,7 @@ fn checkRuntimeSafety(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 
 const BreakScope = struct {
     target: Inst.Index,
+    tuple: ?*TupleExits = null,
     continue_block: ?Inst.Index = null,
     statements: []const Ast.Node.Index = &.{},
     ends_break: bool = false,
@@ -8452,6 +8453,24 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
         }
+        if (label) |scope| if (scope.tuple) |tuple| {
+            if (p.tree.nodeTag(init_node) == .@"catch" and fallbackTag(p.tree, init_node) == .@"break") {
+                const owner = ref.toIndex() orelse return unsupported;
+                const cond = try p.conditional(owner);
+                const outer = s.trace_targets;
+                defer s.trace_targets = outer;
+                const saved = try s.saveTrace(cond.no);
+                const split = try s.valueBranch(owner, cond, depth);
+                if (split.edge == .runtime) {
+                    s.invertBranch(split.edge.runtime);
+                    try tuple.exit(s, split.edge.runtime, cond.no, saved);
+                } else if (!split.edge.known) return unsupported;
+                try split.bindSuccess(s);
+                try s.bindConst(ref, try s.infer(try p.result(cond.yes), depth + 1, null));
+                if (saved) |index_ref| try s.restoreTrace(index_ref, null);
+                continue;
+            }
+        };
         if (isCapture(p.tree, init_node)) {
             if (s.value_block) |target| if (count == statements.len and valueTarget(p, body) == @backingInt(target) and
                 p.tag(ref.toIndex() orelse return unsupported) == .switch_block_err_union)
@@ -38489,6 +38508,11 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         if (!inferred) try s.publishDestructure(first.fields);
         return next;
     }
+    var buf_nodes: [2]Ast.Node.Index = undefined;
+    if (p.tree.blockStatements(&buf_nodes, ungroup(p.tree, ds.value_expr))) |stmts| {
+        if (stmts.len != 0 and p.tree.fullSwitch(stmts[stmts.len - 1]) != null)
+            return s.tupleSwitchExits(block, stmts, ds.variables, suffix, result, depth);
+    }
     var stores = try s.blockStores(block, ds.variables);
     stores.inferred = stores.fallback == null and stores.inferredConstants(p);
     if (stores.inferred) {
@@ -38507,6 +38531,89 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         try s.prepareDestructure(ds.variables, suffix, stores.fields);
     try s.emitTuple(stores, ds.variables, result, depth);
     if (!stores.inferred) try s.publishDestructure(stores.fields);
+    return next;
+}
+
+// AstGen forwards each break's fields to inferred result pointers. A
+// catch can supply a literal before any path supplies its concrete type.
+const TupleExits = struct {
+    label: CatchLabel,
+    nodes: []const Ast.Node.Index,
+    fields: []const Destructure.FieldStore,
+    types: []?Program.Scalar,
+    literals: std.ArrayList(struct { arm: usize, slot: ir.Ref, index: usize, value: Literal }) = .empty,
+
+    fn store(t: *TupleExits, s: *Sema, body: []const Inst.Index) !void {
+        const fields = try s.tupleBreak(t.label.target, t.nodes, body);
+        for (fields, t.fields, t.types, 0..) |field, dest, *ty, i| {
+            if (field.lhs != dest.lhs) return error.UnsupportedBody;
+            const value = try s.infer(field.rhs, 0, null);
+            if (value == .integer and value.integer == .literal) {
+                try t.literals.append(s.arena, .{
+                    .arm = t.label.pending.items.len,
+                    .slot = try s.add(undefined),
+                    .index = i,
+                    .value = value.integer.literal,
+                });
+                continue;
+            }
+            const concrete, const word = try value.scalarArgument();
+            if (ty.*) |prev| if (!std.meta.eql(prev, concrete)) return error.TypeMismatch;
+            ty.* = concrete;
+            try s.variables.put(s.arena, dest.lhs, .{ .ty = concrete, .ref = word });
+        }
+    }
+
+    fn exit(t: *TupleExits, s: *Sema, split: ir.Ref, body: []const Inst.Index, saved: ?ir.Ref) !void {
+        const incoming = s.variables;
+        s.variables = try incoming.clone(s.arena);
+        defer s.variables = incoming;
+        s.runtime_depth += 1;
+        try t.store(s, body);
+        try t.label.finishExit(s, split, saved);
+    }
+};
+
+fn tupleSwitchExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, nodes: []const Ast.Node.Index, suffix: []const Inst.Index, result: Program.Result, depth: u32) !usize {
+    const p = &s.file.program;
+    const body = p.blockBody(block);
+    // The switch never falls through. The validation and element loads
+    // AstGen appends for a fallthrough are unreachable on every prong.
+    const pos = for (body, 0..) |inst, i| {
+        if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmts[stmts.len - 1]) break i;
+    } else return error.UnsupportedBody;
+    const sw = body[pos];
+    const fallback = p.zir.getSwitchBlock(sw).else_case orelse return error.UnsupportedBody;
+    const fields = try s.tupleBreak(block, nodes, fallback.body);
+    if (!(TupleStores{ .fields = fields }).inferredConstants(p)) return error.UnsupportedBody;
+    const next = try Destructure.bindings(&p.zir, p.tree, nodes, suffix, fields, .function);
+    const outer = s.variables.count();
+    defer s.variables.shrinkRetainingCapacity(outer);
+    var tuple: TupleExits = .{
+        .label = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth },
+        .nodes = nodes,
+        .fields = fields,
+        .types = try s.arena.alloc(?Program.Scalar, nodes.len),
+    };
+    @memset(tuple.types, null);
+    defer s.runtime_depth = tuple.label.depth;
+    var scope: BreakScope = .{ .target = block, .tuple = &tuple };
+    if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body[0..pos], result, depth + 1, &scope)) return error.UnsupportedBody;
+    if (s.deferred.items.len != tuple.label.base or s.variables.count() != outer) return error.UnsupportedBody;
+    const key, const cases = try s.decodeSwitch(sw, depth, .{ .catch_label = block });
+    if (cases.capture != null) return error.UnsupportedBody;
+    for (cases.cases) |case| try tuple.exit(s, try s.switchBranch(key.value, case.ranges), case.arm.body, null);
+    try tuple.store(s, cases.fallback.body);
+    const arms = tuple.label.pending.items;
+    for (tuple.literals.items) |lit| {
+        const ty = tuple.types[lit.index] orelse return error.UnsupportedExpression;
+        if (ty != .integer) return error.TypeMismatch;
+        s.values.items[lit.slot] = try s.constant(lit.value, ty.integer);
+        const vars = if (lit.arm == arms.len) &s.variables else &arms[lit.arm].left;
+        try vars.put(s.arena, fields[lit.index].lhs, .{ .ty = ty, .ref = lit.slot });
+    }
+    while (tuple.label.pending.items.len != 0) try tuple.label.joinLast(s);
+    try s.publishDestructure(fields);
     return next;
 }
 
@@ -47636,7 +47743,10 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const lhs = if (p.tree.fullIf(node)) |b| b.ast.cond_expr else p.tree.nodeData(node).node_and_node[0];
         break :blk if (error_flow.callSyntax(p.tree, lhs)) try s.saveCallTrace() else null;
     } else try s.saveTrace((try p.conditional(block)).no);
-    const label = s.catch_label;
+    const label = blk: {
+        if (use == .binding) if (use.binding) |tail| if (tail.scope.tuple) |tuple| break :blk &tuple.label;
+        break :blk s.catch_label;
+    };
     const previous = if (label) |l| l.trace else null;
     if (label) |l| l.trace = previous orelse saved;
     defer if (label) |l| {
@@ -47776,6 +47886,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             .value_tail, .statement_label => .{ .catch_label = s.value_block.? },
             .binding => blk: {
                 if (!binding) break :blk .returns;
+                if (use.binding) |tail| if (tail.scope.tuple != null) break :blk .{ .catch_label = tail.scope.target };
                 const loop: ?switch_cases.Loop = if (s.loop_continue) |l| l.targets else null;
                 if (record_value) break :blk .{ .catch_record = loop };
                 if (s.inline_loop) |dest| if (dest.tuple != null and dest.runtime_depth == s.runtime_depth)
@@ -47945,7 +48056,19 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             escapes = escapes or breaksLabel(p, case.arm);
         }
         if (binding and !value_binding and recovers) return error.UnsupportedBody;
-        if (escapes and use == .binding) return s.catchBinding(block, &call, status, cases, result, handler, depth);
+        if (escapes and use == .binding) {
+            if (use.binding) |tail| if (tail.scope.tuple) |tuple| {
+                if (recovers or try p.result(success.body) != ref) return error.UnsupportedBody;
+                const key: Typed = .{ .ty = byte, .ref = status };
+                for (cases.cases) |case| try tuple.exit(s, try s.switchBranch(key, case.ranges), case.arm.body, tuple.label.trace);
+                const failed = try s.failureEdge(call.ty, status);
+                if (failed != .runtime) return error.UnsupportedBody;
+                try tuple.exit(s, failed.runtime, cases.fallback.body, tuple.label.trace);
+                try s.bindPayload(ref, call);
+                return false;
+            };
+            return s.catchBinding(block, &call, status, cases, result, handler, depth);
+        }
         if (escapes) {
             // The catch's success binding and tail run only on paths that
             // didn't break to the label. Close those edges at its final break.

@@ -1489,6 +1489,43 @@ test "switch arms inherit the destination tuple element type" {
     , "start", 42);
 }
 
+test "catch and switch breaks infer each destructured field across a guarded return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(n: u8) error{Empty}!u16 {
+        \\    if (n == 0) return error.Empty;
+        \\    return @as(u16, n) + 300;
+        \\}
+        \\fn second(n: u8) error{Small,Large}!u8 {
+        \\    if (n == 2) return error.Small;
+        \\    if (n == 3) return error.Large;
+        \\    return n;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const value, const flag = blk: {
+        \\        const x = first(n) catch break :blk .{ 310, true };
+        \\        if (n == 1) return 7;
+        \\        const y = second(n) catch |err| switch (err) {
+        \\            error.Small => break :blk .{ x, false },
+        \\            else => break :blk .{ 320, false },
+        \\        };
+        \\        switch (y) {
+        \\            4, 6 => break :blk .{ x, true },
+        \\            else => break :blk .{ x, false },
+        \\        }
+        \\    };
+        \\    return @intCast(value - 300 + @as(u16, @intFromBool(flag)) * 30);
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0) != 40 or read(1) != 7) return 1;
+        \\    if (read(2) != 2 or read(3) != 20) return 2;
+        \\    if (read(4) != 34 or read(5) != 5) return 3;
+        \\    return read(6);
+        \\}
+    , "start", 36);
+}
+
 test "failed tries in either inline destructuring arm skip the remaining operands and tail" {
     var s = Session.init(gpa);
     defer s.deinit();
