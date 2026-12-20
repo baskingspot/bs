@@ -14584,6 +14584,35 @@ test "typed factory parameters preserve callback identity alongside enum argumen
     try tests.checkSource(&s, source ++ "A" ++ equal, "start", 1);
 }
 
+test "factory type arguments retain both factories' callback identities" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\fn Variant(comptime T: type, comptime map: fn (u8) u8) type {
+        \\    return struct {
+        \\        x: T,
+        \\        pub fn run(n: u8) u8 { return map(n); }
+        \\    };
+        \\}
+        \\fn Wrapper(comptime V: type, comptime op: fn (u8) u8) type {
+        \\    return struct {
+        \\        pub fn score() u8 { return op(V.run(@sizeOf(V))); }
+        \\    };
+        \\}
+        \\const A = Variant(u32, inc);
+        \\const X = Wrapper(A, inc);
+        \\const Y = Wrapper(A, twice);
+        \\const Z = Wrapper(B, inc);
+        \\export fn start() u8 { return X.score() + Y.score() + Z.score(); }
+        \\const B = Variant(u32,
+    ;
+    try tests.checkSource(&s, source ++ "twice);", "start", 25);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "bad); fn bad(n: u16) u8 { return @truncate(n); }", "start"));
+    try tests.checkSource(&s, source ++ "inc);", "start", 22);
+}
+
 test "forwarded and direct factory records agree only for the same callback" {
     const source =
         \\fn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }

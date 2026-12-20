@@ -55239,10 +55239,16 @@ const PointerLayout = struct {
             return factory;
         }
 
-        fn forwardedArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
+        fn forwardedArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) anyerror!Program.Argument {
             const p = &file.program;
             const ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
             if (try sliceArgument(p, body, ref)) |slice| return slice;
+            // A factory alias names a specialization, not just its returned struct declaration.
+            if (scope == null and body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
+                if (try s.constantFactoryRecord(file, ref, reached)) |record| {
+                    return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
+                }
+            }
             if (body.len >= 3 and body[body.len - 2].toRef() == ref and p.tag(body[body.len - 2]) == .ptr_type) {
                 const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
                 if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
