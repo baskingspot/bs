@@ -1186,6 +1186,36 @@ test "large copies through a pointer and its descendants retain both destination
     }
 }
 
+test "two adjacent input snapshots distinguish their last words" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = 2048;
+    const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = bytes, .alignment = 8 } } };
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 2 * bytes, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 2, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .constant = bytes } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 4, .pointer_check = .offset } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 1, .dst = 5, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 2 * bytes - 8 } } },
+    }, &.{}, 7);
+    for ([_]ir.Ref{ 0, 1 }) |source| {
+        const caller = try analyze(a, &.{
+            buffer,
+            buffer,
+            buffer,
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = source, .offset = bytes - 8, .value = 2 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 0, 1 }, 4);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expect(actual[0].closed());
+        try testing.expectEqual(source == 0, actual[1].closed());
+    }
+}
+
 test "a helper copies the caller's pointer only into the corresponding field" {
     for ([_]u32{ 880, 880, 7, std.math.maxInt(u32) }, [_]u32{ 16, 0, 0, 0 }) |bytes, load| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);

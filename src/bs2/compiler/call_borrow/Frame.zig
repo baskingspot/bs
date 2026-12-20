@@ -639,6 +639,7 @@ const Write = struct {
     }
 };
 const Memory = std.ArrayList(Write);
+const max_paths = 256;
 
 fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u8) Error!bool {
     var entry: Write = .init(offset, from);
@@ -670,7 +671,9 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
         old.words |= entry.words;
         return true;
     }
-    if (list.items.len >= 256) return error.TooComplex;
+    // A local can hold two complete input snapshots. Each symbolic word
+    // has a distinct source, so the destination bitmap cannot combine them.
+    if (list.items.len >= 2 * max_paths) return error.TooComplex;
     try list.append(a, entry);
     return true;
 }
@@ -684,7 +687,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
         siblings += 1;
         if (siblings >= 4) item.offset = .any;
     }
-    if (list.items.len >= 256) return error.TooComplex;
+    if (list.items.len >= max_paths) return error.TooComplex;
     try list.append(a, item);
     return true;
 }
@@ -980,7 +983,7 @@ const Scan = struct {
             // Symbolic inputs have no writes to enumerate. Bound their
             // paths by the set budget and widen enormous spans instead.
             const words = (step.bytes - 1) / 8 + 1;
-            const widen = words > 256;
+            const widen = words > max_paths;
             for (0..if (widen) 1 else words) |i| {
                 const off: Offset = if (widen) .any else .from(@min(i * 8, step.bytes -| 8));
                 s.inputs.clearRetainingCapacity();
