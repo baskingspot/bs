@@ -75480,6 +75480,11 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
     if (target.passing.isSlice()) {
         if (value == .field_names) return .{ .sequence = try s.fieldNameTable(value.field_names) };
+        if (value == .enum_array and address) {
+            var seq = value.enum_array.storage;
+            seq.elem = .{ .enumeration = value.enum_array.ty };
+            return arrayAddress(seq);
+        }
 
         if (value == .union_array and target.elem == .union_storage) {
             const view = value.union_array;

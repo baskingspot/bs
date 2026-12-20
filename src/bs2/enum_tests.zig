@@ -597,6 +597,24 @@ test "an initially undefined enum field can be assigned later" {
     , "start", 0);
 }
 
+test "generic slice parameters keep the enum identity and stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum(u16) { a = 513, b = 9 };
+        \\const Other = enum(u16) { a = 513, b = 9 };
+        \\fn same(comptime T: type, a: []const T, b: []const T) bool {
+        \\    return a[1] == b[0] and a[0] != b[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]E{ .a, .b };
+        \\    return @intFromBool(same(
+    ;
+    const tail = ", &items, &.{.b})); }";
+    try tests.checkSource(&s, head ++ "E" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "qualified enum slices preserve tag values during iteration" {
     var s = Session.init(gpa);
     defer s.deinit();
