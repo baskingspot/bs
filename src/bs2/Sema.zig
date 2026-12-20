@@ -53920,6 +53920,7 @@ fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Progra
         }
         const p = &s.file.program;
         const last = failure[failure.len - 1];
+        const pending = s.early_returns.items.len;
         s.error_defers = null;
         if (p.tag(last) == .ret_load) {
             // The arm initializes the return slot before running its cleanups.
@@ -53930,6 +53931,8 @@ fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Progra
             try s.lowerReturn(last, result);
         }
         if (edge == .known) return true;
+        // A try in the fallback returns through this arm, not its sibling.
+        try s.joinReturns(pending);
         try s.afterGuard(edge.runtime);
     }
     return false;
@@ -54421,7 +54424,10 @@ const LoopValue = struct {
             return ptr.payload();
         }
         if (v.record) |ty| return .{ .packed_value = .{ .ty = ty, .ref = v.ref } };
-        if (v.enumeration) |ty| return .{ .enum_value = .{ .ty = ty, .ref = v.ref } };
+        if (v.enumeration) |ty| {
+            if (v.ty.? == .optional) return .{ .optional_enum = .{ .ty = ty, .ref = v.ref } };
+            return .{ .enum_value = .{ .ty = ty, .ref = v.ref } };
+        }
         if (v.status) |status| return .{ .optional = .{ .ty = v.ty.?.optional, .ref = v.ref, .status = status } };
         return .typed(v.ty.?, v.ref);
     }
@@ -54552,8 +54558,19 @@ const LoopValue = struct {
         }
         if (v.slice != null) return error.TypeMismatch;
         if (v.enumeration) |prior| {
+            if (v.ty.? == .optional) {
+                if (local != .optional_enum or local.optional_enum.ty != prior) return error.TypeMismatch;
+                return local.optional_enum.ref;
+            }
             if (local != .enum_value or local.enum_value.ty != prior) return error.TypeMismatch;
             return local.enum_value.ref;
+        }
+        if (local == .optional_enum) {
+            if (v.literals.items.len != 0 or v.ty != null) return error.TypeMismatch;
+            const e = local.optional_enum;
+            v.enumeration = e.ty;
+            v.ty = .{ .optional = .{ .integer = try e.ty.runtimeTag() } };
+            return e.ref;
         }
         if (local == .enum_value) {
             if (v.literals.items.len != 0 or v.ty != null) return error.TypeMismatch;
@@ -57345,8 +57362,12 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
                 },
                 .word => |word| {
                     const ref = try word.join(s, value);
-                    if (word.ty) |ty| incoming.getPtr(block.toRef()).?.ty = ty;
-                    s.variables.getPtr(block.toRef()).?.ref = ref;
+                    const slot = incoming.getPtr(block.toRef()).?;
+                    if (word.ty) |ty| {
+                        slot.ty = ty;
+                        if (slot.ref) |placeholder| s.values.items[placeholder] = undefinedWord(ty);
+                    }
+                    s.variables.getPtr(block.toRef()).?.* = .{ .ty = slot.ty, .ref = ref };
                 },
             }
             break :blk false;
@@ -82221,7 +82242,12 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     var carried = false;
     // A return from an expanded call must skip its tail, not the caller's.
     // Define the placeholders before branching so every prong can use them.
-    var exits = if (dispatch.label == null and !dispatch.hasDestination()) try ArmExits.init(s, result) else null;
+    const word = dispatch.value != null and dispatch.value.? == .word;
+    var exits = if (dispatch.label == null and (word or !dispatch.hasDestination())) try ArmExits.init(s, result) else null;
+    if (word and exits != null) {
+        const slot = s.variables.getPtr(block.toRef()).?;
+        slot.ref = try s.add(undefinedWord(slot.ty));
+    }
     for (0..sw.cases.len + 1) |i| {
         if (i == postponed) continue;
         // After testing every other case, the fallback is the complement

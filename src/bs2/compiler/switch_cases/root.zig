@@ -1210,19 +1210,10 @@ const Reader = struct {
             const nested = r.zir.bodySlice(block.end, block.data.body_len);
             if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .@"break") break;
             for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;
-            // Lower the whole scope on the selected edge so that a binding's
-            // initializer or a statement call runs before the break operand.
-            if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
-                const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
-                // A terminal switch can supply the value through labeled
-                // breaks, bypassing the block's implicit void break.
-                const terminal = tag == .switch_block and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
-                if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
-            };
             const outer = reader.target == r.target;
             reader.target = i;
-            // A store contributes to the enclosing assignment join even when
-            // the break operand has no data dependency on it.
+            // A store must join on this prong's edge, even if a binding or
+            // fallible break would otherwise keep the scope as an expression.
             var discard = false;
             if ((r.mode == .initializer or r.mode == .inferred) and outer) for (nested) |stmt| {
                 const tag = r.zir.instructions.items(.tag)[@backingInt(stmt)];
@@ -1231,6 +1222,15 @@ const Reader = struct {
                 var a: Arm = .init(body, try reader.result(nested, .@"break"), index);
                 a.value_block = i;
                 return a;
+            };
+            // Lower the whole scope on the selected edge so that a binding's
+            // initializer or a statement call runs before the break operand.
+            if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
+                const tag = r.zir.instructions.items(.tag)[@backingInt(child)];
+                // A terminal switch can supply the value through labeled
+                // breaks, bypassing the block's implicit void break.
+                const terminal = tag == .switch_block and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
+                if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
             };
             // A discarded call still runs before the break on this edge.
             if (discard) return .init(body, i.toRef(), index);

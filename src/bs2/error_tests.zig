@@ -95,6 +95,63 @@ test "anytype preserves the status and payload of fallible extended floats" {
     , "run", 42);
 }
 
+test "inline orelse joins a failed try before resuming the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fallback(n: u8) error{Bad}!u8 {
+        \\    if (n == 2) return error.Bad;
+        \\    return 7;
+        \\}
+        \\inline fn choose(x: ?u8, n: u8) error{Bad}!?u8 {
+        \\    const value = x orelse { return try fallback(n); };
+        \\    return value + 1;
+        \\}
+        \\fn check(x: ?u8, n: u8) u8 {
+        \\    const value = choose(x, n) catch return 30;
+        \\    return value orelse 90;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(4, 2) + check(null, 1) + check(null, 2);
+        \\}
+    , "start", 42);
+}
+
+test "optional enum switch joins labeled try results and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { first = 0, last = 14 };
+        \\fn get(n: u8) error{Bad}!Index {
+        \\    if (n == 3) return error.Bad;
+        \\    return .first;
+        \\}
+        \\inline fn choose(n: u8, p: *u8) error{Bad}!u32 {
+        \\    const item: ?Index = switch (n) {
+        \\        1 => blk: {
+        \\            p.* += 1;
+        \\            break :blk try get(n);
+        \\        },
+        \\        2, 3 => blk: {
+        \\            p.* += 2;
+        \\            break :blk try get(n);
+        \\        },
+        \\        else => null,
+        \\    };
+        \\    return @backingInt(item orelse .last);
+        \\}
+        \\fn read(n: u8, p: *u8) error{Bad}!u32 { return choose(n, p); }
+        \\export fn start() u8 {
+        \\    var p: u8 = 0;
+        \\    if ((read(0, &p) catch return 1) != 14 or p != 0) return 2;
+        \\    if ((read(1, &p) catch return 3) != 0 or p != 1) return 4;
+        \\    if ((read(2, &p) catch return 5) != 0 or p != 3) return 6;
+        \\    _ = read(3, &p) catch return 37 + p;
+        \\    return 7;
+        \\}
+    , "start", 42);
+}
+
 test "a returned union switch runs cleanup after each result or failed try" {
     var s = Session.init(gpa);
     defer s.deinit();
