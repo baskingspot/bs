@@ -49,6 +49,31 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "a published container reaches a loan through a later store only when the pointees alias" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } };
+    for ([_]ir.Ref{ 0, 1, 2 }) |link| {
+        const body = try analyze(a, &.{
+            slot, // borrowed backing
+            slot, // unrelated backing
+            slot, // descriptor
+            slot, // published container
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .data = 0 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 3 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = link } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 8);
+        var node = Frame.Node.init(body, &.{});
+        node.loan_roots = &.{2};
+        const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
+        try testing.expect(!summary.unknown and !summary.closed());
+        try testing.expectEqual(link != 1, summary.loan_escapes);
+    }
+}
+
 test "scalar transfers need no retained storage and differ from an unknown call" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

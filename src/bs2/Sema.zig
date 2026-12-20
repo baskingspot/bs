@@ -1767,6 +1767,8 @@ pub const Retention = struct {
     check_indirect: ?Location,
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
+    check_tuple: ?Location,
+    tuple_loans: std.ArrayList(ir.Ref),
     lent_inputs: call_borrow.Inputs,
     check_expanded: ?Location,
 
@@ -1798,12 +1800,15 @@ pub const Retention = struct {
         .callback_casts = .empty,
         .check_indirect = null,
         .check_frame = null,
+        .check_tuple = null,
+        .tuple_loans = .empty,
         .lent_inputs = .empty,
         .check_expanded = null,
     };
 
     pub fn clone(r: *const Retention, arena: Allocator) !Retention {
         var out = r.*;
+        out.tuple_loans = try r.tuple_loans.clone(arena);
         out.calls_indirect = try r.calls_indirect.clone(arena);
         out.callback_casts = try r.callback_casts.clone(arena);
         out.handles.edges = try arena.dupe(call_borrow.Handles.Edge, r.handles.edges);
@@ -2108,7 +2113,7 @@ error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
 trace: @FieldType(ir.Function, "trace"),
 trace_targets: struct { on_return: ?ir.Ref = null, on_transfer: ?ir.Ref = null },
-trace_args: ?*CallOperands = null,
+call_args: ?*CallOperands = null,
 trace_scope: struct {
     body: []const Inst.Index = &.{},
     initializer: Inst.Ref = .none,
@@ -16643,8 +16648,14 @@ const NamedParams = struct {
         }
         if (result == .factory and !param.is_comptime and !param.optional)
             return sig.setElement(index, .{ .record = try params.sema.factoryLayout(result.factory) });
-        if (result == .struct_type and result.struct_type == .record and result.struct_type.record.ty.kind == .tuple and !param.is_comptime and !param.optional)
-            return sig.setElement(index, .{ .record = result.struct_type.record.ty });
+        if (result == .struct_type and !param.is_comptime and !param.optional) {
+            const record = switch (result.struct_type) {
+                .record => |r| if (r.ty.kind == .tuple) r.ty else return error.TypeMismatch,
+                .tuple => |t| try params.parameterTuple(param.ty.type_call.inst, decl.src_node, t.fields orelse return error.UnsupportedSignature),
+                else => return error.TypeMismatch,
+            };
+            return sig.setElement(index, .{ .record = record });
+        }
         if (result != .type_value) return error.TypeMismatch;
         const ty = result.type_value;
         sig.scalars[index] = if (!param.is_comptime and !param.optional and ty.extendedFloat())
@@ -16652,6 +16663,22 @@ const NamedParams = struct {
         else if (!param.is_comptime and !param.optional and ty.indirectInt() != null)
             sig.indirectInteger(index, ty.layout_int)
         else if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
+    }
+
+    fn parameterTuple(params: *NamedParams, site: Inst.Index, baseline: Ast.Node.Index, schema: []const TupleField) !*const Program.Record {
+        const s = params.sema;
+        const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
+        for (fields, schema, 0..) |*field, item, index| {
+            if (item.fixed != null) return error.UnsupportedSignature;
+            const ty: Program.Record.FieldType = if (item.ty == .tuple_record) blk: {
+                const record = try s.tupleFieldRecord(item.ty);
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                break :blk .{ .record = record };
+            } else .{ .scalar = try item.ty.scalar() };
+            field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+        }
+        const shape = try s.fieldLayout(schema, .tuple);
+        return params.file.program.resolvedTuple(s.symbols, site, baseline, fields, shape.offsets, shape.layout);
     }
 
     pub fn fieldScalar(params: *NamedParams, call: Program.generic.Call) !Program.Scalar {
@@ -21491,7 +21518,11 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .field_ptr_load => return s.fieldLocal(i, depth),
         .field_ptr_named_load => return s.indexedField(i, depth),
         .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => return s.lowerSubscript(i, depth),
-        .array_init_anon => return s.tupleInit((try aggregate.arrayInit(&p.zir, i)).operands, depth),
+        .array_init_anon => {
+            const cat = if (s.call_args) |args| args.immediate_concat else null;
+            const immediate = if (cat) |bin| bin.lhs == ref or bin.rhs == ref else false;
+            return s.tupleInit((try aggregate.arrayInit(&p.zir, i)).operands, depth, if (immediate) .concat else .stored);
+        },
         .struct_init_anon => return s.anonymousInit(i, depth),
         .array_init_ref => {
             const value = try s.aggregateInit(i, depth, null);
@@ -44118,6 +44149,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .optional_record_type => |r| .{ .optional_record = r },
+                        .nominal_type => |ty| if (ty.pointer_mutable == null) .{ .value = .tupleRecord(try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
                         .struct_type => |ty| if (ty == .declared) .{ .value = .tupleRecord(try ty.declared.file.program.recordType(ty.declared.inst) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
                         else => return error.TypeMismatch,
                     };
@@ -55504,7 +55536,7 @@ fn anonymousFields(s: *Sema, i: Inst.Index, fields: []const aggregate.InitField,
     return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
 }
 
-fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
+fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { stored, concat, argument }) !Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const elements = try s.arena.alloc(Local, operands.len);
     for (operands, elements) |operand, *element| {
@@ -55541,6 +55573,17 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| {
                 if (r.borrow == .none and !r.ty.hasBorrow(.any)) continue;
+                // The descriptor is a snapshot, but its backing storage still
+                // belongs to this frame. Recheck every revision's callees.
+                if (r.borrow == .none and r.writer == null and !r.local_projection and r.borrows_local and switch (use) {
+                    .stored => false,
+                    .concat => r.ty.hasBorrow(.context),
+                    .argument => r.context_owner == null and try s.tupleSliceRecord(r.ty),
+                }) {
+                    if (s.retention.check_tuple == null) s.retention.check_tuple = .{ .line = s.debugLine().?, .column = s.location.column };
+                    try s.retention.tuple_loans.append(s.symbols, r.ptr);
+                    continue;
+                }
                 // Expansion shares the IR address and nominal type, never the
                 // caller's ZIR binding. Local projections still need that binding.
                 if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
@@ -55981,7 +56024,10 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
             else => break :literal,
         };
         const ty = array.ty.toIndex() orelse break :literal;
-        if (if (call) |c| ty == c else p.tag(ty) == .array_init_elem_type) return s.tupleInit(array.operands, depth);
+        if (if (call) |c| ty == c else p.tag(ty) == .array_init_elem_type) {
+            const direct = call != null and s.evaluation.depth == 0 and s.query_depth == 0;
+            return s.tupleInit(array.operands, depth, if (direct) .argument else .stored);
+        }
     }
     // Tuple fields bind values before an array peer supplies their destination type.
     if (call == null) return s.bindingValue(arg, depth);
@@ -57532,6 +57578,7 @@ const CallOperands = struct {
     refs: []const Inst.Ref = &.{},
     nodes: []const Ast.Node.Index = &.{},
     tuple: ?Inst.Ref = null,
+    immediate_concat: ?Inst.Bin = null,
     values: []const Local = &.{},
 
     fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, expected: u8, skip: u8, depth: u32) !void {
@@ -57728,6 +57775,22 @@ const CallOperand = struct {
         const location = s.location;
         defer s.location = location;
         if (try s.statementsBeforeReturn(&.{stmt}, body[0 .. body.len - 1], .plain_void, depth + 1, null)) return error.UnsupportedBody;
+    }
+
+    fn tupleValues(op: *const CallOperand, s: *Sema, record: *const Program.Record, fields: []const TupleField, depth: u32) ![]const Local {
+        const p = &s.file.program;
+        // Nested record literals need the formal's field types before inference.
+        // Keep borrowed inputs on the ordinary tuple lifetime checks.
+        if (op.value == null) if (op.ref.toIndex()) |i| if (p.tag(i) == .array_init and !s.locals.contains(op.ref)) {
+            const literal = try aggregate.arrayInit(&p.zir, i);
+            if (literal.ty == op.call.toRef()) for (fields) |field| {
+                if (field.ty != .tuple_record) continue;
+                if (record.hasBorrow(.any)) break;
+                return s.initFields(fields, null, .{ .positional = .{ .owner = i, .items = literal.operands } }, depth);
+            };
+        };
+        const input = if (op.value) |v| v.* else try s.inferArgument(op.call, op.ref, depth);
+        return (try s.coerceTuple(fields, input)).tuple.values;
     }
 
     fn vectorInput(op: *const CallOperand, s: *Sema, ty: Program.Vector, depth: u32) !Local {
@@ -58097,9 +58160,8 @@ const CallArguments = struct {
         const ty = sig.parameter(index);
         if (ty.passing == .value and ty.elem == .record and ty.elem.record.kind == .tuple) {
             const fields = try s.parameterFields(ty.elem.record);
-            const input = if (op.value) |v| v.* else try s.inferArgument(op.call, arg, depth + 1);
-            const value = try s.coerceTuple(fields, input);
-            if (span.len != 0) a.inputs[slot] = (try s.storeFields(fields, value.tuple.values, .tuple)).ptr;
+            const values = try op.tupleValues(s, ty.elem.record, fields, depth + 1);
+            if (span.len != 0) a.inputs[slot] = (try s.storeFields(fields, values, .tuple)).ptr;
             return null;
         }
         // Only these parameter forms consume a saved value. Never interpret
@@ -59075,9 +59137,9 @@ const CallStorage = struct {
 fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) anyerror!CallResult {
     errdefer s.expressionFailure(s.file, s.baseline, i.toRef());
     var storage: CallStorage = undefined;
-    var args: CallOperands = .{ .parent = s.trace_args };
-    s.trace_args = &args;
-    defer s.trace_args = args.parent;
+    var args: CallOperands = .{ .parent = s.call_args };
+    s.call_args = &args;
+    defer s.call_args = args.parent;
     var resolved: ResolvedCall = undefined;
     if (try s.resolveCall(i, depth, call_context, &args, &storage, &resolved)) |result| return result;
     if (try s.prepareCall(i, depth, call_context, &args, &storage, &resolved)) |result| return result;
@@ -60656,7 +60718,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (sig.variadic) {
         if ((!ordinary and s.query_depth == 0) or builtin_call or skip != 0) return error.UnsupportedSignature;
         if (args.refs.len < sig.count) return error.ArgumentCount;
-    } else try args.prepare(s, i, sig.count, skip, depth);
+    } else {
+        if (args.tuple) |ref| if (ref.toIndex()) |cat| {
+            if (spec == null and s.evaluation.depth == 0 and s.query_depth == 0 and (sig.result == .plain_void or sig.result == .error_void) and
+                p.tree.nodeTag(args.nodes[0]) == .array_cat and p.tag(cat) == .array_cat)
+                args.immediate_concat = p.storeOperands(cat);
+        };
+        defer args.immediate_concat = null;
+        try args.prepare(s, i, sig.count, skip, depth);
+    }
     // Infer and emit each argument once. Nested calls precede the outer
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;

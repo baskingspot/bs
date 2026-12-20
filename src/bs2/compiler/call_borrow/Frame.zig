@@ -462,6 +462,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
 pub const Node = struct {
     body: ?*const Frame,
     library: bool,
+    loan_roots: []const Ref = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -474,6 +475,7 @@ pub const Summary = struct {
     effects: Relations,
     unknown: bool,
     escapes: bool,
+    loan_escapes: bool,
     guarded_escape: bool,
     store_escape: bool,
     expanded_copy: bool,
@@ -482,6 +484,7 @@ pub const Summary = struct {
         .effects = .empty,
         .unknown = false,
         .escapes = false,
+        .loan_escapes = false,
         .guarded_escape = false,
         .store_escape = false,
         .expanded_copy = false,
@@ -535,7 +538,7 @@ const Scan = struct {
     arena: Allocator,
     values: []Set,
     memory: []Memory,
-    lent: []bool,
+    allocations: []Allocation,
     summary: *Summary,
     guarded: bool = false,
     changed: bool = false,
@@ -547,6 +550,48 @@ const Scan = struct {
     intermediate: Set = .empty,
     children: Set = .empty,
     copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
+
+    const Allocation = struct {
+        lent: bool = false,
+        reach: enum { unseen, escaped, borrowed } = .unseen,
+    };
+
+    // An escape matters to this loan if the published object and the
+    // descriptor can reach the same stack allocation. Follow both graphs
+    // after convergence: a later store can add a link to either object.
+    fn loanEscapes(s: *Scan, roots: []const Ref) !bool {
+        var work: std.ArrayList(Ref) = .empty;
+        for (roots) |root| {
+            if (root >= s.values.len or s.values[root].items.len == 0) return true;
+            for (s.values[root].items) |p| {
+                if (p.base < local) return true;
+                const i = p.allocation();
+                if (s.allocations[i].reach == .escaped) return true;
+                // Sema identified a local borrow. If substitution lost its
+                // backing allocation, we cannot separate it from an escape.
+                for (s.memory[i].items) |entry| {
+                    if (entry.from.base >= local) break;
+                } else return true;
+                s.allocations[i].reach = .borrowed;
+            }
+        }
+        for (s.allocations, 0..) |a, i| {
+            if (a.reach != .unseen) try work.append(s.scratch, @intCast(i));
+        }
+        while (work.pop()) |i| {
+            const reach = s.allocations[i].reach;
+            for (s.memory[i].items) |entry| {
+                if (entry.from.base < local) continue;
+                const j = entry.from.allocation();
+                const child = &s.allocations[j];
+                if (child.reach == reach) continue;
+                if (child.reach != .unseen) return true;
+                child.reach = reach;
+                try work.append(s.scratch, j);
+            }
+        }
+        return false;
+    }
 
     // Methods on the same receiver often repeat the same field transfers.
     // With one actual address and no other argument or result involved,
@@ -590,7 +635,7 @@ const Scan = struct {
     // A load collects values. A local copy also needs their positions,
     // before any destination write can change the source allocation.
     fn readLocal(s: *Scan, p: Address, request: union(enum) { load: *Set, copy: u32 }) !void {
-        const checked = p.base & loan != 0 or s.lent[p.allocation()];
+        const checked = p.base & loan != 0 or s.allocations[p.allocation()].lent;
         for (s.memory[p.allocation()].items) |*e| {
             switch (request) {
                 .load => |set| if (e.overlaps(p.offset)) {
@@ -724,6 +769,7 @@ const Scan = struct {
             s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
             s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
             s.summary.escapes = true;
+            s.allocations[from.allocation()].reach = .escaped;
             // Saving a local address is a problem for this frame. It does
             // not write the values inside the object to that same slot.
             try s.expose(to, .{ .base = outside });
@@ -813,8 +859,8 @@ const Scan = struct {
                         // Another call can reload a pointer from the same
                         // lent storage without using this call's result.
                         if (c.guarded) for (args) |arg| for (s.values[arg].items) |p| {
-                            if (p.base < local or s.lent[p.allocation()]) continue;
-                            s.lent[p.allocation()] = true;
+                            if (p.base < local or s.allocations[p.allocation()].lent) continue;
+                            s.allocations[p.allocation()].lent = true;
                             s.applied_mask = 0;
                             s.progress = true;
                             s.memory_version += 1;
@@ -875,7 +921,10 @@ const Scan = struct {
                     },
                 }
             }
-            if (!s.progress) return;
+            if (!s.progress) {
+                if (node.loan_roots.len != 0 and s.summary.escapes and try s.loanEscapes(node.loan_roots)) s.summary.loan_escapes = true;
+                return;
+            }
         }
         return error.TooComplex;
     }
@@ -941,10 +990,10 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary
             .arena = a,
             .values = try scratch.alloc(Set, n),
             .memory = try scratch.alloc(Memory, n),
-            .lent = try scratch.alloc(bool, n),
+            .allocations = try scratch.alloc(Scan.Allocation, n),
             .summary = summary,
         };
-        @memset(scan.lent, false);
+        @memset(scan.allocations, .{});
         @memset(scan.values, .empty);
         @memset(scan.memory, .empty);
         scan.run(nodes[i], nodes, summaries) catch |err| switch (err) {

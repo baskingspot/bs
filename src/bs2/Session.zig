@@ -1420,6 +1420,7 @@ const Snapshot = struct {
         for (units, nodes) |*u, *node| {
             node.* = .{
                 .body = u.frame,
+                .loan_roots = u.retention.tuple_loans.items,
                 .targets = &.{},
                 .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
                     std.mem.eql(u8, u.file, import_path.std_prefix ++ "mem/Allocator.zig"),
@@ -1468,11 +1469,12 @@ const Snapshot = struct {
                 return error.Uninitialized;
             };
             if (u.retention.privateOutput() != null) outputs = true;
-            if (u.retention.check_frame) |site| {
+            if (u.retention.check_frame orelse u.retention.check_tuple) |site| {
                 if (frames == null) frames = try s.frameProofs(scratch);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
-                if (!frame.closed() or (lent.count() != 0 and frame.published(null).intersectWith(lent).count() != 0)) {
+                const closed = if (u.retention.check_frame != null) frame.closed() else !frame.unknown and !frame.loan_escapes;
+                if (!closed or (lent.count() != 0 and frame.published(null).intersectWith(lent).count() != 0)) {
                     if (live == null) live = try s.runtimeSymbols(scratch, queue);
                     if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                     _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);

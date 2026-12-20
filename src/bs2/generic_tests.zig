@@ -2102,6 +2102,47 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "an immediate call lends a local handle only to a non-retaining callback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Owner = struct {
+        \\    n: u8,
+        \\    fn handle(self: *Owner) Handle { return .{ .ctx = self }; }
+        \\};
+        \\fn run(extra: struct { u8 }) u8 {
+        \\    var x = Owner{ .n = 40 };
+        \\
+    ;
+    const invoke = "@call(.auto, take, .{x.handle()} ++ extra);";
+    const tail =
+        \\    return x.n;
+        \\}
+        \\export fn start() u8 { return run(.{2}); }
+        \\fn take(h: Handle, n: u8)
+    ;
+    const consume =
+        \\ void {
+        \\    const p: *Owner = @ptrCast(@alignCast(h.ctx));
+        \\    p.n += n;
+    ;
+    const source = head ++ invoke ++ tail ++ consume;
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    const leak = source ++ " saved = @intFromPtr(h.ctx); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(leak, "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(leak, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    const stored = "const args = .{x.handle()} ++ extra; @call(.auto, take, args);";
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ stored ++ tail ++ consume ++ "}", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "_ = " ++ invoke ++ tail ++ " Handle { _ = n; return h; }", "start"));
+}
+
 test "a stored tuple parameter concatenates into call arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2154,6 +2195,47 @@ test "a slice of reflected tuple fields feeds a new tuple in order" {
         \\    return 42;
         \\}
     , "start", 42);
+}
+
+test "copying reflected tuple fields preserves the caller's anonymous parameter across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const T = lib.Tail(@TypeOf(callback));
+        \\    const field = @typeInfo(T).@"struct".field_types[0];
+        \\    if (field != @typeInfo(@TypeOf(callback)).@"fn".param_types[1].?) return 1;
+        \\    return @sizeOf(field) + lib.read(callback,
+    ;
+    const literal = root ++ " .{.{ .n = 34 }}); }";
+    const wide = "fn callback(_: u8, _: struct { n: u64 }) void {}";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = literal ++ "fn callback(_: u8, _: struct { n: u16 }) void {}" },
+        .{ .path = "lib.zig", .bytes =
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var all: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| all[i] = param.?;
+        \\    return @Tuple(&all);
+        \\}
+        \\pub fn Tail(comptime F: type) type {
+        \\    const T = Args(F);
+        \\    const fields = @typeInfo(T).@"struct".field_types;
+        \\    var types: [fields.len - 1]type = undefined;
+        \\    for (&types, fields[1..]) |*arg, field| arg.* = field;
+        \\    return @Tuple(&types);
+        \\}
+        \\pub fn read(comptime f: anytype, args: Tail(@TypeOf(f))) u8 {
+        \\    return @intCast(args[0].n);
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 36);
+    files[0].bytes = literal ++ wide;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ " .{Other{ .n = 34 }}); } const Other = struct { n: u64 };" ++ wide;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "reflected field types compare with a reexported file type in either order" {
@@ -7153,6 +7235,47 @@ test "generic tuples pass a plain record alongside a runtime index" {
         \\fn run(index: u8, item: Item) u8 { return read(.{ index, item }); }
         \\export fn start() u8 { return run(7, .{ .n = 35 }); }
     , "start", 42);
+}
+
+test "an immediate tuple lends a nested slice only while its consumer does not retain it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { words: []usize };
+        \\const Wrap = struct { view: View };
+        \\const Owner = struct {
+        \\    data: [2]usize,
+        \\    fn view(self: *Owner) View { return .{ .words = self.data[0..] }; }
+        \\};
+        \\var tmp: usize = 0;
+        \\noinline fn publish(p: *usize) void { tmp = @intFromPtr(p); }
+        \\var saved: usize = 0;
+        \\fn take(args: anytype) void { consume(args[0].view.words); }
+        \\export fn start() usize {
+        \\    var x = Owner{ .data = .{ 11, 42 } };
+        \\    var scratch: usize = 9;
+        \\    publish(&scratch);
+        \\    defer tmp = 0;
+        \\
+    ;
+    const call = "    take(.{Wrap{ .view = x.view() }});";
+    const tail =
+        \\    return saved;
+        \\}
+        \\noinline fn consume(words: []usize) void { saved =
+    ;
+    const read = tail ++ " words[1]; }";
+    try tests.checkSource(&s, head ++ call ++ read, "start", 42);
+    const leak = head ++ call ++ tail ++ " @intFromPtr(words.ptr); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(leak, "start"));
+    try testing.expectEqual(16, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(leak, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ call ++ read, "start", 42);
+    const stored = "const args = .{Wrap{ .view = x.view() }}; take(args);";
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ stored ++ read, "start"));
 }
 
 test "inline tuples snapshot slice records without exporting their storage" {
