@@ -1754,7 +1754,7 @@ const Snapshot = struct {
                 const lent = u.retention.lent_inputs;
                 const closed = if (u.retention.check_frame != null) frame.closed() else !frame.unknown and !frame.loan_escapes;
                 // Sema tracks returned borrows, including indirect returns.
-                const published = if (lent.count() == 0) lent else frame.published(u.retention.hidden_result).intersectWith(lent);
+                const published = if (lent.count() == 0) lent else frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(lent);
                 if (!closed or published.count() != 0) {
                     if (!closed or !s.staticCallers(name, published)) {
                         if (live == null) live = try s.runtimeSymbols(scratch, queue);
@@ -1967,7 +1967,7 @@ const Snapshot = struct {
                 if (erased == null) erased = try s.frameProofs(scratch, .unknown);
                 const frame = erased.?[i];
                 if (expanded.receiver_only and !frame.unknown and !frame.loan_escapes) continue;
-                if (frame.closed() and frame.published(u.retention.hidden_result).intersectWith(u.retention.lent_inputs).count() == 0) continue;
+                if (frame.closed() and frame.publishedLoans(u.retention.hidden_result, u.retention.byte_slice_words).intersectWith(u.retention.lent_inputs).count() == 0) continue;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             const name = s.units.keys()[i];

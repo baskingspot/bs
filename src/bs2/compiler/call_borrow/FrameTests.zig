@@ -49,6 +49,26 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "copying input bytes and saving the input address have different loan effects" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: @import("root.zig").Inputs = .empty;
+    bytes.set(0);
+    for ([_]ir.Ref{ 2, 0 }) |saved| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = saved } } },
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+        }, &.{}, 4);
+        const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(saved == 0, summaries[0].publishedLoans(null, bytes).isSet(0));
+        try testing.expect(summaries[0].published(null).isSet(0));
+    }
+}
+
 test "float comparison returns a boolean but a cast can still carry borrowed bits" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
