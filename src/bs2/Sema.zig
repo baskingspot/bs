@@ -16124,6 +16124,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         return s.presentValue(payload);
     }
     if (bound.field == null and bound.receiver == null and bound.file == s.file) {
+        if (try s.unionSliceConstant(bound)) |value| {
+            try s.visit(walk.reached.items);
+            return value;
+        }
         if (try PointerLayout.constantUnion(s, bound, &walk, 0)) |value| {
             try s.visit(walk.reached.items);
             const payload = try s.arena.create(Local);
@@ -30506,6 +30510,45 @@ fn literalContainer(s: *Sema, ref: Inst.Ref, comptime kind: Inst.Extended) !?Ins
     return owner;
 }
 
+fn unionSliceConstant(s: *Sema, bound: Files.ScalarDecl) !?Local {
+    const p = &bound.file.program;
+    const owner = bound.owner orelse return null;
+    if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .union_decl) return null;
+    const decl = bound.decl;
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const annotation = decl.type_body orelse return null;
+    if (annotation.len != 2 or p.tag(annotation[0]) != .decl_val or try s.literalContainer(try p.result(annotation), .union_decl) != owner) return null;
+    const body = decl.value_body orelse return null;
+    const root = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(root) != .struct_init) return null;
+    const literal = try s.readStruct(p, root);
+    if (literal.fields.len != 1 or p.tag(literal.ty.toIndex() orelse return null) != .declaration) return null;
+    const field = literal.fields[0];
+    const ty = try s.namedUnion(bound.file, owner);
+    if (ty.kind != .tagged) return null;
+    const active = ty.fields.getIndex(field.name) orelse return error.MissingMember;
+    const ptr = try pointer.decode(&p.zir, ty.fields.values()[active]) orelse return null;
+    if (ptr.passing != .slice) return null;
+    // Only replay literal data in the caller. A call here would run on
+    // every read instead of once in the declaration's comptime scope.
+    try p.checkDecl(decl);
+    for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .validate_ref_ty, .ref, .coerce_ptr_elem_ty => {},
+        .array_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .decl_ref, .field_ptr_load, .int, .int_big, .negate, .str => {},
+        else => return error.UnsupportedExpression,
+    };
+    const query: LayoutQuery = .{ .sema = s, .file = bound.file };
+    const elem = try query.globalPointee(ptr.elem, owner);
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
+    const seq = try s.sequenceArgument(field.operand, elem, .slice, 0);
+    if (seq.local_storage) return error.UnsupportedUnionType;
+    const payload = try s.arena.create(Local);
+    payload.* = .{ .sequence = seq };
+    return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
+}
+
 // Keep the active field until a runtime index actually requires storage.
 // The initializer belongs to file scope, so replay only literal operands.
 fn declaredUnionValue(s: *Sema, ref: Inst.Ref, owner: Inst.Index) !UnionValue {
@@ -43720,7 +43763,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         try s.storeVariantTag(ptr, offset, tagged, tag);
         return false;
     }
-    if (s.locals.contains(source) or p.tag(i) == .field_ptr_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .@"try") {
+    if (s.locals.contains(source) or p.tag(i) == .field_ptr_load or p.tag(i) == .field_ptr_named_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .@"try") {
         const value = blk: {
             // The load copies the union. Inferring its source would take the slot's address.
             if (source != operand) if (s.locals.get(source)) |local| if (local == .union_slot) break :blk local;

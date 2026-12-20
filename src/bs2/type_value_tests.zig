@@ -1194,6 +1194,32 @@ test "dependent parameters use the inferred slice's pointer and length" {
     , "start", 42);
 }
 
+test "computed field names assign union constants to nested fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = union(enum) {
+        \\    rows: []const Row,
+        \\    single: u8,
+        \\    const Row = struct { value: u8 };
+        \\    const init_left: Table = .{ .rows = &[2]Table.Row{ .{ .value = 3 }, .{ .value = 17 } } };
+        \\    const init_right: Table = .{ .rows = &[1]Table.Row{.{ .value = 25 }} };
+        \\};
+        \\const State = struct { table: Table };
+        \\const Pair = struct { left: State, right: State };
+        \\fn set(pair: *Pair, comptime side: enum { left, right }) void {
+        \\    const name = @tagName(side);
+        \\    @field(pair, name).table = @field(Table, "init_" ++ name);
+        \\}
+        \\export fn start() u8 {
+        \\    var pair: Pair = undefined;
+        \\    set(&pair, .left);
+        \\    set(&pair, .right);
+        \\    return pair.left.table.rows[1].value + pair.right.table.rows[0].value;
+        \\}
+    , "start", 42);
+}
+
 test "computed field names select storage, declarations and union tags" {
     var s = Session.init(gpa);
     defer s.deinit();
