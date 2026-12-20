@@ -6,6 +6,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
+const Diagnostic = @import("diagnostic").Diagnostic;
+const Node = @import("frontend").Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
 const ir = @import("ir");
 const memory = @import("memory");
@@ -428,8 +430,7 @@ pub const Outputs = struct {
 };
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
-const Node = @import("frontend").Ast.Node.Index;
-const Request = union(enum) { expression: Node, record: Initializer };
+pub const Request = union(enum) { expression: Node, record: Initializer };
 const Requirement = struct { owner: *const Files.Decl, node: Node };
 
 // Large explicit branch quotas often mean more distinct calls to lower.
@@ -838,7 +839,7 @@ const Graph = struct {
     fn callNotes(g: *const Graph, parent: *Sema, callers: []const ir.Frame, requirement: ?Requirement) !void {
         if (parent.diagnostic == null) return;
         const d = &parent.diagnostic.?;
-        const notes = try parent.evaluation.scratch.alloc(@import("diagnostic").Diagnostic.Note, d.notes.len + callers.len);
+        const notes = try parent.evaluation.scratch.alloc(Diagnostic.Note, d.notes.len + callers.len);
         @memcpy(notes[0..d.notes.len], d.notes);
         var count = d.notes.len;
         const message = if (requirement == null) "called at comptime here" else "called at comptime from here";

@@ -63,7 +63,7 @@ test "invalid projections in a store blame the destination before the right hand
         const source = "export fn start() u8 { " ++ case[0] ++ " return 0; }";
         try testing.expectError(error.TypeMismatch, s.compile(source, "start"));
         const d = s.diagnostic.?;
-        try testing.expectEqual(std.mem.indexOf(u8, source, case[1]).?, d.span.start);
+        try testing.expectEqual(std.mem.find(u8, source, case[1]).?, d.span.start);
         try testing.expect(d.reason == .lowering);
         try testing.expectEqualStrings(case[2], d.reason.lowering);
     }

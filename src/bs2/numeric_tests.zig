@@ -1081,19 +1081,58 @@ test "byte array bit casts require the exact destination bit count" {
         try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u16 { return @bitCast(" ++ expr ++ "); }", "start"));
     }
     try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u8 { return @as(u7, @bitCast([1]u8{1})); }", "start"));
-    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u16 { const a = [_]u8{1,2}; return @bitCast(a[0..]); }", "start"));
+    try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u16 { const a = [_]u8{1,2}; return @bitCast(a[0..]); }", "start"));
     try s.begin("export fn start() u8 { return @as(u0, @bitCast([0]u8{})); }", "start");
+}
+
+test "bitCast blames the operand for invalid sources and the call for invalid destinations and widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const packed_decl = "const P = packed struct { x: u7 }; ";
+    for ([_]struct { [:0]const u8, []const u8 }{
+        .{ "export fn start() u8 { return @bitCast(1); }", "root.zig:1:40: error: cannot @bitCast from 'comptime_int'\n" },
+        .{ "export fn start() void { _ = @as(comptime_int, @bitCast(@as(u8, 1))); }", "root.zig:1:48: error: cannot @bitCast to 'comptime_int'\n" },
+        .{ "export fn start(x: *u8) usize { return @bitCast(x); }", "root.zig:1:49: error: cannot @bitCast from '*u8'\nroot.zig:1:49: note: use @intFromPtr to cast to 'usize'\n" },
+        .{ "export fn start(x: usize) void { const p: *u8 = @bitCast(x); _ = p; }", "root.zig:1:49: error: cannot @bitCast to '*u8'\nroot.zig:1:49: note: use @ptrFromInt to cast from 'usize'\n" },
+        .{ packed_decl ++ "export fn start() u8 { return @bitCast(P{ .x = 3 }); }", "root.zig:1:66: error: @bitCast size mismatch: destination type 'u8' has 8 bits but source type 'root.P' has 7 bits\nroot.zig:1:18: note: struct declared here\n" },
+        .{ packed_decl ++ "export fn start() u8 { const p: P = @bitCast(@as(u8, 1)); return p.x; }", "root.zig:1:72: error: @bitCast size mismatch: destination type 'root.P' has 7 bits but source type 'u8' has 8 bits\nroot.zig:1:18: note: struct declared here\n" },
+    }) |case| {
+        _ = try s.requestLibrary("root.zig");
+        try testing.expectError(error.InvalidBitCast, s.supply(case[0]));
+        var buf: [256]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try s.diagnostic.?.write(&w);
+        try testing.expectEqualStrings(case[1], w.buffered());
+    }
+    try tests.checkSource(&s, packed_decl ++ "export fn start() u8 { const p: P = @bitCast(@as(u7, 71)); return @as(u7, @bitCast(p)); }", "start", 71);
+}
+
+test "bitCast checks the nominal destination and lowers the same operand once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { x: u7 };
+        \\fn next(count: *u8) u7 {
+        \\    count.* += 1;
+        \\    return 71;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const p: P = @bitCast(next(&count));
+        \\    return count + p.x;
+        \\}
+    , "start", 72);
 }
 
 test "integer bit casts require equal logical widths and abs returns unsigned" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    inline for (.{ "1", "@as(u0, 0)", "@as(u7, 1)", "@as(i16, 1)" }) |expr| {
+    inline for (.{ "1", "false", "@as(u0, 0)", "@as(u7, 1)", "@as(i16, 1)" }) |expr| {
         try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u8 { return @bitCast(" ++ expr ++ "); }", "start"));
     }
-    inline for (.{ "@abs(true)", "@bitCast(false)" }) |expr| {
-        try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { return " ++ expr ++ "; }", "start"));
-    }
+    try tests.checkSource(&s, "export fn start() u8 { return @as(u1, @bitCast(true)); }", "start", 1);
+    try tests.checkSource(&s, "export fn start() u8 { const b: bool = @bitCast(@as(i1, -1)); _ = @as(void, @bitCast(@as(u0, 0))); return @intFromBool(b); }", "start", 1);
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { return @abs(true); }", "start"));
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: i8) i8 { return @abs(x); } export fn start() i8 { return f(1); }", "start"));
 }
 

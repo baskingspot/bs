@@ -8368,7 +8368,8 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
     var i = ref.toIndex() orelse return null;
     if (@TypeOf(resolver) != @TypeOf(null) and names.isThis(&p.zir, ref)) if (resolver.enclosing) |e| {
         if (p.data(e.owner).extended.opcode == .union_decl and e.factory == null) {
-            return try resolver.declaredTagged(resolver.file, "", e.owner);
+            const tagged = try resolver.declaredTagged(resolver.file, "", e.owner);
+            return tagged;
         }
     };
     if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {

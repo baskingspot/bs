@@ -2626,7 +2626,7 @@ test "object diagnostics follow export order across a failed edit and revert" {
             const d = s.diagnosticAt(i).?;
             try testing.expectEqual(i + 2, d.location.line);
             var buf: [16]u8 = undefined;
-            try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "bad{d}", .{i}), d.reason.lowering);
+            try testing.expectEqualStrings(try std.mem.print(&buf, "bad{d}", .{i}), d.reason.lowering);
         }
         try testing.expect(s.diagnosticAt(count) == null);
     }

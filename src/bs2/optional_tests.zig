@@ -25,7 +25,7 @@ test "payload checks locate the operator, capture condition or try operand" {
         const source = prefix ++ case[0] ++ " }";
         try testing.expectError(error.TypeMismatch, s.compile(source, "start"));
         const d = s.diagnostic.?;
-        try testing.expectEqual(std.mem.indexOf(u8, source, case[1]).?, d.span.main);
+        try testing.expectEqual(std.mem.find(u8, source, case[1]).?, d.span.main);
         try testing.expect(d.reason == .lowering);
         try testing.expectEqualStrings("expected " ++ case[2] ++ " type, found '" ++ case[3] ++ "'", d.reason.lowering);
         if (std.mem.startsWith(u8, case[0], "try")) try testing.expectEqualStrings("consider omitting 'try'", d.notes[0].message);

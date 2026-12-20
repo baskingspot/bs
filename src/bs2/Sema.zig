@@ -55,6 +55,7 @@ const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
 const Number = @import("wide_literal").Number;
 
+const BitCastType = @import("BitCast.zig").BitCastType;
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
@@ -3076,7 +3077,8 @@ fn wrapValueBlock(s: *Sema, block: Inst.Index, plan: comptime_call.ValueBlock, d
     // A taken break binds the block. A trap also ends the path,
     // but the interpreter must run it to report the failure.
     if (try s.wrapStatements(plan.statements, plan.body, depth)) return s.locals.get(block.toRef());
-    return try s.infer(plan.fallback, depth, null);
+    const fallback = try s.infer(plan.fallback, depth, null);
+    return fallback;
 }
 
 // A failed try carries its ZIR reference above the low status byte.
@@ -11369,11 +11371,16 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     const def = try s.packedDefinition(file, literal.ty, walk);
                     const record = try s.packedLayout(def, walk, depth);
                     const bits = try s.packedRecord(record, .{ .file = file, .fields = literal.fields, .baseline = baseline }, walk, depth);
+                    try BitCastType.checkAt(.{ .integer = ty.integer }, s, file, baseline, i, bitCastRecord(record));
                     return .{ .integer = .{ .number = try bits.cast(ty.integer), .ty = ty.integer } };
                 }
             };
             const value = try s.scalarExpr(file, cast.rhs, walk, depth + 1, baseline);
             if (tag == .bitcast) {
+                if (ty == .integer or ty == .float) {
+                    const to: BitCastType = if (ty == .integer) .{ .integer = ty.integer } else .{ .float = ty.float };
+                    try to.checkAt(s, file, baseline, i, bitCastConstant(value));
+                }
                 if (ty == .float and value == .float and ty.float == value.float.width) return value;
                 if (ty == .integer and value == .float and ty.integer.bits() == @backingInt(value.float.width)) {
                     const bits = value.float.bits;
@@ -12658,7 +12665,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
     return null;
 }
 
-fn packedConstant(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, init_value: union(enum) { fields: []const aggregate.InitField, bits: Inst.Ref }, walk: *ScalarWalk) !Local {
+fn packedConstant(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, init_value: union(enum) { fields: []const aggregate.InitField, bits: Inst.Index }, walk: *ScalarWalk) !Local {
     try s.checkConstantError(bound.file, bound.decl);
     _ = try bound.file.program.scalarBody(bound.decl.value_body.?);
     walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
@@ -12666,8 +12673,9 @@ fn packedConstant(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, init_v
     const record = try s.packedLayout(def, walk, 0);
     const bits = switch (init_value) {
         .fields => |fields| (try s.packedRecord(record, .{ .file = bound.file, .fields = fields, .baseline = bound.decl.src_node }, walk, 0)).raw,
-        .bits => |rhs| blk: {
-            const input = try s.scalarExpr(bound.file, rhs, walk, 0, bound.decl.src_node);
+        .bits => |i| blk: {
+            const input = try s.scalarExpr(bound.file, bound.file.program.storeOperands(i).rhs, walk, 0, bound.decl.src_node);
+            try bitCastRecord(record).checkAt(s, bound.file, bound.decl.src_node, i, bitCastConstant(input));
             if (input != .integer or input.integer.ty == null or input.integer.ty.?.bits() != record.carrier.bits()) return error.InvalidBitCast;
             if (record.carrier.bits() > 64) return error.UnsupportedExpression;
             break :blk input.integer.number & record.carrier.maximum();
@@ -12823,7 +12831,7 @@ fn recordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk) !?
         if (p.tag(i) == .bitcast) {
             const cast = p.storeOperands(i);
             if (p.tag(cast.lhs.toIndex() orelse return null) != .declaration) return null;
-            const packed_value = try s.packedConstant(bound, def, .{ .bits = cast.rhs }, walk);
+            const packed_value = try s.packedConstant(bound, def, .{ .bits = i }, walk);
             return packed_value;
         }
         const literal = try s.readStruct(p, i);
@@ -14635,6 +14643,70 @@ fn castVectorPair(s: *Sema, input: Local, ty: Int) !Wide {
     return src.pair(s, ty);
 }
 
+fn bitCastRecord(ty: PackedType) BitCastType {
+    return .{ .container = .{ .file = ty.def.file, .index = ty.def.ref.toIndex().?, .bits = ty.carrier.bits() } };
+}
+
+fn bitCastConstant(value: ScalarValue) ?BitCastType {
+    return switch (value) {
+        .integer => |v| if (v.ty) |ty| .{ .integer = ty } else .{ .invalid = .comptime_int_type },
+        .float => |v| .{ .float = v.width },
+        .float_literal => .{ .invalid = .comptime_float_type },
+        .type_value => .{ .invalid = .type_type },
+        .boolean => .boolean,
+        .void_value => .void_value,
+        else => null,
+    };
+}
+
+fn bitCastSource(s: *Sema, input: Local) ?BitCastType {
+    if (input.hasLanes()) {
+        const ty = vectorTypeValue(vectorLen(input), s.vectorElement(input).scalar) catch return null;
+        return .{ .vector = ty.vector };
+    }
+    if (input.exactVector()) |v| return .{ .vector = v };
+    if (input.extendedType()) |ref| return .{ .extended = ref };
+    return switch (input) {
+        .bool_vector => |ref| .{ .vector = .{ .len = @backingInt(s.values.items[ref].width), .lane = .{ .ref = .bool_type } } },
+        .empty_vector => |v| .{ .vector = v },
+        .integer => |op| if (op == .value) .{ .integer = op.value.ty } else .{ .invalid = .comptime_int_type },
+        .wide => |v| .{ .integer = v.ty },
+        .float => |ref| .{ .float = s.values.items[ref].width },
+        .boolean => .boolean,
+        .void_value => .void_value,
+        .packed_value => |v| bitCastRecord(v.ty),
+        .packed_words => |v| if (v.ty == .record) bitCastRecord(v.ty.record) else .{ .integer = v.ty.intType() },
+        .record => |v| .{ .container = .{ .file = s.files.by_path.get(v.ty.file) orelse return null, .index = v.ty.inst, .bits = null } },
+        .pointer => |ptr| .{ .pointer = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = ptr.ty } }, .writable = ptr.writable, .is_volatile = ptr.is_volatile, .alignment = ptr.field_alignment, .optional = false } } },
+        .optional => |v| .{ .pointer = .{ .optional = v.ty } },
+        .sequence => |seq| if (seq.array or seq.array_ptr)
+            .{ .array = seq.arrayInfo(s) catch return null }
+        else
+            .{ .pointer = .{ .pointer = seq.sliceInfo(s) catch return null } },
+        .float_literal => .{ .invalid = .comptime_float_type },
+        .type_value => .{ .invalid = .type_type },
+        .enum_literal => .{ .invalid = .enum_literal_type },
+        .null_value => .{ .invalid = .null_type },
+        .undefined_value => .{ .invalid = .undefined_type },
+        .undef => |ty| BitCastType.invalidType(ty) orelse switch (ty.valueScalar() catch return null) {
+            .integer => |int| .{ .integer = int },
+            .float => |width| .{ .float = width },
+            .boolean => .boolean,
+            .void_value => .void_value,
+            else => null,
+        },
+        else => null,
+    };
+}
+
+fn bitCastOperand(s: *Sema, i: Inst.Index, depth: u32, to: BitCastType) !Local {
+    const input = try s.bitCastInput(s.file.program.storeOperands(i).rhs, depth);
+    const from = s.bitCastSource(input);
+    try to.checkAt(s, s.file, s.baseline, i, from);
+    if (to == .void_value and from == null) return error.UnsupportedExpression;
+    return input;
+}
+
 fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
     if (value.hasLanes() or value == .bool_vector) {
         var src = try CastBits.init(s, value, bits);
@@ -14660,6 +14732,8 @@ fn borrowArray(local: Local) !Sequence {
 
 fn bitCastInput(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     const p = &s.file.program;
+    if (ref == .undef) return .undefined_value;
+    if (ref == .null_value) return .null_value;
     // A direct load can borrow storage for the cast. A named copy has
     // already snapshotted the array, even though it shares the ZIR ref.
     if (s.locals.get(ref)) |local| return local;
@@ -14684,8 +14758,8 @@ fn byteArray(s: *const Sema, value: Local, bits: u64) !Sequence {
     return seq;
 }
 
-fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
-    const input = try s.bitCastInput(ref, depth);
+fn wideBitCast(s: *Sema, i: Inst.Index, to: Int, depth: u32) !Local {
+    const input = try s.bitCastOperand(i, depth, .{ .integer = to });
     if (CastBits.needsPacking(input)) return .{ .wide = try s.castVectorPair(input, to) };
     if (input == .extended_pair) return .{ .wide = try s.reinterpretPair(input.extended_pair.bits, to) };
     if (input == .extended_float) switch (input.extended_float) {
@@ -14717,9 +14791,13 @@ fn reinterpretPair(s: *Sema, w: Wide, to: Int) !Wide {
     return s.maskPair(to, w.lo, w.hi);
 }
 
-fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
-    const input = try s.bitCastInput(ref, depth);
-    if (input == .empty_vector) {
+fn integerBitCast(s: *Sema, i: Inst.Index, to: Int, depth: u32) !Operand {
+    return s.integerBits(try s.bitCastOperand(i, depth, .{ .integer = to }), to);
+}
+
+fn integerBits(s: *Sema, input: Local, to: Int) !Operand {
+    if (input == .boolean) return .typed(to, if (to.signedness() == .signed) try s.restorePadding(to, input.boolean, .low) else input.boolean);
+    if (input == .empty_vector or input == .void_value) {
         if (to.bits() != 0) return error.InvalidBitCast;
         return .typed(to, try s.coerce(.{ .literal = 0 }, to));
     }
@@ -16702,12 +16780,14 @@ const NamedParams = struct {
         if (arg == .inline_union) {
             const u = arg.inline_union;
             if (u.storage) |storage| return storage.tagged;
-            return try params.declaredTagged(u.file, "", u.index);
+            const tagged = try params.declaredTagged(u.file, "", u.index);
+            return tagged;
         }
         if (arg != .inline_local or params.inline_locals[index].* != .union_type) return null;
         const u = params.inline_locals[index].union_type;
         if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
-        return try params.declaredTagged(u.file, "", u.owner);
+        const tagged = try params.declaredTagged(u.file, "", u.owner);
+        return tagged;
     }
 
     pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
@@ -19801,7 +19881,8 @@ fn errorMember(s: *Sema, set: error_sets.Set, name: []const u8) !Local {
 
 fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local {
     const set = try s.errorFieldSet(target, depth) orelse return null;
-    return try s.errorMember(set, name);
+    const member = try s.errorMember(set, name);
+    return member;
 }
 
 fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?Local {
@@ -19817,7 +19898,8 @@ fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?L
             break :blk owned;
         };
     }
-    return try s.errorMember(set, bytes);
+    const member = try s.errorMember(set, bytes);
+    return member;
 }
 
 fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_sets.Set {
@@ -20273,7 +20355,7 @@ fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
             errdefer s.expressionFailure(s.file, s.baseline, ref);
             const cast = p.storeOperands(i);
             if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .ret_type or p.tag(dest) == .elem_type)
-                return s.wideOperand(try s.wideBitCast(cast.rhs, ty, depth), ty);
+                return s.wideOperand(try s.wideBitCast(i, ty, depth), ty);
             break :blk null;
         },
         .truncate, .int_cast, .block => .{ .integer = ty },
@@ -21571,12 +21653,17 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 break :target try s.boundType(cast.lhs);
             };
             if (tag == .bitcast) {
-                if (target.wordPair()) |to| return s.wideBitCast(cast.rhs, to, depth + 1);
+                if (BitCastType.invalidType(target)) |to| return s.bitCastOperand(i, depth + 1, to);
+                if (target.is(.void_type)) {
+                    _ = try s.bitCastOperand(i, depth + 1, .void_value);
+                    return .void_value;
+                }
+                if (target.wordPair()) |to| return s.wideBitCast(i, to, depth + 1);
                 if (target == .array or target == .vector_array) return try s.arrayBitCast(cast.lhs, i) orelse error.UnsupportedExpression;
             }
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
-                const input = try s.bitCastInput(cast.rhs, depth + 1);
+                const input = try s.bitCastOperand(i, depth + 1, .{ .vector = v });
                 if (v.lane.child().extendedFloat()) {
                     const float = v.lane.child().ref;
                     const ty = extendedCarrier(float);
@@ -21618,15 +21705,19 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (target != .ref) break :blk false;
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
+                if (tag == .bitcast) {
+                    try BitCastType.checkAt(.{ .extended = target.ref }, s, s.file, s.baseline, i, s.bitCastSource(operand));
+                    return s.extendedBits(target.ref, operand);
+                }
                 if (tag == .float_from_int and target.extendedFloat()) return s.extendedFromInt(target.ref, operand);
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
-                if (tag == .bitcast) return s.extendedBits(target.ref, input);
                 return s.castToExtended(target.ref, input);
             }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
             if (tag == .float_from_int) return .{ .float = try s.floatFromInteger(value, width, true) };
+            if (tag == .bitcast) try BitCastType.checkAt(.{ .float = width }, s, s.file, s.baseline, i, s.bitCastSource(value));
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
         },
         .int_big => return numberLocal(try p.integerLiteral(s.arena, ref)),
@@ -24905,7 +24996,7 @@ fn localTypeName(s: *Sema, owner: Inst.Index) ![]const u8 {
     return namespace.localName(&p.zir, s.arena, try s.lexicalTypePrefix(), decl, func, owner);
 }
 
-fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]const u8 {
+pub fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]const u8 {
     const prefix = try file.typePrefix(s.arena);
     if (owner == .main_struct_inst) return prefix;
     if (namespace.containerIndex(&file.program.zir, owner.toRef()) == null) return error.UnsupportedExpression;
@@ -25040,7 +25131,7 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
     return names.Function.spell(.{ .params = params, .variadic = variadic, .convention = cc, .result = try s.typeNameBytes(info.ret_ty_ref, depth + 1) }, s.arena);
 }
 
-fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
+pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
         .ref => |ref| {
             if (ref == .undefined_type) return "@TypeOf(undefined)";
@@ -26204,7 +26295,8 @@ fn projectionOperand(s: *Sema, ref: Inst.Ref, value: ?Local) !?Program.TypeValue
     const slot = if (ref.toIndex()) |i| (if (p.tag(i) == .load) p.data(i).un_node.operand else ref) else ref;
     if (s.variables.get(slot)) |variable| {
         if (variable.ty == .integer and !variable.plainInteger()) return null;
-        return try scalarTypeValue(variable.ty);
+        const ty = try scalarTypeValue(variable.ty);
+        return ty;
     }
     if (value) |v| return switch (v) {
         .boolean => .{ .ref = .bool_type },
@@ -28939,8 +29031,16 @@ fn cSingle(s: *Sema, ptr: Many, allow_zero: bool) !Pointer {
     return .{ .ptr = ptr.ptr, .ty = ptr.elem.scalar.integer, .writable = ptr.writable, .local_storage = ptr.local_storage, .field_alignment = ptr.alignment };
 }
 
+fn rejectPointerBitCast(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !void {
+    const i = ref.toIndex() orelse return;
+    if (s.file.program.tag(i) != .bitcast or s.locals.contains(ref)) return;
+    _ = try s.bitCastOperand(i, depth + 1, .{ .pointer = dest.typeValue() });
+    unreachable;
+}
+
 fn singleArgument(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !Pointer {
     const prog = &s.file.program;
+    try s.rejectPointerBitCast(ref, depth, dest);
     if (ref.toIndex()) |i| if (prog.tag(i) == .ref) {
         const operand = pointerInitializer(prog, prog.data(i).un_tok.operand);
         const literal = prog.integer(operand) catch null;
@@ -29169,6 +29269,7 @@ const CastRecord = struct {
 };
 
 fn singleOperand(s: *Sema, ref: Inst.Ref, dest: Program.Result.Single, depth: u32) !Local {
+    try s.rejectPointerBitCast(ref, depth, dest);
     if (PointerCast.read(&s.file.program, ref)) |cast| {
         return cast.single(s, ref, try cast.operand(s, depth), dest.typeValue());
     }
@@ -30799,6 +30900,13 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
     const array = try query.arraySpec(target.toRef());
     if (array.sentinel != null) return error.UnsupportedExpression;
     const input = try s.infer(cast.rhs, 0, null);
+    if (array.elem == .scalar and array.len <= std.math.maxInt(u32)) try BitCastType.checkAt(.{ .array = .{
+        .ty = .{ .elem = array.elem.scalar, .len = @intCast(array.len) },
+        .mode = .value,
+        .sentinel = null,
+        .alignment = null,
+        .allow_zero = false,
+    } }, s, s.file, s.baseline, i, s.bitCastSource(input));
     const value = try s.castArray(input, array.elem, array.len);
     return value;
 }
@@ -33729,13 +33837,13 @@ fn packedType(s: *Sema, def: TypeDefinition, walk: *ScalarWalk) !PackedType {
     return layout;
 }
 
-fn packedBitCast(s: *Sema, ty: PackedType, rhs: Inst.Ref, depth: u32) !ir.Ref {
+fn packedBitCast(s: *Sema, ty: PackedType, i: Inst.Index, depth: u32) !ir.Ref {
+    const input = try s.bitCastOperand(i, depth, bitCastRecord(ty));
     if (ty.carrier.bits() > 64) {
-        const input = try s.bitCastInput(rhs, depth);
         if (input != .packed_words or input.packed_words.ty.intType().bits() != ty.carrier.bits()) return error.InvalidBitCast;
         return input.packed_words.ptr;
     }
-    return (try s.integerBitCast(rhs, ty.carrier, depth)).value.ref;
+    return (try s.integerBits(input, ty.carrier)).value.ref;
 }
 
 fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref {
@@ -33745,7 +33853,7 @@ fn packedRecordOperand(s: *Sema, ty: PackedType, rhs: Inst.Ref) anyerror!ir.Ref 
         const cast = p.storeOperands(i);
         const actual = try s.localPackedType(cast.lhs) orelse return error.TypeMismatch;
         if (!std.meta.eql(actual.def, ty.def)) return error.TypeMismatch;
-        return s.packedBitCast(ty, cast.rhs, 1);
+        return s.packedBitCast(ty, i, 1);
     }
     const value = if (p.tag(i) == .call and !s.locals.contains(rhs))
         try s.contextualCall(i, 0, .{ .container_type = ty.def })
@@ -33870,7 +33978,7 @@ fn packedArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: PackedParam, de
     if (ty == .record) if (arg.toIndex()) |i| {
         if (p.tag(i) == .bitcast and !s.locals.contains(arg)) {
             const cast = p.storeOperands(i);
-            if (argumentType(p, call, cast.lhs)) return s.packedBitCast(ty.record, cast.rhs, depth + 1);
+            if (argumentType(p, call, cast.lhs)) return s.packedBitCast(ty.record, i, depth + 1);
         }
     };
     const literal = if (ty == .record) try s.argumentFields(call, arg) else null;
@@ -38072,7 +38180,7 @@ fn indexFailure(s: *Sema, i: Inst.Index, ref: Inst.Ref, err: anyerror) anyerror 
         const reason = s.reason orelse return err;
         if (reason != .narrowing or reason.narrowing.to != usize_type.bits() or reason.narrowing.to_signed) return err;
         const r = reason.narrowing;
-        const note = s.evaluation.scratch.print("unsigned {d}-bit int cannot represent all possible {s} {d}-bit values", .{ r.to, if (r.from_signed) "signed" else "unsigned", r.from }) catch |e| return e;
+        const note = try s.evaluation.scratch.print("unsigned {d}-bit int cannot represent all possible {s} {d}-bit values", .{ r.to, if (r.from_signed) "signed" else "unsigned", r.from });
         const failure = s.typeDiagnostic(index, "expected type 'usize', found '{s}{d}'", .{ if (r.from_signed) "i" else "u", r.from }, &.{note});
         return if (failure == error.TypeMismatch) err else failure;
     }
@@ -41636,7 +41744,8 @@ const PointerLayout = struct {
             const backing: @FieldType(Program.Record.FieldType, "tag") = .{ .file = bound.file.path, .name = name, .ty = tag, .inst = owner };
             f.value = if (optional) .{ .optional_tag = backing } else .{ .tag = backing };
         }
-        return try layout.withPresence(optional);
+        const storage_layout = try layout.withPresence(optional);
+        return storage_layout;
     }
 
     fn errorStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!struct { set: Program.ErrorSet, child: Inst.Ref, storage: Layout.ErrorUnion } {
@@ -52676,6 +52785,10 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
+        .bitcast => {
+            const input = try s.bitCastOperand(i, depth + 1, .boolean);
+            return (try s.integerBits(input, try Int.init(.unsigned, 1))).value.ref;
+        },
         .bit_not, .bit_and, .bit_or, .xor, .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe, .atomic_load, .atomic_rmw => {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
@@ -53006,7 +53119,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .bit_not, .bit_and, .bit_or, .xor, .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe, .atomic_load, .atomic_rmw => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .bitcast, .bit_not, .bit_and, .bit_or, .xor, .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe, .atomic_load, .atomic_rmw => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
@@ -55462,7 +55575,7 @@ fn floatRef(width: ir.Width) Inst.Ref {
     };
 }
 
-fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
+pub fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
     return switch (ty) {
         .void_value => .{ .ref = .void_type },
         .integer => |int| (try integerTypeValue(int)).type_value,
@@ -56692,11 +56805,11 @@ fn conversionFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index) vo
     s.report(file, file.program.tree.nodeToSpan(node), reason);
 }
 
-fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
+pub fn report(s: *Sema, file: *const Files.File, span: Ast.Span, reason: Reason) void {
     s.diagnostic = sourceDiagnostic(file, span, reason);
 }
 
-fn addNote(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span, message: []const u8) !void {
+pub fn addNote(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span, message: []const u8) !void {
     const notes = try s.evaluation.scratch.alloc(Diagnostic.Note, d.notes.len + 1);
     @memcpy(notes[0..d.notes.len], d.notes);
     notes[d.notes.len] = sourceNote(d, file, span, message);
@@ -69183,7 +69296,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const target = try s.boundType(cast.lhs);
             if (tag != .bitcast and target.is(.comptime_int_type)) return s.integerOperand(ref, try s.infer(ref, depth, null));
             const to = try s.castType(target, arg_type);
-            if (tag == .bitcast) return s.integerBitCast(cast.rhs, to, depth + 1);
+            if (tag == .bitcast) return s.integerBitCast(i, to, depth + 1);
             const value = try s.infer(cast.rhs, depth + 1, null);
             if (value == .spill or multiwordType(value) != null) return (try s.indirectCast(value, to, tag == .int_cast)).integer;
             if (value == .wide) {
@@ -71699,11 +71812,11 @@ const ArmContext = union(enum) {
         const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
         if (p.tag(dest) != .elem_type or try s.resultLocationPtr(dest) != ctx.array.lhs) return error.TypeMismatch;
         if (ctx.array.ty.isWordPair() and ctx.array.ty.signedness() == .unsigned) {
-            const input = try s.bitCastInput(cast.rhs, depth + 1);
+            const input = try s.bitCastOperand(i, depth + 1, .{ .integer = ctx.array.ty });
             if (input != .wide or input.wide.ty != ctx.array.ty) return error.InvalidBitCast;
             return input;
         }
-        return .{ .integer = try s.integerBitCast(cast.rhs, ctx.array.ty, depth + 1) };
+        return .{ .integer = try s.integerBitCast(i, ctx.array.ty, depth + 1) };
     }
 };
 
