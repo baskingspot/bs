@@ -5160,6 +5160,11 @@ pub const TypeValue = union(enum) {
         return .{ .tuple_record = .{ .file = record.file, .inst = record.inst, .layout = record.layout } };
     }
 
+    pub fn nestedTuple(ty: TypeValue) ?*const Record {
+        if (ty != .nested_struct or ty.nested_struct.* != .record) return null;
+        return ty.nested_struct.record.ty;
+    }
+
     pub fn vectorLane(ty: TypeValue) !Lane {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
@@ -5318,15 +5323,20 @@ pub const TupleField = struct {
         return fixed.eql(b.fixed orelse return false);
     }
 
+    fn sameType(a: TupleField, b: TupleField) bool {
+        if (a.ty.nestedTuple()) |record| return record.sameType(b.ty.nestedTuple() orelse return false);
+        return std.meta.eql(a.ty, b.ty);
+    }
+
     pub fn same(a: []const TupleField, b: []const TupleField) bool {
         if (a.len != b.len) return false;
-        for (a, b) |lhs, rhs| if (!std.meta.eql(lhs.ty, rhs.ty) or !lhs.sameDefault(rhs)) return false;
+        for (a, b) |lhs, rhs| if (!lhs.sameType(rhs) or !lhs.sameDefault(rhs)) return false;
         return true;
     }
 
     pub fn arrayLike(fields: []const TupleField) bool {
         if (fields.len == 0) return true;
-        for (fields[1..]) |field| if (!std.meta.eql(field.ty, fields[0].ty)) return false;
+        for (fields[1..]) |field| if (!field.sameType(fields[0])) return false;
         return true;
     }
 
@@ -5334,6 +5344,7 @@ pub const TupleField = struct {
         if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty.extendedFloat()) return Record.wide_layout;
         if (field.ty == .tuple_enum) return (Scalar{ .integer = field.ty.tuple_enum.tag }).layout();
+        if (field.ty.nestedTuple()) |record| return record.layout;
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer) return .{ .size = 8, .alignment = 8 };
@@ -5424,7 +5435,7 @@ pub const AggregatePeer = union(enum) {
         const fields = try scratch.dupe(TupleField, merged.tuple);
         for (fields, 0..) |*field, i| {
             for (operands[1..]) |other| {
-                if (!std.meta.eql(field.ty, other.tuple[i].ty)) {
+                if (!field.sameType(other.tuple[i])) {
                     field.* = try integerField(operands, i);
                     break;
                 }

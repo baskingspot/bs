@@ -17593,6 +17593,39 @@ test "tuple snapshots a nested union payload and checks its declaration" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const Source = union(enum) { text: []const u8 };" ++ body, "start"));
 }
 
+test "nested tuple literals and returned tuples share a peer type across generic calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn put(ptr: anytype, v: u8) void { ptr.* = v; }
+        \\fn fill(out: anytype, n: u8) void {
+        \\    put(&out[0], 5);
+        \\    put(&out[1], 6);
+        \\    const child = &out[2];
+        \\    put(&child[0], 7);
+        \\    put(&child[1], n);
+        \\}
+        \\fn make(T: type, n: u8) T {
+        \\    var x: T = undefined;
+        \\    fill(&x, n);
+        \\    return x;
+        \\}
+        \\fn combine(x: anytype, y: anytype) u8 {
+        \\    const T = @TypeOf(x, y);
+        \\    return inner(T, x, y);
+        \\}
+        \\fn inner(T: type, x: T, y: T) u8 {
+        \\    return x[0] + x[1] * 2 + x[2][0] * 3 + y[2][1] * 4 + y[0];
+        \\}
+        \\export fn start() u8 {
+        \\    const Nested = struct { u8, u8, struct { u8, u8 } };
+        \\    const info = @typeInfo(Nested).@"struct";
+        \\    if (info.field_attrs[2].defaultValue(info.field_types[2])) |_| return 1;
+        \\    return combine(Nested{ 1, 2, .{ 3, 4 } }, make(Nested, 8));
+        \\}
+    , "start", 51);
+}
+
 test "nested tuple arguments check unused runtime fields and inner bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
