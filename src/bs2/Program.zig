@@ -2575,7 +2575,7 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
-            .void_value => if (use != .many) return false,
+            .void_value, .optional => if (use != .many) return false,
             .array => |a| switch (use) {
                 .read_only => return false,
                 .relocate, .cast => if (!a.elem.same(.byte)) return false,

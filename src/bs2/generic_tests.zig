@@ -14505,6 +14505,30 @@ test "aligned many pointers can back records with const pointers and union array
     try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
 }
 
+test "many pointer casts keep the stride of a record with a pointer and optional scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Dep = struct { n: usize };
+        \\const Row = struct { value: *Dep, flag: ?u8 };
+        \\fn entries(bytes: [*]
+    ;
+    const tail =
+        \\u8, n: usize) []Row {
+        \\    const ptr: [*]Row = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [64]u8 align(8) = undefined;
+        \\    const rows = entries(&buf, 2);
+        \\    return @intFromPtr(rows.ptr + 1) - @intFromPtr(rows.ptr);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(8) " ++ tail, "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(8) const " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
 test "incoming record slices keep inline bytes and optional error storage across byte views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
