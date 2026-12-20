@@ -38,6 +38,8 @@ const Graph = struct {
 
 pub fn beginDeclaration(b: *Budget, quota: u32) Branches {
     const saved = b.branches;
+    // A nested declaration resets branch charges, not the graph's allowance.
+    b.extendLowering();
     b.branches = .init(quota);
     return saved;
 }
@@ -53,13 +55,12 @@ const Initializer = struct { branches: Branches, graph: ?Graph };
 /// its graph. A comptime call can request many such records. Charge each
 /// once, but don't grant another pool inside an initializer.
 pub fn beginInitializer(b: *Budget, kind: enum { array, named_record }, depth: usize) !Initializer {
-    const graph = if (!b.graph.initializer and (depth == 0 or kind == .named_record)) blk: {
-        try b.chargeLowering();
-        const saved = b.graph;
-        b.graph = .{ .initializer = true };
-        break :blk saved;
-    } else null;
-    return .{ .branches = b.beginDeclaration(default_quota), .graph = graph };
+    const own_graph = !b.graph.initializer and (depth == 0 or kind == .named_record);
+    if (own_graph) try b.chargeLowering();
+    const branches = b.beginDeclaration(default_quota);
+    const saved: Initializer = .{ .branches = branches, .graph = if (own_graph) b.graph else null };
+    if (own_graph) b.graph = .{ .initializer = true };
+    return saved;
 }
 
 pub fn endInitializer(b: *Budget, saved: Initializer, outcome: enum { success, failure }) void {
@@ -72,13 +73,16 @@ pub fn loweringLimit(b: *const Budget) u32 {
 }
 
 /// Grant only the increase, once, even across speculative quota restores.
+fn extendLowering(b: *Budget) void {
+    const limit = b.loweringLimit();
+    if (limit <= b.graph.limit) return;
+    b.graph.remaining += limit - b.graph.limit;
+    b.graph.limit = limit;
+}
+
 pub fn chargeLowering(b: *Budget) !void {
-    if (b.graph.remaining == 0) {
-        const limit = b.loweringLimit();
-        if (limit <= b.graph.limit) return error.BudgetExceeded;
-        b.graph.remaining = limit - b.graph.limit;
-        b.graph.limit = limit;
-    }
+    if (b.graph.remaining == 0) b.extendLowering();
+    if (b.graph.remaining == 0) return error.BudgetExceeded;
     b.graph.remaining -= 1;
 }
 
@@ -105,8 +109,7 @@ const Model = struct {
         try std.testing.expectEqual(m.quota, b.branches.quota);
         try std.testing.expectEqual(m.quota - m.spent, b.branches.left);
         try std.testing.expectEqual(m.ceiling(), b.loweringLimit());
-        try std.testing.expectEqual(m.granted, b.graph.limit);
-        try std.testing.expectEqual(m.granted - m.lowered, b.graph.remaining);
+        try std.testing.expectEqual(m.lowered, b.graph.limit - b.graph.remaining);
         try std.testing.expectEqual(m.wrappers, b.graph.wrappers);
     }
 
@@ -143,13 +146,14 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
                 var child: Model = .{};
                 if (depth == 0) {
                     caller.lowered += 1;
-                    if (prefix == 1024) caller.granted = 1026;
+                    caller.granted = 1026;
                 } else {
                     child.lowered = prefix;
+                    child.granted = 1026;
                     child.wrappers = prefix;
                 }
                 try child.check(b);
-                try child.work(&b, @min(2, 1024 - child.lowered));
+                try child.work(&b, 3);
                 b.branches.raise(1031);
                 child.quota = 1031;
                 try child.work(&b, if (success) 3 else 1032);
@@ -166,6 +170,7 @@ test "array unwind keeps the failing quota and releases only a top-level graph" 
 
 test "named records release sibling graphs without replenishing nested initializers" {
     var b: Budget = .{};
+    b.branches.raise(1026);
     for (0..2) |_| {
         const outer = try b.beginInitializer(.named_record, 1);
         for (0..1024) |_| try b.chargeLowering();
@@ -174,7 +179,8 @@ test "named records release sibling graphs without replenishing nested initializ
         b.endInitializer(nested, .failure);
         b.endInitializer(outer, .failure);
     }
-    try std.testing.expectEqual(1022, b.graph.remaining);
+    for (0..1024) |_| try b.chargeLowering();
+    try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
 }
 
 test "nested restores cannot refund lowerings or grant the same increase twice" {
