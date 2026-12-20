@@ -37,6 +37,63 @@ test "comptime scalar arithmetic evaluates a labeled block operand" {
     , "start"));
 }
 
+test "mutable comptime record freezes function and array fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { x: [3]f64, f: fn (f64) f64, scale: f64, enabled: bool };
+        \\fn twice(x: f64) f64 { return 2.0 * x; }
+        \\fn make(comptime r: f64, comptime f: fn (f64) f64) Table {
+        \\    var t: Table = undefined;
+        \\    t.f = f;
+        \\    t.scale = r;
+        \\    t.enabled = true;
+        \\    t.x[0] = t.scale;
+        \\    for (t.x[1..3], 0..) |*entry, i| entry.* = t.f(t.x[i]);
+        \\    return t;
+        \\}
+        \\const table = blk: { break :blk make(5.25, twice); };
+        \\fn read(comptime t: Table) u8 {
+        \\    if (!t.enabled or t.scale != 5.25) return 1;
+        \\    return @intFromFloat(t.f(t.x[2]));
+        \\}
+        \\export fn start() u8 { return read(table); }
+    , "start", 42);
+}
+
+test "direct comptime record calls keep distinct callback identities" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = struct { apply: fn (u8) u8, n: u8 };
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn dec(n: u8) u8 { return n - 1; }
+        \\fn make(comptime f: fn (u8) u8, comptime n: u8) Op {
+        \\    var op: Op = undefined;
+        \\    op.apply = inc;
+        \\    op.n = n;
+        \\    op.apply = f;
+        \\    return op;
+        \\}
+        \\const a = make(inc, 3);
+        \\const b = make(dec, 3);
+        \\fn run(comptime op: Op) u8 { return op.apply(op.n); }
+        \\export fn start() u8 { return run(a) * 10 + run(b); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Op = struct { apply: fn (u8) u8 };
+        \\fn wrong(n: u16) u8 { return @truncate(n); }
+        \\fn make(comptime f: fn (u16) u8) Op {
+        \\    var op: Op = undefined;
+        \\    op.apply = f;
+        \\    return op;
+        \\}
+        \\const a = make(wrong);
+        \\fn run(comptime op: Op) u8 { return op.apply(1); }
+        \\export fn start() u8 { return run(a); }
+    , "start"));
+}
+
 test "comptime loop passes varying array pointers to anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

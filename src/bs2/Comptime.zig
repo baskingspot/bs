@@ -47,9 +47,12 @@ pub const TypeIdentity = union(enum) {
     nominal: struct { file: *const Files.File, index: Inst.Index },
 };
 pub const Aggregate = struct {
+    pub const Output = struct { shape: Aggregate, refs: []const ?ir.Ref };
+
     labels: ?[]const []const u8,
     fields: []const Program.TupleField,
     declared: ?[]const Program.TupleField,
+    site: ?Program.StructFields.Declaration = null,
 };
 pub const Result = union(enum) {
     word: Program.Result,
@@ -588,7 +591,7 @@ pub const Outputs = struct {
         optional_bytes: ir.Ref,
         string: ir.Ref,
         record: *const Program.Record,
-        aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
+        aggregate: Aggregate.Output,
         array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, size: u32 },
         records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
@@ -1100,7 +1103,9 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
                     else => .{ .bits = word },
                 };
             };
-            break :blk .{ .aggregate = .{ .fields = fields, .labels = out.shape.labels, .declared = out.shape.declared } };
+            var shape = out.shape;
+            shape.fields = fields;
+            break :blk .{ .aggregate = shape };
         },
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);

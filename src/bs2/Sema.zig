@@ -1843,6 +1843,8 @@ const Local = union(enum) {
     packed_ptr: PackedPointer,
     packed_words: struct { ty: PackedParam, ptr: ir.Ref },
     comptime_record: *ComptimeRecord,
+    mixed_record: *MixedRecord,
+    aggregate_output: Comptime.Aggregate.Output,
     comptime_unions: []UnionCell,
     array_record: struct { owner: Inst.Index, ty: Program.Anonymous, cells: []ComptimeArray },
     record_state: RecordState,
@@ -3523,6 +3525,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             inline .tuple, .anonymous => |v| v.inferred,
             else => false,
         };
+        if (value == .aggregate_output) break :blk .{ .comptime_record = value };
         const freeze = inferred and (block_value != null or initializer);
         if (freeze) {
             const labels = if (value == .anonymous) value.anonymous.ty.labels else null;
@@ -3584,6 +3587,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
+    if (call == .comptime_record and call.comptime_record == .aggregate_output) {
+        result.* = .{ .aggregate = call.comptime_record.aggregate_output };
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+        return s.finish(.qword);
+    }
     if (call == .union_slot and call.union_slot.ty.kind == .@"extern") {
         const slot = call.union_slot;
         // An extern union has no active member to serialize. Preserve the
@@ -10118,6 +10126,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = rhs }, &components);
                     continue;
                 };
+                if (mutable and aligned == null and rhs == .undef and s.folded_record_owner != null and try MixedRecord.bind(s, ref, try p.typeOperand(ty))) {
+                    store = null;
+                    continue;
+                }
                 if (mutable and rhs == .undef and try s.bindUndefinedPacked(ref, ty)) {
                     if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
                     store = null;
@@ -13610,6 +13622,7 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
 
 const Projection = union(enum) {
     scalar: ScalarValue,
+    aggregate: Comptime.Aggregate,
     optional_int: Comptime.OptionalInt,
     records: []const Local,
     tag: struct { ty: *const Enum, number: Literal },
@@ -13889,7 +13902,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
     return switch (try s.bindingProjection(bound, walk, depth, unwrap)) {
         .scalar => |value| value,
-        .optional_int, .records, .tag, .function, .optional_function => error.UnsupportedExpression,
+        .optional_int, .records, .aggregate, .tag, .function, .optional_function => error.UnsupportedExpression,
     };
 }
 
@@ -14081,6 +14094,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                     }
                     return .{ .tag = .{ .ty = ty, .number = decode(try ty.runtimeTag(), evaluated.bits) } };
                 }
+                if (evaluated.result == .aggregate and evaluated.result.aggregate.site != null) return .{ .aggregate = evaluated.result.aggregate };
                 const scalar = try evaluatedScalar(evaluated);
                 if (key) |name| try s.factory_constants.?.put(s.arena, name, scalar);
                 break :blk scalar;
@@ -16790,6 +16804,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     };
     const value = switch (projected) {
         .scalar => |value| value,
+        .aggregate => |shape| {
+            try s.visit(walk.reached.items);
+            return s.frozenAggregate(shape);
+        },
         .optional_int => |opt| {
             try s.visit(walk.reached.items);
             return s.optionalConstant(opt);
@@ -18745,13 +18763,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     };
     if (value == .null_value) return .null_value;
     if (value == .undefined_value) return .undefined_value;
-    if (value == .aggregate) {
-        const shape = value.aggregate;
-        const values = try s.arena.alloc(Local, shape.fields.len);
-        for (shape.fields, values) |field, *item| item.* = try s.tupleDefault(field);
-        if (shape.labels) |labels| return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = shape.fields }, .values = values } };
-        return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
-    }
+    if (value == .aggregate) return s.frozenAggregate(value.aggregate);
     if (value == .field_names) return .{ .field_names = value.field_names };
     if (value == .field_types) return .{ .tuple_fields = .{ .fields = value.field_types, .attrs = false } };
     if (value == .frozen_slice) return .{ .sequence = value.frozen_slice };
@@ -28366,6 +28378,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     switch (p.tag(i)) {
         .field_ptr => {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (s.locals.get(field.lhs)) |obj| if (obj == .mixed_record) return obj.mixed_record.field(s, p.zir.nullTerminatedString(field.field_name_start), true);
             _ = try s.tagField(ref);
             if (s.sliceField(ref)) |address| return .{ .slice_address = address };
             if (s.localProjection(ref)) |proj| if (TupleStorage.get(proj.obj)) |t| {
@@ -34210,6 +34223,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             }
             if (obj == .tuple or obj == .tuple_storage) return try s.tupleMember(obj, name);
             if (obj == .function_record) return try obj.function_record.field(s, name);
+            if (obj == .mixed_record) return try obj.mixed_record.field(s, name, p.tag(inst) == .field_ptr);
             if (obj == .anonymous_storage) return try obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
             if (obj == .source_location) return try s.sourceField(obj.source_location, name);
             if (obj == .packed_ptr) {
@@ -50952,6 +50966,100 @@ fn bindComptimeVector(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) 
     return true;
 }
 
+// Bare functions have no runtime representation. Lower the data fields into
+// the evaluator's frame and keep checked function identities alongside them.
+const MixedRecord = struct {
+    ty: Program.Anonymous,
+    cells: []Cell,
+    runtime_depth: u32,
+
+    const Cell = union(enum) {
+        function: struct { proto: Inst.Index, value: ?Callback = null },
+        scalar: struct { ty: Program.Scalar, ptr: ir.Ref },
+        array: Sequence,
+    };
+
+    fn bind(s: *Sema, ref: Inst.Ref, target: Inst.Ref) !bool {
+        const p = &s.file.program;
+        const owner = p.comptimeRecordOwner(target, s.caller.enclosing) orelse return false;
+        if (!try hasFunctionField(p, owner)) return false;
+        if (!names.isThis(&p.zir, target)) try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(try p.declName(target)).?));
+        const decl = p.zir.getStructDecl(owner);
+        const labels = try s.evaluation.scratch.alloc([]const u8, decl.field_names.len);
+        const cells = try s.arena.alloc(Cell, labels.len);
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        var it = decl.iterateFields();
+        while (it.next()) |f| {
+            if (f.is_comptime or f.align_body != null) return error.UnsupportedSignature;
+            const ty = try p.result(f.type_body);
+            labels[f.idx] = p.zir.nullTerminatedString(f.name);
+            if (try functionPrototype(p, ty)) |proto| {
+                cells[f.idx] = .{ .function = .{ .proto = proto } };
+            } else if (ty.toIndex() != null and p.tag(ty.toIndex().?) == .array_type) {
+                const a = try query.arraySpec(ty);
+                if (a.elem != .scalar or a.sentinel != null) return error.UnsupportedSignature;
+                var seq = try s.arrayStorage(a.elem, a.len, null);
+                seq.writer = ref;
+                cells[f.idx] = .{ .array = seq };
+            } else {
+                const scalar = try p.typeValue(ty).scalar();
+                if (scalar.zeroBit() or scalar == .optional or scalar == .optional_context) return error.UnsupportedSignature;
+                cells[f.idx] = .{ .scalar = .{ .ty = scalar, .ptr = try s.stackSpace(scalar.layout()) } };
+            }
+        }
+        const obj = try s.arena.create(MixedRecord);
+        obj.* = .{ .ty = .{ .site = .{ .file = s.file, .inst = owner }, .labels = labels }, .cells = cells, .runtime_depth = s.runtime_depth };
+        try s.locals.put(s.arena, ref, .{ .mixed_record = obj });
+        return true;
+    }
+
+    fn store(obj: *MixedRecord, s: *Sema, name: []const u8, rhs: Inst.Ref) !void {
+        switch (obj.cells[try obj.ty.index(name)]) {
+            .function => |*f| {
+                if (obj.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
+                f.value = try s.functionInitializer(try s.prototype(f.proto), rhs);
+            },
+            .scalar => |v| try s.storeScalar(v.ptr, 0, v.ty, rhs, 0),
+            .array => |a| try s.copyArray(a.ptr, a.elem, try a.fixedLen(s), null, rhs, 0),
+        }
+    }
+
+    fn field(obj: *const MixedRecord, s: *Sema, name: []const u8, address: bool) !Local {
+        return switch (obj.cells[try obj.ty.index(name)]) {
+            .function => |f| if (address) error.UnsupportedBody else .{ .function = f.value orelse return error.Uninitialized },
+            .scalar => |v| if (address) error.UnsupportedBody else s.loadScalar(v.ptr, v.ty),
+            .array => |a| if (address) arrayAddress(a) else s.arrayCopy(a),
+        };
+    }
+
+    fn snapshot(obj: *const MixedRecord, s: *Sema) !Local {
+        const refs = try s.arena.alloc(?ir.Ref, obj.cells.len);
+        const fields = try s.arena.alloc(TupleField, refs.len);
+        for (obj.cells, fields, refs) |cell, *ty, *ref| switch (cell) {
+            .function => |f| {
+                const key = try s.callbackKey(f.value orelse return error.Uninitialized);
+                if (key.local != null or key.view != null or key.factory_args != null) return error.UnsupportedSignature;
+                const saved = try s.evaluation.scratch.create(Program.Argument.Callback);
+                saved.* = key.*;
+                ty.* = .{ .ty = .{ .ref = f.proto.toRef() }, .fixed = .{ .function = saved } };
+                ref.* = null;
+            },
+            .scalar => |v| {
+                ty.* = .{ .ty = try scalarTypeValue(v.ty) };
+                ref.* = (try s.localWord(try s.loadScalar(v.ptr, v.ty)))[1];
+            },
+            .array => |a| {
+                ty.* = .{ .ty = .{ .array = .{ .ty = .{ .elem = a.elem.scalar, .len = try a.fixedLen(s) }, .sentinel = null } } };
+                ref.* = a.ptr;
+            },
+        };
+        return .{ .aggregate_output = .{
+            .shape = .{ .labels = obj.ty.labels, .site = obj.ty.site, .fields = fields, .declared = null },
+            .refs = refs,
+        } };
+    }
+};
+
 // Keep each array independent: reading a byte field never loads an
 // undefined sibling or requires a runtime layout for its type elements.
 fn bindArrayRecord(s: *Sema, ref: Inst.Ref, target: Inst.Ref) !bool {
@@ -59068,6 +59176,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     const program = &s.file.program;
     if (base_ref.toIndex()) |i| if (program.tag(i) == .field_ptr) {
         const field = program.zir.extraData(Inst.Field, program.data(i).pl_node.payload_index).data;
+        if (s.locals.get(field.lhs)) |obj| if (obj == .mixed_record) {
+            if (conditional != null or s.query_depth != 0) return error.RuntimeArgument;
+            return obj.mixed_record.store(s, program.zir.nullTerminatedString(field.field_name_start), store.rhs);
+        };
         if (s.locals.get(field.lhs)) |obj| if (obj == .array_record) {
             const cell = &obj.array_record.cells[try obj.array_record.ty.index(program.zir.nullTerminatedString(field.field_name_start))];
             if (conditional != null or s.query_depth != 0 or cell.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
@@ -73428,8 +73540,16 @@ fn loadTupleField(s: *Sema, ty: Program.TypeValue, ptr: ir.Ref) !Local {
     return indirectLocal(ty, ptr);
 }
 
+fn frozenAggregate(s: *Sema, shape: Comptime.Aggregate) !Local {
+    const values = try s.arena.alloc(Local, shape.fields.len);
+    for (shape.fields, values) |field, *item| item.* = try s.tupleDefault(field);
+    if (shape.labels) |labels| return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = if (shape.site == null) shape.fields else null, .site = shape.site }, .values = values } };
+    return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
+}
+
 fn tupleDefault(s: *Sema, field: TupleField) !Local {
     const fixed = field.fixed orelse return error.ArrayLengthMismatch;
+    if (fixed == .function) return .{ .function = .{ .returned = fixed.function } };
     if (fixed == .record) {
         const record = try s.tupleFieldRecord(field.ty);
         const output = try s.arena.create(Comptime.RecordOutput);
@@ -79231,8 +79351,8 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 target = try names.readLexical(&p.zir, ref, member, &fields);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj == .function_record) {
-                const value = try obj.function_record.field(s, member);
+            if (obj == .function_record or obj == .mixed_record or (obj == .anonymous and obj.anonymous.scope == null and obj.anonymous.ty.site != null and !obj.anonymous.inferred)) {
+                const value = try s.loadLocalMember(i, call.data.obj_ptr, obj, member);
                 if (value != .function) return error.ExpectedFunction;
                 selected = value.function;
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
@@ -83781,6 +83901,11 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (kind != .inline_optional) {
             const ret = child.return_aggregate orelse try p.result(info.ret_ty_body);
             if (child.folded_record_owner) |owner| if (operand.toIndex()) |i| if (p.tag(i) == .load) {
+                if (child.locals.get(p.data(i).un_node.operand)) |obj| if (obj == .mixed_record) {
+                    if (obj.mixed_record.ty.site.?.inst != owner) return error.TypeMismatch;
+                    if (depth == 0) return error.UnsupportedBody;
+                    return .{ .comptime_record = try obj.mixed_record.snapshot(child) };
+                };
                 if (child.locals.get(p.data(i).un_node.operand)) |obj| if (obj == .array_record) {
                     if (obj.array_record.owner != owner) return error.TypeMismatch;
                     const value = try child.infer(operand, 0, null);
@@ -85769,6 +85894,7 @@ fn constantTypeAddress(s: *Sema, value: TypeCell.Value) !Local {
 
 fn constantFieldAddress(s: *Sema, obj: Local, name: []const u8) !Local {
     const field = obj.anonymous.values[try obj.anonymous.ty.index(name)];
+    if (field.arrayValue()) return arrayAddress(field.sequence);
     if (field == .array_snapshot) {
         const cell = field.array_snapshot.cell;
         if (cell.contents == .uninitialized) return error.Uninitialized;
@@ -88053,6 +88179,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     }
     if (obj == .process) return processField(obj, name);
     if (obj == .function_record) return obj.function_record.field(s, name);
+    if (obj == .mixed_record) return obj.mixed_record.field(s, name, false);
     if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);

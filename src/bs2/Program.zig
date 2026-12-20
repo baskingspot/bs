@@ -4993,9 +4993,11 @@ pub const TupleField = struct {
         bytes: []const u8,
         record: []const u64,
         type_value: TypeValue,
+        function: *const Argument.Callback,
 
         pub fn eql(a: Constant, b: Constant) bool {
             return switch (a) {
+                .function => |key| b == .function and key.same(b.function),
                 .bits => |bits| b == .bits and bits == b.bits,
                 .spill => |n| b == .spill and n.eql(b.spill),
                 .bytes => |bytes| b == .bytes and std.mem.eql(u8, bytes, b.bytes),
