@@ -6820,6 +6820,28 @@ test "the target selects the convention of both an extern field and its method" 
     try testing.expectError(error.TypeMismatch, s.compile(head ++ tail, "start"));
 }
 
+test "a typed convention constant selects the Debug arm for ordinary functions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const std = @import("std");
+        \\const builtin = @import("builtin");
+        \\const choice: std.builtin.CallingConvention = switch (builtin.mode) {
+        \\    .safe, .fast => .@"inline",
+        \\    .debug, .small =>
+    ;
+    const function =
+        \\, };
+        \\fn plus(n: u8) callconv(choice) u8 { return n + 2; }
+    ;
+    const direct = function ++ "export fn start() u8 { return plus(40); }";
+    const callback = function ++ "export fn start() u8 { const f: *const fn (u8) callconv(.c) u8 = &plus; return f(40); }";
+    try tests.checkSource(&s, head ++ ".auto" ++ direct, "start", 42);
+    try tests.checkSource(&s, head ++ ".c" ++ callback, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ ".auto" ++ callback, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(head ++ ".bogus" ++ direct, "start"));
+}
+
 test "a convention switch reads the current constant before laying out an anonymous result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

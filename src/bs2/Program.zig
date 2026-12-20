@@ -10099,10 +10099,27 @@ pub const Signature = struct {
     }
 };
 
-pub fn conventionLiteral(p: *const Program, block: Inst.Index) !Inst.Index {
+pub fn conventionLiteral(p: *const Program, value: Inst.Index) !Inst.Index {
+    const arm = switch (p.tag(value)) {
+        .block => try p.conventionBlock(value),
+        .decl_val => blk: {
+            const decl = p.decls.get(try p.declName(value.toRef())) orelse return error.UnsupportedSignature;
+            if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedSignature;
+            try p.checkDecl(decl);
+            const ty = try p.unalias(try p.result(decl.type_body orelse return error.UnsupportedCallConv), null);
+            if (!p.stdPath(ty, &.{ "builtin", "CallingConvention" }) and !p.stdPath(ty, &.{ "lang", "CallingConvention" })) return error.UnsupportedCallConv;
+            break :blk try p.selectedSwitch(decl.value_body orelse return error.UnsupportedCallConv, null);
+        },
+        else => return error.UnsupportedSignature,
+    };
+    if (arm.len != 2 or try p.result(arm) != arm[0].toRef() or p.tag(arm[0]) != .decl_literal) return error.UnsupportedCallConv;
+    return arm[0];
+}
+
+fn conventionBlock(p: *const Program, block: Inst.Index) ![]const Inst.Index {
     const body = p.blockBody(block);
     if (body.len == 0) return error.UnsupportedCallConv;
-    const arm = if (p.tag(body[body.len - 1]) == .@"break") blk: {
+    return if (p.tag(body[body.len - 1]) == .@"break") blk: {
         const sw = (try p.result(body)).toIndex() orelse return error.UnsupportedCallConv;
         if (body.len < 4 or sw != body[body.len - 2] or p.tag(sw) != .switch_block or p.tag(body[body.len - 3]) != .dbg_stmt) return error.UnsupportedCallConv;
         const cases = p.zir.getSwitchBlock(sw);
@@ -10117,8 +10134,6 @@ pub fn conventionLiteral(p: *const Program, block: Inst.Index) !Inst.Index {
         if (!p.builtinNamespace(cmp.namespace)) return error.UnsupportedCallConv;
         break :blk if (try cmp.resolve(.builtin) orelse return error.UnsupportedCallConv) cond.yes else cond.no;
     };
-    if (arm.len != 2 or try p.result(arm) != arm[0].toRef() or p.tag(arm[0]) != .decl_literal) return error.UnsupportedCallConv;
-    return arm[0];
 }
 
 fn constantField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !i128 {
@@ -10154,7 +10169,7 @@ fn checkPrototype(p: *const Program, decl: Decl, i: Inst.Index) !struct { c: boo
         if (p.tree.nodeTag(cc) != .enum_literal) {
             if (!fancy.data.bits.has_cc_body) return error.UnsupportedSignature;
             const body = p.zir.bodySlice(fancy.end + 1, p.zir.extra[fancy.end]);
-            if (body.len != 3 or p.tag(body[1]) != .block or try p.result(body) != body[1].toRef()) return error.UnsupportedSignature;
+            if (body.len != 3 or try p.result(body) != body[1].toRef()) return error.UnsupportedSignature;
             const literal = try p.conventionLiteral(body[1]);
             const field = p.zir.extraData(Inst.Field, p.data(literal).pl_node.payload_index).data;
             const name = p.zir.nullTerminatedString(field.field_name_start);

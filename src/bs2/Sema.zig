@@ -78340,9 +78340,7 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
     const cc: FunctionType.Convention = if (bits.has_cc_body or bits.has_cc_ref) blk: {
         try s.checkPrototypeConvention(file, decl.src_node, func);
         const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
-        const value = ref.toIndex() orelse return;
-        const literal = if (p.tag(value) == .block) p.conventionLiteral(value) catch return else value;
-        break :blk convention(p, literal.toRef()) catch return;
+        break :blk convention(p, ref) catch return;
     } else .auto;
     if (cc == .c) {
         const named: NamedParams = .{ .sema = s, .file = file, .enclosing = enclosing };
@@ -89878,7 +89876,11 @@ fn convention(p: *const Program, ref: Inst.Ref) !FunctionType.Convention {
         @backingInt(Inst.StdLangValue.calling_convention_inline) => return .@"inline",
         else => return error.UnsupportedCallConv,
     };
-    const name = literalName(p, ref) catch return error.UnsupportedCallConv;
+    const literal = switch (p.tag(cc)) {
+        .block, .decl_val => (try p.conventionLiteral(cc)).toRef(),
+        else => ref,
+    };
+    const name = literalName(p, literal) catch return error.UnsupportedCallConv;
     return std.meta.stringToEnum(FunctionType.Convention, name) orelse error.UnsupportedCallConv;
 }
 
