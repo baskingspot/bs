@@ -188,6 +188,14 @@ const Descriptor = struct {
     ownership: enum { owned, borrowed, returned, field } = .borrowed,
     local_storage: bool = false,
     table: ?Table = null,
+
+    fn payload(slot: Descriptor) Local {
+        var inner = slot;
+        inner.child.optional = false;
+        // Unwrapping must not turn a published descriptor into private storage.
+        if (inner.ownership != .owned) inner.ownership = .field;
+        return .{ .descriptor = inner };
+    }
 };
 const BackingArray = struct { ptr: ir.Ref, extent: subscript.Extent };
 const Sequence = struct {
@@ -21545,6 +21553,18 @@ const NamedParams = struct {
         return params.runtimeResult(try params.computedType(decl, call, instance));
     }
 
+    pub fn optionalSliceInfo(params: *NamedParams, slot: usize) !pointer.Info {
+        const binding = params.inline_locals[slot].*;
+        if (binding != .optional_pointer_type) return error.UnsupportedSignature;
+        return sliceInfo(binding.optional_pointer_type);
+    }
+
+    fn sliceInfo(reflection: pointer.Reflection) !pointer.Info {
+        const ty = reflection.runtimeType() orelse return error.UnsupportedSignature;
+        if (ty != .pointer or ty.pointer.size != .slice) return error.UnsupportedSignature;
+        return ty.pointer;
+    }
+
     pub fn boundPayload(params: *NamedParams, slot: usize, arg: Program.Argument) !?Program.Result {
         if (arg == .inline_struct) return try params.runtimeResult(.{ .struct_type = arg.inline_struct });
         if (arg == .type_arg and arg.type_arg == .single_pointer)
@@ -21583,7 +21603,7 @@ const NamedParams = struct {
         return .{ .elem = elem, .passing = .forSlice(!slice.writable, false) };
     }
 
-    fn runtimeStruct(params: *NamedParams, fields: Program.StructFields) !*const Program.Record {
+    pub fn runtimeStruct(params: *NamedParams, fields: Program.StructFields) !*const Program.Record {
         if (fields == .declared) return (try params.capturedStruct(fields.declared.file, fields.declared.inst)).record;
         return recordIdentity(.{ .struct_type = fields }) orelse error.UnsupportedSignature;
     }
@@ -21591,11 +21611,7 @@ const NamedParams = struct {
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result == .struct_type) return .{ .record = try params.runtimeStruct(result.struct_type) };
-        if (result == .optional_pointer_type) {
-            const ptr = result.optional_pointer_type.runtimeType() orelse return error.UnsupportedSignature;
-            if (ptr != .pointer or ptr.pointer.size != .slice) return error.UnsupportedSignature;
-            return .{ .optional_slice = Program.Result.fromSlice(ptr.pointer).slice };
-        }
+        if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
             if (ptr.child.is(.void_type) and ptr.sentinel == null) return .{ .slice = try reflectedSliceType(ptr) };
@@ -27687,6 +27703,11 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     break :blk_slot try s.conditionalValue(source, depth + 1, null, null);
                 };
                 if (slot == .optional_slot) return s.payloadAddress(try slot.optional_slot.checkedPayload(s), d.un_node.operand);
+                if (slot == .descriptor and slot.descriptor.child.optional) {
+                    const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.descriptor.ptr, .offset = 0 } } });
+                    try s.rejectAddress(.eq, ptr);
+                    return slot.descriptor.payload();
+                }
                 if (slot == .optional_tuple_slot) {
                     try s.checkOptionalPayload(slot.optional_tuple_slot.tag, 0);
                     return slot.optional_tuple_slot.payload.snapshot(s);
@@ -34964,6 +34985,7 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
     if (v.comptime_depth == null and s.file.program.addresses.contains(ref)) {
         // A comptime alias can initialize an integer one byte at a time.
         if (v.ref != null or (s.evaluation.depth != 0 and v.ty == .integer)) return s.borrowVariable(ref, v);
+        if (v.ty == .optional) return s.bindWideOptional(ref, v.ty.optional, .undef);
         if (v.plainInteger())
             v.uninitialized_slot = try s.stackScalar(v.ty, null, v.ty.layout().alignment);
     } else if ((v.ty == .float or (s.inline_depth != 0 and v.plainInteger())) and v.ref == null and v.comptime_depth == null and s.evaluation.depth == 0) {
@@ -35060,11 +35082,7 @@ fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     };
     if (p.tag(i) != .optional_payload_unsafe_ptr) return null;
     const slot = s.locals.get(p.data(i).un_node.operand) orelse return null;
-    if (slot == .descriptor and slot.descriptor.child.optional) {
-        var payload = slot.descriptor;
-        payload.child.optional = false;
-        return .{ .descriptor = payload };
-    }
+    if (slot == .descriptor and slot.descriptor.child.optional) return slot.descriptor.payload();
     return if (slot == .optional_slot) slot.optional_slot.address() else null;
 }
 
@@ -54856,11 +54874,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         _ = try s.optionalNever(store.rhs, 0);
         return;
     };
-    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_slot) {
-        const slot = dest.optional_slot;
-        if (!slot.writable) return error.TypeMismatch;
-        return s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, store.rhs, 0));
-    };
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_error_slot) return dest.optional_error_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .error_slot) {
         const slot = dest.error_slot;
@@ -54877,6 +54890,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         break :blk try s.infer(store.lhs, 0, null);
     };
     if (address) |dest| switch (dest) {
+        .optional_slot => |slot| {
+            if (!slot.writable) return error.TypeMismatch;
+            return s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, store.rhs, 0));
+        },
         .single_payload => |slot| {
             var cursor: Cursor = .{ .slot = slot.ptr, .elem = slot.ty.child, .passing = slot.ty.passing, .field_alignment = slot.ty.alignment, .optional = false };
             try s.storePointer(&cursor, store.rhs, 0);
@@ -73119,6 +73136,22 @@ const CallArguments = struct {
         return true;
     }
 
+    // A by-value snapshot can contain both local bytes and a writable context.
+    // Keep the result's local borrow and check every direct call on replay.
+    fn lendsSnapshot(a: *const CallArguments, proof: call_borrow.Expansion, result: Program.Result) bool {
+        if (result.recordPayload()) |record| {
+            if (record.publishesBorrow()) return false;
+        } else if (result.slicePayload()) |slice| {
+            if (slice.elem != .scalar or !slice.passing.isSlice()) return false;
+        } else return false;
+        if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (a.records.items.len != 1 or a.layout.count != 2 or !proof.required.isSet(0)) return false;
+        const arg = a.records.items[0];
+        if (!arg.local or arg.writable or arg.value_slot != 0 or arg.ty == null) return false;
+        for (proof.values) |v| if (v.kind == .call and v.kind.call.target != null) return false;
+        return true;
+    }
+
     fn lentByteInput(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, sig: *const Program.Signature) ?u8 {
         if (sig.result != .plain_void or (s.body_result orelse return null) != .plain_void) return null;
         // Only the byte view may carry a second borrow into the handle.
@@ -74625,6 +74658,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null))
             {
                 checked_storage = true;
+            } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig.result)) {
+                s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
                 // Keep the full resolved-frame check. For the additional
                 // erased-call proof only the receiver lends local storage.
@@ -76225,6 +76260,34 @@ const ArgumentBinding = struct {
         }
         if (!param.is_comptime and value == .optional_union_slot) {
             if (value.optional_union_slot.borrows_local) frame.local.data = true;
+            return named.inlineLocal(index, value);
+        }
+        if (!param.is_comptime and value == .optional_slot) {
+            frame.local_scalar = true;
+            return named.inlineLocal(index, value);
+        }
+        if (!param.is_comptime and value == .slice_address and value.slice_address.part == .whole) {
+            const addr = value.slice_address;
+            const cursor = s.cursorAt(addr.base) orelse return error.UnsupportedSignature;
+            if (cursor.elem != .scalar or cursor.elem.scalar != .integer or cursor.passing.allowZero()) return error.UnsupportedSignature;
+            value = .{ .descriptor = .{
+                .ptr = cursor.slot,
+                .alignment = addr.alignment,
+                .writable = addr.writable,
+                .ownership = .field,
+                .local_storage = cursor.local_storage,
+                .child = .{
+                    .child = .{ .integer = cursor.elem.scalar.integer },
+                    .writable = cursor.passing.isMutableSlice(),
+                    .optional = cursor.optional,
+                    .alignment = cursor.field_alignment,
+                    .sentinel = cursor.sequenceType().sentinel(),
+                },
+            } };
+        }
+        if (!param.is_comptime and value == .descriptor) {
+            if (value.descriptor.local_storage) frame.local.data = true;
+            if (value.descriptor.writable) frame.local.writable_table = true;
             return named.inlineLocal(index, value);
         }
         if (!param.is_comptime and value == .optional_record) {

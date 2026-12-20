@@ -3975,6 +3975,91 @@ test "a generic error payload preserves null, present and error states" {
     , "start", 42);
 }
 
+test "generic fallible results preserve zero-bit enum fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(T: type) error{Bad}!T { return .{ .tag = .only }; }
+        \\export fn start() u32 {
+        \\    const R = struct { tag: enum { only } };
+        \\    const v = make(R) catch return 1;
+        \\    if (v.tag != .only) return 2;
+        \\    return 42 + @sizeOf(R);
+        \\}
+    , "start", 42);
+}
+
+test "generic output pointers borrow inline record storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Options = struct { ctx: *anyopaque, bytes: []u8 };
+        \\fn fill(T: type, value: *T) error{Bad}!void { value.x = 17; }
+        \\fn make(T: type, options: Options) error{Bad}!T {
+        \\    var out: T = undefined;
+        \\    try fill(T, &out);
+    ;
+    const tail =
+        \\    out.x += options.bytes[0];
+        \\    return out;
+        \\}
+        \\export fn start() u32 {
+        \\    const Pair = struct { x: u32, comptime y: u32 = 25 };
+        \\    var ctx = struct { a: u32 }{ .a = 7 };
+        \\    var bytes = [_]u8{25};
+        \\    const v = make(Pair, .{ .ctx = &ctx, .bytes = &bytes }) catch return 1;
+        \\    return v.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("var saved: []u8 = undefined;" ++ head ++ "saved = options.bytes;" ++ tail, "start"));
+}
+
+test "generic output pointers borrow optional slice descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { ctx: *anyopaque, xs: []u8 };
+        \\fn trim(value: anytype, xs: []const u8) error{Bad}!void { value.* = xs[1..]; }
+        \\fn set(value: anytype, xs: []u8) error{Bad}!void {
+        \\    var temp: []const u8 = undefined;
+        \\    try trim(&temp, xs);
+        \\    value.* = temp;
+        \\    try trim(&value.*.?, temp);
+        \\}
+        \\fn fill(T: type, value: *T, xs: []u8) error{Bad}!void { try set(value, xs); }
+        \\fn make(T: type, opt: Options) error{Bad}!T {
+        \\    var out: T = undefined;
+        \\    try fill(T, &out, opt.xs);
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]u8{9, 17, 42};
+        \\    var ctx = struct { a: u32 }{ .a = 7 };
+        \\    const v = make(?[]const u8, .{ .ctx = &ctx, .xs = &xs }) catch return 1;
+        \\    return v.?[0];
+        \\}
+    , "start", 42);
+}
+
+test "generic output pointers borrow optional storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(value: anytype) error{Bad}!void { value.* = 42; }
+        \\fn fill(T: type, value: *T) error{Bad}!void { try set(value); }
+        \\fn make(T: type) error{Bad}!T {
+        \\    var out: T = undefined;
+        \\    try fill(T, &out);
+        \\    return out;
+        \\}
+        \\export fn start() u32 {
+        \\    const v = make(?u32) catch return 1;
+        \\    return v orelse 2;
+        \\}
+    , "start", 42);
+}
+
 test "generic fallible results preserve inline record fields and pointer borrows" {
     var s = Session.init(gpa);
     defer s.deinit();

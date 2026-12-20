@@ -1110,7 +1110,6 @@ fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.Fiel
     if (e.has_checks) return error.UnsupportedEnum;
     if (e.fields.names.len == 0 and e.tag_body == null) return error.UnsupportedSignature;
     const backing = if (e.tag_body) |body| try intType(try enum_decl.result(&p.zir, body)) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
-    if (backing.bits() == 0) return error.UnsupportedSignature;
     return .{ .tag = .{ .file = p.file_path, .name = name, .ty = backing, .inst = inst } };
 }
 
@@ -8060,10 +8059,19 @@ pub const Signature = struct {
                     return;
                 }
                 if (arg_type == .record_type and !ptr.many) return sig.setElement(index, .{ .record = arg_type.record_type.record });
+                if (arg_type == .inline_struct and !ptr.many and @TypeOf(resolver) != @TypeOf(null))
+                    return sig.setElement(index, .{ .record = try resolver.runtimeStruct(arg_type.inline_struct) });
+                if (arg_type == .inline_local and !ptr.many and @TypeOf(resolver) != @TypeOf(null)) {
+                    var child_slice = try Element.Slice.fromInfo(try resolver.optionalSliceInfo(ptr.child.parameter));
+                    child_slice.optional = true;
+                    return sig.nestedSlice(index, child_slice);
+                }
                 if (arg_type == .inline_union and !ptr.many and !param.optional)
                     return sig.setElement(index, .{ .union_storage = arg_type.inline_union.storage orelse return error.UnsupportedSignature });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
                 if (arg_type.type_arg.is(.type_type) and !ptr.many and !param.optional and sig.passing[index] == .writable) return sig.setElement(index, .type_value);
+                if (arg_type.type_arg == .optional and !ptr.many)
+                    return sig.setElement(index, .{ .scalar = try arg_type.type_arg.scalar() });
                 if (arg_type.type_arg.is(.void_type) and !ptr.many) {
                     sig.scalars[index] = .void_value;
                     return;
