@@ -3705,12 +3705,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         result.* = .{ .optional_bytes = emitted.result_ptr.? };
     } else if (emitted.ty == .record) {
         const record = emitted.ty.record;
-        if (!record.fileOwned() and !struct_field) {
-            // Nested declarations can lack a top-level name. Only let the
-            // file's cached layout outlive the evaluation graph.
-            const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
-            if ((file.program.local_records.types.get(record.inst) orelse null) != record) return error.UnsupportedSignature;
-        }
+        if (!struct_field) try s.checkResultRecord(record);
         // Factory layouts can belong to the evaluation graph. Check the
         // constructor here and freeze the result with the caller's layout.
         if (request.record_default) |expected| if (!expected.sameType(record)) return error.TypeMismatch;
@@ -3721,6 +3716,10 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         result.* = .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
+    } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .record) {
+        const ty = try parent.resultRecord(emitted.ty.slice.elem.record);
+        if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
+        result.* = .{ .table_slice = .{ .elem = .{ .record = ty }, .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(string_element)) {
         result.* = .{ .table_slice = .{ .elem = string_element, .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .named_address) {
@@ -18566,8 +18565,8 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         .{ .frozen_slice = try s.enumTable(value.result.enum_slice) };
     if (value.result == .table_slice) {
         const a = value.result.table_slice;
-        const ptr = if (a.table.slots.len == 0) try s.frozenArrayAddress(a.elem, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = a.table }));
-        const len = try s.coerce(.{ .literal = a.table.slots.len }, usize_type);
+        const ptr = if (a.len == 0) try s.frozenArrayAddress(a.elem, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = a.table }));
+        const len = try s.coerce(.{ .literal = a.len }, usize_type);
         return .{ .frozen_slice = .{ .elem = a.elem, .ptr = ptr, .len = len, .array = false } };
     }
     if (value.result == .record) {
@@ -50423,16 +50422,31 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
     return .{ .record = try s.resolveValueRecord(ns) };
 }
 
+// Nested declarations can lack a top-level name. Only let the
+// file's cached layout outlive the evaluation graph.
+fn checkResultRecord(s: *Sema, record: *const Program.Record) !void {
+    if (record.fileOwned()) return;
+    const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
+    if ((file.program.local_records.types.get(record.inst) orelse null) != record) return error.UnsupportedSignature;
+}
+
 // A named record's fields can have layouts allocated by the temporary
 // interpreter graph. Resolve the declaration again in the caller's storage.
-fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
-    if (elem != .record) return outputs.setArray(elem, len, sentinel);
-    if (sentinel != null) return error.UnsupportedExpression;
-    const record = elem.record;
-    if (!record.fileOwned()) return error.UnsupportedBody;
+fn resultRecord(s: *Sema, record: *const Program.Record) !*const Program.Record {
+    if (!record.fileOwned()) {
+        try s.checkResultRecord(record);
+        return record;
+    }
     const index = s.files.by_path.getIndex(record.file) orelse return error.UnsupportedSignature;
     const ty = try s.resolveValueRecord(.init(index, record.inst, record.name));
     if (!record.sameType(ty)) return error.TypeMismatch;
+    return ty;
+}
+
+fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
+    if (elem != .record) return outputs.setArray(elem, len, sentinel);
+    if (sentinel != null) return error.UnsupportedExpression;
+    const ty = try s.resultRecord(elem.record);
     const layout = try ty.layout.array(len);
     if (ty.layout.size == 0 or layout.size > Comptime.max_values) return error.NoSpaceLeft;
     // Preserve undefined bytes and padding when no fields need relocation.
@@ -95823,8 +95837,9 @@ fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scal
         }
     }
     const target = slice orelse return s.infer(if (scalar == null) s.armOperand(ref) else s.file.program.splatOperand(ref), depth, scalar);
-    if (target.passing.isC()) return s.manyArgument(s.armOperand(ref), target, depth);
-    return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target, depth) };
+    const operand = returnOperand(&s.file.program, s.armOperand(ref));
+    if (target.passing.isC()) return s.manyArgument(operand, target, depth);
+    return .{ .sequence = try s.sequenceAs(operand, target, depth) };
 }
 
 fn valueTarget(p: *const Program, body: []const Inst.Index) ?u32 {

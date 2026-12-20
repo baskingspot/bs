@@ -6965,6 +6965,28 @@ test "a non-exhaustive enum still gives its union a closed set of payloads" {
     try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { a, c, _ };" ++ body, "start"));
 }
 
+test "recursive inline call takes a captured backing type" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const Row = extern struct {
+        \\    x: u8,
+        \\    pub inline fn make(n: u8) Row { return .{ .x = n }; }
+        \\};
+        \\inline fn rows(T: type) []const Row {
+        \\    return comptime switch (@typeInfo(T)) {
+        \\        .int => list: { break :list &.{ .make(3), .make(@bitSizeOf(T)) }; },
+        \\        .@"struct" => |s| if (s.backing_integer) |B| rows(B) else &.{.make(42)},
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 { const xs = rows(
+    ;
+    const tail = "); return xs[xs.len - 1].x; }";
+    try tests.checkSource(&session, source ++ "packed struct(u7) { x: u7 }" ++ tail, "start", 7);
+    try tests.checkSource(&session, source ++ "struct { x: u7 }" ++ tail, "start", 42);
+}
+
 test "switch captures preserve reflected backing types across edits" {
     var session = Session.init(gpa);
     defer session.deinit();

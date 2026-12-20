@@ -78,7 +78,7 @@ pub const Result = union(enum) {
     array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, bytes: []const ?u8 },
     records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
-    table_slice: struct { elem: Program.Element, table: constant_data.Table },
+    table_slice: struct { elem: Program.Element, len: usize, table: constant_data.Table },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -1066,9 +1066,13 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         },
         .table_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
-            if (len > max_values / 8) return error.NoSpaceLeft;
-            const table = if (slice.elem == .named_address) try graph.freezeNamedSlice(parent, bits, len, slice.elem) else try graph.freezeStrings(parent, bits, len);
-            break :blk .{ .table_slice = .{ .elem = slice.elem, .table = table } };
+            if (slice.elem != .record and len > max_values / 8) return error.NoSpaceLeft;
+            const table = switch (slice.elem) {
+                .record => |ty| try graph.freezeRows(parent, bits, ty, len),
+                .named_address => try graph.freezeNamedSlice(parent, bits, len, slice.elem),
+                else => try graph.freezeStrings(parent, bits, len),
+            };
+            break :blk .{ .table_slice = .{ .elem = slice.elem, .len = len, .table = table } };
         },
         .enum_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
@@ -1123,15 +1127,8 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .records => |arr| blk: {
             const count = @divExact(arr.size, arr.ty.layout.size);
             if (count == 0) break :blk .{ .records = .literal(.{ .record = arr.ty }, &.{}, null) };
-            var storage: FrozenStorage = .{};
-            var remaining: usize = max_values;
-            _ = try RecordOutput.readRows(&storage, parent, graph, bits, arr.ty, count, &remaining);
             const table = try parent.symbols.create(constant_data.Table);
-            table.* = .{
-                .alignment = arr.ty.layout.alignment,
-                .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
-                .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
-            };
+            table.* = try graph.freezeRows(parent, bits, arr.ty, count);
             break :blk .{ .records = .{ .elem = .{ .record = arr.ty }, .storage = .{ .frozen = .{ .table = table, .count = count } }, .sentinel = null } };
         },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
@@ -1259,6 +1256,17 @@ const Graph = struct {
     // escape, never a projected address or a pointer into interpreter cells.
     const global_base = memory.Memory.runtime_start;
     const table_base = global_base + (1 << 62);
+
+    fn freezeRows(g: *Graph, parent: *Sema, ptr: u64, ty: *const Program.Record, count: usize) !constant_data.Table {
+        var storage: FrozenStorage = .{};
+        var remaining: usize = max_values;
+        _ = try RecordOutput.readRows(&storage, parent, g, ptr, ty, count, &remaining);
+        return .{
+            .alignment = ty.layout.alignment,
+            .bytes = try parent.symbols.dupe(u8, storage.bytes.items),
+            .slots = try parent.symbols.dupe(constant_data.Table.Slot, storage.slots.items),
+        };
+    }
 
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
         var storage: FrozenStorage = .{};
