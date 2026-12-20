@@ -7110,6 +7110,27 @@ test "reflected argument tuples preserve integer and local record pointers throu
     ;
     try tests.checkSource(&s, local ++ call, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.compile(local ++ "saved = bytes;" ++ call, "start"));
+    const byte_loan = head ++ erased ++
+        \\const Handle = struct { ctx: ?*anyopaque, ptr: *const usize };
+        \\var total: usize = 0;
+        \\var saved: usize = 0;
+        \\inline fn read(h: Handle, bytes: []const u8) void {
+        \\    if (h.ctx != null) return;
+        \\    total += h.ptr.* + bytes.len + bytes[1];
+    ;
+    const consume = "}" ++ start ++
+        \\    const data = [_]u8{ 7, 38, 5 };
+        \\    const one: usize = 1;
+        \\    const h = Handle{ .ctx = null, .ptr = &one };
+        \\    run(read, .{ h, &data });
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, byte_loan ++ consume, "start", 42);
+    inline for (.{ "h.ptr", "bytes.ptr" }) |ptr| {
+        try testing.expectError(error.UnsupportedBody, s.compile(byte_loan ++ "saved = @intFromPtr(" ++ ptr ++ ");" ++ consume, "start"));
+        try tests.checkSource(&s, byte_loan ++ consume, "start", 42);
+    }
     const mixed = head ++ erased ++
         \\const Input = struct { n: usize, bias: u8 };
         \\const Other = struct { n: usize, bias: u8 };

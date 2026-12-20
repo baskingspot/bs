@@ -81669,7 +81669,21 @@ const CallArguments = struct {
                 if (arg.local and a.recordSnapshots(s, result) == .values) return .frame;
                 // A spread tuple copies the handle but only loads its sibling
                 // pointers. Check both the copies and incoming tuple on replay.
-                if (handle == .alloc and tuple and arg.local and !a.local.data and a.records.items.len == a.layout.count) return .frame;
+                if (handle == .alloc and tuple and arg.local) {
+                    if (!a.local.data and a.records.items.len == a.layout.count) return .frame;
+                    // A loaded byte view and a copied context can both point
+                    // into the caller. Check both loans against the full frame.
+                    if (a.local_bytes.count() != 0) views: {
+                        for (0..pending.sig.count) |i| {
+                            if (pending.sig.passing[i] == .value) continue;
+                            if (pending.sig.passing[i] != .slice or !pending.sig.parameter(i).elem.same(.byte)) break :views;
+                        }
+                        var bytes = a.local_bytes.iterator(.{});
+                        while (bytes.next()) |slot| {
+                            if (s.values.items[a.inputs[slot]].kind != .load) break;
+                        } else return .frame;
+                    }
+                }
                 if (a.records.items.len != 1 or !a.local.data) continue;
                 // A writable union can lend its stack allocation to a copied
                 // or incoming handle. Check both against the resolved frame.
