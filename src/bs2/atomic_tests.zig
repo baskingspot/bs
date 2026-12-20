@@ -428,6 +428,25 @@ test "nullable pointer exchanges distinguish failure with null from success" {
     files[1].bytes = edited;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
     files[1].bytes = cell;
+    const retry =
+        \\    var head: ?*Node = &first;
+        \\    while (true) {
+        \\        local.next = head;
+        \\        head = t.head.exchange(head, &local, true) orelse break;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    register(&pool);
+        \\    const old = pool.head.exchange(null, null, false) orelse return 1;
+        \\    return old.?.id;
+        \\}
+    ;
+    const storage = "var local: Node = .{ .next = null, .id = 8 };";
+    const register = "fn register(t: *Pool) void {";
+    files[0].bytes = root ++ storage ++ register ++ retry;
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = root ++ register ++ storage ++ retry;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
     files[0].bytes = root ++
         \\export fn start() u8 {
         \\    var local: Node = .{ .next = null, .id = 8 };
