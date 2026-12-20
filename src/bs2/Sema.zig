@@ -20959,9 +20959,10 @@ pub const NamedParams = struct {
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
         const value = value: {
             if (ref.toIndex()) |i| {
-                if (Program.generic.captureSlot(params.file.program.zir, i) != null)
+                const tag = params.file.program.tag(i);
+                if (tag != .decl_val and tag != .field_ptr_load)
                     break :value try s.scalarExpr(params.file, ref, &walk, 0, .root);
-                if (params.file.program.tag(i) == .field_ptr_load) {
+                if (tag == .field_ptr_load) {
                     if (try s.factoryProjection(params.file, i, &walk, 0)) |projected| break :value projected;
                 }
             }

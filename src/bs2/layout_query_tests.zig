@@ -5,6 +5,33 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a factory result method divides a sibling constant for its array parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\fn Tile(comptime Spec: type) type {
+        \\    return struct {
+        \\        cells: [Spec.rows]u8,
+        \\        fn init(line: [Spec.width / 3]u8) @This() {
+        \\            return .{ .cells = .{ 1, 2, 3, 4, line[7] } };
+        \\        }
+        \\    };
+        \\}
+        \\const Grid = struct {
+        \\    const width: usize = 24;
+        \\    const rows = (width - 4) / 5 + 1;
+        \\    fn make(line: [width / 3]u8) Tile(Grid) {
+        \\        return Tile(Grid).init(line);
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const tile = Grid.make(.{ 1, 2, 3, 4, 5, 6, 7, 42 });
+        \\    return tile.cells[4];
+        \\}
+    ;
+    try tests.checkSource(&s, root, "start", 42);
+}
+
 test "fieldParentPtr follows a re-exported factory argument across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

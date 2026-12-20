@@ -850,29 +850,27 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     var named_len = false;
+    var in_length = false;
     var child = bin.rhs;
     var it = std.mem.reverseIterator(body[0..index]);
-    while (it.next()) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
-        .array_type, .vector_type => {
-            if (i.toRef() != child) return error.UnsupportedSignature;
-            child = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data.rhs;
-        },
-        .decl_val => {
-            if (i.toRef() == bin.lhs) named_len = true else if (i.toRef() != child) return error.UnsupportedSignature;
-        },
-        .decl_ref, .import, .extended => |tag| {
-            if (tag == .extended and captureSlot(zir, i) == null) return error.UnsupportedSignature;
-            if (i == body[0] and index >= 2 and body[index - 1].toRef() == bin.lhs and
-                (tag != .extended or zir.instructions.items(.tag)[@backingInt(body[1])] == .ref) and
-                zir.instructions.items(.tag)[@backingInt(body[index - 1])] == .field_ptr_load)
-            {
-                named_len = true;
-            } else if (tag != .extended and zir.instructions.items(.tag)[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
-        },
-        .shl, .typeof_log2_int_type, .as_shift_operand => {},
-        .int, .int_type, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .div, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
-        else => return error.UnsupportedSignature,
-    };
+    while (it.next()) |i| {
+        // AstGen emits the length before the element type. A name can be
+        // an operand of the length rather than its final instruction.
+        if (i.toRef() == bin.lhs) in_length = true;
+        switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+            .array_type, .vector_type => {
+                if (i.toRef() != child) return error.UnsupportedSignature;
+                child = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data.rhs;
+            },
+            .decl_val, .decl_ref, .import, .extended => |tag| {
+                if (tag == .extended and captureSlot(zir, i) == null) return error.UnsupportedSignature;
+                if (in_length) named_len = true;
+            },
+            .shl, .typeof_log2_int_type, .as_shift_operand => {},
+            .int, .int_type, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .div, .div_exact, .add, .sub, .mul, .size_of, .bit_size_of => {},
+            else => return error.UnsupportedSignature,
+        }
+    }
     return .{
         .mode = mode,
         .params = params,
