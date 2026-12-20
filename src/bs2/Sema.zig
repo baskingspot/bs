@@ -76865,10 +76865,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (owner.factory) |f| inline_only = inline_only or f.parent != null or borrowsScope(f);
         enclosing = if (owner.factory_parent) |parent| parent.* else null;
     }
-    // A concrete consumer can take the same snapshot pointers as an indirect
-    // call. Keep its own temporaries out of the caller's borrow proof. Mixed
+    // File-level consumers can take snapshot pointers in a separate frame.
+    // A method's @This() may need the caller's local union, and mixed
     // signatures can still require expansion, which omits the union slots.
-    const union_frame = ordinary and expansion == null and !inline_only and spec == null and skip == 0 and
+    const union_frame = ordinary and expansion == null and !inline_only and spec == null and decl.enclosing == null and skip == 0 and
         (sig.result == .plain_void or sig.result == .error_void) and for (named.unions[0..sig.count], 0..) |param, n|
     {
         const u = param orelse break false;

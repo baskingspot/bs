@@ -4940,7 +4940,7 @@ test "a tagged field borrows its offset for a const method receiver" {
 test "a union value resolves its method in the declaring file" {
     var session = Session.init(gpa);
     defer session.deinit();
-    try tests.checkFiles(&session, &.{
+    inline for (.{ "Mode", "@This()" }) |receiver| try tests.checkFiles(&session, &.{
         .{ .path = "root.zig", .bytes =
         \\const Mode = @import("mode.zig").Mode;
         \\fn run(m: Mode) u8 { return m.score(7); }
@@ -4949,7 +4949,9 @@ test "a union value resolves its method in the declaring file" {
         .{ .path = "mode.zig", .bytes =
         \\pub const Mode = union(enum) {
         \\    off, on: u8,
-        \\    pub fn score(m: @This(), n: u8) u8 {
+        \\    pub fn score(m:
+        ++ " " ++ receiver ++
+        \\, n: u8) u8 {
         \\        return switch (m) { .off => n, .on => |x| x + n };
         \\    }
         \\};
@@ -7706,13 +7708,18 @@ test "union payload alignment and extent come from different variants" {
     var session = Session.init(gpa);
     defer session.deinit();
     try tests.checkSource(&session,
-        \\export fn start() u8 {
-        \\    const U = union(enum) { x: u128, y: [17]u8 };
+        \\fn check(n: u8) u8 {
+        \\    const U = union(enum) {
+        \\        x: u128, y: [17]u8,
+        \\        fn read(v: @This()) !void { if (v.x != 7) return error.Bad; }
+        \\    };
+        \\    U.read(.{ .x = n }) catch return 2;
         \\    const u = U{ .x = 18446744073709551619 };
         \\    if (u.x != 18446744073709551619) return 0;
         \\    if (@alignOf(U) != 16) return 1;
         \\    return @sizeOf(U);
         \\}
+        \\export fn start() u8 { return check(7); }
     , "start", 32);
 }
 
