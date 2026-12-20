@@ -6591,7 +6591,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             s.retention.returns_slot = call_borrow.returnsSlot(input, info.signature.passing[0] == .value);
         if (result == .record and s.return_ptr == 2 and info.signature.count == 1 and info.signature.passing[0].isSlice())
             s.retention.returns_storage = call_borrow.returnsStorage(input);
-        const check_record = check_unused and (result == .optional_single or result == .error_scalar or result == .error_slice or (result == .error_record and result.error_record.payload.hasBorrow(.record_address)));
+        const check_record = check_unused and (result == .optional_single or result == .optional_tagged or result == .error_scalar or result == .error_slice or (result == .error_record and result.error_record.payload.hasBorrow(.record_address)));
         if (check_record or (check_bytes and (result == .error_slice or result == .error_record)) or s.retention.scratch_output != null)
             s.retention.read_addresses = call_borrow.readAddresses(input);
         if (result == .record and s.return_ptr == 1) s.retention.handle_table = call_borrow.Handles.tableBinding(input);
@@ -64335,7 +64335,7 @@ const CallArguments = struct {
                 // discharging a borrow of the contents or another input.
                 const slot = switch (ty) {
                     .error_record => arg.temporary_slot,
-                    .optional_single => arg.receiver_slot,
+                    .optional_single, .optional_tagged => arg.receiver_slot,
                     else => null,
                 };
                 if (!only_addresses or slot == null) {
@@ -66672,7 +66672,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .writable = writable,
                 .local = obj.borrows_local,
                 .local_address = obj.borrow == .none or obj.local_projection,
-                .receiver_slot = if (s.pointer_initializer == i.toRef() and !writable and obj.ty.hasBorrow(.slice)) span.start else null,
+                .receiver_slot = if (obj.ty.hasBorrow(.slice) and ((s.pointer_initializer == i.toRef() and !writable) or sig.result == .optional_tagged)) span.start else null,
             });
             frame.inputs[span.start] = if (first.passing == .value) try s.recordArgument(obj) else obj.ptr;
         }

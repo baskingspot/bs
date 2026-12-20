@@ -606,7 +606,7 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\}
         \\export fn start() u8 { return run() catch 3; }
     , "start", 1);
-    try testing.expectError(error.UnsupportedBody, s.begin(forward ++
+    const escape = forward ++
         \\fn escape() !Value {
         \\    var a = A.init();
         \\    a.put(Value{ .array = A.init() });
@@ -614,7 +614,12 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\    return v;
         \\}
         \\export fn start() u8 { const v = escape() catch return 3; return @intFromBool(v == .array); }
-    , "start"));
+    ;
+    try tests.checkSource(&s, escape, "start", 1);
+    const publish = try std.mem.replaceOwned(u8, testing.allocator, escape ++ "\x00", "return item;", "words[0] = @intFromPtr(self); return item;");
+    defer testing.allocator.free(publish);
+    try testing.expectError(error.UnsupportedBody, s.begin(publish[0 .. publish.len - 1 :0], "start"));
+    try tests.checkSource(&s, escape, "start", 1);
     try tests.checkSource(&s, head ++ "A, text: []const u8" ++ aliases ++
         \\fn change(v: Value) u8 {
         \\    var copy = v;
