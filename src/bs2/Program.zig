@@ -8209,7 +8209,8 @@ pub const Signature = struct {
     }
 
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
-        const count = if (array.named_len) blk: {
+        const captured = if (array.len.toIndex()) |i| generic.captureSlot(p.zir, i) != null else false;
+        const count = if (array.named_len or captured) blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             break :blk try resolver.namedDimension(array.len);
         } else try dimension(sig.instance, p, array.params, array.len, 0);

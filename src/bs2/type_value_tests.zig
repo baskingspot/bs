@@ -11,6 +11,25 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested method array parameter captures a parent factory constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        const width = opts.size + 1;
+        \\        pub const Reader = struct {
+        \\            pub fn read(data: *const [width]u8) u8 { return data[data.len - 1]; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(.{ .size = 2 });
+        \\const B = Page(.{ .size = 1 });
+        \\export fn start() u8 { return A.Reader.read(&.{1,2,3}) + B.Reader.read(&.{4,5}); }
+    , "start", 8);
+}
+
 test "factory result dimensions follow declared and specialized type options" {
     var s = Session.init(gpa);
     defer s.deinit();

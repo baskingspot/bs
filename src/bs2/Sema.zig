@@ -20605,9 +20605,13 @@ pub const NamedParams = struct {
         const s = params.sema;
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
         const value = value: {
-            if (ref.toIndex()) |i| if (params.file.program.tag(i) == .field_ptr_load) {
-                if (try s.factoryProjection(params.file, i, &walk, 0)) |projected| break :value projected;
-            };
+            if (ref.toIndex()) |i| {
+                if (Program.generic.captureSlot(params.file.program.zir, i) != null)
+                    break :value try s.scalarExpr(params.file, ref, &walk, 0, .root);
+                if (params.file.program.tag(i) == .field_ptr_load) {
+                    if (try s.factoryProjection(params.file, i, &walk, 0)) |projected| break :value projected;
+                }
+            }
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
             const bound = s.bindConstant(params.file, path, &walk, null) catch |err| {
