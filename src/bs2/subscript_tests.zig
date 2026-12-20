@@ -4172,6 +4172,20 @@ test "deep array bitcasts pack logical lanes across the word boundary" {
     ));
 }
 
+test "aligned many pointer to slices advances by descriptor size" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn address(args: anytype) usize { return @intFromPtr(args[0].ptr); }
+        \\export fn start() usize {
+        \\    var i: usize = 2;
+        \\    _ = &i;
+        \\    const p = @as([*]align(1) const []const u8, @ptrFromInt(17));
+        \\    return address(.{p[i..i]});
+        \\}
+    , "start", 49);
+}
+
 test "nested slice arrays load each descriptor at runtime and comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

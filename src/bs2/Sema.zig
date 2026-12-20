@@ -10049,8 +10049,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
             }
-            if (try s.immutableRowSplat(cast)) |rows| {
-                try s.locals.put(s.arena, ref, rows);
+            if (try s.immutableArrayCast(cast)) |array| {
+                try s.locals.put(s.arena, ref, array);
                 continue;
             }
             const aggregate_value = s.typedAggregateAt(cast.dest_type, cast.operand, &components, init_node) catch |err| {
@@ -28396,7 +28396,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     peer.facts.is_volatile = true;
                     return .{ .qualified_address = .{ .ptr = value.slice_ptr.ptr, .peer = peer } };
                 }
-                if (ty.size == .slice and ty.flags.has_align and !ty.flags.has_sentinel) {
+                if ((ty.size == .slice or ty.size == .many) and ty.flags.has_align and !ty.flags.has_sentinel) {
                     const aligned = try pointer.aligned(&p.zir, ty);
                     return s.sliceConversion(i, cast.operand, .{
                         .elem = try types.element(aligned.child),
@@ -69785,7 +69785,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
             if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
-            if (!seq.array and !seq.array_ptr and seq.elem == .record and use == .argument) continue;
+            if (!seq.array and !seq.array_ptr and (seq.elem == .record or seq.elem == .slice) and use == .argument) continue;
             _ = try seq.sliceInfo(s);
             continue;
         }
@@ -69956,7 +69956,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 needs_expansion = true;
                 continue;
             }
-            if (seq.elem == .record) needs_expansion = true;
+            if (seq.elem == .record or seq.elem == .slice) needs_expansion = true;
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;
@@ -75842,9 +75842,13 @@ const ArgumentBinding = struct {
                 return named.inlineLocal(index, value);
             }
             if (value == .sequence and value.sequence.recordLiteral(s)) return named.inlineLocal(index, value);
-            if (value.arrayValue() and value.sequence.elem == .record) {
+            if (value.arrayValue() and (value.sequence.elem == .scalar or value.sequence.elem == .record)) {
                 const seq = value.sequence;
-                if (seq.writer != .none or !try seq.knownArrayStores(s)) return error.RuntimeArgument;
+                if (seq.writer != .none) return error.RuntimeArgument;
+                if (!try seq.knownArrayStores(s)) {
+                    if (seq.elem != .scalar) return error.RuntimeArgument;
+                    _ = try s.knownStorage(seq);
+                }
                 return named.inlineLocal(index, value);
             }
             if (value == .open_void or (value == .fallible and value.fallible.ty == .error_void)) {
@@ -79175,12 +79179,22 @@ fn isAddress(p: *const Program, i: Inst.Index) bool {
     };
 }
 
-// A constant row repeated into a const array stays known through byte
-// views. A fixed length alone is not enough for slice concatenation.
-fn immutableRowSplat(s: *Sema, cast: Inst.As) !?Local {
+// Preserve immutable storage through array coercion. Dropping a sentinel
+// changes the type, but does not require a runtime copy of the bytes.
+fn immutableArrayCast(s: *Sema, cast: Inst.As) !?Local {
     const p = &s.file.program;
     const op = cast.operand.toIndex() orelse return null;
-    if (p.tag(op) != .splat or s.locals.contains(cast.operand)) return null;
+    if (s.locals.contains(cast.operand)) return null;
+    if (p.tag(op) == .deref) {
+        const source = p.data(op).un_node.operand;
+        if (s.locals.get(source)) |v| {
+            if (v != .sequence or !v.sequence.array_ptr or v.sequence.elem != .scalar or v.sequence.writer != .none) return null;
+        } else if (p.tag(source.toIndex() orelse return null) != .str) return null;
+        const ty = try p.typeOperand(cast.dest_type);
+        if (!try s.isArrayType(ty.toIndex() orelse return null)) return null;
+        return try s.checkArrayValue(ty, try s.infer(cast.operand, 0, null));
+    }
+    if (p.tag(op) != .splat) return null;
     const lane = p.splatOperand(p.storeOperands(op).rhs);
     const i = lane.toIndex() orelse return null;
     if (p.tag(i) != .deref or s.locals.contains(lane)) return null;

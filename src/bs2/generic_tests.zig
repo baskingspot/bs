@@ -3717,6 +3717,27 @@ test "generic array arguments can borrow literal strings in records" {
     , "start", 105);
 }
 
+test "comptime anytype accepts a named array copied from a string" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime a: anytype, i: usize) u8 { return a[i]; }
+        \\export fn start() u8 {
+        \\    const a: [3]u8 = "abc".*;
+        \\    return read(a, 1);
+        \\}
+    , "start", 'b');
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn read(comptime a: anytype) u8 { return a[1]; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 2;
+        \\    _ = &x;
+        \\    const a = [3]u8{1, x, 3};
+        \\    return read(a);
+        \\}
+    , "start"));
+}
+
 test "comptime arrays keep distinct storage across calls and pointer offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
