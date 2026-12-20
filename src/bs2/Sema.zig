@@ -3759,6 +3759,11 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         continue;
                     };
                     const child = try s.boundType(array.elem_type);
+                    if (s.outer != null and child.is(.void_type) and array.sentinel == .none) {
+                        const seq = try s.arrayStorage(.{ .scalar = .void_value }, len, null);
+                        try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+                        continue;
+                    }
                     if (child.extendedFloat()) {
                         if (len > max_vector_lanes) return error.UnsupportedBody;
                         const values = try s.arena.alloc(?u128, len);
@@ -21041,7 +21046,7 @@ const NamedParams = struct {
             break :blk nominal.enum_type;
         } else switch (arg) {
             .inline_enum => |e| e,
-            .type_arg => |t| return .{ .scalar = try t.scalar() },
+            .type_arg => |t| return .{ .scalar = if (t.is(.void_type)) .void_value else try t.scalar() },
             else => return error.UnsupportedSignature,
         };
         _ = try ty.runtimeTag();

@@ -12125,6 +12125,29 @@ test "computed field slices retain nominal identity and stride across edits" {
     }
 }
 
+test "a captured void slice keeps its length through a comptime array and sibling record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const View = struct { items: []T };
+        \\        fn count(items: []T, _: anytype) usize {
+        \\            const view = View{ .items = items };
+        \\            return view.items.len;
+        \\        }
+        \\        inline fn size(comptime n: usize) usize {
+        \\            comptime {
+        \\                var items: [n]T = undefined;
+        \\                return count(&items, n);
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize { return Box(void).size(42); }
+    , "start", 42);
+}
+
 test "a computed void slice result retains its descriptor" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
