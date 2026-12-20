@@ -67,7 +67,7 @@ test "a published container reaches a loan through a later store only when the p
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 8);
         var node: Frame.Node = .init(body, &.{});
-        node.loan_roots = &.{2};
+        node.loan_roots = &.{.{ .descriptor = 2 }};
         const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
         try testing.expect(!summary.unknown and !summary.closed());
         try testing.expectEqual(link != 1, summary.loan_escapes);
@@ -77,10 +77,10 @@ test "a published container reaches a loan through a later store only when the p
 // Each of four local words points to another word or to external storage.
 // Four visits see every distinct local, even on a cycle. Compare the two
 // walks directly, without propagating escape marks through the frame.
-fn sharesWord(words: [4]ir.Ref, descriptor: ir.Ref, published: ir.Ref) bool {
+fn sharesWord(words: [4]ir.Ref, root: ir.Ref, published: ir.Ref, descriptor: bool) bool {
     if (published == 4) return false;
-    if (descriptor >= 4 or words[descriptor] == 4) return true;
-    var left = descriptor;
+    if (root >= 4 or (descriptor and words[root] == 4)) return true;
+    var left = root;
     for (0..4) |_| {
         if (left == 4) break;
         var right = published;
@@ -109,15 +109,19 @@ fn checkLoan(words: [4]ir.Ref, published: ir.Ref, second: ?ir.Ref) !void {
         values[8 + i] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = @intCast(i), .offset = 0, .value = word } } };
     }
     var node: Frame.Node = .init(try analyze(a, &values, &.{}, 5), &.{});
-    node.loan_roots = if (second) |root| &.{ 6, root } else &.{6};
-    const summary = (try Frame.solve(a, a, &.{node}))[0];
-    try testing.expect(!summary.unknown);
-    try testing.expectEqual(published != 4, summary.escapes);
-    const expected = sharesWord(words, 0, published) or (second != null and sharesWord(words, second.?, published));
-    try testing.expectEqual(expected, summary.loan_escapes);
+    for ([_]Frame.Loan{ .{ .descriptor = 6 }, .{ .storage = 6 } }) |first| {
+        const mark = storage.end_index;
+        defer storage.end_index = mark;
+        node.loan_roots = if (second) |root| &.{ first, .{ .descriptor = root } } else &.{first};
+        const summary = (try Frame.solve(a, a, &.{node}))[0];
+        try testing.expect(!summary.unknown);
+        try testing.expectEqual(published != 4, summary.escapes);
+        const expected = sharesWord(words, 0, published, first == .descriptor) or (second != null and sharesWord(words, second.?, published, true));
+        try testing.expectEqual(expected, summary.loan_escapes);
+    }
 }
 
-test "tuple loans intersect published words after all stores" {
+test "descriptor and inline storage loans intersect published words after all stores" {
     for (0..625) |graph| {
         var n = graph;
         var words: [4]ir.Ref = undefined;

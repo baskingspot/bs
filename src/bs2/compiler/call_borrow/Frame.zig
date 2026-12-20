@@ -459,10 +459,12 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     return true;
 }
 
+pub const Loan = union(enum) { descriptor: Ref, storage: Ref };
+
 pub const Node = struct {
     body: ?*const Frame,
     library: bool,
-    loan_roots: []const Ref = &.{},
+    loan_roots: []const Loan = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -557,21 +559,26 @@ const Scan = struct {
     };
 
     // An escape matters to this loan if the published object and the
-    // descriptor can reach the same stack allocation. Follow both graphs
+    // loan can reach the same stack allocation. Follow both graphs
     // after convergence: a later store can add a link to either object.
-    fn loanEscapes(s: *Scan, roots: []const Ref) !bool {
+    fn loanEscapes(s: *Scan, roots: []const Loan) !bool {
         var work: std.ArrayList(Ref) = .empty;
-        for (roots) |root| {
+        for (roots) |entry_point| {
+            const root = switch (entry_point) {
+                inline else => |ref| ref,
+            };
             if (root >= s.values.len or s.values[root].items.len == 0) return true;
             for (s.values[root].items) |p| {
                 if (p.base < local) return true;
                 const i = p.allocation();
                 if (s.allocations[i].reach == .escaped) return true;
-                // Sema identified a local borrow. If substitution lost its
-                // backing allocation, we cannot separate it from an escape.
-                for (s.memory[i].items) |entry| {
-                    if (entry.from.base >= local) break;
-                } else return true;
+                // A descriptor needs a known local backing allocation. An
+                // inline array already lives in the borrowed storage itself.
+                if (entry_point == .descriptor) {
+                    for (s.memory[i].items) |entry| {
+                        if (entry.from.base >= local) break;
+                    } else return true;
+                }
                 s.allocations[i].reach = .borrowed;
             }
         }

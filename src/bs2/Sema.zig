@@ -1854,8 +1854,8 @@ pub const Retention = struct {
     check_indirect: ?Location,
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
-    check_tuple: ?Location,
-    tuple_loans: std.ArrayList(ir.Ref),
+    check_loans: ?Location,
+    loan_roots: std.ArrayList(call_borrow.Frame.Loan),
     lent_inputs: call_borrow.Inputs,
     check_expanded: ?Location,
 
@@ -1887,15 +1887,15 @@ pub const Retention = struct {
         .callback_casts = .empty,
         .check_indirect = null,
         .check_frame = null,
-        .check_tuple = null,
-        .tuple_loans = .empty,
+        .check_loans = null,
+        .loan_roots = .empty,
         .lent_inputs = .empty,
         .check_expanded = null,
     };
 
     pub fn clone(r: *const Retention, arena: Allocator) !Retention {
         var out = r.*;
-        out.tuple_loans = try r.tuple_loans.clone(arena);
+        out.loan_roots = try r.loan_roots.clone(arena);
         out.calls_indirect = try r.calls_indirect.clone(arena);
         out.callback_casts = try r.callback_casts.clone(arena);
         out.handles.edges = try arena.dupe(call_borrow.Handles.Edge, r.handles.edges);
@@ -60056,7 +60056,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                     .concat => r.ty.hasBorrow(.context),
                     .argument => r.context_owner == null and try s.tupleSliceRecord(r.ty),
                 }) {
-                    try s.lendTuple(r.ptr);
+                    try s.lendStorage(.{ .descriptor = r.ptr });
                     continue;
                 }
                 // A direct call can track the address itself when no writer
@@ -60064,7 +60064,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                 if (use == .argument and r.borrow != .none and r.local_projection and r.writer == null and
                     r.context_owner == null and r.ty.scalarFields())
                 {
-                    try s.lendTuple(r.ptr);
+                    try s.lendStorage(.{ .storage = r.ptr });
                     continue;
                 }
                 if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
@@ -60096,9 +60096,9 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
     if (s.forwardedRecord(ty.child)) |r| ty.child = .{ .record = r.record };
 }
 
-fn lendTuple(s: *Sema, ptr: ir.Ref) !void {
-    if (s.retention.check_tuple == null) s.retention.check_tuple = .{ .line = s.debugLine().?, .column = s.location.column };
-    try s.retention.tuple_loans.append(s.symbols, ptr);
+fn lendStorage(s: *Sema, root: call_borrow.Frame.Loan) !void {
+    if (s.retention.check_loans == null) s.retention.check_loans = .{ .line = s.debugLine().?, .column = s.location.column };
+    try s.retention.loan_roots.append(s.symbols, root);
 }
 
 // A slice of scalars can share its data without sharing a writer for the
@@ -62847,7 +62847,7 @@ const CallArguments = struct {
                 a.inputs[slot] = (try s.storeFields(fields, values, .tuple)).ptr;
                 // All fields share one ABI slot. Follow the snapshot through the
                 // resolved call graph, including after edits to a reused callee.
-                if (ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) try s.lendTuple(a.inputs[slot]);
+                if (ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) try s.lendStorage(.{ .descriptor = a.inputs[slot] });
             }
             return null;
         }
@@ -66507,7 +66507,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
         result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, &sig))
     {
-        if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+        // Only the records supplied to this constructor can lend their
+        // inline arrays. An unrelated local can escape in the same frame.
+        for (frame.records.items) |arg| {
+            const slot = arg.address_slot orelse arg.value_slot.?;
+            try s.lendStorage(.{ .storage = frame.inputs[slot] });
+        }
         result_borrow.local = false;
     }
     var folded_projection = false;

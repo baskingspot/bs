@@ -10648,11 +10648,15 @@ test "a returned handle cannot borrow inline storage after a helper edit" {
     const head =
         \\const Params = struct { bytes: [2]u8 };
         \\const Handle = struct { bytes: []const u8, count: u8 };
+        \\var saved: usize = 0;
         \\export fn start() u8 {
         \\    const h = wrap(7) catch return 1;
         \\    return h.bytes[1] + h.count;
         \\}
         \\fn wrap(n: u8) error{Zero}!Handle {
+        \\    var scratch = [_]u8{n};
+        \\    saved = @intFromPtr(&scratch);
+        \\    defer saved = 0;
         \\    var p = Params{ .bytes = .{ 11, 19 } };
         \\    return try init(n, &p);
         \\}

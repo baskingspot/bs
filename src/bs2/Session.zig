@@ -1541,7 +1541,7 @@ const Snapshot = struct {
         for (units, nodes) |*u, *node| {
             node.* = .{
                 .body = u.frame,
-                .loan_roots = u.retention.tuple_loans.items,
+                .loan_roots = u.retention.loan_roots.items,
                 .targets = &.{},
                 .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
                     std.mem.eql(u8, u.file, import_path.std_prefix ++ "mem/Allocator.zig"),
@@ -1607,7 +1607,7 @@ const Snapshot = struct {
                 return error.Uninitialized;
             };
             if (u.retention.privateOutput() != null) outputs = true;
-            if (u.retention.check_frame orelse u.retention.check_tuple) |site| {
+            if (u.retention.check_frame orelse u.retention.check_loans) |site| {
                 if (frames == null) frames = try s.frameProofs(scratch);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
