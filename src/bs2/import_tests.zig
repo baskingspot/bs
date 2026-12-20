@@ -2412,6 +2412,32 @@ test "test discovery keeps the namespace of a member read through a type pointer
     if (helpers.native) try helpers.execute(selected, .{ .exited = 0 });
 }
 
+test "test discovery reaches discarded enum namespaces through an import" {
+    const api =
+        \\pub const Mode = enum(u10) {
+        \\    on = 2, off = 7, _,
+        \\    test { if (@intFromEnum(Mode.on) != 2) return error.Bad; }
+        \\    test {}
+        \\    test "excluded" { @compileError("filtered"); }
+        \\};
+        \\const Unused = enum { a, test { @compileError("unused"); } };
+        \\test { _ = Mode; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (0..2) |_| {
+        _ = try s.requestTests("root.zig", &.{"no_match"});
+        try testing.expectEqualStrings("nested/api.zig", (try s.supply("test { _ = @import(\"nested/api.zig\"); }")).?);
+        try testing.expectEqual(null, try s.supply(api));
+        try s.generate();
+        gpa.free(try s.finish());
+        const tests = s.committed.?.tests.?;
+        try testing.expectEqual(4, tests.len);
+        try testing.expectEqualStrings("nested.api.Mode.test_0", tests[2].name);
+        try testing.expectEqualStrings("nested.api.Mode.test_1", tests[3].name);
+    }
+}
+
 test "test discovery follows selected callers and replays nested calls in namespace order" {
     const sources = std.StaticStringMap([:0]const u8).initComptime(.{
         .{

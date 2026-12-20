@@ -18558,6 +18558,20 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
         return err;
     };
     if (s.locals.get(ref)) |value| {
+        // A type resolved as a value (e.g. an enum) bypasses import binding.
+        // Only file-owned namespaces belong in the discovery queue. Local
+        // types keep their enclosing function's captures and checks.
+        if (s.nominalIdentity(value)) |ty| {
+            const owner = &ty.file.program.zir;
+            if (ty.index == .main_struct_inst or owner.typeDecls(ty.index).len == 0) return;
+            var parts: [64][]const u8 = undefined;
+            const path = namespace.containerPath(owner, ty.index, &parts) catch |err| switch (err) {
+                error.UnknownNamespace => return,
+                else => return err,
+            };
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file.path).?, ty.index, try std.mem.join(s.arena, ".", path.names));
+            return s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
+        }
         switch (value) {
             .error_literal, .captured_error, .error_identity, .undef_error => return s.discardedError(site, true),
             .fallible, .identity_union, .slice_success, .undef_union, .open_void => return s.discardedError(site, false),
