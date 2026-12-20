@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type switch distinguishes factory captures and rejects equivalent labels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime n: u8) type { return struct { pub const size = n; }; }
+        \\const Small = Box(1);
+        \\const Other = Box(3);
+        \\fn Choose(comptime T: type) type {
+        \\    const N = switch (T) { Small => 1, Large => 2, else => 3 };
+        \\    return struct { pub const value = N; };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Choose(Small);
+        \\    const B = Choose(Large);
+        \\    const C = Choose(Other);
+        \\    return A.value * 100 + B.value * 10 + C.value;
+        \\}
+        \\const Large = Box(
+    ;
+    try tests.checkSource(&s, source ++ "2);", "start", 123);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(source ++ "1);", "start"));
+}
+
 test "a comptime anytype factory captures a struct from a namespace path" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

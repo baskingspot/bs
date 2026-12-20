@@ -23766,7 +23766,7 @@ pub const NamedParams = struct {
         return ty;
     }
 
-    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref };
+    pub const TypeKey = struct { file: ?*const Files.File = null, ref: Inst.Ref, factory: ?*const Program.Factory = null };
 
     pub fn typeIdentity(params: *NamedParams, ref: Inst.Ref) !TypeKey {
         if (@backingInt(ref) <= @backingInt(Inst.Ref.enum_literal_type)) return .{ .ref = ref };
@@ -23782,7 +23782,12 @@ pub const NamedParams = struct {
         const tree = s.file.program.tree;
         const current = switch_cases.itemNode(tree, node, pair.current) orelse return;
         const previous = switch_cases.itemNode(tree, node, pair.previous) orelse return;
-        const name = if (key.file) |file| try s.containerName(file, key.ref.toIndex().?) else try s.typeSpelling(s.file.program.typeValue(key.ref));
+        const name = if (key.factory) |f|
+            try s.factoryName(key.file.?, f, try key.file.?.typePrefix(s.arena))
+        else if (key.file) |file|
+            try s.containerName(file, key.ref.toIndex().?)
+        else
+            try s.typeSpelling(s.file.program.typeValue(key.ref));
         try s.enumDiagnostic(current, "duplicate switch value '{s}'", .{name});
         try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(previous), "previous value here");
         if (key.file) |file| try s.containerNote(file, key.ref.toIndex().?);
@@ -74721,7 +74726,9 @@ fn typeIdentity(s: *Sema, value: Local) !ir.Ref {
     return s.add(.{ .width = .qword, .kind = .{ .constant = slot.index } });
 }
 
-fn generatedType(s: *const Sema, local: Local) ?struct { file: *const Files.File, factory: *const Program.Factory } {
+const GeneratedType = struct { file: *const Files.File, factory: *const Program.Factory };
+
+fn generatedType(s: *const Sema, local: Local) ?GeneratedType {
     if (local == .factory) return .{ .file = local.factory.factory_file.?, .factory = local.factory.factory.? };
     const record = recordIdentity(local) orelse return null;
     const factory = record.factory orelse return null;
@@ -95854,16 +95861,41 @@ fn bindSwitchElement(s: *Sema, block: Inst.Index) !void {
     }
 }
 
-fn selectNominal(s: *Sema, i: Inst.Index, ty: NominalType) !?switch_cases.Selection {
+fn selectNominal(s: *Sema, i: Inst.Index, key: NamedParams.TypeKey) !?switch_cases.Selection {
     try s.switchTarget(i, .type, "type");
-    const selected = try s.resolvedTypeArm(i, .{ .file = ty.file, .ref = ty.index.toRef() });
+    const selected = try s.resolvedTypeArm(i, key);
     if (selected.capture != .none) return error.UnsupportedExpression;
     return selected;
 }
 
+const TypeLabels = struct {
+    named: NamedParams,
+    generated: std.ArrayList(GeneratedType) = .empty,
+
+    pub fn typeIdentity(labels: *TypeLabels, ref: Inst.Ref) anyerror!NamedParams.TypeKey {
+        return labels.named.typeIdentity(ref) catch |err| {
+            if (err != error.ExpectedNamespace) return err;
+            const s = labels.named.sema;
+            const ty = s.generatedType(try s.infer(ref, 0, null)) orelse return err;
+            // Repeated calls can allocate distinct factories for the same captures.
+            for (labels.generated.items) |other| {
+                if (ty.file == other.file and try ty.factory.sameType(other.factory, &ty.file.program))
+                    return .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = other.factory };
+            }
+            try labels.generated.append(s.arena, ty);
+            return .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = ty.factory };
+        };
+    }
+
+    pub fn duplicateType(labels: *TypeLabels, node: Ast.Node.Index, key: NamedParams.TypeKey, pair: switch_cases.Duplicate) !void {
+        return labels.named.duplicateType(node, key, pair);
+    }
+};
+
 fn resolvedTypeArm(s: *Sema, i: Inst.Index, key: NamedParams.TypeKey) !switch_cases.Selection {
     const p = &s.file.program;
-    var labels: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+    var labels: TypeLabels = .{ .named = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing } };
+    if (key.factory) |f| try labels.generated.append(s.arena, .{ .file = key.file.?, .factory = f });
     return switch_cases.selectTypeLabels(p.zir, i, key, &labels, s.arena, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
 }
 
@@ -96201,7 +96233,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         else => {},
     };
     if (p.tag(i) == .switch_block and p.tag(operand) == .decl_val) {
-        if (try s.nominalLocal(block.main_operand)) |local| return s.selectNominal(i, local.nominal_type);
+        if (try s.nominalLocal(block.main_operand)) |local| return s.selectNominal(i, .{ .file = local.nominal_type.file, .ref = local.nominal_type.index.toRef() });
     }
     if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val or (p.tag(operand) == .switch_block and switch_cases.hasCapture(block))) try s.bindLocal(block.main_operand);
     if (p.tag(operand) == .field_ptr_load) {
@@ -96290,10 +96322,12 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     if (by_ref) return null;
     const bound = try s.findLocal(block.main_operand);
     if (bound) |local| {
+        if (s.generatedType(local)) |ty|
+            return s.selectNominal(i, .{ .file = ty.file, .ref = ty.factory.owner.toRef(), .factory = ty.factory });
         if (local == .nominal_type and local.nominal_type.pointer_mutable == null)
-            return s.selectNominal(i, local.nominal_type);
+            return s.selectNominal(i, .{ .file = local.nominal_type.file, .ref = local.nominal_type.index.toRef() });
         if (recordIdentity(local)) |record| {
-            if (record.fileOwned()) return s.selectNominal(i, .{ .file = s.files.by_path.get(record.file).?, .index = record.inst });
+            if (record.fileOwned()) return s.selectNominal(i, .{ .file = s.files.by_path.get(record.file).?, .ref = record.inst.toRef() });
         }
         if (local == .enum_value) if (Program.generic.captureSlot(p.zir, operand)) |slot| {
             const c = s.caller.context(s.symbols) orelse return null;
