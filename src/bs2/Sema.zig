@@ -3719,6 +3719,10 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                 s.caller.enclosing = parent.*;
                 if (try s.selectedCaptureDecl(decl)) |ref| return try s.findLocal(ref) orelse error.UnsupportedCapture;
                 if (try s.declaredFieldList(.{ .sibling = index }, 0)) |list| return list;
+                if (parent.factory) |outer| {
+                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = parent.* };
+                    return .{ .type_value = try params.factoryAlias(outer, name) };
+                }
             }
         }
         const binding = try f.captureBinding(p, slot);

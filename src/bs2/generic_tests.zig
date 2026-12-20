@@ -11973,6 +11973,40 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "nested factory fields and methods share the outer integer result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { reverse: bool = false };
+        \\fn Box(comptime n: u16) type {
+        \\    return packed struct(Word) {
+        \\        const Word = @Int(.unsigned, n);
+        \\        mask: Word,
+        \\        fn bit(i: u7) Word { return @as(Word, 1) << i; }
+        \\        fn set(self: *@This(), i: u7) void { self.mask = bit(i); }
+        \\        fn iterator(self: *const @This(), comptime options: Options) Iterator(options) {
+        \\            return .{ .bits = self.mask };
+        \\        }
+        \\        fn Iterator(comptime options: Options) type { return Inner(options.reverse); }
+        \\        fn Inner(comptime reverse: bool) type {
+        \\            return struct {
+        \\                bits: Word,
+        \\                fn read(self: *const @This()) u8 {
+        \\                    return if (reverse) @bitSizeOf(Word) - @clz(self.bits) else @ctz(self.bits);
+        \\                }
+        \\            };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Box(127) = .{ .mask = 3 };
+        \\    a.set(119);
+        \\    var it = a.iterator(.{ .reverse = true });
+        \\    return it.read();
+        \\}
+    , "start", 120);
+}
+
 test "generic digit conversion uses reflected widths and a conditional switch operand" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -5709,6 +5709,7 @@ pub const Factory = struct {
                     if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
                     if (f.parent) |parent| {
                         const ty = try resolver.factoryAlias(parent, name);
+                        if (ty.wordPair()) |int| return .{ .wide = int };
                         return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
                     }
                 }
@@ -8750,6 +8751,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
                 if (wrapper != .plain or a.elem != .integer) return error.UnsupportedSignature;
                 return .{ .array = .fixed(try .init(a.elem.integer, a.len)) };
             }
+            if (wrapper == .plain) if (ty.wordPair()) |int| return .{ .wide = int };
             const int = try ty.integer();
             return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
         }
