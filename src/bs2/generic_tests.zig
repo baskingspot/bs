@@ -67,20 +67,20 @@ test "local aliases retain imported factory options" {
     defer s.deinit();
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
-            \\const lib = @import("lib.zig");
-            \\export fn start() u8 {
-            \\    const A = lib.Small;
-            \\    const B = lib.Other;
-            \\    return @as(u8, A.get()) * 10 + B.get();
-            \\}
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const A = lib.Small;
+        \\    const B = lib.Other;
+        \\    return @as(u8, A.get()) * 10 + B.get();
+        \\}
         },
         .{ .path = "lib.zig", .bytes =
-            \\pub const Small = Make(u3, .{ .n = 5, .flag = true });
-            \\pub const Other = if (false) @compileError("unselected") else Make(u3, .{ .n = 5, .flag = false });
-            \\fn Config(comptime T: type) type { return struct { n: T, flag: bool }; }
-            \\fn Make(comptime T: type, comptime cfg: Config(T)) type {
-            \\    return struct { pub fn get() T { return if (cfg.flag) cfg.n else 2; } };
-            \\}
+        \\pub const Small = Make(u3, .{ .n = 5, .flag = true });
+        \\pub const Other = if (false) @compileError("unselected") else Make(u3, .{ .n = 5, .flag = false });
+        \\fn Config(comptime T: type) type { return struct { n: T, flag: bool }; }
+        \\fn Make(comptime T: type, comptime cfg: Config(T)) type {
+        \\    return struct { pub fn get() T { return if (cfg.flag) cfg.n else 2; } };
+        \\}
         },
     }, "start", 52);
 }

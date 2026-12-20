@@ -2390,6 +2390,29 @@ test "comptime methods commit scalar fields once, including on null returns" {
     try testing.expectEqualStrings("empty", s.diagnostic.?.reason.lowering);
 }
 
+test "implicit comptime loop locals retain both words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime I: type) type {
+        \\    return struct {
+        \\        const data = blk: {
+        \\            var values: [4]I = undefined;
+        \\            for (&values, 0..) |*entry, i| {
+        \\                var x: I = i;
+        \\                x = (x << 73) | (x + 7);
+        \\                entry.* = x;
+        \\            }
+        \\            break :blk values;
+        \\        };
+        \\        pub fn get(i: usize) I { return data[i]; }
+        \\    };
+        \\}
+        \\const T = Table(u82);
+        \\export fn start() u8 { return @truncate((T.get(3) >> 73) + T.get(1)); }
+    , "start", 11);
+}
+
 test "factory tables follow record captures and initializer edits" {
     var s = Session.init(gpa);
     defer s.deinit();

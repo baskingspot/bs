@@ -430,7 +430,12 @@ pub const Outputs = struct {
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
 
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize) !void {
-        if (elem != .vector and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedExpression;
+        switch (elem) {
+            .vector => {},
+            .scalar => if (elem.scalar != .integer) return error.UnsupportedExpression,
+            .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        }
         const size = (try elem.layout().array(len)).size;
         if (size == 0 or size > max_values) return error.NoSpaceLeft;
         out.result = .{ .array = .{ .elem = elem, .size = size } };

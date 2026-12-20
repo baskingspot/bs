@@ -53058,8 +53058,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         try s.bindTypedLocal(target, store) orelse continue
                     else
                         try s.boundType(target);
-                    if (bound.wordPair() != null and p.tag(alloc) == .alloc_mut) {
-                        try s.bindWide(store.lhs, bound.layout_int, store.rhs);
+                    if (bound.wordPair()) |int| {
+                        try s.bindWide(store.lhs, int, store.rhs);
                         continue;
                     }
                     const ty = try s.variableType(bound);
