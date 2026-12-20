@@ -9406,9 +9406,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (!try components.collect(s.arena, &p.zir, inst)) return unsupported;
                             continue;
                         }
-                        // An optional slot starts absent. AstGen also emits a void
-                        // store for the unreachable fallthrough after the loop.
-                        if (dest.optional and (operands.rhs == .null_value or (operands.rhs == .void_value and label != null))) {
+                        // AstGen emits a void store for the unreachable fallthrough
+                        // after the loop. Only a break initializes the record.
+                        if (operands.rhs == .void_value) {
+                            const scope = label orelse return unsupported;
+                            if (count == 0 or count != scope.statements.len or p.tree.fullWhile(statements[count - 1]) == null) return unsupported;
+                            record_exit = null;
+                            continue;
+                        }
+                        if (dest.optional and operands.rhs == .null_value) {
                             record_exit = null;
                             continue;
                         }
@@ -62304,8 +62310,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         seq.* = (try s.arrayCopy(seq.*)).sequence;
     }
     const mixed = writes.outer_break and writes.local_break;
+    // The shared continuation reads the record. Without an optional tag,
+    // every path that doesn't initialize it must leave the function.
+    const record_loop = record_exit != null and branch_label == null and !record_exit.?.optional;
+    if (record_loop and (writes.local_break or handler == null or !iteration.returnsOnExhaustion(p.tree, handler.?))) return error.UnsupportedBody;
     if (writes.outer_break) {
-        if (handler != null or transfer != null) return error.UnsupportedBody;
+        if ((handler != null and !record_loop) or transfer != null) return error.UnsupportedBody;
         if (mixed and (branch_label == null or updates.poll != null)) return error.UnsupportedBody;
         if (outer_block) |target| {
             value = candidate;
@@ -62992,7 +63002,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         s.loop_continue = enclosing;
         s.in_loop = outer_loop;
         s.snapshot_loop = outer_snapshot;
-        if (flow.exhaustion(writes.local_break) == .select) {
+        if (flow.exhaustion(writes.local_break or writes.outer_break) == .select) {
             const f = field orelse return s.selectedStatements(block, node, updates.exhaustion, result, 0);
             try f.emit(s, updates.exhaustion);
             return false;

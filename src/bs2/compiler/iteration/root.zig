@@ -48,15 +48,15 @@ pub const Flow = struct {
 
     pub const Exhaustion = enum { done, select, guard, fallback };
 
-    /// Only local breaks join a statement handler. A terminating else
+    /// Local breaks and breaks to a shared label bypass the handler. A terminating else
     /// must keep the break path even for a statically empty input: it
     /// has no value of its own to bind to the loop result.
-    pub fn exhaustion(f: Flow, local_break: bool) Exhaustion {
+    pub fn exhaustion(f: Flow, has_break: bool) Exhaustion {
         return switch (f.form) {
             .plain => .done,
             .value => .fallback,
             .terminating => .guard,
-            .statements => if (local_break) .guard else .select,
+            .statements => if (has_break) .guard else .select,
         };
     }
 };

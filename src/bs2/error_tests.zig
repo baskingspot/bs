@@ -3981,6 +3981,37 @@ test "expanded while try exits on a matching record, exhaustion or poll failure"
     try tests.checkSource(&s, source ++ "export fn start() u32 { return check(5); }", "start", 77);
 }
 
+test "labeled record break skips the loop exhaustion error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn next(i: *u32) !?u32 {
+        \\    if (i.* == 0) return null;
+        \\    if (i.* > 3) return error.BadInput;
+        \\    i.* -= 1;
+        \\    return i.*;
+        \\}
+        \\fn find(n: u32) !u32 {
+        \\    const result: struct { first: u32, last: u32 } = search: {
+        \\        var i = n;
+        \\        while (try next(&i)) |x| {
+        \\            if (x == 1) break :search .{ .first = x, .last = n };
+        \\        } else return error.Missing;
+        \\    };
+        \\    return result.first * 10 + result.last;
+        \\}
+        \\fn check(n: u32) u32 {
+        \\    return find(n) catch |err| switch (err) {
+        \\        error.Missing => 42,
+        \\        error.BadInput => 77,
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(3); }", "start", 13);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(1); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(4); }", "start", 77);
+}
+
 test "a catch return in the while condition exits before the body's switch" {
     var s = Session.init(gpa);
     defer s.deinit();
