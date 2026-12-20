@@ -9494,7 +9494,7 @@ pub fn resolveFunction(p: *const Program, columns: Allocator, decl: Decl, instan
     var variadic = false;
     var naked = false;
     var c_convention = decl.linkage != .normal;
-    const info = expansion orelse if (external) blk: {
+    const info = if (external) blk: {
         const func = try p.externPrototype(decl);
         variadic = (try p.checkPrototype(decl, func)).variadic;
         const info = p.zir.getFnInfo(func);
@@ -9503,14 +9503,14 @@ pub fn resolveFunction(p: *const Program, columns: Allocator, decl: Decl, instan
     } else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-        if (!generic.isRegular(p.zir, func)) {
+        if (expansion == null and !generic.isRegular(p.zir, func)) {
             if (p.tag(func) != .func_fancy or instance.len != 0) return error.UnsupportedSignature;
             const proto = try p.checkPrototype(decl, func);
             variadic = proto.variadic;
             c_convention = proto.c;
             naked = proto.naked;
         }
-        const info = p.zir.getFnInfo(func);
+        const info = expansion orelse p.zir.getFnInfo(func);
         if (instance.len == 0) noalias_bits = generic.noaliasBits(p.zir, func, info);
         break :blk info;
     };

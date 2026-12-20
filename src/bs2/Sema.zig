@@ -5691,7 +5691,19 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     }
     const name = target.start.decl;
     const bound = switch (try s.caller.lookup(name)) {
-        .missing => return null,
+        .missing => {
+            const e = s.caller.enclosing orelse return null;
+            if (e.source != null or e.factory != null) return null;
+            const p = &s.file.program;
+            const outer = try namespace.lexicalScope(&p.zir, &p.decls, e.owner, target) orelse return null;
+            const member = (try namespace.siblingDecl(&p.zir, outer, target)).?;
+            const decl = p.zir.getDeclaration(member);
+            if (decl.linkage != .normal or decl.kind != .@"const" or try p.constantArray(decl) == null) return null;
+            try s.checkDeclAttributes(s.file, decl);
+            try p.checkDecl(decl);
+            const data = try s.dataDecl(.{ .file = s.file, .index = null, .decl = decl, .owner = outer.owner });
+            return s.dataBinding(target, .lexical, order, data, .empty, outer.owner);
+        },
         .file => |index| try s.stringAlias(s.file, index),
         .sibling => |index| blk: {
             const e = s.caller.enclosing.?;
@@ -11187,7 +11199,7 @@ const LayoutQuery = struct {
                     error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
                         const name = try p.declName(ref);
                         const binding = try q.sema.caller.lookup(name);
-                        if (binding == .sibling) {
+                        if (binding != .file) {
                             var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
                             if (try params.siblingResult(ref)) |member| if (member == .record) break :blk .{ .record = member.record };
                         }

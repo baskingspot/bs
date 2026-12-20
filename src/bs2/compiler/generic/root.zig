@@ -179,7 +179,7 @@ pub fn isInline(zir: Zir, func: Inst.Index) bool {
     if (inst.tag != .func_fancy) return false;
     const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
     const bits = extra.data.bits;
-    if (!bits.has_cc_body or bits.is_var_args or bits.is_noinline or bits.has_any_noalias) return false;
+    if (!bits.has_cc_body or bits.is_var_args or bits.is_noinline) return false;
     if (zir.extra[extra.end] != 2) return false;
     const body = zir.bodySlice(extra.end + 1, 2);
     const value = zir.instructions.get(@backingInt(body[0]));

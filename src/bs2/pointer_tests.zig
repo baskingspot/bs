@@ -10,6 +10,48 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline Zig calls bind noalias pointers and reject marked integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Cell = struct { value: u8 };
+        \\inline fn add(noalias dst: *Cell, n: u8, noalias src: *const Cell) void {
+        \\    dst.value += n + src.value;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Cell{ .value = 7 };
+        \\    const b = Cell{ .value = 13 };
+        \\    add(&a, 3, &b);
+        \\    return a.value;
+        \\}
+    ;
+    try tests.checkSource(&s, body, "start", 23);
+    try testing.expectError(error.UnsupportedSignature, s.begin("inline fn bad(noalias _: u8) void {}\nexport fn start() u8 { bad(1); return 0; }", "start"));
+}
+
+test "byte array casts to writable extern record slice with array fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Table = struct {
+        \\    const Row = extern struct { raw: [3]u8 };
+        \\    const source: [6]u8 = .{ 3, 5, 7, 9, 11, 13 };
+        \\    const Writer = struct {
+        \\        fn write() u8 {
+        \\            var bytes: [6]u8 = undefined;
+        \\            const rows: []Row = @ptrCast(&bytes);
+        \\            const input: []const Row = @ptrCast(&source);
+        \\            rows[1].raw[1] = input[1].raw[1];
+        \\            return bytes[4] + @as(u8, @intCast(rows.len));
+        \\        }
+        \\    };
+        \\};
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&s, head ++ "export fn start() u8 { return " ++ mode ++ "Table.Writer.write(); }", "start", 13);
+    }
+}
+
 test "labeled argument gives each pointer cast the record parameter type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
