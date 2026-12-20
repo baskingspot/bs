@@ -51410,6 +51410,15 @@ const PointerLayout = struct {
                 const opt = f.raw.ty.toIndex() orelse break :optional;
                 if (p.tag(opt) != .optional_type) break :optional;
                 const ptr = try pointer.decode(&p.zir, p.data(opt).un_node.operand) orelse break :optional;
+                // Keep the sibling identity from this specialization. Field access
+                // resolves the packed stride without rebuilding the parent layout.
+                if (ptr.passing.isMany() and !ptr.passing.terminated()) {
+                    const factory = layout.factory orelse break :optional;
+                    if (p.tag(ptr.elem.toIndex() orelse break :optional) != .decl_val) break :optional;
+                    const child = try factory.memberStruct(p, try p.declName(ptr.elem)) orelse break :optional;
+                    if (isPacked(p, child.toRef())) ty = .{ .optional_many = .{ .child = child, .passing = ptr.passing } };
+                    break :optional;
+                }
                 var named = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break :optional,

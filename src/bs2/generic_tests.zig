@@ -7475,6 +7475,40 @@ test "a generic byte view borrows the enum parameter's tag storage" {
     , "start", 42);
 }
 
+test "a specialized field retains its nullable many pointer to a packed sibling" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("table.zig");
+        \\const State = struct { table: lib.Table(usize, u8, 13) };
+        \\export fn start() u8 {
+        \\    var state: State = .{ .table = .{} };
+        \\    if (state.table.read(1) != 13) return 1;
+        \\    var bytes = [3]u8{ 3, 170, 5 };
+        \\    state.table.init(&bytes);
+        \\    return state.table.read(1);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes =
+        \\pub fn Table(comptime K: type, comptime V: type, comptime limit: u8) type {
+        \\    return struct {
+        \\        const Entry = packed struct { key: u7, used: u1 };
+        \\        items: ?[*]Entry = null,
+        \\        pub fn init(self: *@This(), memory: []u8) void {
+        \\            self.items = @ptrCast(@alignCast(memory.ptr));
+        \\        }
+        \\        pub fn read(self: *@This(), idx: K) V {
+        \\            if (self.items == null) return limit;
+        \\            const it = self.items.? + idx;
+        \\            return it[0].key;
+        \\        }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a factory field unwraps a nullable many pointer to its packed member" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
