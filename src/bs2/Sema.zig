@@ -80393,6 +80393,11 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         return err;
     };
     // Only an ill-defined layout requires a field of an actual parent.
+    // Keep that requirement on incoming first fields too, even though
+    // recovering the parent does not change the machine address.
+    if (incoming and offset == 0 and elem == .record and elem.record.kind == .auto) {
+        address.ptr = (try s.binary(.sub_wrap, usize_type, .typed(usize_type, address.ptr), .{ .literal = 0 })).value.ref;
+    }
     const kind = &s.values.items[address.ptr].kind;
     if (elem == .record and elem.record.kind == .auto and address.ptr >= start and kind.* == .binary and kind.binary.op == .sub_wrap) {
         kind.binary.pointer_check = .parent;

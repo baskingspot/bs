@@ -789,7 +789,7 @@ const Address = struct {
     // @fieldParentPtr requires storage before the receiver. Defer that
     // requirement through forwarded arguments until the owner is known.
     fn requirePrefix(p: Address, bytes: u16, field_key: u8) ?Address {
-        if (bytes == 0 or @backingInt(p.offset) >= 0x10000 or p.via == .deep or p.via == .deeper) return p;
+        if ((bytes == 0 and field_key == 0) or @backingInt(p.offset) >= 0x10000 or p.via == .deep or p.via == .deeper) return p;
         if (p.base >= local and p.offset.residue() < bytes) return null;
         if (field_key != 0 and p.projected != 0 and p.projected != field_key) return null;
         var value = p;
@@ -1446,9 +1446,14 @@ const Scan = struct {
         e.line = s.current.line;
         e.variant = s.current.variant;
         e.interior = s.current.refinement == .interior;
-        // Keep direct writes into different parents apart. Splitting every
-        // pair of indirect paths multiplies the callback summary size.
-        if (to.via != .direct) e.to.field_key = 0;
+        // Keep the parent key even through indirect destinations. A
+        // recursive callback can advance a slice on each call, so bound
+        // distant first loads once the destination is already deep.
+        if (to.via == .deeper and s.summary.effects.items.len >= max_paths and
+            (@backingInt(from.first) < 0x10000 or from.first.forwardOnly()) and from.first.residue() >= 64)
+        {
+            e.from.first = .atLeast(64);
+        }
         // Reuse an existing read of every field at this depth. The
         // destination, guard and remaining constraints still join below.
         const slot = lookup: {

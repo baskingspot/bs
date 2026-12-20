@@ -21008,3 +21008,26 @@ test "a large record keeps a late stack pointer separate from a published field"
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "last" ++ tail, "start"));
 }
+
+test "a callback recovering a first field cannot publish a different receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Child = struct { n: *usize };
+        \\const First = struct { first: Child, pad: usize };
+        \\const Last = struct { pad: usize, last: Child };
+        \\var saved: usize = 0;
+        \\fn publish(c: *Child) void {
+        \\    const p: *First = @fieldParentPtr("first", c);
+        \\    saved = @intFromPtr(p.first.n);
+        \\}
+        \\fn inc(c: *Child) void { c.n.* += 1; }
+        \\fn invoke(cb: *const fn (*Child) void, c: *Child) void { cb(c); }
+        \\export fn start() usize {
+        \\    var other: First = .{ .first = .{ .n = &saved }, .pad = 0 };
+        \\    invoke(&publish, &other.first);
+        \\    var n: usize = 41;
+    ;
+    try tests.checkSource(&s, head ++ "var b: Last = .{ .last = .{ .n = &n }, .pad = 0 }; invoke(&inc, &b.last); return n; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var a: First = .{ .first = .{ .n = &n }, .pad = 0 }; invoke(&publish, &a.first); return n; }", "start"));
+}
