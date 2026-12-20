@@ -117,6 +117,23 @@ test "a return type captures a method selected by an enum literal" {
     try testing.expectError(error.TypeMismatch, s.compile(caller ++ " u16 { return x.n; } };", "start"));
 }
 
+test "generic forwarding resolves a union slice in a factory record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return struct { const Slice = []const T; items: Slice }; }
+        \\const Value = union(enum) { number: u32, empty };
+        \\fn inspect(items: anytype) usize {
+        \\    if (items.len == 0) return 42;
+        \\    return items[0].number;
+        \\}
+        \\fn read(list: anytype) usize { return inspect(list.items); }
+        \\export fn start() usize {
+        \\    return read(List(Value){ .items = &.{} });
+        \\}
+    , "start", 42);
+}
+
 test "generic pointer receivers resolve the nested declaration before the file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

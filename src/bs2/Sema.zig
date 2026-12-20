@@ -47839,7 +47839,7 @@ fn resolveUnionElement(s: *Sema, file: *const Files.File, index: Inst.Index, out
 fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
     if (elem != .incomplete) return elem;
     const key = elem.incomplete orelse return error.UnsupportedSignature;
-    if (try s.capturedUnionElement(key)) |u| return u;
+    if (try s.sliceUnionElement(key)) |u| return u;
     if (s.caller.context(s.symbols)) |ctx| for (ctx.factory.args) |arg| {
         const ns = s.capturedElementStruct(arg, key) orelse continue;
         return .{ .record = try s.resolveValueRecord(ns) };
@@ -84769,6 +84769,18 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 break :blk .{ .sequence = seq };
             }
             const slice = f.ty.slice;
+            // Outside the factory, the record still knows which declaration
+            // its slice captured. Keep the layout lazy until a use needs it.
+            if (slice.elem == .incomplete) if (slice.elem.incomplete) |key| if (record.ty.factory) |factory| capture: {
+                if (key.extended.opcode != .union_decl or s.incomplete_types.contains(key)) break :capture;
+                for (factory.args) |arg| {
+                    if (arg != .inline_union) continue;
+                    const u = arg.inline_union;
+                    if (key != &u.file.program.zir.instructions.items(.data)[@backingInt(u.index)]) continue;
+                    try s.incomplete_types.put(s.arena, key, .init(s.files.by_path.getIndex(u.file.path).?, u.index, null));
+                    break;
+                }
+            };
             const seq: Sequence = .{
                 .elem = slice.elem,
                 .alignment = slice.alignment,
