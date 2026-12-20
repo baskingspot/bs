@@ -1447,14 +1447,21 @@ const TupleStorage = struct {
             const v = field.ty.vector;
             return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
         }
+        if (field.ty == .tuple_record and field.fixed == null) {
+            const ty = if (t.parameter) |r| r.fields[index].ty.record else try s.tupleFieldRecord(field.ty);
+            if (ty.layout.size == 0) return if (t.initial.len != 0) t.initial[index] else .{ .record = .{ .ty = ty, .ptr = t.ptr } };
+            return s.recordCopy(.{
+                .ty = ty,
+                .ptr = try s.fieldPtr(t.ptr, t.offsets[index]),
+                .borrows_local = t.erased and ty.hasBorrow(.any),
+            });
+        }
         if ((try field.layout()).size == 0) {
             if (t.initial.len != 0) return t.initial[index];
             if (field.fixed != null) return s.tupleDefault(field);
             if (field.ty.is(.void_type)) return .void_value;
-            if (field.ty == .tuple_record) return .{ .record = .{ .ty = try s.tupleFieldRecord(field.ty), .ptr = t.ptr } };
             return .typed(.{ .integer = Program.zero_bit }, try s.coerce(.{ .literal = 0 }, byte));
         }
-        if (field.ty == .tuple_record) return s.recordCopy(.{ .ty = try s.tupleFieldRecord(field.ty), .ptr = try s.fieldPtr(t.ptr, t.offsets[index]) });
         if (t.parameter) |record| if (record.fields[index].ty == .single) {
             const one = record.fields[index].ty.single;
             return s.loadCursor(.none, &.{
@@ -81513,15 +81520,18 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         if (value.struct_type.tuple.fields) |schema| scalar_tuple: {
             var param: ?*const Program.Record = null;
             for (schema, 0..) |field, index| {
-                if (field.ty == .tuple_pointer and field.fixed == null) {
-                    // The reflected parameter already resolved caller-local
-                    // pointees that have no declaration in this method's file.
+                if ((field.ty == .tuple_pointer or field.ty == .tuple_record) and field.fixed == null) {
+                    // The parameter already resolved records and pointees
+                    // that may have no declaration in this method's file.
                     if (param == null) {
                         const arg = s.locals.get(try p.result(p.blockBody(i))) orelse break :scalar_tuple;
                         if (arg != .tuple_storage) break :scalar_tuple;
                         param = arg.tuple_storage.parameter orelse break :scalar_tuple;
                     }
-                    if (param.?.fields[index].ty != .record_pointer) break :scalar_tuple;
+                    const member = param.?.fields[index].ty;
+                    if (field.ty == .tuple_record) {
+                        if (member != .record) break :scalar_tuple;
+                    } else if (member != .record_pointer) break :scalar_tuple;
                     continue;
                 }
                 if (field.ty == .single_pointer and field.fixed == null) {
@@ -81532,11 +81542,17 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
                 _ = field.ty.scalar() catch break :scalar_tuple;
                 if (field.fixed) |fixed| if (fixed != .bits) break :scalar_tuple;
             }
+            if (param) |resolved| {
+                // Keep the parameter's physical offsets, never the caller's slot.
+                const record = try s.symbols.create(Program.Record);
+                record.* = resolved.*;
+                record.tuple_schema = try s.symbols.dupe(TupleField, schema);
+                return .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
+            }
             const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
             for (schema, fields, 0..) |field, *out, index| out.* = .{
                 .name = try s.symbols.print("{d}", .{index}),
                 .ty = switch (field.ty) {
-                    .tuple_pointer => param.?.fields[index].ty,
                     .single_pointer => |one| try NamedParams.tupleSingle(one),
                     else => .{ .scalar = try field.ty.scalar() },
                 },

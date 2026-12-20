@@ -396,6 +396,9 @@ pub const Decl = struct {
                         const ptr = field.ty.tuple_pointer;
                         try name.writer.print("*{d}:{d}:{d}:{s}:{d}", .{ @intFromBool(ptr.mutable), if (ptr.alignment) |a| a.toByteUnits() else 0, ptr.file.len, ptr.file, @backingInt(ptr.inst) });
                         if (ptr.specialization) |r| try name.writer.print(":{d}:{s}", .{ r.symbol.len, r.symbol });
+                    } else if (field.ty == .tuple_record) {
+                        const r = field.ty.tuple_record;
+                        try name.writer.print("r{d}:{s}:{d}", .{ r.file.len, r.file, @backingInt(r.inst) });
                     } else try writeType(&name.writer, field.ty);
                     if (field.fixed) |fixed| try name.writer.print("={d}", .{fixed.bits});
                     try name.writer.writeByte(';');
