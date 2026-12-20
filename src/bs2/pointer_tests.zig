@@ -15097,6 +15097,37 @@ test "a captured neighbour accepts both a nullable link and null" {
     , "start", 42);
 }
 
+test "a captured factory pointer can forward a nullable field but not a stack address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Node = @This();
+        \\        value: T, prev: ?*Node = null, next: ?*Node = null,
+        \\        fn unlink(n: *Node) void {
+        \\            if (n.prev) |p| {
+    ;
+    const tail =
+        \\            }
+        \\        }
+        \\        fn run() u8 {
+        \\            var a = Node{ .value = 1 };
+        \\            var b = Node{ .value = 42 };
+        \\            var mid = Node{ .value = 2 };
+        \\            mid.prev = @ptrFromInt(@intFromPtr(&a));
+        \\            mid.next = @ptrFromInt(@intFromPtr(&b));
+        \\            unlink(&mid);
+        \\            return a.next.?.value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return List(u8).run(); }
+    ;
+    try tests.checkSource(&s, head ++ "p.next = n.next;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = Node{ .value = 7 }; p.next = @ptrFromInt(@intFromPtr(&tmp));" ++ tail, "start"));
+}
+
 test "captured links check nominal identity, const and publication through a neighbour" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

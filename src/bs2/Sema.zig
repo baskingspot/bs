@@ -52026,8 +52026,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         // Clearing a link cannot publish a borrow through an alias.
         if (field.ty == .record_pointer and store.rhs == .null_value)
             return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
-        if (field.ty == .single and field.record == null) {
-            if (try s.storePointerField(field.ptr, field.offset, null, field.ty, store.rhs, 0)) return error.UnsupportedBody;
+        // A temporary receiver disappears after this store and cannot own a borrow.
+        const temporary_link = element != null and field.record != null and field.ty == .record_pointer and field.ty.record_pointer.optional;
+        if (temporary_link or (field.ty == .single and field.record == null)) {
+            if (try s.storePointerField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0)) return error.UnsupportedBody;
             if (store.rhs != .undef) s.retention.stores_descriptor = true;
             return;
         }
