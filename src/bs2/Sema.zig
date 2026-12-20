@@ -45282,7 +45282,10 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
         if (seq.local_storage) return error.UnsupportedBody;
         if (slot.ownership == .returned) {
             // A returned address carries no table identity across the call.
-            if (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) != .param) return error.UnsupportedBody;
+            switch (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody)) {
+                .param, .@"try" => {},
+                else => return error.UnsupportedBody,
+            }
             s.retention.stores_descriptor = true;
         } else {
             const table = slot.table orelse return error.UnsupportedBody;
@@ -83896,6 +83899,18 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
     };
     if (local_union_slice) frame.local.data = true;
+    // A const receiver has no writer to mark when its context could retain
+    // the loaded slice. Defer this one loan to the resolved frame, which
+    // follows both the context and the result across loop back edges.
+    if (runtime_result and sig.result == .error_slice and !sig.variadic and !sig.c_abi and
+        receiver != null and receiver.?.borrow == .none and receiver.?.ty.hasBorrow(.writable_context) and
+        frame.records.items.len == 1 and frame.records.items[0].base == null and !frame.records.items[0].writable and !frame.records.items[0].local and
+        frame.layout.count == 3 and frame.local_bytes.isSet(1) and frame.read_only_bytes.isSet(1) and
+        s.values.items[frame.inputs[1]].kind == .load and s.query_depth == 0 and s.evaluation.depth == 0 and call_context.payload == null)
+    {
+        if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+        frame.local.data = false;
+    }
     const output = frame.finish(s, if (runtime_result) sig.result else null, if (forward) call_context.payload else null) catch |err| {
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;

@@ -85,6 +85,92 @@ test "comptime catch in assertion preserves a partial array between calls" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a fallible receiver updates an indirect slice only after success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Copier = struct {
+        \\    ctx: *anyopaque,
+        \\    fn copy(self: *const Copier, old: []const u8) ![]const u8 {
+        \\        const count: *u8 = @ptrCast(self.ctx);
+        \\        count.* += 1;
+        \\        if (old[0] == 'x') return error.Full;
+        \\        return "new";
+        \\    }
+        \\};
+        \\const Iterator = struct {
+        \\    items: [][]const u8,
+        \\    i: usize = 0,
+        \\    fn next(self: *Iterator) ?*[]const u8 {
+        \\        if (self.i == self.items.len) return null;
+        \\        const i = self.i;
+        \\        self.i += 1;
+        \\        return &self.items[i];
+        \\    }
+        \\};
+        \\fn update(ctx: *anyopaque, items: [][]const u8) error{Full}!void {
+        \\    const copier = Copier{ .ctx = ctx };
+        \\    var it = Iterator{ .items = items };
+        \\    while (it.next()) |slot| slot.* = try copier.copy(slot.*);
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_][]const u8{ "a", "xy", "z" };
+        \\    var count: u8 = 0;
+        \\    const original = items[1];
+        \\    update(&count, &items) catch |err| {
+        \\        if (err != error.Full or count != 2) return 1;
+        \\        if (items[0].len != 3 or items[0][2] != 'w') return 2;
+        \\        if (items[1].ptr != original.ptr or items[1].len != original.len) return 3;
+        \\        if (items[2][0] != 'z') return 4;
+        \\        return 42;
+        \\    };
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
+test "a fallible receiver cannot forward local bytes through an indirect slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Copier = struct {
+        \\    ctx: *anyopaque,
+        \\    fn copy(self: *const Copier, old: []const u8) ![]const u8 {
+        \\        const count: *u8 = @ptrCast(self.ctx);
+        \\        count.* += 1;
+        \\        if (old.len == 0) return error.Empty;
+        \\        return
+    ;
+    const tail =
+        \\;
+        \\    }
+        \\};
+        \\const Iterator = struct {
+        \\    items: [][]const u8,
+        \\    fn first(self: *Iterator) ?*[]const u8 {
+        \\        if (self.items.len == 0) return null;
+        \\        return &self.items[0];
+        \\    }
+        \\};
+        \\fn update(ctx: *anyopaque, items: [][]const u8) error{Empty}!void {
+        \\    const copier = Copier{ .ctx = ctx };
+        \\    var bytes = [_]u8{7};
+        \\    var tmp = [_][]const u8{ &bytes };
+        \\    var src = Iterator{ .items = &tmp };
+        \\    var dst = Iterator{ .items = items };
+        \\    if (dst.first()) |out| out.* = try copier.copy(src.first().?.*);
+        \\}
+        \\export fn start() u8 {
+        \\    var items = [_][]const u8{ "a" };
+        \\    var count: u8 = 0;
+        \\    update(&count, &items) catch return 0;
+        \\    return items[0][0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " \"*\"" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " old" ++ tail, "start"));
+}
+
 test "a tagged union retains a caught error from a qualified error set" {
     var s = Session.init(gpa);
     defer s.deinit();
