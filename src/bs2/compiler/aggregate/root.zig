@@ -498,6 +498,13 @@ pub fn initializerOperand(zir: *const Zir, dest: Inst.Ref, ref: Inst.Ref) Inst.R
     return if (ptr.tag == .typeof and ptr.data.un_node.operand == dest) cast.operand else ref;
 }
 
+pub fn pointerInitializer(zir: *const Zir, ref: Inst.Ref) Inst.Ref {
+    const i = ref.toIndex() orelse return ref;
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .coerce_ptr_elem_ty) return ref;
+    return zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs;
+}
+
 /// Only a contextual &.{ ... } gets its array type from the destination.
 /// An explicit &[N]T{ ... } must keep its own type for coercion. AstGen
 /// uses the empty struct instruction for &.{} regardless of its context.

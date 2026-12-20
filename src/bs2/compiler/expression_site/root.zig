@@ -8,6 +8,12 @@ const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+pub const Cast = @import("Cast.zig");
+
+test {
+    _ = Cast;
+}
+
 pub fn instruction(zir: Zir, baseline: Ast.Node.Index, ref: Inst.Ref) ?Ast.Node.Index {
     const i = ref.toIndex() orelse return null;
     const inst = zir.instructions.get(@backingInt(i));

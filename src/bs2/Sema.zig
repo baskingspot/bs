@@ -7235,33 +7235,6 @@ fn branchHint(s: *Sema, payload: u32, entry: ?Ast.Node.Index) !void {
     _ = std.meta.stringToEnum(std.lang.BranchHint, try literalName(p, hint.operand)) orelse return error.MissingMember;
 }
 
-// These calls have a single value operand. The enclosing ZIR still owns
-// each conversion, including the precision of an inner @as.
-fn castOperandNode(tree: Ast, initializer: Ast.Node.Index) Ast.Node.Index {
-    var node = ungroup(tree, initializer);
-    var buf: [2]Ast.Node.Index = undefined;
-    while (tree.builtinCallParams(&buf, node)) |args| {
-        const name = tree.tokenSlice(tree.nodeMainToken(node));
-        const info = frontend.BuiltinFn.get(tree.language, name) orelse break;
-        node = ungroup(tree, switch (info.tag) {
-            .as => args[1],
-            .float_cast,
-            .float_from_int,
-            .int_from_float,
-            .int_cast,
-            .bit_cast,
-            .truncate,
-            .floor,
-            .ceil,
-            .trunc,
-            .round,
-            => args[0],
-            else => break,
-        });
-    }
-    return node;
-}
-
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
 fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
@@ -7626,7 +7599,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (count < statements.len and p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) {
                     const stmt = ungroup(p.tree, statements[count]);
                     const operand = if (p.tree.nodeTag(stmt) == .simple_var_decl)
-                        castOperandNode(p.tree, p.tree.simpleVarDecl(stmt).ast.init_node.unwrap().?)
+                        expression_site.Cast.operandNode(p.tree, p.tree.simpleVarDecl(stmt).ast.init_node.unwrap().?)
                     else if (p.tree.fullSwitch(stmt)) |sw|
                         ungroup(p.tree, sw.ast.condition)
                     else
@@ -27507,8 +27480,7 @@ fn referenceBase(p: *const Program, ref: Inst.Ref) Inst.Ref {
 }
 
 fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
-    const i = ref.toIndex() orelse return ref;
-    return if (p.tag(i) == .coerce_ptr_elem_ty) p.storeOperands(i).rhs else ref;
+    return aggregate.pointerInitializer(&p.zir, ref);
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
@@ -28488,7 +28460,7 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
     if (ty.child.incomplete == null) switch (p.tag(i)) {
-        .ref, .struct_init_ref, .array_init_ref => try s.checkCastResult(ref, .opaque_pointer, 0),
+        .ref, .struct_init_ref, .array_init_ref => try s.checkCastResult(ref, .opaque_pointer),
         else => {},
     };
     if (ty.child.incomplete == null and !ty.writable()) if (try s.erasedFunction(ref, ty.alignment)) |ptr|
@@ -33160,7 +33132,7 @@ fn typedAggregateAt(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.St
     else
         false;
     if (is_tag) if (try s.localUnion(ty)) |u| {
-        const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, castOperandNode(s.file.program.tree, site));
+        const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, expression_site.Cast.operandNode(s.file.program.tree, site));
         return value;
     };
     return s.typedAggregate(ty, rhs, stores);
@@ -64257,81 +64229,16 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     return null;
 }
 
-const UnknownResult = union(enum) {
-    anytype_call: Inst.Index,
-    opaque_pointer,
-};
-
-// Only casts whose destination traces back to the missing result type
-// need a diagnostic. An explicit @as or typed literal breaks that chain.
-fn checkCastResult(s: *Sema, ref: Inst.Ref, cause: UnknownResult, depth: u32) !void {
+fn checkCastResult(s: *Sema, ref: Inst.Ref, cause: expression_site.Cast.UnknownResult) !void {
     const p = &s.file.program;
-    const i = ref.toIndex() orelse return;
-    if (s.locals.contains(ref)) return;
-    if (depth >= 64) return error.ExpressionTooDeep;
-    const data = p.data(i);
-    var name: ?[]const u8 = null;
-    const cast: Inst.BinNode = switch (p.tag(i)) {
-        .ref => return s.checkCastResult(referenceBase(p, ref), cause, depth + 1),
-        .struct_init, .struct_init_ref => {
-            const header = p.zir.extraData(Inst.StructInit, data.pl_node.payload_index);
-            var cursor = header.end;
-            for (0..header.data.fields_len) |_| {
-                const item = p.zir.extraData(Inst.StructInit.Item, cursor);
-                try s.checkCastResult(item.data.init, cause, depth + 1);
-                cursor = item.end;
-            }
-            return;
-        },
-        .array_init, .array_init_ref => {
-            for ((try aggregate.arrayInit(&p.zir, i)).operands) |operand| try s.checkCastResult(operand, cause, depth + 1);
-            return;
-        },
-        .ptr_from_int, .ptr_cast, .int_cast, .int_from_float, .enum_from_int, .float_cast, .float_from_int, .truncate, .bitcast, .from_backing_int, .splat => blk: {
-            const bin = p.storeOperands(i);
-            break :blk .{ .node = data.pl_node.src_node, .lhs = bin.lhs, .rhs = bin.rhs };
-        },
-        .extended => blk: {
-            const ext = data.extended;
-            switch (ext.opcode) {
-                .ptr_cast_full => {
-                    const flags: Inst.FullPtrCastFlags = @bitCast(@as(u5, @intCast(ext.small)));
-                    name = flags.needResultTypeBuiltinName();
-                },
-                .error_cast => {},
-                else => return,
-            }
-            break :blk p.zir.extraData(Inst.BinNode, ext.operand).data;
-        },
-        else => return,
-    };
-    var dest = cast.lhs.toIndex() orelse return;
-    while (true) switch (p.tag(dest)) {
-        .struct_init_field_type => dest = p.zir.extraData(Inst.FieldType, p.data(dest).pl_node.payload_index).data.container_type.toIndex() orelse return,
-        .array_init_elem_type => dest = p.data(dest).bin.lhs.toIndex() orelse return,
-        .elem_type => if (cause == .anytype_call) {
-            dest = p.data(dest).un_node.operand.toIndex() orelse return;
-        } else break,
-        .validate_array_init_ref_ty => if (cause == .anytype_call) {
-            dest = p.zir.extraData(Inst.ArrayInitRefTy, p.data(dest).pl_node.payload_index).data.ptr_ty.toIndex() orelse return;
-        } else break,
-        else => break,
-    };
-    const origin: ?Ast.Node.Offset = switch (cause) {
-        .anytype_call => |call| if (dest == call) p.data(call).pl_node.src_node else return,
-        .opaque_pointer => switch (p.tag(dest)) {
-            .elem_type => p.data(dest).un_node.src_node,
-            .validate_array_init_ref_ty => null,
-            else => return,
-        },
-    };
+    const cast = try expression_site.Cast.first(&p.zir, ref, cause, &s.locals) orelse return;
     const tree = p.tree;
     const node = cast.node.toAbsolute(s.baseline);
     const span = tree.nodeToSpan(node);
-    const builtin_name = name orelse tree.tokenSlice(tree.nodeMainToken(node));
+    const builtin_name = cast.builtin orelse tree.tokenSlice(tree.nodeMainToken(node));
     const msg = try s.evaluation.scratch.print("{s} must have a known result type", .{builtin_name});
     var d = sourceDiagnostic(s.file, span, .{ .lowering = msg });
-    if (origin) |site| try s.addNote(&d, s.file, tree.nodeToSpan(site.toAbsolute(s.baseline)), switch (cause) {
+    if (cast.origin) |site| try s.addNote(&d, s.file, tree.nodeToSpan(site.toAbsolute(s.baseline)), switch (cause) {
         .anytype_call => "result type is unknown due to anytype parameter",
         .opaque_pointer => "result type is unknown due to opaque pointer type",
     });
@@ -64719,7 +64626,7 @@ const ArgumentBinding = struct {
             return .{ .inferred = try ty.scalar() };
         };
         if (op.value == null and arg == .undef) return .{ .singleton = .undefined };
-        if (op.value == null and param.ty == .any_type) try s.checkCastResult(arg, .{ .anytype_call = i }, 0);
+        if (op.value == null and param.ty == .any_type) try s.checkCastResult(arg, .{ .anytype_call = i });
         // A later @TypeOf parameter needs the type, not a read of the argument.
         if (op.value == null and param.ty == .any_type and (param.is_comptime or s.evaluation.depth != 0)) {
             if (try s.undefinedType(arg, depth + 1)) |ty| return .{ .value_arg = .{ .ty = try ty.scalar(), .value = .undef } };

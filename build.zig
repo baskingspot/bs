@@ -205,6 +205,8 @@ pub fn build(b: *std.Build) void {
     }
     bs2.import_table.get("error_flow").?.addImport("error_sets", error_sets);
     bs2.import_table.get("comptime_call").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
+    bs2.import_table.get("expression_site").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
+    bs2.import_table.get("expression_site").?.addImport("iteration", bs2.import_table.get("iteration").?);
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
     const ir = domains.add("compiler/ir");
