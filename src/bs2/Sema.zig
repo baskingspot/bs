@@ -14690,6 +14690,19 @@ fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
     return s.unprojectedConstant(bound, walk, depth, unwrap);
 }
 
+fn initializerOwner(s: *Sema, bound: Files.ScalarDecl, walk: *const ScalarWalk, root: Inst.Index) !Files.Decl {
+    if (bound.index) |index| return bound.file.declaration(index);
+    const owner = bound.owner orelse return error.UnsupportedExpression;
+    const captures = if (walk.owner() == owner) walk.factory(bound.file) else null;
+    const scope: Program.Enclosing = if (walk.local == owner and bound.file == s.file)
+        try s.localScope(try s.localOrdinal(owner))
+    else if (captures) |factory|
+        try s.factoryMethodScope(bound.file, factory.*, root)
+    else
+        .{ .owner = owner, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(owner) }), .factory = null, .source = null };
+    return .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
+}
+
 fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!Projection {
     const p = &bound.file.program;
     var site: expression_site.Scalar = .declaration;
@@ -14803,15 +14816,7 @@ fn unprojectedConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dep
                 // The old scalar order has no slot for a new evaluation, even
                 // when the initializer ultimately produces the same value.
                 if (s.replaying) return error.UnsupportedExpression;
-                const owner: Files.Decl = if (bound.index) |index| bound.file.declaration(index) else member: {
-                    const scope: Program.Enclosing = if (local)
-                        try s.localScope(try s.localOrdinal(bound.owner.?))
-                    else if (walk.factory(bound.file)) |factory|
-                        try s.factoryMethodScope(bound.file, factory.*, root)
-                    else
-                        .{ .owner = bound.owner orelse return error.UnsupportedExpression, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(bound.owner.?) }), .factory = null, .source = null };
-                    break :member .{ .file = bound.file, .decl = bound.decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
-                };
+                const owner = try s.initializerOwner(bound, walk, root);
                 // Distinct call arguments can lower the same body repeatedly.
                 // A nonlocal namespace constant belongs to its declaration.
                 const key = cache: {
@@ -17733,7 +17738,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const value: Local = switch (owner.tag(result)) {
-                .field_call => try s.fileTypeCall(bound.file.declaration(bound.index orelse break :probe), result) orelse break :probe,
+                .field_call => try s.fileTypeCall(try s.initializerOwner(bound, &walk, result), result) orelse break :probe,
                 .call, .block, .block_inline, .switch_block, .field_ptr_load => blk: {
                     const selected = s.files.selectedBody(s.arena, owner, body, &reached) catch |err| switch (err) {
                         error.OutOfMemory, error.MissingFile => return err,
@@ -17747,8 +17752,11 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     if (try s.resolvedFactoryScope(alias, &reached)) |factory| break :blk .{ .factory = factory };
                     // Guards and forwarded calls need the defining initializer's scope.
                     const call = alias.unresolved;
-                    const index = if (owner.tag(result) == .call) bound.index else call.index;
-                    break :blk try s.fileTypeCall(call.file.declaration(index orelse break :probe), call.inst) orelse break :probe;
+                    const root = if (owner.tag(result) == .call)
+                        try s.initializerOwner(bound, &walk, result)
+                    else
+                        call.file.declaration(call.index orelse break :probe);
+                    break :blk try s.fileTypeCall(root, call.inst) orelse break :probe;
                 },
                 else => break :probe,
             };

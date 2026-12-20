@@ -5,6 +5,27 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory argument names a namespace member specialized with another factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Format(comptime n: usize) type {
+        \\    return struct { pub const width = n; };
+        \\}
+        \\const Wide = Format(21);
+        \\fn Pair(comptime T: type) type {
+        \\    return struct { pub const width = T.width * 2; };
+        \\}
+        \\const Sizes = struct { pub const Large = Pair(Wide); };
+        \\fn Row(comptime T: type) type {
+        \\    return struct { pub fn size() usize { return T.width; } };
+        \\}
+        \\const R = Row(Sizes.Large);
+        \\export fn start() usize { return R.size(); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "nested method sizes an array through a captured type alias" {
     var s = Session.init(gpa);
     defer s.deinit();
