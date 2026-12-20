@@ -13342,6 +13342,16 @@ test "expanded stderr loan ends on every success path with the same receiver" {
     const end = "return second.file_writer.buffer[1]; }";
     files[0].bytes = both ++ "defer debug.unlockStderr(); if (early) return 2;" ++ end;
     try tests.checkFiles(&s, &files, "start", 42);
+    const fragment = both ++
+        \\_ = early; defer debug.unlockStderr();
+        \\second.file_writer.buffer[0] = @intCast(@intFromPtr(&buf) & 255);
+    ;
+    files[0].bytes = fragment ++ end;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = fragment ++ "second.file_writer.a = @intFromPtr(&buf);" ++ end;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[0].bytes = fragment ++ "saved[0] = second.file_writer.buffer[0];" ++ end;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     inline for (.{
         "_ = early;",
         "if (early) return 2; defer debug.unlockStderr();",

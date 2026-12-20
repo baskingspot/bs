@@ -682,6 +682,9 @@ const Address = struct {
     relative: Offset = .any,
     owner: Owner = .none,
     arena_context: bool = false,
+    // The local shadow supplies the installed buffer. All other fields
+    // still refer to the external writer, including stores to the descriptor.
+    scoped_writer: bool = false,
 
     // After the first load, any second load and all deeper loads
     // together denote exactly the descendants of that first pointer.
@@ -704,7 +707,7 @@ const Address = struct {
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
             p.snapshot == q.snapshot and p.capture == q.capture and p.union_input == q.union_input and
-            p.owner == q.owner and p.arena_context == q.arena_context;
+            p.owner == q.owner and p.arena_context == q.arena_context and p.scoped_writer == q.scoped_writer;
     }
 
     // @fieldParentPtr requires storage before the receiver. Defer that
@@ -738,7 +741,7 @@ const Address = struct {
     }
 
     fn shift(p: Address, off: Offset) Address {
-        if (off == .zero or p.base == outside) return p;
+        if (off == .zero or (p.base == outside and !p.scoped_writer)) return p;
         var shifted = p;
         shifted.projected = 0;
         shifted.offset = p.offset.plus(off);
@@ -771,6 +774,10 @@ const Effect = struct {
     fn installsBuffer(e: Effect) bool {
         return e.from.base == 1 and e.from.first == .direct and e.from.via == .direct and e.from.offset == .zero and
             e.to.base == 0 and e.to.first == .direct and e.to.via == writer_offset and e.to.offset == buffer_offset;
+    }
+
+    fn installsDebugBuffer(e: Effect) bool {
+        return e.stderr_install and e.to.base == outside and e.from.base == 0 and e.from.via == .direct;
     }
 
     fn advancesInPlace(e: Effect) bool {
@@ -1167,6 +1174,7 @@ const Scan = struct {
 
     fn read(s: *Scan, into: *Set, p: Address, numeric_field: bool) !void {
         if (p.base < local) {
+            if (p.scoped_writer and p.offset == Effect.buffer_offset) return;
             // A widened destination may already denote every depth from
             // two onwards. Another load stays within those descendants.
             const promote = p.first != .direct and p.via != .deep and p.via != .deeper;
@@ -1493,6 +1501,7 @@ const Scan = struct {
         if (p.base >= outside) {
             var a = p;
             a.owner = owner;
+            a.scoped_writer = false;
             try into.append(s.scratch, a);
             return;
         }
@@ -1611,7 +1620,7 @@ const Scan = struct {
                         if (step.refinement == .parent and step.offset != .any) p = p.requirePrefix(@intCast(@abs(step.offset.residue())), step.field_key) orelse continue;
                         var value = p.transfer(step.offset, step.refinement == .checked_byte) orelse continue;
                         if (step.variant) |tag| value.capture = tag;
-                        if (p.offset == .zero and step.refinement != .parent and step.field_key != 0 and p.base != outside) value.projected = step.field_key;
+                        if (p.offset == .zero and step.refinement != .parent and step.field_key != 0 and (p.base != outside or p.scoped_writer)) value.projected = step.field_key;
                         try s.add(step.dst, value);
                     },
                     .load => {
@@ -1692,6 +1701,9 @@ const Scan = struct {
                                 continue;
                             }
                             const private = args.len == 1 and nodes[target].allocator_input and callee.privateAllocations();
+                            const installed = c.stderr == .debug and s.values[args[0]].items.len != 0 and for (callee.effects.items) |entry| {
+                                if (entry.installsDebugBuffer() and entry.requires == null) break true;
+                            } else false;
                             // Recursive calls can grow this very summary during substitution.
                             for (0..callee.effects.items.len) |index| {
                                 const e = callee.effects.items[index];
@@ -1707,7 +1719,7 @@ const Scan = struct {
                                 // unlockStderr resets this one descriptor. Model it
                                 // as a local writer so a copy of its buffer still
                                 // carries the original allocation through a reload.
-                                const debug_install = c.stderr == .debug and e.stderr_install and e.to.base == outside and e.from.base == 0 and e.from.via == .direct;
+                                const debug_install = c.stderr == .debug and e.installsDebugBuffer();
                                 if (debug_install or (c.stderr == .scoped and e.installsBuffer())) {
                                     const writer: Address = .{ .base = local + step.dst };
                                     const lock = args[if (debug_install) @as(usize, 2) else 0];
@@ -1747,7 +1759,11 @@ const Scan = struct {
                                     if (nodes[target].allocator_wrapper) |slot| {
                                         if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
                                     }
-                                    if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);
+                                    if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
+                                        var writer = from;
+                                        writer.scoped_writer = true;
+                                        try s.store(to, writer);
+                                    } else if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);
                                 };
                             }
                         }

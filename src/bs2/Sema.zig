@@ -91964,7 +91964,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .record => |child| .{
             .record = .{
                 .ty = child,
-                .ptr = try s.fieldPtr(record.ptr, f.offset),
+                .ptr = try s.memberPtr(record.ptr, f.offset, f.name, record.ty.kind == .auto),
                 .field_alignment = record.ty.fieldPointer(record.field_alignment, f),
                 .writer = record.writer,
                 .borrow = if (record.writable(base)) .writable else .read_only,
