@@ -276,6 +276,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);
+                    if (inst.tag == .param_comptime and tags[@backingInt(last)] == .ptr_type and tags[@backingInt(expr[expr.len - 2])] == .array_type_sentinel)
+                        if (try arrayExpr(zir, expr, result, params[0..i], true)) |array| break :blk .{ .array = array };
                     if (inst.tag == .param and result == last.toRef()) if (try tagMember(zir, expr, buf[0..i])) |member| break :blk member;
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
                         const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
@@ -780,17 +782,16 @@ fn arrayExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []con
             const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
             break :blk Inst.ArrayTypeSentinel{ .len = bin.lhs, .elem_type = bin.rhs, .sentinel = .none };
         };
-        if (ty.len == body[index - 1].toRef()) switch (zir.instructions.items(.tag)[@backingInt(body[index - 1])]) {
-            .call, .block => {
-                for (body[0 .. index - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
-                    .decl_val, .dbg_stmt, .decl_ref, .field_ptr_load => {},
-                    else => return error.UnsupportedSignature,
-                };
-                if (ty.sentinel != .none and (mode == .value or ty.sentinel != .zero)) return error.UnsupportedSignature;
-                return .{ .mode = mode, .params = params, .len = ty.len, .named_len = false, .computed = body[index], .elem = ty.elem_type, .sentinel = if (ty.sentinel == .none) null else 0 };
-            },
-            else => {},
-        };
+        const last_step = body[index - 1];
+        const tag = zir.instructions.items(.tag)[@backingInt(last_step)];
+        if (ty.len == last_step.toRef() and (tag == .call or tag == .block or (ty.sentinel != .none and tag == .mul))) {
+            for (body[0 .. index - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                .decl_val, .dbg_stmt, .decl_ref, .ref, .field_ptr_load, .int => {},
+                else => return error.UnsupportedSignature,
+            };
+            if (ty.sentinel != .none and (mode == .value or ty.sentinel != .zero)) return error.UnsupportedSignature;
+            return .{ .mode = mode, .params = params, .len = ty.len, .named_len = false, .computed = body[index], .elem = ty.elem_type, .sentinel = if (ty.sentinel == .none) null else 0 };
+        }
     }
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;

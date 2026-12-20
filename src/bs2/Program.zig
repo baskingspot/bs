@@ -7973,7 +7973,7 @@ pub const Signature = struct {
             if (param.ty != .any_type and !sig.comptimeInt(param.ty)) return error.UnsupportedSignature;
             return;
         }
-        if (sig.typeArgument(param) or (param.ty == .any_type and arg == .type_arg)) {
+        if (sig.typeArgument(param) or (param.ty == .any_type and (arg == .type_arg or arg == .record_type))) {
             if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) try arg.type_arg.checkBuiltin();

@@ -76655,13 +76655,25 @@ const ArgumentBinding = struct {
             if (value != .record_array_address) return error.TypeMismatch;
             if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
             break :blk .{ .record_slice = value.record_array_address };
-        } else if (param.is_comptime and param.ty == .slice) blk: {
-            const slice = param.ty.slice;
-            if (param.optional or slice.writable or slice.parameter != null or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
+        } else if (param.is_comptime and (param.ty == .slice or param.ty == .array)) blk: {
+            if (param.optional) return error.UnsupportedSignature;
             // Inline with the caller's relocation. No IR reference escapes
             // into a persistent specialization, and byte edits rebind it.
-            const seq = try s.sequenceArgument(arg, try callee.element(slice.elem), .slice, depth + 1);
-            _ = try seq.fixedLen(s);
+            const target: Program.Result.Slice = if (param.ty == .array) array: {
+                const a = param.ty.array;
+                if (a.mode != .read_only or a.sentinel == null) return error.UnsupportedSignature;
+                break :array .{ .elem = try callee.element(a.elem), .passing = .const_array, .sentinel_bits = a.sentinel };
+            } else slice: {
+                const slice = param.ty.slice;
+                if (slice.writable or slice.parameter != null or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
+                break :slice .{ .elem = try callee.element(slice.elem), .passing = .slice };
+            };
+            const seq = try s.sequenceAs(arg, target, depth + 1);
+            const len = try seq.fixedLen(s);
+            if (param.ty == .array) {
+                const root = param.ty.array.computed orelse return error.UnsupportedSignature;
+                if (len != try named.resultDimension(decl.decl, root, instance[0..index])) return error.TypeMismatch;
+            }
             const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
             if (s.values.items[addr.base].kind != .data) return error.RuntimeArgument;
             break :blk try named.inlineLocal(index, .{ .sequence = seq });
@@ -77034,6 +77046,7 @@ const ArgumentBinding = struct {
         if (value == .null_value) return .{ .singleton = .null };
         if (value == .undefined_value) return .{ .singleton = .undefined };
         if (value == .type_value) return .{ .type_arg = value.type_value };
+        if (value == .record_type) return .{ .record_type = value.record_type };
         if (value == .factory) return named.inlineLocal(index, value);
         if (value == .enum_type) return .{ .inline_enum = value.enum_type };
         if (value == .type_address) return .{ .type_address = value.type_address };
@@ -84163,8 +84176,8 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (try storage.namespaceRef(s)) |ref| return s.rootMember(i, ref, name);
     const obj = if (storage.typeCell()) |cell| try cell.load() else try s.projectionBase(lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
-    if (obj == .type_address) {
-        const record = obj.type_address.record;
+    if (obj == .type_address or (obj == .record_type and obj.record_type.record.factory == null)) {
+        const record = if (obj == .type_address) obj.type_address.record else obj.record_type.record;
         const file = s.files.by_path.get(record.file).?;
         const zir = &file.program.zir;
         const index = try names.findMember(zir, .file, zir.typeDecls(record.inst), name) orelse return error.MissingMember;

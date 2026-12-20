@@ -76,6 +76,22 @@ test "generic method returns a float and a named enum in a runtime tuple" {
     , "start", 42);
 }
 
+test "a sentinel array parameter takes its length from an anytype namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Small = struct { const width = 1; };
+        \\const Large = struct { const width = 3; };
+        \\fn size(comptime T: anytype, comptime text: *const [T.width * 2:0]u8) usize {
+        \\    return text.len;
+        \\}
+        \\export fn start() usize { return 10 * size(Small, "ab") + size(Large,
+    ;
+    try tests.checkSource(&s, source ++ "\"abcdef\"); }", "start", 26);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\"ab\"); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
+}
+
 test "a nested factory result keeps the captured enum pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
