@@ -1036,6 +1036,23 @@ const Reader = struct {
         return body;
     }
 
+    fn terminalExit(r: Reader, end: Inst) bool {
+        switch (end.tag) {
+            .ret_node, .ret_load, .ret_err_value, .@"unreachable", .panic => return true,
+            .@"break" => {
+                const br = end.data.@"break";
+                const dest = r.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
+                return switch (r.mode) {
+                    .catch_label => |label| dest == label,
+                    .catch_loop => |loop| loop.accepts(dest, br.operand),
+                    .catch_record => |loop| if (loop) |l| l.accepts(dest, br.operand) else false,
+                    else => false,
+                };
+            },
+            else => return false,
+        }
+    }
+
     fn breaksToTarget(r: Reader, body: []const Inst.Index) bool {
         const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
         if (end.tag != .@"break" and end.tag != .break_inline) return false;
@@ -1285,18 +1302,10 @@ const Reader = struct {
             // AstGen splits a return with errdefer into two cleanup paths.
             // Sema validates both paths and lowers their shared operand once.
             const cleanup = end.tag == .condbr and body.len >= 2 and r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .ret_is_non_err;
-            const leaves_label = end.tag == .@"break" and transfer: {
-                const dest = r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst;
-                break :transfer switch (r.mode) {
-                    .catch_label => |label| dest == label,
-                    .catch_loop => |loop| loop.accepts(dest, end.data.@"break".operand),
-                    .catch_record => |loop| if (loop) |l| l.accepts(dest, end.data.@"break".operand) else false,
-                    else => false,
-                };
-            };
-            const conditional = forwarding and r.mode == .catch_label and end.tag == .@"break" and !leaves_label and
+            const exits_arm = r.terminalExit(end);
+            const conditional = forwarding and r.mode == .catch_label and end.tag == .@"break" and !exits_arm and
                 if ((try r.result(body, .@"break")).toIndex()) |i| r.zir.instructions.items(.tag)[@backingInt(i)] == .block else false;
-            if (leaves_label or conditional or end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr)) {
+            if (exits_arm or conditional or cleanup or (catching and end.tag == .condbr)) {
                 var terminal: Arm = .init(body, body[body.len - 1].toRef(), index);
                 terminal.terminal_statements = true;
                 return terminal;
@@ -1432,6 +1441,20 @@ const Reader = struct {
                     // Preserve the labeled scope for Sema to run on this error edge.
                     if (r.mode == .catch_record) {
                         if (source != i.toRef()) return error.UnsupportedExpression;
+                        // The outer break is synthetic only if neither edge
+                        // contributes a value to the conditional.
+                        const last = nested[nested.len - 1];
+                        if (tags[@backingInt(last)] == .condbr and source == value) {
+                            const cond = r.zir.extraData(Inst.CondBr, r.zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
+                            reader.offset = cond.end;
+                            for ([_]u32{ cond.data.then_body_len, cond.data.else_body_len }) |len| {
+                                if (len == 0) return error.UnsupportedExpression;
+                                const exit = reader.take(len)[len - 1];
+                                if (!r.terminalExit(r.zir.instructions.get(@backingInt(exit)))) return error.UnsupportedExpression;
+                            }
+                            result_arm.terminal_statements = true;
+                            continue;
+                        }
                         reader.target = i;
                         result_arm.result = try reader.result(nested, .@"break");
                         result_arm.value_block = i;
