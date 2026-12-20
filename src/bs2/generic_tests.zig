@@ -15505,6 +15505,84 @@ test "a direct tuple call tracks the backing of a returned record across edits" 
     try tests.checkSource(&s, safe, "start", 42);
 }
 
+test "direct callback tuples preserve optional opaque handles and writable arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Handle = struct { userdata: ?*anyopaque, table: *const u8 };
+        \\const State = enum(u32) { unset, set };
+        \\const Other = enum(u32) { unset, set };
+        \\fn notify(io: Handle, n: *usize, state: *State) void {
+        \\    if (io.userdata != null) return;
+        \\    n.* += io.table.*;
+        \\    state.* = .set;
+        \\}
+        \\fn invoke(comptime f: anytype, args: anytype) u8 {
+        \\    @call(.auto, f, args);
+        \\    return 1;
+        \\}
+        \\inline fn run(comptime f: anytype, args: anytype, bytes: []u8) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Packet = struct {
+        \\        args: Args,
+        \\        count: u32,
+        \\        fn entry(raw: usize) callconv(.c) u8 {
+        \\            const self = @as(*@This(), @ptrFromInt(raw));
+        \\            return invoke(f, self.args);
+        \\        }
+        \\    };
+        \\    if (@offsetOf(Packet, "count") != 32 or @sizeOf(Packet) != 40) return 0;
+        \\    const p: *Packet = @ptrCast(@alignCast(&bytes[0]));
+        \\    p.* = .{ .args = args, .count = 2 };
+        \\    return Packet.entry(@intFromPtr(p));
+        \\}
+        \\const inc: u8 = 7;
+        \\fn execute(io: Handle, out: *
+    ;
+    const body =
+        \\) usize {
+        \\    var n: usize = 35;
+        \\    var bytes: [40]u8 align(8) = undefined;
+        \\    if (run(notify, .{ io, &n, out }, &bytes) != 1) return 0;
+        \\    return n;
+        \\}
+        \\export fn start() usize {
+        \\    var state:
+    ;
+    const tail =
+        \\ = .unset;
+        \\    const n = execute(.{ .userdata = null, .table = &inc }, &state);
+        \\    return if (state == .set) n else 0;
+        \\}
+    ;
+    const valid = head ++ "State" ++ body ++ "State" ++ tail;
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body ++ "Other" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const State" ++ body ++ "State" ++ tail, "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
+test "direct tuple calls cannot publish a local opaque context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var sink: ?*anyopaque = null;
+        \\const Handle = struct { ctx: ?*anyopaque };
+        \\fn use(args: anytype) u8 {
+    ;
+    const tail =
+        \\    return if (args[0].ctx != null) 42 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    const handle = Handle{ .ctx = &n };
+        \\    return use(.{handle});
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink = args[0].ctx;" ++ tail, "start"));
+}
+
 test "a direct tuple call lends a record's pointer without letting it escape" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

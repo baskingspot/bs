@@ -12138,29 +12138,38 @@ const LayoutQuery = struct {
         return false;
     }
 
-    fn capturedTupleLayout(q: LayoutQuery, inst: Inst.Index) !FieldLayout {
+    fn capturedTupleFields(q: LayoutQuery, inst: Inst.Index) ![]const TupleField {
         const s = q.sema;
         const p = &q.file.program;
         if (p.tag(inst) != .typeof_builtin) return error.UnsupportedCapture;
         const ty = s.locals.get(inst.toRef()) orelse return error.UnsupportedCapture;
         if (ty != .struct_type or ty.struct_type != .tuple) return error.UnsupportedCapture;
-        if (ty.struct_type.tuple.fields) |fields| return s.fieldLayout(fields, .tuple);
-        // Inline borrowed records have no storable tuple field type. Only
-        // their pointer occupies space; never materialize the pointee here.
+        if (ty.struct_type.tuple.fields) |fields| return fields;
+        // Inline arguments can have a layout without a storable tuple schema.
+        // A record containing pointers still occupies its full size by value.
         const arg = s.locals.get(try p.result(p.blockBody(inst))) orelse return error.UnsupportedCapture;
         if (arg != .tuple) return error.UnsupportedCapture;
         const values = arg.tuple.values;
-        const slots = try s.arena.alloc(Layout, values.len);
-        for (values, slots, 0..) |v, *slot, index| {
-            if (v == .record and v.record.borrow != .none) {
-                slot.* = (try pointerShape(false, false)).layout;
-                continue;
-            }
-            const field = try s.inferredTupleFields(values[index..][0..1]) orelse return error.UnsupportedCapture;
-            slot.* = try field[0].layout();
+        const fields = try s.arena.alloc(TupleField, values.len);
+        for (values, fields, 0..) |v, *field, index| {
+            field.* = switch (v) {
+                .record => |r| .{ .ty = if (r.borrow == .none) .tupleRecord(r.ty) else .{ .tuple_pointer = .{
+                    .file = r.ty.file,
+                    .inst = r.ty.inst,
+                    .mutable = r.borrow == .writable,
+                    .alignment = r.field_alignment,
+                } } },
+                .enum_slot => .{ .ty = try (try s.localShape(v)).?.nominal_type.tupleField() },
+                else => (try s.inferredTupleFields(values[index..][0..1]) orelse return error.UnsupportedCapture)[0],
+            };
         }
-        const offsets = try s.arena.alloc(u32, slots.len);
-        return .{ .layout = try Layout.structure(.tuple, slots, offsets), .offsets = offsets };
+        return fields;
+    }
+
+    fn capturedTupleLayout(q: LayoutQuery, inst: Inst.Index) !struct { layout: Layout, offsets: []const u32, fields: []const TupleField } {
+        const fields = try q.capturedTupleFields(inst);
+        const info = try q.sema.fieldLayout(fields, .tuple);
+        return .{ .layout = info.layout, .offsets = info.offsets, .fields = fields };
     }
 
     // A call returning !type produces an error union, even when its inferred
@@ -56416,17 +56425,20 @@ const CapturedRecord = struct {
         if (try p.result(p.blockBody(capture)) != operand) return error.TypeMismatch;
         const arg = s.locals.get(operand) orelse return error.UnsupportedCapture;
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return error.TypeMismatch;
-        const fields = s.locals.get(capture.toRef()).?.struct_type.tuple.fields;
-        for (arg.tuple.values, shape.offsets, 0..) |value, offset, index| {
-            if (fields) |schema| if (schema[index].fixed != null) continue;
+        for (arg.tuple.values, shape.offsets, shape.fields) |value, offset, field| {
+            if (field.fixed != null) continue;
             const scalar, const ref = switch (value) {
                 .pointer => |addr| blk: {
                     if (addr.record_writer != null or addr.payload_owner != null or addr.undefined_bytes != 0) return error.UnsupportedBody;
                     break :blk .{ Program.Scalar{ .integer = usize_type }, addr.ptr };
                 },
+                .enum_slot => |addr| .{ Program.Scalar{ .integer = usize_type }, addr.ptr },
                 .record => |r| blk: {
-                    if (r.borrow == .none) return error.UnsupportedSignature;
-                    if (r.local_projection or r.borrows_local or r.writer != null) return error.UnsupportedBody;
+                    if (r.local_projection or r.borrows_local or r.writer != null or r.context_owner != null) return error.UnsupportedBody;
+                    if (r.borrow == .none) {
+                        try s.copyRecordFields(try s.fieldPtr(ptr, offset), r);
+                        continue;
+                    }
                     break :blk .{ Program.Scalar{ .integer = usize_type }, r.ptr };
                 },
                 else => try s.localWord(value),
@@ -72626,7 +72638,7 @@ fn lendCallResult(s: *Sema, ptr: ir.Ref) !bool {
 fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
-        .single, .many, .descriptor_ptr => if (!direct) return false,
+        .single, .many, .descriptor_ptr, .context, .optional_context => if (!direct) return false,
         .record_pointer => |ptr| {
             if (!direct) return false;
             if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;
@@ -76104,7 +76116,13 @@ const CallArguments = struct {
         const by_value_record = ty.passing == .value and ty.elem == .record and !sig.optional_records.isSet(index) and !sig.error_params.isSet(index);
         if (op.value != null and !by_value_record) {
             if (sig.error_params.isSet(index) or sig.optional_pointers.isSet(index)) return error.UnsupportedSignature;
-            if (ty.elem == .scalar and ty.elem.scalar == .integer and ty.passing.isSingle() and op.enum_type == null) {
+            if (ty.elem == .scalar and ty.elem.scalar == .integer and ty.passing.isSingle()) {
+                if (op.enum_type) |expected| {
+                    const obj = op.value.?.*;
+                    a.inputs[slot] = try obj.enumAddress(expected, ty.passing.writableSingle() or op.require_writable, ty);
+                    a.local_scalar = a.local_scalar or obj.enum_slot.local_storage;
+                    return null;
+                }
                 if (op.value.?.* != .pointer) return error.TypeMismatch;
                 var dest = Program.Result.Single.scalar(ty.elem.scalar, ty.passing);
                 dest.alignment = ty.alignment;
@@ -81586,58 +81604,57 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
             else => return err,
         };
         var result: Program.Argument = .{ .tuple_layout = .{ .layout = shape.layout } };
+        const arg = s.locals.get(try p.result(p.blockBody(i))) orelse Local.void_value;
         // Methods taking the captured tuple by value need its logical fields,
         // including defaults that occupy no space in the argument slot.
-        if (value.struct_type.tuple.fields) |schema| scalar_tuple: {
-            var param: ?*const Program.Record = null;
+        typed_tuple: {
+            const schema = shape.fields;
+            const param = if (arg == .tuple_storage) arg.tuple_storage.parameter else null;
+            const fields = if (param == null) try s.symbols.alloc(Program.Record.Field, schema.len) else null;
             for (schema, 0..) |field, index| {
-                if ((field.ty == .tuple_pointer or field.ty == .tuple_record) and field.fixed == null) {
-                    // The parameter already resolved records and pointees
-                    // that may have no declaration in this method's file.
-                    if (param == null) {
-                        const arg = s.locals.get(try p.result(p.blockBody(i))) orelse break :scalar_tuple;
-                        if (arg != .tuple_storage) break :scalar_tuple;
-                        param = arg.tuple_storage.parameter orelse break :scalar_tuple;
-                    }
-                    const member = param.?.fields[index].ty;
-                    if (field.ty == .tuple_record) {
-                        if (member != .record) break :scalar_tuple;
-                    } else if (member != .record_pointer) break :scalar_tuple;
-                    continue;
-                }
-                if (field.ty == .single_pointer and field.fixed == null) {
-                    _ = NamedParams.tupleSingle(field.ty.single_pointer) catch break :scalar_tuple;
-                    continue;
-                }
-                if (field.ty != .ref and field.ty != .small) break :scalar_tuple;
-                _ = field.ty.scalar() catch break :scalar_tuple;
-                if (field.fixed) |fixed| if (fixed != .bits) break :scalar_tuple;
+                const ty: Program.Record.FieldType = if (field.ty == .ref or field.ty == .small) blk: {
+                    if (field.fixed) |fixed| if (fixed != .bits) break :typed_tuple;
+                    break :blk .{ .scalar = field.ty.scalar() catch break :typed_tuple };
+                } else if (field.fixed != null) break :typed_tuple else switch (field.ty) {
+                    .tuple_record => blk: {
+                        if (param) |r| {
+                            const member = r.fields[index].ty;
+                            if (member != .record) break :typed_tuple;
+                            break :blk member;
+                        }
+                        if (arg != .tuple or arg.tuple.values[index] != .record) break :typed_tuple;
+                        const child = arg.tuple.values[index].record.ty;
+                        if (!child.fileOwned() or child.reified != null) break :typed_tuple;
+                        break :blk .{ .record = child };
+                    },
+                    .tuple_pointer => |ptr| blk: {
+                        if (arg == .tuple and arg.tuple.values[index] == .enum_slot) break :blk .{ .enum_pointer = ptr };
+                        // Reflected parameters already resolved caller-local pointees.
+                        const member = (param orelse break :typed_tuple).fields[index].ty;
+                        if (member != .record_pointer and member != .enum_pointer) break :typed_tuple;
+                        break :blk member;
+                    },
+                    .single_pointer => |one| NamedParams.tupleSingle(one) catch break :typed_tuple,
+                    else => break :typed_tuple,
+                };
+                if (fields) |out| out[index] = .{
+                    .name = try s.symbols.print("{d}", .{index}),
+                    .ty = ty,
+                    .fixed = field.fixed != null,
+                    .offset = undefined,
+                    .default_body = null,
+                    .empty_slice_default = false,
+                };
             }
-            if (param) |resolved| {
-                // Keep the parameter's physical offsets, never the caller's slot.
-                const record = try s.symbols.create(Program.Record);
-                record.* = resolved.*;
-                record.tuple_schema = try s.symbols.dupe(TupleField, schema);
-                return .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
-            }
-            const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
-            for (schema, fields, 0..) |field, *out, index| out.* = .{
-                .name = try s.symbols.print("{d}", .{index}),
-                .ty = switch (field.ty) {
-                    .single_pointer => |one| try NamedParams.tupleSingle(one),
-                    else => .{ .scalar = try field.ty.scalar() },
-                },
-                .fixed = field.fixed != null,
-                .offset = undefined,
-                .default_body = null,
-                .empty_slice_default = false,
+            // Retain the parameter's physical offsets, never the caller's slot.
+            const record = if (fields) |out| try p.resolvedTuple(s.symbols, i, s.baseline, out, shape.offsets, shape.layout) else blk: {
+                const copy = try s.symbols.create(Program.Record);
+                copy.* = param.?.*;
+                break :blk copy;
             };
-            const record = try p.resolvedTuple(s.symbols, i, s.baseline, fields, shape.offsets, shape.layout);
             record.tuple_schema = try s.symbols.dupe(TupleField, schema);
-            result.tuple_layout.record = record;
-            return result;
+            return .{ .tuple_layout = .{ .layout = record.layout, .record = record } };
         }
-        const arg = s.locals.get(try s.file.program.result(s.file.program.blockBody(i))) orelse return result;
         if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return result;
         for (arg.tuple.values) |v| {
             if (v != .record or v.record.borrow == .none or !v.record.ty.fileOwned() or v.record.field_alignment != null) return result;
