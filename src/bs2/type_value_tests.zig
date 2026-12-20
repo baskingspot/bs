@@ -5207,6 +5207,30 @@ test "generic reflection on a local declaration follows edits" {
     try tests.checkSource(&session, prefix ++ "pub const read: u8 = 3;" ++ suffix, "start", 7);
 }
 
+test "forward a reflected pointer child to a generic namespace query" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\inline fn check(comptime T: type) bool {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct", .@"union" => return @hasDecl(T, "read"),
+        \\        else => return false,
+        \\    }
+        \\}
+        \\inline fn child(comptime T: type) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |p| check(p.child),
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct { pub fn read() void {} };
+    ;
+    try tests.checkSource(&session, prefix ++ "return if (child(*S)) 42 else 7; }", "start", 42);
+    try tests.checkSource(&session, prefix ++ "return if (child(*[2]S)) 42 else 7; }", "start", 7);
+    try tests.checkSource(&session, prefix ++ "return if (child([]S)) 42 else 7; }", "start", 42);
+}
+
 test "generic union arguments retain declarations and fields" {
     var session = Session.init(gpa);
     defer session.deinit();

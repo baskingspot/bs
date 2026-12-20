@@ -33814,6 +33814,10 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type)
         return (try query.pointerOrOptionalType(ref, 0)).?;
+    if (namespace.structIndex(&p.zir, ref)) |owner| {
+        if (p.zir.getStructDecl(owner).captures.len == 0)
+            return .{ .tuple_record = .{ .file = s.file.path, .inst = owner, .layout = null } };
+    }
     const child = try query.resolveType(operand, 0);
     if (child == .ref and literalType(p, child.ref) == null) return error.UnsupportedSignature;
     return child;
@@ -64650,12 +64654,16 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         if (namespace.structIndex(&p.zir, owner.toRef()) != null)
             return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
     }
-    if (namespace.ownerIndex(&p.zir, ref)) |owner| if (hasFactoryField(p, owner) and namespace.captures(&p.zir, owner).len == 0) {
-        const local = try s.arena.create(Local);
-        local.* = .{ .nominal_type = .{ .file = s.file, .index = owner } };
-        saved.* = local;
-        return .inline_local;
-    };
+    if (namespace.ownerIndex(&p.zir, ref)) |owner| {
+        // An empty union has a namespace even though it has no value layout.
+        const empty_union = p.data(owner).extended.opcode == .union_decl and p.zir.getUnionDecl(owner).field_names.len == 0;
+        if ((empty_union or hasFactoryField(p, owner)) and namespace.captures(&p.zir, owner).len == 0) {
+            const local = try s.arena.create(Local);
+            local.* = .{ .nominal_type = .{ .file = s.file, .index = owner } };
+            saved.* = local;
+            return .inline_local;
+        }
+    }
     if (namespace.structIndex(&p.zir, ref)) |owner| {
         const decl = p.zir.getStructDecl(owner);
         // Empty records have no packed fields and use zeroStorage like other records.
@@ -64706,11 +64714,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     }
     if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null and !ty.nominal_type.isOpaque()) {
         const t = ty.nominal_type;
-        return switch (t.file.program.data(t.index).extended.opcode) {
-            .enum_decl => .{ .inline_enum = try s.fileEnum(t.file, t.index, null) },
-            .struct_decl => .{ .inline_struct = .{ .declared = .{ .file = t.file, .inst = t.index } } },
-            else => error.UnsupportedSignature,
-        };
+        switch (t.file.program.data(t.index).extended.opcode) {
+            .enum_decl => return .{ .inline_enum = try s.fileEnum(t.file, t.index, null) },
+            .struct_decl => return .{ .inline_struct = .{ .declared = .{ .file = t.file, .inst = t.index } } },
+            .union_decl => {},
+            else => return error.UnsupportedSignature,
+        }
     }
     return switch (ty) {
         .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
@@ -73071,6 +73080,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
                 continue;
             }
+            // The element's declaration index is valid only in this revision.
+            if (instance[index] == .type_arg and instance[index].type_arg == .record_array) inline_only = true;
             if (instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
@@ -78463,6 +78474,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .pointer_info) {
             const ptr = info.pointer_info;
             if (std.mem.eql(u8, name, "child")) {
+                if (ptr.child == .ref) if (namespace.containerIndex(&p.zir, ptr.child.ref)) |owner|
+                    return .{ .nominal_type = .{ .file = s.file, .index = owner } };
                 if (ptr.child == .tuple_record) {
                     const r = ptr.child.tuple_record;
                     const file = s.files.by_path.get(r.file).?;
