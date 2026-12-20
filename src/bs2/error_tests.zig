@@ -93,6 +93,44 @@ test "a nested union method returns its own name as an error payload" {
     , "start", 42);
 }
 
+test "a record catch keeps the residual error set as the bound value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: usize };
+        \\fn make(n: u8) error{Short, Canceled, Dropped, Full}!Item {
+        \\    if (n == 1) return error.Canceled;
+        \\    if (n == 2) return error.Dropped;
+        \\    if (n == 3) return error.Full;
+        \\    if (n == 4) return error.Short;
+        \\    return .{ .n = 0x100000007 };
+        \\}
+        \\fn run(n: u8) error{Canceled}!u8 {
+        \\    const saved = make(n) catch |err| switch (err) {
+        \\        error.Canceled => |e| return e,
+        \\        else => |e| e,
+        \\    };
+        \\    if (saved) |item| return if (item.n == 0x100000007) 42 else 0 else |e| switch (e) {
+        \\        error.Dropped => return 11,
+        \\        error.Full => return 13,
+        \\        error.
+    ;
+    const tail =
+        \\ => return 17,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(1) != error.Canceled) return 1;
+        \\    if ((run(2) catch unreachable) != 11) return 2;
+        \\    if ((run(3) catch unreachable) != 13) return 3;
+        \\    if ((run(4) catch unreachable) != 17) return 4;
+        \\    return run(0) catch unreachable;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Short" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Canceled" ++ tail, "start"));
+}
+
 test "mutable record catch block forwards residual errors before initialization" {
     var s = Session.init(gpa);
     defer s.deinit();

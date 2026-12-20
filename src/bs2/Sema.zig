@@ -59340,6 +59340,22 @@ fn nullRecovery(s: *Sema, i: Inst.Index, split: ?ir.Ref, result: Program.Result,
     return s.lowerStatements(prefix, body, result, depth + 1);
 }
 
+// After the other prongs exit, `else => |e| e` keeps the original result
+// slot. Convert only surviving capture codes to the narrower set's ABI ranks.
+fn residualRecord(s: *Sema, call: Emitted, status: ir.Ref, errors: *const switch_cases.Arm.ErrorCapture) !Local {
+    const members = try s.arena.alloc([]const u8, errors.codes.len);
+    for (members, errors.codes) |*name, code| name.* = errors.names[@intCast(code.first - 1)];
+    const set: Program.ErrorSet = .{ .members = members, .owners = &.{} };
+    var saved = call;
+    saved.ty.error_record.errors = set;
+    saved.value = status;
+    for (members, errors.codes) |name, code| {
+        const dst = try set.status(name);
+        if (code.first != dst) saved.value = try s.replaceStatus(status, saved.value, @intCast(code.first), dst);
+    }
+    return .{ .fallible = saved };
+}
+
 fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Ref, cases: switch_cases.Switch, result: Program.Result, handler: Ast.Node.Index, depth: u32) !bool {
     const p = &s.file.program;
     const success = p.zir.getSwitchBlock(block).non_err_case.?;
@@ -59365,11 +59381,21 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
         if (yieldsValue(p, sw.fallback) and s.armOperand(sw.fallback.result) == .null_value) sw.fallback.result = .null_value;
     }
     sw.cases = values;
+    const residual = if (call.ty == .error_record and payload == ref and sw.fallback.value_block == null and yieldsValue(p, sw.fallback)) blk: {
+        const errors = sw.fallback.error_capture orelse break :blk null;
+        if (sw.fallback.result != errors.ref) break :blk null;
+        for (cases.cases) |case| if (yieldsValue(p, case.arm)) break :blk null;
+        break :blk errors;
+    } else null;
     if (sw.select(s.knownInt(key))) |arm| {
         try s.bindSwitchCapture(key, sw, arm);
         if (!yieldsValue(p, arm)) {
             try s.switchExit(block, arm, result, handler, depth, null);
             return true;
+        }
+        if (residual) |errors| {
+            try s.bindConst(ref, try s.residualRecord(call.*, status, errors));
+            return false;
         }
         if (null_join and arm.result != payload) {
             if (arm.result != .null_value) return error.UnsupportedBody;
@@ -59416,6 +59442,10 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     }
     // A terminal prong's narrower capture is not live on the recovery edges.
     try s.locals.put(s.arena, capture, original);
+    if (residual) |errors| {
+        try s.bindConst(ref, try s.residualRecord(call.*, status, errors));
+        return false;
+    }
     if (count == 0) {
         try s.bindConst(ref, try context.value(s, payload, depth + 1));
         return false;
