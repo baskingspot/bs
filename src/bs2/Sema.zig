@@ -91287,6 +91287,10 @@ fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Local {
         const ty = Program.intType(output.data.operand) catch return error.UnsupportedAssembly;
         return .typed(.{ .integer = ty }, try s.assemblyMove(node, output.end, ty, depth));
     }
+    if (output.data.operand == .u32_type) {
+        try syscall_asm.xcr0(tree, node);
+        return .typed(.{ .integer = ir.Width.dword.integer() }, try s.add(.{ .width = .dword, .kind = .xcr0 }));
+    }
     if (output.data.operand == .usize_type) {
         try syscall_asm.clientRequest(tree, node);
         const addr = p.zir.extraData(Inst.Asm.Input, output.end);

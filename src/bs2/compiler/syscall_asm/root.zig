@@ -87,20 +87,29 @@ pub fn clientRequest(tree: Ast, node: Ast.full.Asm) !void {
         !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.inputs[0]) + 2), registers[0]) or
         !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.inputs[1]) + 2), registers[3])) return error.UnsupportedAssembly;
 
-    const template = node.ast.template;
-    if (tree.nodeTag(template) != .multiline_string_literal) return error.UnsupportedAssembly;
-    const lines = [_][]const u8{
+    try checkLines(tree, node.ast.template, &.{
         "rolq  $3,    %%rdi ; rolq $13, %%rdi",
         "rolq  $61,   %%rdi ; rolq $51, %%rdi",
         "xchgq %%rbx, %%rbx",
-    };
+    });
+    try checkClobbers(tree, node, &.{"memory"});
+}
+
+pub fn xcr0(tree: Ast, node: Ast.full.Asm) !void {
+    if (node.volatile_token == null or node.outputs.len != 1 or node.inputs.len != 0 or
+        !std.mem.eql(u8, try literal(tree, tree.nodeMainToken(node.outputs[0]) + 2), "={eax}")) return error.UnsupportedAssembly;
+    try checkLines(tree, node.ast.template, &.{ "xor %%ecx, %%ecx", "xgetbv" });
+    try checkClobbers(tree, node, &.{ "ecx", "edx" });
+}
+
+fn checkLines(tree: Ast, template: Ast.Node.Index, lines: []const []const u8) !void {
+    if (tree.nodeTag(template) != .multiline_string_literal) return error.UnsupportedAssembly;
     const first = tree.firstToken(template);
     if (tree.lastToken(template) - first + 1 != lines.len) return error.UnsupportedAssembly;
     for (lines, first..) |line, token| {
         const text = tree.tokenSlice(@intCast(token))[2..];
         if (!std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), line)) return error.UnsupportedAssembly;
     }
-    try checkClobbers(tree, node, &.{"memory"});
 }
 
 pub const Statement = enum { empty, pause, addl };

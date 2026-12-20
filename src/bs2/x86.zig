@@ -159,7 +159,7 @@ const Frame = struct {
                         f.size = @intCast(bottom);
                         try f.reserve(@intCast(i));
                     },
-                    .pause, .thread_pointer => {},
+                    .pause, .thread_pointer, .xcr0 => {},
                     .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
@@ -1797,6 +1797,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
+                },
+                .xcr0 => {
+                    try e.put(.xor_ecx_ecx);
+                    try e.put(.xgetbv);
                 },
                 .cpuid => |refs| {
                     try e.load(refs[0]);

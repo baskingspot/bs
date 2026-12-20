@@ -766,6 +766,8 @@ pub const Value = struct {
         client_request: struct { ptr: Ref, default: Ref },
         /// Volatile EAX, ECX query. EAX is followed by EBX, ECX, EDX packed lanes.
         cpuid: [2]Ref,
+        /// Volatile low half of XGETBV with ECX = 0. Clobbers ECX and EDX.
+        xcr0,
         /// Volatile stores through one fixed register. No spills between ops.
         register_stores: struct { ptr: Ref, base: Naked.Reg, ops: []const Naked },
         alloc: struct { size: u32, alignment: u32, scalar: bool = false },
@@ -1341,6 +1343,7 @@ pub const Function = struct {
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
                 .pause => if (v.width != .byte) return error.WidthMismatch,
+                .xcr0 => if (v.width != .dword) return error.WidthMismatch,
                 .data, .tls_address, .return_address, .thread_pointer => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
                     if (index != 0 or prefix != parameters or floats.snapshots().count() != 0) return error.InvalidRef;
@@ -1916,7 +1919,7 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .pause => 0,
-                    .syscall, .client_request, .cpuid, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
+                    .syscall, .client_request, .cpuid, .xcr0, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
                     .comptime_branch => |nested| blk: {
                         if (budget.branches) |counter| {
                             if (nested >= counter.left) return error.BranchQuotaExceeded;

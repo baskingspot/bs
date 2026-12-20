@@ -530,7 +530,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 });
                 continue;
             },
-            .divmod, .client_request, .cpuid, .binary_dwords => continue,
+            .divmod, .client_request, .cpuid, .xcr0, .binary_dwords => continue,
             else => return null,
         };
         try steps.append(scratch, next);

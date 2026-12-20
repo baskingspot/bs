@@ -976,6 +976,37 @@ test "only blocking wait success proves a private status read across revisions" 
     if (tests.native) try tests.execute(success, .{ .exited = 37 });
 }
 
+test "asm xgetbv reads XCR0 only with the declared index and clobbers" {
+    const source =
+        \\export fn read() u32 {
+        \\    return asm volatile (
+        \\        \\ xor %%ecx, %%ecx
+        \\        \\ xgetbv
+        \\        : [_] "={eax}" (-> u32),
+        \\        :
+        \\        : .{ .edx = true, .ecx = true });
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][2][]const u8{ .{ "xor", "or" }, .{ "xgetbv", "xgetbv; nop" }, .{ "={eax}", "={edx}" }, .{ ".edx = true, ", "" }, .{ "u32", "u64" } }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", edit[0], edit[1]);
+        defer testing.allocator.free(bad);
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedAssembly, s.supply(bad[0 .. bad.len - 1 :0]));
+    }
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectError(error.UnsupportedExecution, f.execute(&.{}, &.{}, scratch, 10));
+    // XGETBV faults on hosts without OSXSAVE. Check the encoding without running it.
+    const code = try x86.emit(arena.allocator(), f);
+    try testing.expectEqual(1, std.mem.count(u8, code.bytes, "\x31\xc9\x0f\x01\xd0"));
+}
+
 test "asm cpuid selects inputs and assigns all four outputs by constraint" {
     const source =
         \\export fn query(out: *[4]u32, leaf: u32, sub: u32, live: u32) void {
