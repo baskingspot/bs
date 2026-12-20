@@ -60822,14 +60822,15 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
             return true;
         }
     };
-    // A loop header needs a repeat even when a folded guard terminates
-    // the body. Give it a dead edge without evaluating the step.
-    const dead = if (edge == .known and loop_body != null and s.loop_return == null)
+    // An inline return emits its own repeat, but a trap never does. Give
+    // the header a dead back edge without evaluating the step.
+    const traps = p.tag(last) == .@"unreachable";
+    const dead = if (edge == .known and loop_body != null and (traps or s.loop_return == null))
         (try s.runtimeCompare(.neq, try s.edgeValue(edge), try s.coerce(.{ .literal = 0 }, byte), byte)).runtime
     else
         null;
     const pending = s.early_returns.items.len;
-    if (p.tag(last) == .@"unreachable") {
+    if (traps) {
         try s.blockFailure(last);
     } else {
         try s.lowerReturn(last, result);

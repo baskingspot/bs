@@ -302,6 +302,25 @@ test "a conditional copy joins the updated offset with its record view" {
     , "entry", 111);
 }
 
+test "a folded trap closes a loop with an inline return without running its step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\inline fn scan(n: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (n == 1) return 35;
+        \\        if (true) unreachable;
+        \\    }
+        \\    return 7;
+        \\}
+        \\fn run(n: u8) u8 { return scan(n); }
+        \\export fn start() u8 { return run(0) + run(
+    ;
+    try tests.checkSource(&s, source ++ "1); }", "start", 42);
+    try tests.checkSource(&s, source ++ "2); }", "start", error.ReachedUnreachable);
+}
+
 test "an inline return can skip the first store without defining the continuing edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
