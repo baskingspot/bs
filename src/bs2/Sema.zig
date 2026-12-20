@@ -26256,7 +26256,15 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             var payload_slot: ?*OptionalSingle = null;
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 if (try s.comptimeAddress(d.un_node.operand)) |addr| if (addr == .link) break :blk try addr.load(s);
-                if (d.un_node.operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalAggregateBorrow(source, true)) |borrow| return borrow;
+                if (d.un_node.operand.toIndex()) |source| if (p.tag(source) == .field_ptr) {
+                    // A nested try binds its success storage only when evaluated.
+                    const field = p.zir.extraData(Inst.Field, p.data(source).pl_node.payload_index).data;
+                    const base = referenceBase(p, field.lhs);
+                    if (base.toIndex()) |root| if (!s.locals.contains(base) and (p.tag(root) == .try_ptr or p.tag(root) == .@"try")) {
+                        _ = try s.nestedTry(root, depth + 1);
+                    };
+                    if (try s.optionalAggregateBorrow(source, true)) |borrow| return borrow;
+                };
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
                     const source = d.un_node.operand.toIndex() orelse return error.UnsupportedExpression;
                     if (p.tag(source) != .block) return s.unwrapStaticReceiver(i, depth + 1);

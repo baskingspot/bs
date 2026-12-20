@@ -1607,6 +1607,30 @@ test "direct slice projection through an optional union field" {
     , "start", 'z');
 }
 
+test "nested try propagates errors before unwrapping an optional union field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Piece = union(enum) { raw: []const u8, decoded: []const u8 };
+        \\const Item = struct { part: ?Piece = null };
+        \\fn make(input: []const u8) !Item {
+        \\    if (input.len == 1) return error.Empty;
+        \\    var it: Item = .{};
+        \\    it.part = .{ .decoded = input };
+        \\    return it;
+        \\}
+        \\fn last(text: []const u8) u8 { return text[text.len - 1]; }
+        \\fn sum(comptime names: anytype) !u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (names) |name| n += last((try make(":" ++ name)).part.?.decoded);
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return sum(
+    ;
+    try tests.checkSource(&s, head ++ ".{ \"A\", \"BC\" }) catch 9; }", "start", 'A' + 'C');
+    try tests.checkSource(&s, head ++ ".{ \"A\", \"\" }) catch 9; }", "start", 9);
+}
+
 test "an optional union field snapshots the active payload and checks presence before unwrap" {
     var s = Session.init(gpa);
     defer s.deinit();
