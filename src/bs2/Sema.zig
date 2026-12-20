@@ -61218,9 +61218,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (element) |root| _ = s.locals.swapRemove(root);
     }
     if (element == store.lhs) return s.storePointer(s.cursorAt(store.lhs).?, store.rhs, 0);
-    if (element) |root| if (s.locals.get(root).? == .packed_ptr) {
-        const dest = try s.packedTarget(store.lhs, 0) orelse return error.TypeMismatch;
-        return dest.store(s, store.rhs, null);
+    if (element) |root| if (s.elementTarget(root) != null) {
+        // The indexed element can itself be packed or contain a packed field.
+        if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
+        if (s.locals.get(root).? == .packed_ptr) return error.TypeMismatch;
     };
     if (store.lhs.toIndex()) |i| if (p.tag(i) == .field_ptr_named) {
         const named = try p.namedField(i);

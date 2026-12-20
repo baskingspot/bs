@@ -8,6 +8,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "indexed record store preserves neighboring packed bits and the other element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    common: packed struct(u8) { len: Len, flags: u3 },
+        \\    const Len = enum(u5) { free = 10, _ };
+        \\};
+        \\const Context = struct { rows: [2]Row };
+        \\fn set(ctx: *Context, i: usize) void {
+        \\    ctx.rows[i].common.len = .free;
+        \\}
+        \\export fn start() u8 {
+        \\    var ctx: Context = .{ .rows = @splat(.{ .common = .{ .len = @fromBackingInt(21), .flags = 1 } }) };
+        \\    set(&ctx, 1);
+        \\    if (@backingInt(ctx.rows[0].common) != 53) return 0;
+        \\    return @backingInt(ctx.rows[1].common);
+        \\}
+    , "start", 42);
+}
+
 test "a local extern record preserves neighboring bits across an erased borrow and packed field store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
