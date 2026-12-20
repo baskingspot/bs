@@ -61014,6 +61014,7 @@ const CallContext = struct {
     infer_identity: bool = false,
     discard: bool = false,
     propagate: bool = false,
+    layout_factory: bool = false,
     name_only: bool = false,
     forward_error: bool = false,
     field_owner: ?struct { inst: Inst.Index, parent: *Sema } = null,
@@ -66640,13 +66641,17 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (forward_error) sig.result = .bare_status;
         const saved = if (runtime_result) try s.callTrace(i, args, sig.result) else null;
         named.call = null;
+        // A layout-only tail call can keep borrowing its file's enum types
+        // instead of freezing them into a persistent method namespace.
+        const layout_only = call_context.layout_factory and kind == .type_value and decl.file == s.file and
+            decl.enclosing == null and slots == 0 and borrowsEnum(instance);
         storage.pending = .{
             .decl = decl,
             .info = expansion.?,
             .sig = sig,
             .named = named,
             .frame = frame,
-            .kind = kind,
+            .kind = if (layout_only) .layout_factory else kind,
             .tuples = tuples,
             .codes = codes,
             .payload = if (payload) |g| g.* else null,
@@ -67463,9 +67468,10 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             // owner and captures belong to that specialization.
             const call = operand.toIndex() orelse return error.UnsupportedSignature;
             if (!error_flow.isCall(p.tag(call))) return error.UnsupportedSignature;
-            const value = try child.lowerCall(call, 0);
-            if (value != .factory or value.factory.factory_file != decl.file) return error.UnsupportedSignature;
+            const value = try child.callResult(call, 0, .{ .layout_factory = true });
+            if (value != .layout_factory and (value != .factory or value.factory.factory_file != decl.file)) return error.UnsupportedSignature;
             try child.finishFold(s, body_start);
+            if (value == .layout_factory) return value;
             return .{ .layout_factory = value.factory.factory orelse return error.UnsupportedSignature };
         };
         const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)).?;

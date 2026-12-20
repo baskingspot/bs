@@ -2561,6 +2561,28 @@ test "layout factories resolve nested list elements in the returned namespace" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "a forwarded layout factory borrows the enum through a conditional return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const lib = @import(\"lib.zig\"); const Key = enum { ";
+    const tail = " }; const State = struct { entry: lib.Entry(Key, u32) }; export fn start() usize { return @sizeOf(State); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "a, b" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Entry(comptime K: type, comptime V: type) type {
+        \\    return Bank(K, V);
+        \\}
+        \\fn Bank(comptime K: type, comptime V: type) type {
+        \\    if (@typeInfo(K).@"enum".field_names.len == 2) return struct { first: V };
+        \\    return struct { first: V, second: V };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[0].bytes = head ++ "a, b, c" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a void factory argument contributes no storage to a nested record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
