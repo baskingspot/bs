@@ -295,7 +295,7 @@ pub const Future = struct {
             return true;
         }
 
-        pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype) !?Future {
+        pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype, submissions: usize) !?Future {
             if (l.end > f.values.len or l.slot >= l.end or f.values[l.slot].kind != .alloc) return null;
             // A pre-existing result slot might already have aliases.
             const group = l.method != .async;
@@ -353,7 +353,7 @@ pub const Future = struct {
                 if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
                 completions += 1;
             };
-            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + @as(usize, @intFromBool(group))) return null;
+            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + submissions) return null;
             if (local_io and std.mem.countScalar(Ref, f.arguments, method.handle) != completions) return null;
             for (f.blocks) |b| switch (b.exit) {
                 // Repeating a group submission is fine, reinitializing its
@@ -1125,7 +1125,7 @@ pub const Node = struct {
     allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
-    group_context: ?struct { tuple: Ref, slot: Ref } = null,
+    group_context: ?struct { tuples: []const Ref, slot: Ref } = null,
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -2052,7 +2052,7 @@ const Scan = struct {
                     const visited = try s.scratch.alloc(bool, s.memory.len);
                     @memset(visited, false);
                     var work: std.ArrayList(Ref) = .empty;
-                    try work.append(s.scratch, ctx.tuple);
+                    try work.appendSlice(s.scratch, ctx.tuples);
                     while (work.pop()) |i| for (s.memory[i].items) |entry| {
                         if (entry.from.base < local) continue;
                         const child = entry.from.allocation();

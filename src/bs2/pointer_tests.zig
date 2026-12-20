@@ -14040,6 +14040,7 @@ test "a fallible group launch needs completion even when a later submission fail
     ;
     const pool =
         \\const Io = @import("../Io.zig");
+        \\pub fn io(n: *usize) Io { var handle = Io.instance(); handle.userdata = n; return handle; }
         \\pub fn groupConcurrent(_: ?*anyopaque, g: *Io.Group, in: []const u8, _: Io.Alignment, task: *const fn (*const anyopaque) void) Io.Failure!void {
         \\    if (g.token != 0) return error.Busy;
         \\    const word: *const usize = @ptrCast(@alignCast(in.ptr));
@@ -14049,7 +14050,8 @@ test "a fallible group launch needs completion even when a later submission fail
         \\pub fn groupCancel(_: ?*anyopaque, g: *Io.Group) void {
         \\    if (g.token == 0) return;
         \\    const task: *const fn (*const anyopaque) void = @ptrFromInt(g.token);
-        \\    task(&g.pad);
+        \\    const word = g.pad;
+        \\    task(&word);
         \\    g.token = 0;
         \\}
     ;
@@ -14077,6 +14079,29 @@ test "a fallible group launch needs completion even when a later submission fail
     files[0].bytes = head ++ submit ++ "group.cancel(io); }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = head ++ "defer group.cancel(io); for (0..2) |_| { item.n += 1; var copy = item; try group.concurrent(io, add, .{&copy}); } }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    files[1].bytes = "pub const Io = @import(\"Io.zig\"); pub const Pool = @import(\"Io/Threaded.zig\");";
+    const multiple =
+        \\const Io = @import("std").Io;
+        \\const Item = struct { n: *u32 };
+        \\var result: u32 = 0;
+        \\fn add(item: *Item) void { if (item.n.* == 40) result = 42; }
+        \\export fn start() u32 { var n: usize = 1; run(&n) catch return result; return 1; }
+        \\fn run(n: *usize) Io.Failure!void {
+        \\    const io = @import("std").Pool.io(n);
+        \\    var value: u32 = 40;
+        \\    var item = Item{ .n = &value };
+        \\    var group: Io.Group = .{ .token = 0, .pad = 0 };
+        \\    defer group.cancel(io);
+        \\    for (0..2) |_| {
+        \\        try group.concurrent(io, add, .{&item});
+        \\        try group.concurrent(io, sub, .{&item});
+        \\    }
+        \\}
+    ;
+    files[0].bytes = multiple ++ "fn sub(item: *Item) void { item.n.* = 38; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = multiple ++ "var saved: ?*Item = null; fn sub(item: *Item) void { saved = item; }";
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
     files[0].bytes = safe;
     try tests.checkFiles(&s, &files, "start", 42);

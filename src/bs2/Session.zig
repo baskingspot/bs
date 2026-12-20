@@ -1902,30 +1902,20 @@ const Snapshot = struct {
             node.targets = calls;
         }
         if (indirect == .resolved) for (units, nodes) |*u, *node| {
-            if (u.retention.future) |future| try s.scopeFuture(scratch, nodes, node, u, future);
-            if (u.retention.group) |group| try s.scopeFuture(scratch, nodes, node, u, group);
+            if (u.retention.future) |*future| try s.scopeFuture(scratch, nodes, node, u, future[0..1]);
+            if (u.retention.group.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.group);
         };
         return Frame.solve(scratch, s.arena.child_allocator, nodes);
     }
 
-    fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, future: call_borrow.Frame.Future) !void {
+    fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, futures: []const call_borrow.Frame.Future) !void {
         const body = node.body orelse return;
         const names = s.units.keys();
-        const entry = u.relocations[future.entry];
-        if (entry.kind != .code_address or !std.mem.endsWith(u8, entry.target, ":start")) return;
-        const task = s.units.getIndex(entry.target) orelse return;
-        const producer = for (body.steps) |step| {
-            if (step.op == .call and step.dst == future.producer) break step.src;
-        } else return;
-        const targets = node.targets[producer];
+        const future = futures[0];
         const pool = "std:Io/Threaded.zig:";
         const group = future.method != .async;
-        const submit = switch (future.method) {
-            inline else => |method| pool ++ @tagName(method),
-        };
         const wait = if (group) pool ++ "groupAwait" else pool ++ "await";
         const cancel_task = if (group) pool ++ "groupCancel" else pool ++ "cancel";
-        if (targets.len != 1 or !std.mem.eql(u8, names[targets[0]], submit)) return;
         var count: usize = 0;
         for (body.calls, node.targets) |call, choices| {
             if (call.len != 2 or body.args[call.start] != future.slot) continue;
@@ -1955,16 +1945,31 @@ const Snapshot = struct {
         copy.* = body.*;
         const calls = try scratch.dupe(@TypeOf(body.calls[0]), body.calls);
         const args = try scratch.dupe(ir.Ref, body.args);
-        const launch = &calls[producer];
-        args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
-        if (group) node.group_context = .{ .tuple = args[launch.start], .slot = future.slot };
-        launch.len = if (group) 1 else 2;
-        launch.known = null;
+        const edges = try scratch.dupe([]const usize, node.targets);
+        const tuples = try scratch.alloc(ir.Ref, if (group) futures.len else 0);
+        for (futures, 0..) |submission, i| {
+            const entry = u.relocations[submission.entry];
+            if (entry.kind != .code_address or !std.mem.endsWith(u8, entry.target, ":start")) return;
+            const task = s.units.getIndex(entry.target) orelse return;
+            const producer = for (body.steps) |step| {
+                if (step.op == .call and step.dst == submission.producer) break step.src;
+            } else return;
+            const targets = node.targets[producer];
+            const submit = switch (submission.method) {
+                inline else => |method| pool ++ @tagName(method),
+            };
+            if (targets.len != 1 or !std.mem.eql(u8, names[targets[0]], submit)) return;
+            const launch = &calls[producer];
+            args[launch.start] = args[launch.start + @as(u32, if (group) 2 else 4)];
+            if (group) tuples[i] = args[launch.start];
+            launch.len = if (group) 1 else 2;
+            launch.known = null;
+            edges[producer] = try scratch.dupe(usize, &.{task});
+        }
+        if (group) node.group_context = .{ .tuples = tuples, .slot = future.slot };
         copy.calls = calls;
         copy.args = args;
         node.body = copy;
-        const edges = try scratch.dupe([]const usize, node.targets);
-        edges[producer] = try scratch.dupe(usize, &.{task});
         node.targets = edges;
     }
 

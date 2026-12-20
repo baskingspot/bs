@@ -66,7 +66,7 @@ test "a group can borrow an older record unless it reaches an iteration's stack 
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 7);
         var group: Frame.Node = .init(body, &.{});
-        group.group_context = .{ .tuple = 4, .slot = 2 };
+        group.group_context = .{ .tuples = &.{ 4, 3 }, .slot = 2 };
         const summaries = try Frame.solve(a, testing.allocator, &.{ .init(body, &.{}), group });
         try testing.expect(summaries[0].closed());
         try testing.expectEqual(source != 3, summaries[1].closed());

@@ -2343,7 +2343,7 @@ pub const Retention = struct {
     require_wait: ?linux_calls.Requirement,
     joined: ?linux_calls.Joined = null,
     future: ?call_borrow.Frame.Future = null,
-    group: ?call_borrow.Frame.Future = null,
+    group: []const call_borrow.Frame.Future = &.{},
     outputs: []const call_borrow.Output = &.{},
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
@@ -2422,6 +2422,7 @@ pub const Retention = struct {
 
     pub fn clone(r: *const Retention, arena: Allocator) !Retention {
         var out = r.*;
+        out.group = try arena.dupe(call_borrow.Frame.Future, r.group);
         out.outputs = try arena.dupe(call_borrow.Output, r.outputs);
         out.loan_roots = try r.loan_roots.clone(arena);
         out.calls_indirect = try r.calls_indirect.clone(arena);
@@ -2770,7 +2771,7 @@ loop_address: ?struct { block: usize, site: Location } = null,
 status_read: ?linux_calls.Read,
 spawn_loan: ?linux_calls.Joined.Spawn = null,
 async_loan: ?call_borrow.Frame.Future.Launch = null,
-group_loan: ?call_borrow.Frame.Future.Launch = null,
+group_loans: std.ArrayList(call_borrow.Frame.Future.Launch) = .empty,
 external_fields: std.ArrayList(struct { projection: call_borrow.Projection, site: Location }),
 snapshot_loop: bool,
 type_result: bool,
@@ -68742,8 +68743,17 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
     if (s.spawn_loan) |spawn| s.retention.joined = spawn.prove(f, s.bindings.items, s.retention.loan_roots.items);
-    if (s.async_loan) |launch| s.retention.future = try launch.prove(s.arena, f, s.bindings.items);
-    if (s.group_loan) |launch| s.retention.group = try launch.prove(s.arena, f, s.bindings.items);
+    if (s.async_loan) |launch| s.retention.future = try launch.prove(s.arena, f, s.bindings.items, 0);
+    if (s.group_loans.items.len != 0) group: {
+        const launches = s.group_loans.items;
+        const tasks = try s.symbols.alloc(call_borrow.Frame.Future, launches.len);
+        for (launches, tasks, 0..) |launch, *task, index| {
+            if (launch.slot != launches[0].slot) break :group;
+            task.* = try launch.prove(s.arena, f, s.bindings.items, launches.len) orelse break :group;
+            if (index != 0 and tasks[index - 1].producer >= task.producer) break :group;
+        }
+        s.retention.group = tasks;
+    }
     s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
         if (s.retention.joined != null and s.retention.joined.?.initializes(f, s.bindings.items, read)) {
@@ -82002,6 +82012,11 @@ const CallArguments = struct {
         // Check the resolved frame when the result cannot carry a borrow out.
         if (a.lendsBytes(s, result)) return .frame;
         if (result != .plain_void and result != .error_void) return .none;
+        // A factory result can lend its context alongside a receiver and
+        // a copied tuple. Check all three against the resolved frame.
+        if (has_receiver and a.layout.count == 3 and a.records.items.len == 3 and proof.required.isSet(1) and
+            a.records.items[0].local_address and a.records.items[1].value_slot == 1 and a.records.items[2].tuple_slot == 2 and
+            s.values.items[a.inputs[1]].kind == .call and s.values.items[a.inputs[2]].kind == .alloc) return .frame;
         // A copied handle can lend its local context to another handle.
         // When records account for every local borrow, follow their storage
         // across loop back edges without requiring unrelated locals to stay private.
@@ -83953,7 +83968,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     if (s.query_depth == 0 and s.evaluation.depth == 0 and frame.words().len != 0) {
         const concurrent = std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:concurrent");
         if (concurrent or std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:async")) {
-            s.group_loan = .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .method = if (concurrent) .groupConcurrent else .groupAsync };
+            try s.group_loans.append(s.arena, .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .method = if (concurrent) .groupConcurrent else .groupAsync });
         }
     }
     if (budget) |saved| s.evaluation.budget.restore(saved);
@@ -88526,7 +88541,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.status_read = from.status_read;
     s.spawn_loan = from.spawn_loan;
     s.async_loan = from.async_loan;
-    s.group_loan = from.group_loan;
+    s.group_loans = from.group_loans;
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;
