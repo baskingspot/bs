@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory methods distinguish type fields in captured comptime records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\const Plain = struct { pub const size: u16 = 9; };
+        \\const Options = struct { Item: type = rows.Large, Other: type, offset: u16, name: []const u8 };
+        \\fn Wrap(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub fn read() u16 { return opts.Item.size + opts.Other.size + opts.offset + opts.name.len; }
+        \\    };
+        \\}
+        \\const A = Wrap(.{ .Other = Plain, .offset = 4, .name = "abc" });
+        \\const B = Wrap(.{ .Item = rows.Small, .Other = Plain, .offset = 4, .name = "abc" });
+        \\export fn start() u16 { return A.read() + B.read(); }
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\fn Row(comptime n: u16) type { return struct { pub const size = n; }; }
+        \\pub const Large = Row(256);
+        \\pub const Small = Row(15);
+        },
+    }, "start", 303);
+}
+
 test "an imported factory alias forwards a narrow integer across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

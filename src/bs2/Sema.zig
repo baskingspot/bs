@@ -35028,6 +35028,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             }
             const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
             const obj = try s.projectionBase(field.lhs, storage);
+            if (obj == .options) return try s.optionMember(inst, obj.options, name);
             if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .enum_type) return try s.enumField(inst, obj.enum_type, name);
             // AstGen addresses intermediate selectors. Keep the type's declaring
@@ -85588,6 +85589,42 @@ fn freezeNominal(s: *Sema, factory: *Program.Factory) !void {
     factory.args = try s.symbols.dupe(Program.Argument, &.{.{ .type_arg = .{ .ref = try Program.intRef(carrier) } }});
 }
 
+fn comptimeFactoryOptions(s: *Sema, record: @FieldType(Local, "anonymous")) !Program.Argument {
+    const site = record.ty.site orelse return error.UnsupportedSignature;
+    if (record.inferred or record.scope != null) return error.UnsupportedSignature;
+    const fields = try s.symbols.alloc(Program.Option, record.values.len);
+    for (fields, record.values, 0..) |*field, value, index| {
+        field.name = site.fieldName(index);
+        field.value = switch (value) {
+            .factory => |e| blk: {
+                const factory = e.factory orelse return error.UnsupportedSignature;
+                if (e.factory_parent != null or factory.origin != .file or borrowsScope(factory)) return error.UnsupportedSignature;
+                // The factory lives in symbols, but the lookup can lend us its enclosing scope.
+                const scope = try s.symbols.create(Program.Enclosing);
+                scope.* = e.*;
+                break :blk .{ .factory_type = scope };
+            },
+            .sequence => |seq| blk: {
+                if (seq.sentinel != null) return error.UnsupportedSignature;
+                break :blk .{ .bytes = try s.symbols.dupe(u8, try s.knownBytes(seq)) };
+            },
+            .integer => |n| blk: {
+                if (n != .value) return error.UnsupportedSignature;
+                const number = s.knownInt(n) orelse return error.RuntimeArgument;
+                break :blk .{ .integer = .{ .ty = n.value.ty, .number = number } };
+            },
+            else => blk: {
+                const t = s.nominalIdentity(value) orelse return error.UnsupportedSignature;
+                if (t.pointer_mutable != null or t.factory != null) return error.UnsupportedSignature;
+                const p = &t.file.program;
+                if (p.tag(t.index) != .extended or p.data(t.index).extended.opcode != .struct_decl or namespace.captures(&p.zir, t.index).len != 0) return error.UnsupportedSignature;
+                break :blk .{ .declared = .{ .file = t.file, .inst = t.index } };
+            },
+        };
+    }
+    return .{ .options = .{ .schema = site.file.program.tree.getNodeSource(site.schema().src_node), .fields = fields } };
+}
+
 fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
     const output = record.frozen orelse return error.RuntimeArgument;
     const fields = try s.symbols.alloc(Program.Option, record.ty.fields.len);
@@ -86322,7 +86359,11 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 }
                 if (arg == .inline_local) {
                     const local = named.inline_locals[index].*;
-                    frozen[index] = if (local == .record) try child.factoryOptions(local.record) else try child.factoryUnionArg(local);
+                    frozen[index] = switch (local) {
+                        .anonymous => |r| try child.comptimeFactoryOptions(r),
+                        .record => |r| try child.factoryOptions(r),
+                        else => try child.factoryUnionArg(local),
+                    };
                     continue;
                 }
                 try checkFactoryArgs(&.{arg});
@@ -90088,6 +90129,8 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
     for (fields) |item| {
         if (!std.mem.eql(u8, name, item.name)) continue;
         return switch (item.value) {
+            .factory_type => |e| .{ .factory = e },
+            .declared => |d| .{ .nominal_type = .{ .file = d.file, .index = d.inst } },
             .boolean => |v| .{ .boolean = try s.add(try s.constant(@intFromBool(v), byte)) },
             .integer => |v| s.scalarLocal(.{ .integer = .{ .ty = v.ty, .number = v.number } }),
             .tag => |t| blk: {

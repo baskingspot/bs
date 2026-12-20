@@ -433,6 +433,8 @@ pub const Decl = struct {
                 for (options.fields) |field| {
                     try name.writer.print("{d}:{s}=", .{ field.name.len, field.name });
                     switch (field.value) {
+                        .declared => |dcl| try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) }),
+                        .factory_type => |e| try name.writer.print("U{d}:{s};", .{ e.prefix.len, e.prefix }),
                         .boolean => |v| try name.writer.writeByte(if (v) 't' else 'f'),
                         .integer => |v| try name.writer.print("i{d}:{d};", .{ @backingInt(v.ty), v.number }),
                         .tag => |t| try name.writer.print("e{d}:{s}{d}:{s}{d}:{s}", .{ t.file.len, t.file, t.owner.len, t.owner, t.member.len, t.member }),

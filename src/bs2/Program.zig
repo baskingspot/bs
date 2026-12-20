@@ -5125,12 +5125,14 @@ pub fn typeValue(p: *const Program, ref: Inst.Ref) TypeValue {
     return .{ .layout_int = Int.init(if (ref == .i128_type) .signed else .unsigned, bits) catch unreachable };
 }
 
-/// Immutable fields in declaration order. No ZIR indices or runtime layout.
+/// Immutable fields in declaration order. Type fields belong to the current snapshot.
 pub const Option = struct {
     name: []const u8,
     value: Value,
 
     pub const Value = union(enum) {
+        declared: StructFields.Declaration,
+        factory_type: *const Enclosing,
         boolean: bool,
         integer: struct { ty: Int, number: Int.Literal },
         tag: struct { file: []const u8, owner: []const u8, member: []const u8 },
@@ -5142,6 +5144,7 @@ pub const Option = struct {
     fn same(a: Option, b: Option) bool {
         if (!std.mem.eql(u8, a.name, b.name)) return false;
         return switch (a.value) {
+            .factory_type => |e| b.value == .factory_type and std.mem.eql(u8, e.prefix, b.value.factory_type.prefix),
             .tag => |t| b.value == .tag and std.mem.eql(u8, t.file, b.value.tag.file) and
                 std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
             .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
@@ -5980,6 +5983,7 @@ pub const Argument = union(enum) {
                 for (fields) |*field| {
                     field.name = try arena.dupe(u8, field.name);
                     switch (field.value) {
+                        .declared, .factory_type => return error.UnsupportedSignature,
                         .tag => |*t| {
                             t.file = try arena.dupe(u8, t.file);
                             t.owner = try arena.dupe(u8, t.owner);
@@ -7355,7 +7359,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .tag, .optional_tag, .bytes, .optional_bytes => unreachable,
+        .tag, .optional_tag, .bytes, .optional_bytes, .declared, .factory_type => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }
