@@ -9,6 +9,41 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "loop const infers a declaration literal call from the imported result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const T = @import("types.zig");
+        \\fn go(cpu: T.Cpu, os: T.Os, abis: []const T.Abi) u8 {
+        \\    var len: u8 = 0;
+        \\    for (abis) |abi| {
+        \\        const ld: T.Link = .standard(cpu, os.tag, abi);
+        \\        len += ld.len;
+        \\    }
+        \\    return len;
+        \\}
+        \\export fn start() u8 { return go(.{ .n = 10 }, .{ .tag = .b }, &.{ .b, .a, .b }); }
+    ;
+    const types =
+        \\pub const Cpu = struct { n: u8 };
+        \\pub const Os = struct { tag: Tag, pub const Tag = enum { a, b }; };
+        \\pub const Abi = enum { a, b };
+        \\pub const Link = struct {
+        \\    len: u8,
+        \\    pub fn standard(cpu: Cpu, tag: Os.Tag, abi: Abi) Link {
+        \\        return .{ .len = cpu.n + @as(u8, @backingInt(tag)) + weight * @as(u8, @backingInt(abi)) };
+        \\    }
+        \\};
+        \\const weight =
+    ;
+    inline for (.{ " 2;", " 5;" }, .{ 37, 43 }) |weight, expected| {
+        try helpers.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "types.zig", .bytes = types ++ weight },
+        }, "start", expected);
+    }
+}
+
 test "reflected pointer slices freeze named records and their interior strings across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

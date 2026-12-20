@@ -59802,7 +59802,20 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     if (try s.capturedCatch(initializer, ref, result, 0, .{ .binding = null })) return error.UnsupportedBody;
                 } else if (s.returnGuard(ref)) |guard| {
                     if (try s.guardPayload(guard, result, 0)) return error.UnsupportedBody;
-                } else try s.bindLocal(ref);
+                } else {
+                    // A declaration literal call needs the annotated result's
+                    // namespace before we can infer its arguments.
+                    if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
+                        const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+                        if (cast.operand.toIndex()) |rhs| if (error_flow.isCall(p.tag(rhs))) {
+                            if (try s.typedAggregateAt(cast.dest_type, cast.operand, &components, initializer)) |bound| {
+                                try s.bindConst(ref, bound);
+                                continue;
+                            }
+                        };
+                    };
+                    try s.bindLocal(ref);
+                }
             },
             .ensure_result_non_error => {
                 if (updates.ends_break and iteration.discardedExit(p.zir, parts[0]) == inst) {
