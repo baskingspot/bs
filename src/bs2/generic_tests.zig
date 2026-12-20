@@ -2392,16 +2392,24 @@ test "nested array pointers capture both the index factory and the value alias" 
     try tests.checkSource(&s,
         \\fn Index(comptime E: type) type {
         \\    const n = @typeInfo(E).@"enum".field_names.len;
-        \\    return struct { pub const count: comptime_int = n; };
+        \\    return struct {
+        \\        pub const Key = E;
+        \\        pub const count: comptime_int = n;
+        \\        pub fn key() E { return .b; }
+        \\    };
         \\}
         \\fn Map(comptime E: type, comptime T: type) type {
         \\    return struct {
         \\        const Indexer = Index(E);
         \\        const Value = T;
+        \\        const Key = Indexer.Key;
         \\        values: [Indexer.count]Value,
+        \\        const Entry = struct { key: Key, value: *Value };
         \\        const Iter = struct {
         \\            values: *[Indexer.count]Value,
-        \\            fn last(it: @This()) u16 { return it.values[2]; }
+        \\            fn next(it: @This()) ?Entry {
+        \\                return Entry{ .key = Indexer.key(), .value = &it.values[2] };
+        \\            }
         \\        };
         \\        fn iter(self: *@This()) Iter { return .{ .values = &self.values }; }
         \\    };
@@ -2410,7 +2418,9 @@ test "nested array pointers capture both the index factory and the value alias" 
         \\    const E = enum { a, b, c };
         \\    var table: Map(E, u16) = .{ .values = .{ 1, 2, 42 } };
         \\    const it = table.iter();
-        \\    return it.last();
+        \\    const entry = it.next().?;
+        \\    if (entry.key != .b) return 0;
+        \\    return entry.value.*;
         \\}
     , "start", 42);
 }

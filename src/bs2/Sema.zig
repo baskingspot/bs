@@ -3913,8 +3913,9 @@ fn factoryNominal(s: *Sema, n: Program.Factory.Nominal) !NamedType {
 
 // Decode only immutable scalar initializers. A method has its own IR and
 // can be analyzed after replay, when the enclosing locals no longer exist.
-fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
+fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local {
     const p = &s.file.program;
+    const slot = p.data(inst).extended.small;
     if (s.caller.enclosing.?.factory) |f| {
         // A local method can run after the enclosing factory method has
         // returned. Its reflected lists and type calls still use that factory.
@@ -3922,6 +3923,9 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
             const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
             if (capture == .decl_val or capture == .decl_ref) {
                 const name = p.zir.nullTerminatedString(if (capture == .decl_val) capture.decl_val else capture.decl_ref);
+                if (capture == .decl_ref) if (parent.factory) |outer| {
+                    if (try s.nestedMethodScope(outer, name, inst)) |scope| return .{ .factory = scope.factory };
+                };
                 const index = try names.findMember(&p.zir, parent.container().scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
                 const decl = p.zir.getDeclaration(index);
                 // @field captures its type operand by reference.
@@ -4096,7 +4100,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (s.caller.enclosing) |e| if (ref.toIndex()) |i| {
         const p = &s.file.program;
         if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
-            const captured = s.capturedScalar(e.owner, p.data(i).extended.small) catch |err| {
+            const captured = s.capturedScalar(e.owner, i) catch |err| {
                 if (err == error.UnsupportedCapture) try s.checkParameterCapture(namespace.captures(&p.zir, e.owner), i, null);
                 return err;
             };
@@ -19477,14 +19481,21 @@ const NamedParams = struct {
     }
 
     pub fn factoryAlias(params: *NamedParams, outer: *const Program.Factory, name: []const u8) !Program.TypeValue {
+        const arg = try params.factoryAliasArgument(outer, name);
+        if (arg != .type_arg) return error.TypeMismatch;
+        return arg.type_arg;
+    }
+
+    pub fn factoryAliasArgument(params: *NamedParams, outer: *const Program.Factory, name: []const u8) !Program.Argument {
         const s = params.sema;
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return error.MissingMember;
+        if (try params.projectedArgument(outer, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return arg;
         var walk: ScalarWalk = .specialization(params.file, outer);
         const value = try s.scalarBindingValue(.{ .file = params.file, .decl = p.zir.getDeclaration(member), .index = null, .owner = outer.owner }, &walk, 0, false);
         try s.visit(walk.reached.items);
         if (value != .type_value) return error.TypeMismatch;
-        return value.type_value;
+        return .{ .type_arg = value.type_value };
     }
 
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
@@ -36694,12 +36705,12 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         if (try c.factory.selfType(c.arena, p, ty, null)) |record| return record;
         if (p.tag(owner) == .decl_val) if (try s.siblingType(owner)) |local| return recordIdentity(local);
         if (Program.generic.captureSlot(p.zir, owner)) |slot| {
-            if (try c.factory.siblingRecord(c.arena, p, slot, null)) |record| return record;
+            var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            if (try c.factory.siblingRecord(c.arena, p, slot, &named)) |record| return record;
             if (namespace.captures(&p.zir, c.factory.owner)[slot].unwrap() == .decl_val) {
                 const local = try s.findLocal(owner.toRef()) orelse return null;
                 if (local == .struct_type and local.struct_type == .declared) {
-                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-                    const record = try params.declaredRecord(local.struct_type.declared);
+                    const record = try named.declaredRecord(local.struct_type.declared);
                     return record;
                 }
                 return recordIdentity(local);
@@ -69305,9 +69316,13 @@ fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {
     if (path.explicit_container or path.start != .decl or path.fields.len != 1) return null;
     const enclosing = s.caller.enclosing orelse return null;
     const outer = enclosing.factory orelse return null;
+    return s.nestedMethodScope(outer, path.start.decl, i);
+}
+
+fn nestedMethodScope(s: *Sema, outer: *const Program.Factory, alias: []const u8, i: Inst.Index) !?CallScope {
     if (!borrowsEnum(outer.args)) return null;
     var walk: ScalarWalk = .specialization(s.file, outer);
-    const target = try s.nestedFactory(s.file, path.start.decl, &walk, 0) orelse return null;
+    const target = try s.nestedFactory(s.file, alias, &walk, 0) orelse return null;
     if (!borrowsEnum(target.factory.args)) return null;
     try s.visit(walk.reached.items);
     const factory = try s.arena.create(Program.Factory);

@@ -5758,6 +5758,7 @@ pub const Factory = struct {
 
     fn capturedArray(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Element {
         const slot = generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
+        if (namespace.captures(&p.zir, f.owner)[slot].unwrap() == .decl_val) return null;
         const arg = try f.capture(p, slot);
         if (arg != .type_arg or arg.type_arg != .array or arg.type_arg.array.sentinel != null) return null;
         return arg.type_arg.array.asRow();
@@ -5836,6 +5837,11 @@ pub const Factory = struct {
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
 
+    fn capturedEnumField(e: *const Enum) !Record.FieldType {
+        if (e.tag != zero_bit) _ = try e.runtimeTag();
+        return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
+    }
+
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
         const body = field.type_body;
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
@@ -5852,7 +5858,9 @@ pub const Factory = struct {
                     const name = p.zir.nullTerminatedString(item.decl_val);
                     if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
                     if (f.parent) |parent| {
-                        const ty = try resolver.factoryAlias(parent, name);
+                        const arg = try resolver.factoryAliasArgument(parent, name);
+                        if (arg == .inline_enum) return capturedEnumField(arg.inline_enum);
+                        const ty = arg.type_arg;
                         if (ty.wordPair()) |int| return .{ .wide = int };
                         return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
                     }
@@ -5912,11 +5920,7 @@ pub const Factory = struct {
                     }
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
                 }
-                if (arg == .inline_enum and field.ty == body[0].toRef()) {
-                    const e = arg.inline_enum;
-                    if (e.tag != zero_bit) _ = try e.runtimeTag();
-                    return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
-                }
+                if (arg == .inline_enum and field.ty == body[0].toRef()) return capturedEnumField(arg.inline_enum);
                 // A pointer to an unfinished container needs no pointee layout.
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
