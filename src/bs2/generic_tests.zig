@@ -2040,6 +2040,20 @@ test "comptime union byte slices distinguish contents and length across body edi
     try tests.checkSource(&s, head ++ "[0]" ++ tail, "start", 316);
 }
 
+test "peer type of a tuple literal and a runtime tuple result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(x: usize) struct { usize, usize } { return .{ x, 5 }; }
+        \\inline fn check(a: anytype, b: anytype) usize {
+        \\    const T = @TypeOf(a, b);
+        \\    return diff(T, a, b);
+        \\}
+        \\fn diff(comptime T: type, a: T, b: T) usize { return b[0] - a[1]; }
+        \\export fn start() usize { return check(.{ 3, 5 }, pair(47)); }
+    , "start", 42);
+}
+
 test "generic function returns an anonymous tuple from a runtime loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

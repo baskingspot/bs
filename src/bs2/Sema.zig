@@ -59637,6 +59637,7 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     };
     if (local.hasLanes()) return .{ .vector = .{ .len = vectorLen(local), .elem = s.vectorElement(local).scalar } };
     if (local == .record and local.record.borrow == .none) return .{ .record = local.record.ty };
+    if (local == .tuple_storage) return .{ .tuple = local.tuple_storage.fields };
     if (local == .tuple) return .{ .tuple = local.tuple.fields orelse return error.UnsupportedSignature };
     if (local == .sequence and local.sequence.array) {
         const ty = (try s.aggregateLoadType(local)).?;
@@ -62376,6 +62377,8 @@ fn typedTuple(s: *Sema, fields: []const TupleField, literal: TupleInit, declared
 }
 
 fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
+    if (source == .record and source.record.borrow == .none and source.record.ty.kind == .tuple)
+        return s.coerceTuple(fields, try s.recordParameter(source.record.ty, source.record.ptr));
     if (source == .tuple) {
         if (source.tuple.fields) |types| if (TupleField.same(types, fields)) return source;
     } else if (source != .overflow and source != .tuple_storage) return error.TypeMismatch;
