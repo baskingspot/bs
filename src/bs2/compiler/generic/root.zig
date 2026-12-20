@@ -1098,8 +1098,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
             const alignment = if (ptr.flags.has_align) zir.refSlice(extra.end, 1)[0] else null;
             if (alignment) |a| {
-                if (ptr.size != .one and ptr.size != .slice) return error.UnsupportedSignature;
-                if (a.toIndex()) |i| {
+                if (ptr.size == .c) return error.UnsupportedSignature;
+                if (ptr.size == .many) {
+                    if (body.len != 3 or captureSlot(zir, body[0]) == null or a != body[1].toRef()) return error.UnsupportedSignature;
+                    const query = zir.instructions.get(@backingInt(body[1]));
+                    if (query.tag != .align_of or query.data.un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
+                } else if (a.toIndex()) |i| {
                     if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
                     if (body.len > 2) {
                         if (zir.instructions.items(.tag)[@backingInt(i)] != .field_call) return error.UnsupportedSignature;

@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic many pointer alignment follows the captured record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Reader(comptime Fields: type) type {
+        \\    return struct {
+        \\        pub fn read(p: [*]align(@alignOf(Fields)) const u8, comptime n: u8) u8 {
+        \\            return p[0] + n;
+        \\        }
+        \\    };
+        \\}
+        \\export fn probe() u8 {
+        \\    const bytes: [1]u8 align(8) = .{39};
+        \\    const p: [*]align(4) const u8 = &bytes;
+        \\    const R = Reader(struct { x: u8, y:
+    ;
+    const tail = " }); return R.read(p, 3); }";
+    try tests.checkSource(&s, source ++ "u32" ++ tail, "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "u64" ++ tail, "probe"));
+    try tests.checkSource(&s, source ++ "u16" ++ tail, "probe", 42);
+}
+
 test "factory callback prototype captures a local record beside a named result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -8707,6 +8707,12 @@ pub const Signature = struct {
             sig.passing[index] = if (ptr.many) .forMany(!ptr.writable, ptr.many_sentinel != null) else .forSingle(ptr.writable, false);
             if (ptr.aligned) |inst| sig.alignments[index] = blk: {
                 const a = (try pointer.aligned(&p.zir, p.data(inst).ptr_type)).alignment;
+                // The many-pointer query depends only on the factory capture,
+                // so it needs no values from earlier parameters of this method.
+                if (ptr.many) {
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    break :blk try resolver.resultAlignment(decl, inst, &.{});
+                }
                 break :blk try p.parameterAlignment(decl, inst, a, sig.instance[0..index], resolver);
             };
             if (ptr.child == .computed) {
