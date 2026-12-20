@@ -66677,7 +66677,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             const receiver = if (result == .optional_single) s.packedLink(ptr.ptr) else null;
             if (receiver) |shift| {
                 try s.requirePackedLink(shift);
-            } else if (s.in_loop and result == .optional_single and (ptr.ty.child == .record or ptr.ty.child == .incomplete)) {
+            } else if (s.in_loop and result == .optional_single and (ptr.ty.passing.isMany() or ptr.ty.child == .record or ptr.ty.child == .incomplete)) {
                 try s.checkCursorReturn();
             } else try s.requireExternalResult(ptr.ptr);
         }

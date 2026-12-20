@@ -5923,6 +5923,41 @@ test "slice receiver stores update live aliases but not descriptor snapshots" {
     }
 }
 
+test "optional many pointer loop returns snapshot the address before cleanup" {
+    const source =
+        \\var slots = [_]usize{ 0, 40 };
+        \\fn clear(i: usize) void { slots[i] = 2; }
+        \\fn take(first: usize) ?[*]align(4) u8 {
+        \\    var i = first;
+        \\    scan: while (true) {
+        \\        if (slots[i] != 0) {
+        \\            defer clear(i);
+        \\            return @ptrFromInt(slots[i]);
+        \\        }
+        \\        if (i != 0) return null;
+        \\        i = 1;
+        \\        continue :scan;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "const p = take(0) orelse return 1; return @intCast(@intFromPtr(p) + slots[1]); }", "start", 42);
+    try tests.checkSource(&s, source ++ "slots[1] = 6; return @intFromBool(take(0) != null); }", "start", error.ReachedUnreachable);
+    const loop =
+        \\    var addr: usize = 0;
+        \\    while (true) {
+        \\        if (addr != 0) return @ptrFromInt(addr);
+        \\        addr = @intFromPtr(&x);
+        \\    }
+        \\}
+        \\export fn start() u8 { return find().?[0]; }
+    ;
+    try tests.checkSource(&s, "var x: u8 = 42; fn find() ?[*]u8 {" ++ loop, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("fn find() ?[*]u8 { var x: u8 = 42;" ++ loop, "start"));
+}
+
 test "fallible many pointers preserve high addresses and check the specialized alignment" {
     const source =
         \\const E = error{Full};
