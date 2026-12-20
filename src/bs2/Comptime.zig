@@ -902,6 +902,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         },
         .records => |arr| blk: {
             const count = @divExact(arr.size, arr.ty.layout.size);
+            if (count == 0) break :blk .{ .records = .literal(.{ .record = arr.ty }, &.{}, null) };
             var storage: FrozenStorage = .{};
             try storage.bytes.appendNTimes(graph.arena, 0, arr.size);
             var output: RecordOutput = .{ .ty = arr.ty, .words = .empty };

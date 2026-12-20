@@ -4141,6 +4141,53 @@ test "a runtime generic inherits the largest call-site limit with a fresh count 
     gpa.free(try s.compile(source, "start"));
 }
 
+test "file array initializers neither share nor inherit a raised branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = "const a = blk: {";
+    const body =
+        \\    var buf: [1]u8 = undefined;
+        \\    var n: usize = 0;
+        \\    while (n < 600) : (n += 1) {}
+        \\    buf[0] = 40;
+        \\    break :blk buf;
+        \\};
+        \\const b = blk: {
+        \\    var buf: [1]u8 = undefined;
+        \\    var n: usize = 0;
+    ;
+    const end = ") : (n += 1) {} buf[0] = 2; break :blk buf; }; export fn start() u8 { return a[0] + b[0]; }";
+    try tests.checkSource(&s, first ++ body ++ "while (n < 601" ++ end, "start", 42);
+    const raised = first ++ "@setEvalBranchQuota(2000);" ++ body ++ "while (n < 1001" ++ end;
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(raised, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+}
+
+test "a projected factory alias owns its initializer quota but calls still count" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const F = struct {
+        \\    fn Build(comptime T: type) type {
+        \\        return struct { fn get(e: T) u8 { return @backingInt(e); } };
+        \\    }
+        \\};
+        \\const E = enum(u8) { a = 21 };
+        \\const pick = F.Build(E).get;
+        \\const a = blk: {
+        \\    var buf: [1]u8 = undefined;
+        \\    var n: usize = 0;
+    ;
+    const tail =
+        \\    buf[0] = pick(.a) + pick(.a);
+        \\    break :blk buf;
+        \\};
+        \\export fn start() u8 { return a[0]; }
+    ;
+    try tests.checkSource(&s, head ++ "while (n < 998) : (n += 1) {}" ++ tail, "start", 42);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "while (n < 999) : (n += 1) {}" ++ tail, "start"));
+}
+
 test "a declaration shares the backwards branch quota and can only raise it" {
     const helpers =
         \\fn count(n: u16) u16 {

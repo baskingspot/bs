@@ -162,6 +162,25 @@ test "tuple borrows a returned record slice from its enclosing namespace" {
     , "start", 42);
 }
 
+test "an empty frozen record array still evaluates its initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn check(fail: bool) void { if (fail) unreachable; }
+        \\const Item = struct { name: []const u8 };
+        \\const data = blk: {
+        \\    var result: [0]Item = undefined;
+    ;
+    const tail =
+        \\    for (&result) |*elem| elem.name = "hello";
+        \\    break :blk result;
+        \\};
+        \\export fn start() usize { return data.len; }
+    ;
+    try tests.checkSource(&s, head ++ "check(false);" ++ tail, "start", 0);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "check(true);" ++ tail, "start"));
+}
+
 test "frozen record arrays relocate reflected names and optional strings after edits" {
     var s = Session.init(gpa);
     defer s.deinit();

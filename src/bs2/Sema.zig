@@ -2400,6 +2400,7 @@ imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
 inputs: ?Comptime.Inputs = null,
 factory_constants: ?*FactoryConstants = null,
+projected_factories: std.AutoHashMapUnmanaged(usize, *const Files.Decl.Enclosing) = .empty,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput),
 incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
 factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
@@ -3238,7 +3239,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
             if (!seq.array or seq.sentinel != null) return error.UnsupportedExpression;
             if (seq.elem == .record and initializer and p.arrayBlock(s.caller.decl) == root) {
                 const layout = try seq.elem.layout().array(try seq.fixedLen(s));
-                if (layout.size == 0 or layout.size > Comptime.max_values) return error.NoSpaceLeft;
+                if (seq.elem.layout().size == 0 or layout.size > Comptime.max_values) return error.NoSpaceLeft;
                 // The wrapper's arena dies with the graph. Resolve the same
                 // declaration in the caller before retaining its layout.
                 const record = seq.elem.record;
@@ -6048,7 +6049,9 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     const key = .{ bound.file, root };
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
+    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
     const value = try s.evaluate(bound, root, node);
+    s.evaluation.restore(saved);
     const array: Program.Array = switch (value.result) {
         .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
         .records => |a| a,
@@ -10563,7 +10566,13 @@ const LayoutQuery = struct {
         if (q.scalar == null and q.file == q.sema.file and ty.sentinel == .none) {
             if (try q.optionalAddress(ty.elem_type)) |a| return .{ .elem = .{ .optional_address = a }, .len = len, .sentinel = null };
         }
-        return .{ .elem = try q.element(ty.elem_type), .len = len, .sentinel = try q.sentinel(ty, 0) };
+        const elem = q.element(ty.elem_type) catch |err| blk: {
+            // An empty constant still needs the imported record's identity
+            // and alignment, even though it has no fields to encode.
+            if (err != error.UnsupportedSignature or len != 0 or ty.sentinel != .none or q.scalar == null) return err;
+            break :blk try q.staticContainer(ty.elem_type, null) orelse return err;
+        };
+        return .{ .elem = elem, .len = len, .sentinel = try q.sentinel(ty, 0) };
     }
 
     fn checkInit(q: LayoutQuery, node: ?Ast.Node.Index, target: aggregate.ArrayTarget, count: usize) !void {
@@ -70113,24 +70122,27 @@ fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.
     if (p.tag(load) != .field_ptr_load or p.tag(ptr) != .ref or (p.tag(call) != .field_call and p.tag(call) != .call)) return null;
     const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
     if (field.lhs != ptr.toRef() or p.data(ptr).un_tok.operand != call.toRef() or try p.scalarBody(body) != load.toRef()) return null;
-    if (s.inline_depth >= 16) return error.DepthExceeded;
-    try p.checkDecl(alias.decl);
-    try s.reads.append(s.arena, .declSource(p, index));
-    var child = init(s.arena, s.symbols, s.files, alias, s.evaluation);
-    child.baseline = alias.decl.src_node;
-    child.inline_depth = s.inline_depth + 1;
-    child.resumeOutput(s);
-    const value = blk: {
+    const scope = s.projected_factories.get(index) orelse blk: {
+        if (s.inline_depth >= 16) return error.DepthExceeded;
+        try p.checkDecl(alias.decl);
+        try s.reads.append(s.arena, .declSource(p, index));
+        var child = init(s.arena, s.symbols, s.files, alias, s.evaluation);
+        child.baseline = alias.decl.src_node;
+        child.inline_depth = s.inline_depth + 1;
+        child.resumeOutput(s);
         defer s.resumeOutput(&child);
-        break :blk child.lowerCall(call, 0) catch |err| {
+        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const value = child.lowerCall(call, 0) catch |err| {
             s.diagnostic = child.diagnostic;
             return err;
         };
+        s.evaluation.restore(saved);
+        if (value != .factory) return error.ExpectedNamespace;
+        try s.projected_factories.put(s.arena, index, value.factory);
+        break :blk value.factory;
     };
-    if (value != .factory) return error.ExpectedNamespace;
     var origin: Files.Origin = .empty;
-    const member = try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
-    return member;
+    return try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = scope }, reached, &origin, null);
 }
 
 fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {

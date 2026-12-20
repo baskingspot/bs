@@ -9,6 +9,30 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "empty imported arrays retain nominal record identity after alias edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tail = "; pub const items: [0]Item = .{};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const table = @import("table.zig");
+        \\fn list() []const api.Cpu.Feature { return &table.items; }
+        \\export fn start() usize { return list().len; }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Cpu = struct {
+        \\    pub const Feature = struct { name: []const u8, other: ?[:0]const u8 };
+        \\    pub const Model = struct { name: []const u8, other: ?[:0]const u8 };
+        \\};
+        },
+        .{ .path = "table.zig", .bytes = "const api = @import(\"api.zig\"); const Item = api.Cpu.Feature" ++ tail },
+    };
+    try helpers.checkFiles(&s, &files, "start", 0);
+    files[2].bytes = "const api = @import(\"api.zig\"); const Item = api.Cpu.Model" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "named record addresses share storage across callers and follow initializer edits" {
     var s = Session.init(gpa);
     defer s.deinit();
