@@ -6745,15 +6745,14 @@ pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, ar
             continue;
         }
         if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
-        arg.* = if (param.ty.ref == .comptime_int_type)
-            .{ .literal = try p.integer(ref) }
-        else
-            try p.scalarArgument(try callee.typeValue(param.ty.ref).scalar(), ref);
+        arg.* = try p.scalarArgument(callee.typeValue(param.ty.ref), ref);
     }
     return result_factory;
 }
 
-fn scalarArgument(p: *const Program, ty: Scalar, ref: Inst.Ref) !Argument {
+fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument {
+    if (target.is(.comptime_int_type)) return .{ .literal = try p.integer(ref) };
+    const ty = try target.scalar();
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
@@ -6834,8 +6833,8 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
         } else {
             if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
             const ty = switch (param.ty) {
-                .parameter => |i| if (args[i] == .type_arg) try args[i].type_arg.scalar() else return null,
-                .ref => |ty| try callee.typeValue(ty).scalar(),
+                .parameter => |i| if (args[i] == .type_arg) args[i].type_arg else return null,
+                .ref => |ty| callee.typeValue(ty),
                 else => return null,
             };
             arg.* = try p.scalarArgument(ty, ref);

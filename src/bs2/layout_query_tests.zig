@@ -184,6 +184,45 @@ test "sibling factory array dimensions use each call's captured integer" {
     try tests.checkSource(&s, head ++ "1" ++ tail, "start", 28);
 }
 
+test "sibling field factories accept comptime_int dimensions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct {
+        \\    a: Row(1),
+        \\    b: Row(20),
+        \\    fn Row(comptime n: comptime_int) type {
+        \\        return struct { data: [n]u16 };
+        \\    }
+        \\};
+        \\export fn start() u8 { return @sizeOf(Pair); }
+    , "start", 42);
+}
+
+test "sibling field factories resolve captured integer aliases beside tagged slice arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Data = union(enum) { empty, views: [3][]const u8 };
+        \\const Pair = struct {
+        \\    a: Row(8),
+        \\    b: Row(9),
+        \\    fn Row(comptime bits: comptime_int) type {
+        \\        return struct {
+        \\            index: @This().Index,
+        \\            data: Data,
+        \\            pad: [7]u8,
+        \\            const Index = @Int(.unsigned, bits);
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 { return @sizeOf(Pair); }
+    ;
+    // Three slices and the padded tag occupy 56 bytes. Only the second
+    // index crosses the next eight-byte boundary with the seven-byte pad.
+    try tests.checkSource(&s, source, "start", 64 + 72);
+}
+
 test "layout diagnostics count tail padding and the Debug union tag before narrowing" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

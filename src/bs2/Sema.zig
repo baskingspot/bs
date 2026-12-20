@@ -51896,8 +51896,17 @@ const PointerLayout = struct {
                 break :blk Program.ErrorSet.layout;
             } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .array_type) blk: {
                 const array = try p.arrayType(ref);
-                if (array.elem_type != .u8_type) return error.UnsupportedSignature;
                 const len = try fieldDimension(s, file, walk.container, array.len, depth, reached);
+                if (try variantPointerType(p, array.elem_type)) |ptr| {
+                    if (!ptr.passing.isSlice() or ptr.elem != .u8_type) return error.UnsupportedSignature;
+                    const storage_layout = try (try LayoutQuery.pointerShape(true, false)).layout.array(len);
+                    borrows = true;
+                    only_byte_views = false;
+                    only_const_views = false;
+                    if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                    break :blk storage_layout;
+                }
+                if (array.elem_type != .u8_type) return error.UnsupportedSignature;
                 const bytes = try Program.Element.byte.layout().array(len);
                 if (variants) |items| try items[seen.count() - 1].resolve(arena, .{ .array = .{ .elem = .byte, .len = bytes.size } });
                 break :blk bytes;
@@ -53121,7 +53130,7 @@ const PointerLayout = struct {
 
     // A sibling factory's declaration isn't a file-level symbol. Bind its
     // parameters by ZIR identity, and keep the layout local to this call.
-    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, view: *?*const Program.Record, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn siblingFactoryLayout(s: *Sema, ns: Files.Namespace, ref: Inst.Ref, field: *Field, use: enum { direct, element }, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const scope, const member, const call = try siblingCall(p, ns.container, ref) orelse return null;
@@ -53143,15 +53152,39 @@ const PointerLayout = struct {
         instance.* = .init(.{ .local = .{ .source = decl.source(), .prefix = decl.symbol } }, owner, info.param_body[0..args.len], args);
         const child: Files.Namespace = .init(ns.file, owner, null);
         const layout = try factoryFields(s, child, instance, reached);
-        // An extent alone cannot describe embedded borrows.
+        // Array storage is copied as plain bytes. A direct field can retain
+        // the specialized record so borrow checks see union payloads.
+        var tagged = false;
         for (layout.fields) |part| switch (part.value) {
             .scalar => {},
             .array => |a| if (a.elem != .scalar) return error.UnsupportedSignature,
+            .tagged => {
+                if (use == .element or field.raw.align_body != null or field.raw.default_body != null) return error.UnsupportedSignature;
+                tagged = true;
+            },
             else => return error.UnsupportedSignature,
         };
-        view.* = try layout.materialize(s, child, .value);
-        instance.record = view.*;
+        const record = try layout.materialize(s, child, .value);
+        instance.record = record;
+        if (use == .element) field.element_view = record else field.array_view = record;
+        if (tagged) field.value = .{ .record = record };
         return layout.layout;
+    }
+
+    fn factoryInteger(q: LayoutQuery, ref: Inst.Ref, depth: u32) !?Int {
+        const p = &q.file.program;
+        const walk = q.scalar.?.walk;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.readLexical(&p.zir, ref, null, &fields) catch return null;
+        if (path.fields.len != 0) return null;
+        const index = try namespace.siblingDecl(&p.zir, walk.container, path) orelse return null;
+        const decl = p.zir.getDeclaration(index);
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        const root = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(root) != .reify_int) return null;
+        const value = try q.sema.resolveScalar(.{ .file = q.file, .owner = walk.owner(), .index = null, .decl = decl }, walk, depth + 1);
+        if (value != .type_value) return error.TypeMismatch;
+        return try value.type_value.integer();
     }
 
     fn compute(s: *Sema, ns: Files.Namespace, depth: u32, factory: ?*Program.Factory) anyerror!PointerLayout {
@@ -53199,14 +53232,18 @@ const PointerLayout = struct {
                 _ = try specializedLayout(s, file, walk.container, body, call, .{ .member = .{ .name = name, .record = &record } }, &reached) orelse return error.UnsupportedSignature;
                 break :projection record;
             } else null;
-            if (projected) |record| {
+            const integer = if (factory != null and order == .auto and (tag == .decl_val or tag == .field_ptr_load)) try factoryInteger(q, f.ty, depth) else null;
+            if (integer) |int| {
+                layout.* = integerLayout(s, int);
+                if (int.bits() <= 64) field.value = .{ .scalar = .{ .integer = int } };
+            } else if (projected) |record| {
                 field.value = .{ .record = record };
                 layout.* = record.layout;
             } else if (tag == .field_call or tag == .call) {
                 const specialized = if (order != .auto) null else if (tag == .field_call)
                     try specializedLayout(s, file, walk.container, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
                 else
-                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), &field.array_view, &reached);
+                    try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
                     field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                     break :blk field.factory.?.layout;
@@ -53262,7 +53299,7 @@ const PointerLayout = struct {
                     layout.* = try elem.layout().array(len);
                 } else {
                     // An undefined array of named elements needs only its extent.
-                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, &field.element_view, &reached);
+                    const specialized = try siblingFactoryLayout(s, ns, array.elem_type, field, .element, &reached);
                     const elem = specialized orelse try storage(s, file, scope, array.elem_type, null, depth + 1, &reached);
                     layout.* = try elem.array(len);
                     field.array_len = len;
