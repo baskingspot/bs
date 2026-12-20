@@ -306,6 +306,10 @@ pub const Decl = struct {
                 try name.writer.print("!e{d}:", .{set.members.len});
                 for (set.members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
             },
+            .explicit_error_record => |r| {
+                try name.writer.print("!r{d}:{s}{d}:", .{ r.symbol.len, r.symbol, r.elem.errors.members.len });
+                for (r.elem.errors.members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
+            },
             .union_arg => |u| {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
                 switch (u.payload) {

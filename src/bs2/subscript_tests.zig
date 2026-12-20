@@ -57,6 +57,39 @@ test "undefined error union arrays use the aligned record stride" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "factory slice parameters preserve the error set and record payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Entry = lib.Entry;
+        \\const Other = struct { word: u64 };
+        \\export fn start() usize {
+        \\    var items: [3]Entry.Failure!Entry = undefined;
+        \\    const q = lib.Queue(
+    ;
+    const tail = ").init(&items); return q.bytes.len; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "Entry.Failure!Entry" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Entry = struct { word: u64, pub const Failure = error{Closed, Full}; };
+        \\pub fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        bytes: []u8,
+        \\        pub fn init(buffer: []Elem) @This() { return .{ .bytes = @ptrCast(buffer) }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[0].bytes = root ++ "error{Full, Closed}!Entry" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 48);
+    inline for (.{ "error{Full, Empty}!Entry", "Entry.Failure!Other" }) |ty| {
+        files[0].bytes = root ++ ty ++ tail;
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    }
+}
+
 test "a method lends an array of sibling records to a slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2620,7 +2620,17 @@ pub const Element = union(enum) {
 
     pub const ConstIndirect = struct { record: *const Record, depth: u8, writable: bool };
     pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
-    pub const ErrorRecord = struct { payload: *const Record, storage: Layout.ErrorUnion, errors: ErrorSet };
+    pub const ErrorRecord = struct {
+        payload: *const Record,
+        storage: Layout.ErrorUnion,
+        errors: ErrorSet,
+
+        pub fn create(arena: Allocator, payload: *const Record, errors: ErrorSet) !*const ErrorRecord {
+            const info = try arena.create(ErrorRecord);
+            info.* = .{ .payload = payload, .storage = try Layout.errorUnion(payload.layout, ErrorSet.layout), .errors = errors };
+            return info;
+        }
+    };
     pub const OptionalAddress = struct {
         identity: *const Inst.Data,
         passing: pointer.Passing,
@@ -5328,6 +5338,7 @@ pub const Argument = union(enum) {
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
+    explicit_error_record: struct { symbol: []const u8, elem: *const Element.ErrorRecord },
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
@@ -5464,6 +5475,7 @@ pub const Argument = union(enum) {
             .factory_type => |e| b == .factory_type and std.mem.eql(u8, e.prefix, b.factory_type.prefix),
             .inferred_error_void => |u| b == .inferred_error_void and u.file == b.inferred_error_void.file and u.func == b.inferred_error_void.func,
             .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
+            .explicit_error_record => |r| b == .explicit_error_record and std.mem.eql(u8, r.symbol, b.explicit_error_record.symbol) and r.elem.errors.explicit().eql(b.explicit_error_record.elem.errors.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .many_payload => |ptr| b == .many_payload and switch (ptr) {
@@ -5555,7 +5567,7 @@ pub const Argument = union(enum) {
     pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
-            if (arg.* == .inline_enum or arg.* == .factory_type) return error.UnsupportedSignature;
+            if (arg.* == .inline_enum or arg.* == .factory_type or arg.* == .explicit_error_record) return error.UnsupportedSignature;
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .record_pointer_type and !arg.record_pointer_type.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
@@ -6117,6 +6129,7 @@ pub const Factory = struct {
             }
         }
         if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+            if (arg == .explicit_error_record) return .{ .slice = .{ .elem = .{ .error_record = arg.explicit_error_record.elem }, .passing = ptr.passing } };
             if (arg == .record_type) return .{ .slice = .{ .elem = .{ .record = arg.record_type.record }, .passing = ptr.passing } };
             if (arg == .inline_enum) return .{ .slice = .{ .elem = .{ .enumeration = arg.inline_enum }, .passing = ptr.passing } };
             if (arg == .inline_union or (arg == .inline_struct and arg.inline_struct == .declared)) {
@@ -7056,7 +7069,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_error_void, .explicit_error_void, .factory_type, .partial_vector => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type, .partial_vector => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -7216,7 +7229,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, error_record: *const Element.ErrorRecord, enumeration: *const Enum, incomplete: ?*const Inst.Data, address: extern struct { passing: u8, optional: bool }, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -7242,6 +7255,7 @@ pub const Signature = struct {
     type_slices: std.bit_set.Static(max_parameters),
     enum_slices: std.bit_set.Static(max_parameters),
     union_slices: std.bit_set.Static(max_parameters),
+    error_record_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
     optional_descriptors: std.bit_set.Static(max_parameters),
     slice_tables: std.bit_set.Static(max_parameters),
@@ -7343,6 +7357,7 @@ pub const Signature = struct {
             .type_slices = .empty,
             .enum_slices = .empty,
             .union_slices = .empty,
+            .error_record_slices = .empty,
             .nested_slices = .empty,
             .optional_descriptors = .empty,
             .slice_tables = .empty,
@@ -8990,7 +9005,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .factory_type => false,
+            .array_arg, .vector_array_arg, .partial_vector, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record, .factory_type => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
@@ -9043,6 +9058,11 @@ pub const Signature = struct {
         if (elem == .union_storage) {
             sig.union_slices.set(index);
             sig.aggregate_info[index] = .{ .union_storage = elem.union_storage };
+            return;
+        }
+        if (elem == .error_record) {
+            sig.error_record_slices.set(index);
+            sig.aggregate_info[index] = .{ .error_record = elem.error_record };
             return;
         }
         if (elem == .address) {
@@ -9115,6 +9135,7 @@ pub const Signature = struct {
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.enum_slices.isSet(index)) return .{ .elem = .{ .enumeration = sig.aggregate_info[index].enumeration }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
+        if (sig.error_record_slices.isSet(index)) return .{ .elem = .{ .error_record = sig.aggregate_info[index].error_record }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{
                 .child = if (sig.slice_tables.isSet(index))

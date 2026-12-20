@@ -8157,7 +8157,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_enum => |ty| .{ .enum_type = ty },
             .factory_type => |e| .{ .factory = e },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void => unreachable, // Only factory captures.
+            .array_arg, .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void, .explicit_error_record => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -11040,13 +11040,7 @@ const LayoutQuery = struct {
             if (q.file == q.sema.file) if (try q.sema.unionTarget(ref)) |target| {
                 if (target.ty != .error_record or target.ty.error_record.wrapper != .plain) return error.UnsupportedSignature;
                 const r = target.ty.error_record;
-                const info = try q.sema.symbols.create(Program.Element.ErrorRecord);
-                info.* = .{
-                    .payload = r.payload,
-                    .storage = try Layout.errorUnion(r.payload.layout, Program.ErrorSet.layout),
-                    .errors = r.errors orelse return error.UnsupportedSignature,
-                };
-                return .{ .error_record = info };
+                return .{ .error_record = try Program.Element.ErrorRecord.create(q.sema.symbols, r.payload, r.errors orelse return error.UnsupportedSignature) };
             };
             if (ref.toIndex()) |i| if (q.file == q.sema.file and p.tag(i) == .optional_type) {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
@@ -37487,11 +37481,14 @@ const PointerCast = struct {
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
-            .struct_init_field_type => if (target.elem != .enumeration) return error.UnsupportedExpression,
+            .struct_init_field_type => if (!target.passing.isSlice() and target.elem != .enumeration) return error.UnsupportedExpression,
             .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC() and target.elem != .enumeration) {
-                if (!target.passing.isMany()) return error.UnsupportedExpression;
                 const dest = try s.resultLocationPtr(cast.dest.toIndex().?);
-                if (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression) != .field_ptr) return error.UnsupportedExpression;
+                switch (s.file.program.tag(dest.toIndex() orelse return error.UnsupportedExpression)) {
+                    .field_ptr => if (!target.passing.isMany()) return error.UnsupportedExpression,
+                    .struct_init_field_ptr => if (!target.passing.isSlice()) return error.UnsupportedExpression,
+                    else => return error.UnsupportedExpression,
+                }
             },
             else => return error.UnsupportedExpression,
         }
@@ -70040,6 +70037,21 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
 fn inlineTypeArgument(s: *Sema, ty: Local, saved: **const Local) !Program.Argument {
     const local = try s.arena.create(Local);
     local.* = ty;
+    // A payload's ZIR reference belongs to the caller. Resolve it before an
+    // imported factory captures the argument in its own file.
+    if (ty == .error_union_type) {
+        const value = ty.error_union_type.payload.*;
+        if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() != null) {
+            const ref = value.type_value.ref;
+            if (try s.contextRecordType(ref) orelse try s.tryImportRecord(ref)) |record| {
+                if (try s.recordTypeArgument(record)) |arg| {
+                    const payload = try s.arena.create(Local);
+                    payload.* = .{ .record_type = arg };
+                    local.error_union_type.payload = payload;
+                }
+            }
+        }
+    }
     saved.* = local;
     return .inline_local;
 }
@@ -80885,11 +80897,16 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
 fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
     if (local == .error_union_type) {
         const eu = local.error_union_type;
-        if (eu.payload.* != .type_value or !eu.payload.type_value.is(.void_type)) return error.UnsupportedSignature;
+        const is_void = eu.payload.* == .type_value and eu.payload.type_value.is(.void_type);
         if (eu.set == .explicit) {
             const set = try eu.set.explicit.sorted(s.symbols);
-            return .{ .explicit_error_void = .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} } };
+            const errors = closedSet(set) orelse return error.UnsupportedSignature;
+            if (is_void) return .{ .explicit_error_void = errors };
+            if (eu.payload.* != .record_type) return error.UnsupportedSignature;
+            const ty = eu.payload.record_type;
+            return .{ .explicit_error_record = .{ .symbol = ty.symbol, .elem = try Program.Element.ErrorRecord.create(s.symbols, ty.record, errors) } };
         }
+        if (!is_void) return error.UnsupportedSignature;
         const source = eu.set.inferred;
         const decl = if (source.prototype.generic() or source.decl.instance.len != 0) null else blk: {
             const d = try s.symbols.create(Files.Decl);
@@ -80911,7 +80928,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
+        .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_record => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .array_pointer, .vector => {},
@@ -82511,7 +82528,7 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     // Substituting the same declaration in two methods can allocate two layouts.
     if (src == .record and elem == .record and (!writable or mutable) and src.record.sameType(elem.record)) return;
     if (src == .enumeration and elem == .enumeration and (!writable or mutable) and src.enumeration.sameType(elem.enumeration)) return;
-    if ((src == .union_storage or src == .packed_record) and (!writable or mutable) and src.same(elem)) return;
+    if ((src == .union_storage or src == .packed_record or src == .error_record) and (!writable or mutable) and src.same(elem)) return;
     // Only a read-only outer view can weaken child alignment, add const or drop a sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
