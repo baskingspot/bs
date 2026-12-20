@@ -22065,6 +22065,7 @@ pub const NamedParams = struct {
     pub fn siblingFieldRecord(params: *NamedParams, outer: *const Program.Factory, name: []const u8) anyerror!?*const Program.Record {
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;
+        if (try p.isThisAlias(member)) return outer.record orelse error.UnsupportedSignature;
         if (try Program.Factory.memberInitializer(p, member)) |init_inst| {
             if (Program.generic.captureSlot(p.zir, init_inst)) |slot| switch (namespace.captures(&p.zir, outer.owner)[slot].tag) {
                 .instruction, .instruction_load, .nested => return Program.Factory.resultRecord(try outer.capture(p, slot), params),

@@ -6290,6 +6290,31 @@ test "a queued factory method takes an anonymous record by value and tracks its 
     try tests.checkFiles(&s, &files, "start", 26);
 }
 
+test "anonymous method result captures the specialized receiver type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Group(comptime n: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        bytes: [n]u8,
+        \\        fn pair(self: Self, comptime k: u32) struct { item: Self, count: u32 } {
+        \\            return .{ .item = self, .count = k };
+        \\        }
+        \\    };
+        \\}
+        \\const Row = Group(3);
+        \\const Long = Group(5);
+        \\export fn start() u32 {
+        \\    const r = Row{ .bytes = .{ 1, 2, 10 } };
+        \\    const l = Long{ .bytes = .{ 3, 4, 5, 6, 22 } };
+        \\    const a = r.pair(7);
+        \\    const b = l.pair(3);
+        \\    return a.item.bytes[2] + a.count + b.item.bytes[4] + b.count;
+        \\}
+    , "start", 42);
+}
+
 test "pop forwards the anonymous record returned by a factory getter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
