@@ -40449,15 +40449,20 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             if (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) != .param) return error.UnsupportedBody;
             s.retention.stores_descriptor = true;
         } else {
-            if (s.evaluation.depth != 0 or s.query_depth != 0 or s.caller.decl.linkage == .@"export") return error.UnsupportedBody;
             const table = slot.table orelse return error.UnsupportedBody;
             const base = std.math.cast(ir.Ref, @backingInt(table)) orelse return error.UnsupportedBody;
-            switch (s.values.items[base].kind) {
+            if (s.query_depth != 0 or s.caller.decl.linkage == .@"export") return error.UnsupportedBody;
+            const origin = s.values.items[base].kind;
+            if (s.evaluation.depth != 0) {
+                // Expanded calls share the interpreter frame. Only its own
+                // allocations are private; freezing checks any escaping strings.
+                if (s.inline_parent == null or origin != .alloc) return error.UnsupportedBody;
+            } else switch (origin) {
                 // A table returned directly, through a result slot or by an
                 // inlined branch can publish its children to another frame.
                 .call, .load, .merge => {
                     if (slot.local_storage) return error.UnsupportedBody;
-                    if (seq.table != null and s.values.items[base].kind != .load) return error.UnsupportedBody;
+                    if (seq.table != null and origin != .load) return error.UnsupportedBody;
                     s.retention.stores_descriptor = true;
                 },
                 // Require the caller to supply private storage at this ABI slot.

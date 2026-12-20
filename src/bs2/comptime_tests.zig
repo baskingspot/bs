@@ -751,6 +751,33 @@ test "a returning comptime block stores and indexes slice descriptors" {
     , "start", 42);
 }
 
+test "an expanded helper fills a comptime descriptor table across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct { []const u8, u8 };
+        \\fn fill(rows: anytype, out: [][]const u8) void {
+        \\    for (rows, 0..) |row, i| out[i] = row.@"0";
+        \\}
+        \\inline fn select(comptime rows: anytype) u8 {
+        \\    comptime {
+        \\        var out: [rows.len][]const u8 = undefined;
+        \\        fill(rows, &out);
+        \\        return out[1][1];
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ "red", 1 }, .{ "b
+    ;
+    const tail =
+        \\", 2 } };
+        \\    return select(rows);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "!" ++ tail, "start", 33);
+}
+
 test "a comptime tuple length does not capture the runtime fields" {
     var s = Session.init(gpa);
     defer s.deinit();
