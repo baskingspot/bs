@@ -59,6 +59,25 @@ test "factory methods take mutable and const pointers to a sibling record" {
     , "start", 514);
 }
 
+test "aligned pointer parameter follows a sibling import across declaring file edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Wire = struct {
+        \\    const Header = @import("data.zig").Header;
+        \\    fn read(h: *align(4) Header) u32 { return h.n; }
+        \\};
+        \\export fn start() u32 {
+        \\    var h = @import("data.zig").Header{ .n = 23, .x = 5 };
+        \\    return Wire.read(&h);
+        \\}
+    };
+    var data: Session.Source = .{ .path = "data.zig", .bytes = "pub const Header = extern struct { n: u32, x: u8 };" };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 23);
+    data.bytes = "pub const Header = extern struct { x: u32, n: u32 };";
+    try tests.checkFiles(&s, &.{ root, data }, "start", 23);
+}
+
 test "specialized function takes a pointer to a fixed array of records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

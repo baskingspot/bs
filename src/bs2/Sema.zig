@@ -21735,7 +21735,11 @@ pub const NamedParams = struct {
         } else try names.read(&params.file.program.zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const ns = s.files.bind(.alias, s.arena, params.file, target, &reached, &origin) catch |err| switch (err) {
+        const lexical = if (role == .pointer and params.enclosing != null) blk: {
+            const owner = &params.file.program;
+            break :blk try namespace.lexicalScope(&owner.zir, &owner.decls, params.enclosing.?.owner, target);
+        } else null;
+        const ns = s.files.bindScoped(.alias, s.arena, params.file, lexical, target, &reached, &origin) catch |err| switch (err) {
             error.ExpectedNamespace => return if (role == .pointer or role == .callback) try params.pointerIdentity(ref) else null,
             error.UnknownNamespace => {
                 if (role != .value or target.start != .decl or target.fields.len != 1) return err;
@@ -21776,6 +21780,9 @@ pub const NamedParams = struct {
             try s.visit(reached.items);
         } else if (params.call) |call| {
             try call.appendSlice(s.arena, reached.items);
+        } else if (lexical != null) {
+            // Layout replay starts at file scope and cannot rebind a sibling alias.
+            try s.visit(reached.items);
         } else {
             try s.trackLayout(try target.clone(s.arena), s.next_order, null, .value, record, reached.items);
             s.next_order += 1;
