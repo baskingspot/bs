@@ -7589,6 +7589,39 @@ test "defer switch evaluates its operand once in cleanup order on both exits" {
     try testing.expectError(error.MissingSwitchCase, s.begin(head ++ tail, "start"));
 }
 
+test "a scoped defer selects a call or field stores on success and early error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { keep: bool, value: u8, saved: bool };
+        \\fn close(s: *State) void { s.value += 3; }
+        \\fn run(s: *State, active: bool, fail: bool) error{Stop}!void {
+        \\    if (active) {
+        \\        defer if (!s.keep) close(s) else {
+        \\            s.value += 7;
+        \\            s.saved = true;
+        \\        };
+        \\        if (fail) return error.Stop;
+        \\    }
+        \\    s.value *= 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var s = State{ .keep = false, .value = 1, .saved = false };
+        \\    run(&s, true, false) catch return 1;
+        \\    if (s.value != 8 or s.saved) return 2;
+        \\    if (run(&s, true, true)) |_| return 3 else |_| {}
+        \\    if (s.value != 11 or s.saved) return 4;
+        \\    s.keep = true;
+        \\    run(&s, true, false) catch return 5;
+        \\    if (s.value != 36 or !s.saved) return 6;
+        \\    s.saved = false;
+        \\    if (run(&s, true, true)) |_| return 7 else |_| {}
+        \\    if (!s.saved) return 8;
+        \\    return s.value;
+        \\}
+    , "start", 43);
+}
+
 test "errdefer if evaluates the guard on failure in cleanup order" {
     var s = Session.init(gpa);
     defer s.deinit();

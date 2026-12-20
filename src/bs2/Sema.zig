@@ -58014,6 +58014,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
         const f = try s.pointerField(ptr.identity, name);
         const link = f.value == .record_pointer and f.value.record_pointer.optional and !f.value.record_pointer.is_volatile;
         if (obj == .cursor and p.tag(parent) != .make_ptr_const and (intermediate or !link)) return error.UnsupportedBody;
+        if (!intermediate and f.value == .layout_only and f.field.tagged_union != null) {
+            if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .layout_only };
+        }
         if (!intermediate and f.value == .layout_only) if (try f.field.singleInteger(&f.file.program)) |single| {
             if (ptr.optional or f.field.raw.fixed) return error.TypeMismatch;
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = single };
@@ -58535,7 +58539,12 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
             return s.storePresence(ptr, child.layout, .{ .known = true });
         }
     };
-    if (try s.fieldTarget(base, false)) |field| if (field.ty == .packed_record) {
+    if (try s.fieldTarget(base, false)) |field| if (field.ty == .layout_only) {
+        const address = try s.localAt(base, 0) orelse return error.UnsupportedBody;
+        if (address != .union_slot) return error.UnsupportedBody;
+        if (address.union_slot.alignment != null) return error.UnsupportedUnionAlignment;
+        return s.initUnionElement(address.union_slot, inst, components);
+    } else if (field.ty == .packed_record) {
         return s.storePackedField(field.ptr, field.offset, field.ty.packed_record, inst.toRef(), components, 0);
     } else if (field.ty == .optional_record) {
         const child = field.ty.optional_record;
@@ -65139,8 +65148,18 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
     const action = tree.nodeData(stmt).node;
+    if (tree.fullIf(action)) |guard| {
+        if (!scopedEffect(tree, guard.ast.then_expr)) return false;
+        const other = guard.ast.else_expr.unwrap() orelse return true;
+        return scopedEffect(tree, other);
+    }
+    if (tree.nodeTag(stmt) == .@"defer" and iteration.assignment(tree, action) and
+        tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
+    return scopedEffect(tree, action);
+}
+
+fn scopedEffect(tree: Ast, action: Ast.Node.Index) bool {
     if (tree.nodeTag(action) == .@"comptime" or error_flow.callSyntax(tree, action)) return true;
-    if (tree.nodeTag(action) == .if_simple) return error_flow.callSyntax(tree, tree.ifSimple(action).ast.then_expr);
     // Ending a SysV cursor has no SSA effect to publish across a scope exit.
     const token = tree.nodeMainToken(action);
     if (tree.tokenTag(token) == .builtin and std.mem.eql(u8, tree.tokenSlice(token), "@cVaEnd")) return true;
@@ -65151,16 +65170,20 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
         return statements.len == 0 and error_flow.callSyntax(tree, call);
     }
     if (tree.blockStatements(&buf, action)) |statements| {
-        for (statements) |child| if (!error_flow.callSyntax(tree, child)) return false;
+        for (statements) |child| if (!error_flow.callSyntax(tree, child) and !scopedStore(tree, child)) return false;
         return true;
     }
     if (discardRhs(tree, action)) |rhs| {
         const call = if (tree.nodeTag(rhs) == .unwrap_optional) tree.nodeData(rhs).node_and_token[0] else rhs;
         return error_flow.callSyntax(tree, call);
     }
+    return scopedStore(tree, action);
+}
+
+fn scopedStore(tree: Ast, action: Ast.Node.Index) bool {
     if (!iteration.assignment(tree, action)) return false;
     const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
-    return lhs == .field_access or lhs == .array_access or (tree.nodeTag(stmt) == .@"defer" and lhs == .identifier);
+    return lhs == .field_access or lhs == .array_access;
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {

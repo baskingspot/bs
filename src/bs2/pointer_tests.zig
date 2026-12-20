@@ -4334,6 +4334,33 @@ test "nested enum stores through an incomplete pointer keep the field's type and
     , "start"));
 }
 
+test "a pointer initializes a record payload in an inline union field" {
+    const source =
+        \\const Item = struct { n: u32 };
+        \\const State = struct { pad: i96, choice: union { other: u64, item: Item } };
+        \\fn edit(p: *State) u32 {
+        \\    const item = Item{ .n = 42 };
+        \\    p.choice = .{ .item = item };
+        \\    return p.choice.item.n;
+        \\}
+        \\const Ops = struct { f: *const fn (*State) u32 };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    const State = struct { pad: i96, choice: union { other: u64, item: struct { n: u32 } } };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    try mem.store(ptr, 8, 29);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual(29, try mem.load(ptr, 8));
+}
+
 test "an incomplete pointer stores a selected tagged union field" {
     const source =
         \\const Mode = union(enum) { off, on, unavailable: noreturn };
