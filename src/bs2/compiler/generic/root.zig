@@ -483,9 +483,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             const vector = body[body.len - 2];
             if (try operand(zir, func, body[body.len - 1]) != vector.toRef()) return error.UnsupportedSignature;
             const args = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(vector)].pl_node.payload_index).data;
+            const lengths: Inst.Bin = if (args.lhs.toIndex()) |len| switch (tags[@backingInt(len)]) {
+                .add, .sub, .mul => zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(len)].pl_node.payload_index).data,
+                else => args,
+            } else args;
             for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
-                .decl_ref, .decl_val, .field_ptr, .dbg_stmt, .int, .int_type => {},
-                .call, .field_call => if (i.toRef() != args.rhs) return error.UnsupportedSignature,
+                .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .dbg_stmt, .int, .int_type => {},
+                .add, .sub, .mul => if (i.toRef() != args.lhs) return error.UnsupportedSignature,
+                .call, .field_call => if (i.toRef() != args.rhs and i.toRef() != lengths.lhs and i.toRef() != lengths.rhs) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
             break :result .{ .ref = vector.toRef() };

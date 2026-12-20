@@ -3469,6 +3469,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             return s.finish(.qword);
         }
         if (block_value != null and value == .union_slot) break :blk .{ .union_slot = value.union_slot };
+        if (block_value != null and (value == .int_vector or value == .float_vector or value == .bool_lanes))
+            break :blk .{ .inline_vector = value };
         if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
             if (block_value != null and seq.array_ptr and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
@@ -21972,6 +21974,15 @@ const NamedParams = struct {
             else
                 last;
             if (isTypeQuery(p, query)) {
+                // Bare peers need only the parameters' shapes. Leave computed
+                // operands to typeQuery, which checks their expression bodies.
+                if (last == query and p.tag(query) == .extended) peers: {
+                    const arg = call.typeArgument(p.zir, i) catch break :peers;
+                    if (arg == .peers) if (try vectorPeerResult(null, instance, arg.peers)) |v| {
+                        try child.locals.put(child.arena, query.toRef(), .{ .type_value = .{ .vector = v } });
+                        continue;
+                    };
+                }
                 const ty = if (p.tag(query) == .typeof_builtin and p.blockBody(query).len == 1)
                     try params.inferredType(child, instance, try Program.generic.typeOfParameter(p.zir, query, call.params))
                 else
@@ -28252,7 +28263,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .type_slot) return .{ .type_id = try s.wordAt(base.type_slot, 0) };
             if (base != .sequence or !base.sequence.array_ptr) return s.invalidProjection(i, operand, base, error.TypeMismatch);
             const seq = base.sequence;
-            if (seq.elem == .row or seq.elem == .record) return s.arrayCopy(seq);
+            if (seq.elem == .row or seq.elem == .record or seq.elem == .vector) return s.arrayCopy(seq);
             if (seq.elem != .scalar) return error.TypeMismatch;
             if (seq.writer == .none) if (try s.staticAddress(seq.ptr)) |addr| {
                 const storage = s.values.items[addr.base].kind;
@@ -29156,10 +29167,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                             return .{ .enum_slot = slot };
                         }
                     }
-                    if (source == .sequence and source.sequence.elem == .record) if (one.child.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+                    if (source == .sequence and (source.sequence.elem == .record or source.sequence.elem == .vector)) if (one.child.toIndex()) |idx| if (p.tag(idx) == .array_type) {
                         if (one.is_volatile or one.allow_zero) return error.UnsupportedSignature;
                         const array = try p.arrayType(one.child);
-                        const elem = try s.recordElement(array.elem_type);
+                        const elem = if (source.sequence.elem == .vector) try types.element(array.elem_type) else try s.recordElement(array.elem_type);
                         const len = std.math.cast(u32, try types.length(array.len, depth)) orelse return error.Overflow;
                         return .{ .sequence = try ptr.aggregateArray(s, ref, source, elem, len, one.writable, one.alignment) };
                     };
@@ -30453,7 +30464,7 @@ fn shuffleVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
 
 fn shuffleOperand(s: *Sema, ref: Inst.Ref, lane: Program.Scalar, depth: u32) !?Local {
     if (ref == .undef) return null;
-    const value = try s.infer(ref, depth, null);
+    const value = try s.booleanVectorOperand(try s.infer(ref, depth, null));
     const len = try s.operandLen(value);
     if (len == 0 or len > max_vector_lanes) return error.UnsupportedVectorValue;
     const lanes = try s.coerceLanes(value, len, lane);
@@ -30504,6 +30515,25 @@ fn shuffleMask(s: *Sema, root: Inst.Index, node: Ast.Node.Index, depth: u32) ![]
         return indices;
     }
     const lane = try Program.intType(.i32_type);
+    // Keep vector-to-array coercions in lanes until the mask is complete.
+    // Concatenating through stack storage would lose the constant indices.
+    if (p.tag(root) == .array_cat and !s.locals.contains(root.toRef())) {
+        const bin = p.storeOperands(root);
+        var parts: [2][]const ?i32 = undefined;
+        for ([_]Inst.Ref{ bin.lhs, bin.rhs }, &parts) |ref, *part| {
+            const cast = breakCast(p, ref) orelse return error.UnsupportedBody;
+            if (s.locals.contains(ref)) return error.UnsupportedBody;
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const spec = try query.arraySpec(cast.dest_type);
+            if (spec.sentinel != null or !spec.elem.same(.{ .scalar = .{ .integer = lane } })) return error.TypeMismatch;
+            const value = try s.infer(cast.operand, depth + 1, null);
+            if (value != .int_vector or value.int_vector.lane != lane) return error.TypeMismatch;
+            if (value.int_vector.refs.len != spec.len) return error.ArrayLengthMismatch;
+            part.* = try s.maskIndices(value.int_vector.refs, lane);
+        }
+        if (parts[0].len + parts[1].len > max_vector_lanes) return error.UnsupportedVectorValue;
+        return std.mem.concat(s.arena, ?i32, &parts);
+    }
     // std.simd.repeat computes its shuffle indices as iota % @splat(len).
     if (p.tag(root) == .mod_rem and !s.locals.contains(root.toRef())) {
         const bin = p.storeOperands(root);
@@ -30542,8 +30572,12 @@ fn shuffleMask(s: *Sema, root: Inst.Index, node: Ast.Node.Index, depth: u32) ![]
         return indices;
     }
     if (mask != .int_vector or mask.int_vector.lane != lane) return error.TypeMismatch;
-    const indices = try s.arena.alloc(?i32, mask.int_vector.refs.len);
-    for (indices, mask.int_vector.refs) |*r, ref| r.* = @intCast(s.knownInt(.typed(lane, ref)) orelse return error.RuntimeArgument);
+    return s.maskIndices(mask.int_vector.refs, lane);
+}
+
+fn maskIndices(s: *Sema, refs: []const ir.Ref, lane: Int) ![]const ?i32 {
+    const indices = try s.arena.alloc(?i32, refs.len);
+    for (indices, refs) |*r, ref| r.* = @intCast(s.knownInt(.typed(lane, ref)) orelse return error.RuntimeArgument);
     return indices;
 }
 
@@ -37304,6 +37338,8 @@ const PointerCast = struct {
         if (cast.flags.volatile_cast) return error.UnsupportedExpression;
         if (elem == .row) {
             if (src != .row and (src != .scalar or src.scalar != .integer)) return error.UnsupportedExpression;
+        } else if (elem == .vector) {
+            if (!src.same(elem)) return error.TypeMismatch;
         } else {
             if (src != .record or elem != .record) return error.TypeMismatch;
             if (src.record.kind != .@"extern" or elem.record.kind != .@"extern" or src.record.hasBorrow(.any)) return error.UnsupportedExpression;
@@ -37784,6 +37820,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     const elem = target.elem;
     switch (elem) {
         .scalar, .row, .record, .record_address, .packed_record, .slice, .enumeration, .address => {},
+        .vector => if (source != .sequence or !source.sequence.array_ptr or !source.sequence.elem.same(elem)) return error.UnsupportedExpression,
         .union_storage => |u| if (u.tagged) |tagged| {
             const local = switch (source) {
                 .sequence => |seq| if (mode.isSlice() and seq.elem.same(.byte)) seq.local_storage else return error.UnsupportedExpression,
@@ -38994,6 +39031,18 @@ fn checkArraySpec(s: *Sema, spec: LayoutQuery.ArraySpec, input: Local) !Local {
     if (value == .tuple or value == .tuple_storage) {
         const len = tupleLen(value);
         if (spec.len != len) return error.ArrayLengthMismatch;
+        if (spec.elem == .vector and spec.sentinel == null) {
+            const v = spec.elem.vector;
+            const seq = try s.arrayStorage(spec.elem, len, null);
+            for (0..len) |index| {
+                const item = try s.tupleElement(value, index);
+                const dst = try s.fieldPtr(seq.ptr, @intCast(index * spec.elem.layout().size));
+                if (v.lane.child().is(.bool_type)) {
+                    try s.storeBoolField(dst, v.len, item);
+                } else try s.storeVector(try s.vectorSlots(dst, v), item);
+            }
+            return .{ .sequence = seq };
+        }
         if (spec.elem != .scalar) return error.UnsupportedExpression;
         const elem = spec.elem.scalar;
         const seq = try s.arrayStorage(spec.elem, len, spec.sentinel);
@@ -72635,16 +72684,17 @@ fn bindInteger(s: *Sema, n: Number, ty: ?Int) !Program.Argument {
     return .{ .wide_int = .{ .ty = to, .number = n.small } };
 }
 
-fn vectorPeerResult(sig: *const Program.Signature, query: Program.generic.Peers) !?Program.Vector {
+fn vectorPeerResult(sig: ?*const Program.Signature, instance: []const Program.Argument, query: Program.generic.Peers) !?Program.Vector {
     var it = query;
     var vectors: VectorPeers = .{};
     var other = false;
     while (it.next()) |i| {
-        if (sig.vector_lens[i] != 0) {
-            try vectors.add(sig.vector_lens[i], sig.scalars[i].peer());
+        if (i >= instance.len) return error.UnsupportedSignature;
+        if (sig) |placed| if (placed.vector_lens[i] != 0) {
+            try vectors.add(placed.vector_lens[i], placed.scalars[i].peer());
             continue;
-        }
-        switch (sig.instance[i]) {
+        };
+        switch (instance[i]) {
             .inferred_vector => |v| try vectors.add(v.len, (try v.lane.child().scalar()).peer()),
             .inline_vector => |v| switch (v) {
                 .float => |x| try vectors.add(@intCast(x.refs.len), .{ .float = x.width }),
@@ -79022,7 +79072,7 @@ const ArgumentBinding = struct {
         if (value == .sequence) {
             var seq = value.sequence;
             if (!seq.array and !seq.array_ptr) seq.elem = try s.sliceElement(seq.elem);
-            if (InlineArrayType.deferred(s, value) != null or InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address) or
+            if (InlineArrayType.deferred(s, value) != null or InlineArrayType.accepts(value) or (value.arrayValue() and (seq.elem == .address or seq.elem == .vector)) or
                 (seq.array_ptr and seq.elem == .record and seq.sentinel == null))
             {
                 return named.inlineArray(index, arg, value, frame);
@@ -80309,16 +80359,21 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             named.vector_result = v;
             break :result .vector;
         }
-        if (g.result == .peers) if (try vectorPeerResult(&sig, g.result.peers)) |v| {
+        if (g.result == .peers) if (try vectorPeerResult(&sig, instance, g.result.peers)) |v| {
             named.vector_result = v;
             inline_only = true;
             break :result .inline_vector;
         };
         if (g.result == .type_of) {
             const index = g.result.type_of;
-            if (instance[index] == .inferred_vector or sig.vector_lens[index] != 0) {
-                named.vector_result = if (instance[index] == .inferred_vector)
-                    instance[index].inferred_vector
+            const vector_arg = switch (instance[index]) {
+                .inferred_vector => true,
+                .inline_vector => |v| v == .small or v == .boolean,
+                else => false,
+            };
+            if (vector_arg or sig.vector_lens[index] != 0) {
+                named.vector_result = if (vector_arg)
+                    (try named.inferredType(s, instance, index)).type_value.vector
                 else
                     (try vectorTypeValue(sig.vector_lens[index], sig.scalars[index])).vector;
                 inline_only = true;

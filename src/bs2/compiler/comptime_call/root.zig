@@ -260,7 +260,7 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { mask, buil
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
         .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
-        .array_type, .bit_not, .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind != .mask) return error.UnsupportedBody,
+        .array_type, .array_cat, .bit_not, .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind != .mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},

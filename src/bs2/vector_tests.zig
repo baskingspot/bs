@@ -11,6 +11,56 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector dimensions add calls on independent parameter types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) comptime_int { return @typeInfo(T).vector.len; }
+        \\fn combine(a: anytype, b: anytype) @Vector(width(@TypeOf(a)) + width(@TypeOf(b)), u8) {
+        \\    const order = @Vector(3, i32){ 1, 0, 2 };
+        \\    return @shuffle(u8, a, b, @as([1]i32, @Vector(1, i32){0}) ++ @as([3]i32, ~order));
+        \\}
+        \\export fn start() u8 {
+        \\    const v = combine(@Vector(1, u8){9}, @Vector(3, u8){2, 3, 7});
+        \\    if (v[1] != 3 or v[2] != 2) return 0;
+        \\    return v[0] + v[3];
+        \\}
+    , "start", 16);
+}
+
+test "vector peers in a computed parameter type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Lane(comptime T: type) type { return @typeInfo(T).vector.child; }
+        \\fn combine(a: anytype, b: anytype, comptime n: Lane(@TypeOf(a, b))) @TypeOf(a, b) {
+        \\    return a + b + @as(@TypeOf(a), @splat(n));
+        \\}
+        \\export fn start() u8 {
+        \\    const V = @Vector(2, u8);
+        \\    return combine(V{1, 5}, V{3, 7}, 9)[1];
+        \\}
+    , "start", 21);
+}
+
+test "vector tuple coerces to an array with padded rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first(rows: anytype) u8 { return rows[0][0]; }
+        \\fn read(rows: anytype) u8 {
+        \\    const Row = @TypeOf(rows[0]);
+        \\    const matrix = @as([rows.len]Row, rows);
+        \\    const tail = @as(*const [1]Row, @ptrCast(matrix[1..])).*;
+        \\    return matrix[0][2] + first(tail);
+        \\}
+        \\export fn start() u8 {
+        \\    const V = @Vector(3, u8);
+        \\    return read(.{ V{1, 3, 7}, V{19, 23, 29} });
+        \\}
+    , "start", 26);
+}
+
 test "nested record uses its enclosing vector alias and lane defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
