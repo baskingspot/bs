@@ -30890,6 +30890,11 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     .error_vector => |v| return s.vectorPayload(inner.result_ptr.?, v.payload),
                     .error_tagged => return s.taggedCallValue(inner),
                     .optional_union => |scalar| inner.ty = .{ .error_scalar = scalar },
+                    .error_void => if (tag != .optional_payload_unsafe) {
+                        const absent = try s.runtimeCompare(.eq, inner.value, try s.coerce(.{ .literal = 1 }, usize_type), usize_type);
+                        try s.endTrap();
+                        try s.beginElse(absent.runtime);
+                    },
                     else => unreachable,
                 }
                 inner.value = try s.unpackPayload(inner.value, inner.ty.storage());
@@ -46979,6 +46984,10 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
         },
         .indirect_optional => return error.UnsupportedBody,
+        .error_union => |eu| {
+            const dest: ErrorDestination = .{ .ptr = ptr, .base = offset, .ty = eu };
+            try dest.store(s, operand, depth);
+        },
         .optional_storage => |storage| {
             if (operand != .null_value) return error.UnsupportedBody;
             const width: ir.Width = if (storage.presence == null) .qword else .byte;
@@ -48671,7 +48680,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (init_field.result_location != .none) s.contextual_enum = .{ .target = init_field.result_location, .ty = ty };
                 try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
             },
-            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .anyerror_value, .optional_anyerror, .empty_error_record, .error_union, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| try s.initVectorAt(ptr, offset + field.offset, v, init_field.operand, stores, depth),
             .array => |a| if (init_field.operand != .undef) {
                 if (a.elem == .address) return error.UnsupportedBody;
@@ -48721,10 +48730,6 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (a.sentinel) |bits| try s.storeSentinel(dst, a.elem, a.len, bits);
             },
             .void_value => try s.checkVoidPayload(init_field.operand, depth),
-            .error_union => |eu| {
-                const dest: ErrorDestination = .{ .ptr = ptr, .base = offset + field.offset, .ty = eu };
-                try dest.store(s, init_field.operand, depth);
-            },
             .optional_records => |a| {
                 if (init_field.operand == .undef) {
                     if (a.layout.size != 0) try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = a.layout.size }, usize_type));
@@ -49741,7 +49746,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
-        if (field.ty == .slice or field.ty == .sentinel_slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_anyerror or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
+        if (field.ty == .slice or field.ty == .sentinel_slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_anyerror or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single or (field.ty == .error_union and field.ty.error_union.optional)) {
             if (!overridden) {
                 if (field.ty == .optional_context) {
                     _ = try s.storeContext(ptr, offset + field.offset, field.ty.optional_context, true, .null_value, depth);
@@ -63672,6 +63677,10 @@ const ErrorDestination = struct {
     }
 
     fn store(d: ErrorDestination, s: *Sema, operand: Inst.Ref, depth: u32) !void {
+        if (d.ty.optional) {
+            if (operand != .null_value) try s.storeVoidResult(d.ptr, d.base, d.errors(), operand, depth);
+            return s.storePresence(try s.fieldPtr(d.ptr, d.base), Program.ErrorSet.layout, .{ .known = operand != .null_value });
+        }
         const ty = try d.result();
         if (ty.indirectLayout()) |layout| {
             const storage = try Layout.errorUnion(layout, Program.ErrorSet.layout);
@@ -63684,6 +63693,15 @@ const ErrorDestination = struct {
     }
 
     fn load(d: ErrorDestination, s: *Sema) !Local {
+        if (d.ty.optional) {
+            const present = try s.optionalPresent(d.ptr, d.base + Program.ErrorSet.layout.size);
+            const status = try s.loadFieldError(d.ptr, d.base, d.ty.codes);
+            const yes = try s.endArm(try s.packPayload(status.ref));
+            try s.beginElse(present.runtime);
+            const no = try s.endArm(try s.coerce(.{ .literal = 1 }, usize_type));
+            const value = try s.merge(present.runtime, yes, no, .qword);
+            return .{ .optional_union = .{ .ty = .{ .error_void = d.errors() }, .value = value } };
+        }
         const ty = try d.result();
         const status = (try s.loadFieldError(d.ptr, d.base + d.ty.error_offset, d.ty.codes)).ref;
         const offset = d.base + d.ty.payloadOffset();

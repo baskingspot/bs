@@ -4372,6 +4372,31 @@ test "discarded nested catch only runs the next call on failure" {
     , "start", 123);
 }
 
+test "optional void error union field distinguishes absence, success and failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Work = struct { const E = error{Busy, Lost}; };
+        \\fn finish(fail: bool) Work.E!void { if (fail) return error.Lost; }
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        n: usize,
+        \\        result: ?Work.E!void,
+        \\        fn run(self: *@This(), fail: bool) void { self.result = finish(fail); }
+        \\    };
+        \\    var s: S = .{ .n = 17, .result = null };
+        \\    if (s.result != null) return 1;
+        \\    s.run(false);
+        \\    s.result.? catch return 2;
+        \\    s.result = null;
+        \\    if (s.result != null) return 5;
+        \\    s.run(true);
+        \\    s.result.? catch |err| return if (err == error.Lost) @intCast(s.n) else 3;
+        \\    return 4;
+        \\}
+    , "start", 17);
+}
+
 test "optional error union order distinguishes absent, failed and present zero" {
     var s = Session.init(gpa);
     defer s.deinit();

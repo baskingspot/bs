@@ -892,6 +892,18 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             return .{ .optional_record = r };
         };
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+        if (p.tag(child) == .error_union_type) {
+            const bin = p.storeOperands(child);
+            if (bin.rhs != .void_type or (try names.setPrefix(&p.zir, steps, bin.lhs)).len != 2) return error.UnsupportedSignature;
+            const set = try p.errorSet(bin.lhs, resolver) orelse return error.UnsupportedSignature;
+            return .{ .error_union = .{
+                .codes = try set.fieldCodes(arena),
+                .layout = try ErrorSet.layout.withPresence(true),
+                .error_offset = 0,
+                .void_payload = true,
+                .optional = true,
+            } };
+        }
         if (p.tag(child) == .array_type) {
             const array = try generic.fixedArray(p.zir, steps[0 .. steps.len - 1], child.toRef(), &.{}) orelse return error.UnsupportedSignature;
             const payload = if (array.elem.toIndex() == null)
@@ -2345,6 +2357,7 @@ pub const Record = struct {
             integer: ?Int = null,
             record: ?*const Record = null,
             void_payload: bool = false,
+            optional: bool = false,
 
             pub fn payloadOffset(eu: @FieldType(FieldType, "error_union")) u32 {
                 return if (eu.error_offset == 0) ErrorSet.layout.size else 0;
@@ -2446,7 +2459,7 @@ pub const Record = struct {
                 if (b != .error_union) return false;
                 const x = a.error_union;
                 const y = b.error_union;
-                if (x.void_payload != y.void_payload) return false;
+                if (x.void_payload != y.void_payload or x.optional != y.optional) return false;
                 if ((x.record == null) != (y.record == null)) return false;
                 if (x.record) |r| if (!r.same(y.record.?)) return false;
                 return x.integer == y.integer and x.error_offset == y.error_offset and std.meta.eql(x.layout, y.layout) and sameCodes(x.codes, y.codes);
