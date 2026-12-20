@@ -30,6 +30,23 @@ test "anytype pointers distinguish imported file structs" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "comptime slice of anonymous tagged unions keeps each payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime xs: []const union(enum) { n: u8, text: []const u8 }) u8 {
+        \\    return xs[0].n + xs[1].text[xs.len - 1];
+        \\}
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return read(&.{ .{ .n = 7 }, .{ .text = "ab" } }); }
+    , "start", 105);
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++
+        \\fn run(x: u8) u8 { return read(&.{ .{ .n = x }, .{ .text = "ab" } }); }
+        \\export fn start() u8 { return run(7); }
+    , "start"));
+}
+
 test "an anytype parameter preserves a forwarded enum type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

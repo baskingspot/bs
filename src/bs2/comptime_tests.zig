@@ -11,6 +11,51 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested comptime array length iterates a captured union slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn measure(comptime xs: []const union(enum) { n: usize, text: []const u8 }) usize {
+        \\    return comptime outer: {
+        \\        var bytes: [size: {
+        \\            var count = 0;
+        \\            for (xs) |x| count += switch (x) { .n => |n| n, .text => |t| t.len };
+        \\            break :size count;
+        \\        }]u8 = undefined;
+        \\        @memset(&bytes, 0);
+        \\        break :outer bytes.len;
+        \\    };
+        \\}
+        \\export fn start() usize { return measure(&.{ .{ .n = 5 }, .{ .text = "abc" } }); }
+    , "start", 8);
+}
+
+test "comptime receiver can consume a local slice but cannot retain it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Sink = struct {
+        \\    view: []const u8, byte: u8,
+        \\    fn send(self: *Sink) void {
+        \\        var data = [_]u8{ 9, 31 };
+        \\        self.take(&data);
+        \\    }
+        \\    fn take(self: *Sink, data: []const u8) void {
+    ;
+    const suffix =
+        \\    }
+        \\};
+        \\fn use() u8 {
+        \\    var sink: Sink = .{ .view = "", .byte = 0 };
+        \\    sink.send();
+        \\    return sink.byte;
+        \\}
+        \\export fn start() u8 { return comptime use(); }
+    ;
+    try tests.checkSource(&s, prefix ++ "self.byte = data[1];" ++ suffix, "start", 31);
+    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "self.view = data;" ++ suffix, "start"));
+}
+
 test "nested record results survive a second comptime frame and an edit" {
     var s = Session.init(gpa);
     defer s.deinit();

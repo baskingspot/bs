@@ -2640,14 +2640,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             result.* = .{ .direct = .{ .word = .plain_void } };
             if (p.tree.blockStatements(&buf, node) != null) {
                 const plan = try comptime_call.valueBlock(p.tree, p.zir, node, root, &buf);
-                s.value_block = root;
-                defer s.value_block = null;
-                // A taken break binds the block. A trap also ends the path,
-                // but the interpreter must run it to report the failure.
-                block_value = if (try s.wrapStatements(plan.statements, plan.body, 0))
-                    s.locals.get(root.toRef()) orelse return s.finish(.qword)
-                else
-                    try s.infer(plan.fallback, 0, null);
+                block_value = try s.wrapValueBlock(root, plan, 0) orelse return s.finish(.qword);
                 break :block;
             }
             if (p.tree.nodeTag(node) != .@"comptime") return error.UnsupportedBody;
@@ -2998,6 +2991,16 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
     const value = try s.infer(try p.result(body), 0, null);
     try s.emitActions(base, cleanups.firstRun(p.zir, body), false);
     return value;
+}
+
+fn wrapValueBlock(s: *Sema, block: Inst.Index, plan: comptime_call.ValueBlock, depth: u32) !?Local {
+    const outer = s.value_block;
+    defer s.value_block = outer;
+    s.value_block = block;
+    // A taken break binds the block. A trap also ends the path,
+    // but the interpreter must run it to report the failure.
+    if (try s.wrapStatements(plan.statements, plan.body, depth)) return s.locals.get(block.toRef());
+    return try s.infer(plan.fallback, depth, null);
 }
 
 // A failed try carries its ZIR reference above the low status byte.
@@ -3598,6 +3601,21 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         if (arg == .record_slice) return local;
     };
     if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
+    if (local == .union_slice) {
+        if (local.union_slice.len > Comptime.max_values) return error.NoSpaceLeft;
+        const values = try s.arena.alloc(UnionValue, local.union_slice.len);
+        const payloads = try s.arena.alloc(Local, values.len);
+        for (values, payloads, local.union_slice) |*value, *payload, source| {
+            // Only the slice has a binding. Do not leave a captured payload
+            // in its place on a failed capture or a transient type query.
+            defer _ = s.locals.swapRemove(ref);
+            payload.* = try s.captureLocal(outer, ref, source.payload.*);
+            value.* = .{ .ty = source.ty, .active = source.active, .payload = payload };
+        }
+        const captured: Local = .{ .union_slice = values };
+        if (s.query_depth == 0) try s.locals.put(s.arena, ref, captured);
+        return captured;
+    }
     if (local == .comptime_array and local.comptime_array.slots == .numbers) return local;
     if (local == .comptime_array and local.comptime_array.slots == .records) {
         var view = local.comptime_array;
@@ -18734,8 +18752,13 @@ fn unionSlice(s: *Sema, owner: *const UnionType, operand: Inst.Ref, stores: ?*ag
     if (spec.sentinel != .none) return error.UnsupportedExpression;
     if (try s.localUnion(spec.elem_type) != owner) return error.TypeMismatch;
     if (try p.integer(spec.len) != array.operands.len) return error.ArrayLengthMismatch;
-    const values = try s.arena.alloc(UnionValue, array.operands.len);
-    for (values, array.operands) |*value, ref| {
+    return s.unionElements(owner, array.operands, stores, depth);
+}
+
+fn unionElements(s: *Sema, owner: *const UnionType, operands: []const Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !Local {
+    const p = &s.file.program;
+    const values = try s.arena.alloc(UnionValue, operands.len);
+    for (values, operands) |*value, ref| {
         const literal = try s.readStruct(p, ref.toIndex() orelse return error.TypeMismatch);
         if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type and try s.localUnion(literal.ty) != owner) return error.TypeMismatch;
         value.* = (try s.unionInit(owner, literal.fields, stores, depth + 1)).union_value;
@@ -18746,24 +18769,26 @@ fn unionSlice(s: *Sema, owner: *const UnionType, operand: Inst.Ref, stores: ?*ag
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const value = try s.unionLiteralValue(owner, items, stores, depth);
     // Even an inactive field can require the whole union to be comptime-known.
-    if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) {
-        var payload = value.union_value.payload;
-        while (payload.* == .union_value) payload = payload.union_value.payload;
-        const known = switch (payload.*) {
-            .void_value, .undef, .type_value, .function, .optional_noreturn, .union_slice => true,
-            .integer => |n| s.knownInt(n) != null,
-            .wide => |n| s.knownWide(n) != null,
-            .boolean, .float => |ref| s.values.items[ref].kind == .constant,
-            inline .enum_value, .packed_value, .optional => |v| s.values.items[v.ref].kind == .constant,
-            inline .field_address, .incomplete_pointer, .function_pointer, .optional_single => |v| try s.staticAddress(v.ptr) != null,
-            .record => |r| r.writer == null and (r.frozen != null or r.backing != null),
-            .sequence => |seq| if (!seq.array) try seq.knownExtent(s) else seq.writer == .none and
-                (try s.staticAddress(seq.ptr) != null or (seq.ptr < seq.len and s.values.items[seq.ptr].kind == .alloc and try seq.knownArrayStores(s))),
-            else => false,
-        };
-        if (!known) return error.RuntimeArgument;
-    }
+    if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) try s.checkUnionConstant(value.union_value);
     return value;
+}
+
+fn checkUnionConstant(s: *Sema, value: UnionValue) !void {
+    var payload = value.payload;
+    while (payload.* == .union_value) payload = payload.union_value.payload;
+    const known = switch (payload.*) {
+        .void_value, .undef, .type_value, .function, .optional_noreturn, .union_slice => true,
+        .integer => |n| s.knownInt(n) != null,
+        .wide => |n| s.knownWide(n) != null,
+        .boolean, .float => |ref| s.values.items[ref].kind == .constant,
+        inline .enum_value, .packed_value, .optional => |v| s.values.items[v.ref].kind == .constant,
+        inline .field_address, .incomplete_pointer, .function_pointer, .optional_single => |v| try s.staticAddress(v.ptr) != null,
+        .record => |r| r.writer == null and (r.frozen != null or r.backing != null),
+        .sequence => |seq| if (!seq.array) try seq.knownExtent(s) else seq.writer == .none and
+            (try s.staticAddress(seq.ptr) != null or (seq.ptr < seq.len and s.values.items[seq.ptr].kind == .alloc and try seq.knownArrayStores(s))),
+        else => false,
+    };
+    if (!known) return error.RuntimeArgument;
 }
 
 fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
@@ -46956,6 +46981,7 @@ const ForInput = struct {
         integers: struct { bytes: []const u8, ty: Int },
         reflected: ReflectedList,
         literal_view: LiteralView,
+        union_slice: []const UnionValue,
         tuple: []const Local,
         tuple_storage: TupleStorage,
         array: InlineArray,
@@ -47085,6 +47111,12 @@ const ForInputs = struct {
                     if (!f.unroll or elem.by_ref or view.dims.len == 0) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = view.dims[0].len }, usize_type);
                     item.value = .{ .literal_view = view };
+                },
+                .union_slice => |values| {
+                    if (s.evaluation.depth != 0) f.unroll = true;
+                    if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
+                    item.len = try s.coerce(.{ .literal = values.len }, usize_type);
+                    item.value = .{ .union_slice = values };
                 },
                 inline .tuple, .type_list, .record_list => |tuple| {
                     if (s.evaluation.depth != 0) f.unroll = true;
@@ -47243,6 +47275,7 @@ const ForInputs = struct {
                 },
                 .reflected => |list| try list.at(s, @intCast(position.literal)),
                 .literal_view => |view| try (try view.at(@intCast(position.literal))).load(),
+                .union_slice => |values| .{ .union_value = values[@intCast(position.literal)] },
                 .tuple => |tuple| tuple[@intCast(position.literal)],
                 .tuple_storage => |slots| if (item.borrow != .none)
                     (try slots.project(s, @intCast(position.literal))).value()
@@ -58180,7 +58213,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
             // An untracked projection, a caller-owned record or a loop back
             // edge requires a non-retaining callee. Check all resolved targets.
             if (s.evaluation.depth != 0) {
-                if (records[i].value_slot == null) return err;
+                if (records[i].value_slot == null and records[i].base == null) return err;
                 // The comptime graph checks all executed callees for stores.
                 s.retention.check_expanded = s.location;
                 continue;
@@ -60591,6 +60624,18 @@ const ArgumentBinding = struct {
             str.base = try s.symbols.dupe(u8, str.base);
             break :blk .{ .string = str };
         } else if (param.is_comptime and param.ty == .slice and param.ty.slice.namedChild()) blk: {
+            const child = param.ty.slice.elem.toIndex().?;
+            if (callee.tag(child) == .extended and callee.data(child).extended.opcode == .union_decl) {
+                if (param.optional or param.ty.slice.writable) return error.UnsupportedSignature;
+                const owner = try s.namedUnion(decl.file, child);
+                const operands = try aggregate.referenceOperands(&p.zir, arg.toIndex() orelse return error.TypeMismatch) orelse return error.TypeMismatch;
+                const previous = s.comptime_argument;
+                defer s.comptime_argument = previous;
+                s.comptime_argument = true;
+                const slice = try s.unionElements(owner, operands, null, depth);
+                for (slice.union_slice) |value| try s.checkUnionConstant(value);
+                break :blk try named.inlineLocal(index, slice);
+            }
             const value = try s.infer(arg, depth + 1, null);
             if (value != .record_array_address) return error.TypeMismatch;
             if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
@@ -66232,6 +66277,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (std.mem.eql(u8, name, "len")) {
         if (obj == .enum_array) return .typed(.{ .integer = usize_type }, obj.enum_array.storage.len);
         if (obj == .union_array) return .{ .integer = .typed(usize_type, obj.union_array.len) };
+        if (obj == .union_slice) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.union_slice.len, usize_type)));
         if (obj == .function_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_array.len, usize_type)));
         if (obj == .function_records) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_records.len, usize_type)));
         if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
@@ -71703,7 +71749,19 @@ fn scopedValueBlock(s: *Sema, i: Inst.Index, statements: []const Ast.Node.Index,
     const locals = s.locals;
     s.locals = try locals.clone(s.arena);
     defer s.restoreLocals(locals);
-    return try s.valueBlock(i, statements, s.body_result orelse return error.UnsupportedExpression, depth) orelse error.UnsupportedExpression;
+    if (s.body_result) |result| return try s.valueBlock(i, statements, result, depth) orelse error.UnsupportedExpression;
+    // Inside a comptime wrapper AstGen omits the debug bindings that
+    // ordinary statement lowering uses to match declarations.
+    if (s.value_block == null or s.evaluation.depth == 0) return error.UnsupportedExpression;
+    const p = &s.file.program;
+    const body = p.blockBody(i);
+    if (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break" or
+        body.len == 0 or try p.exitTarget(body[body.len - 1], .@"break") != i) return error.UnsupportedBody;
+    return try s.wrapValueBlock(i, .{
+        .statements = statements[0 .. statements.len - 1],
+        .body = body[0 .. body.len - 1],
+        .fallback = try p.result(body),
+    }, depth + 1) orelse error.UnsupportedBody;
 }
 
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {

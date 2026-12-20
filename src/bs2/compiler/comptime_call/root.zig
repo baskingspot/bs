@@ -344,12 +344,14 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     // Only a statement wrapper with a return destination may select a
     // function exit. Its result cannot also encode a try failure site.
     var has_try = false;
+    var nested_break = false;
     var continues: usize = 0;
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
         .keyword_break => {
             const name = label orelse return error.UnsupportedBody;
             const colon: Ast.TokenIndex = @intCast(token + 1);
-            if (tree.tokenTag(colon) != .colon or !std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) return error.UnsupportedBody;
+            if (tree.tokenTag(colon) != .colon) return error.UnsupportedBody;
+            if (!std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) nested_break = true;
         },
         .keyword_try => has_try = true,
         .keyword_continue => continues += 1,
@@ -368,16 +370,20 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         else => {},
     };
     if (has_try and (label != null or (returns != null and returns.?.*))) return error.UnsupportedBody;
-    // AstGen reserves the wrapper before its contents. Only redispatches
-    // to switches inside that wrapper can stay in the isolated evaluation.
-    if (continues != 0) {
+    // AstGen reserves the wrapper before its contents. A nested break can
+    // target the wrapper or a block inside it, never an enclosing label.
+    if (nested_break or continues != 0) {
         const first = @backingInt(block) + 1;
         const last = @backingInt(body[body.len - 1]);
         const tags = zir.instructions.items(.tag);
         for (tags[first..last], first..) |tag, i| {
-            if (tag != .switch_continue) continue;
+            if (tag != .switch_continue and tag != .@"break" and tag != .break_inline) continue;
             const br = zir.instructions.items(.data)[i].@"break";
             const target = @backingInt(zir.extraData(Inst.Break, br.payload_index).data.block_inst);
+            if (tag != .switch_continue) {
+                if (target < @backingInt(block) or target >= i) return error.UnsupportedBody;
+                continue;
+            }
             if (target < first or target >= i or tags[target] != .switch_block or continues == 0) return error.UnsupportedBody;
             continues -= 1;
         }
@@ -515,6 +521,28 @@ test "file comptime declarations retain source statements and ZIR effects in ord
     const last = zir.instructions.get(@backingInt(failure.body[failure.body.len - 1]));
     try testing.expectEqual(.compile_error, last.tag);
     try testing.expectEqual(failure.statements[2], last.data.un_node.src_node.toAbsolute(failure.baseline));
+}
+
+test "a nested break must stay inside the comptime wrapper" {
+    inline for (.{ "inner", "outside" }) |target| {
+        const source = "fn f() u8 { return outside: { const n = comptime wrapper: {" ++
+            "const x = inner: { if (true) break :" ++ target ++ " 7; break :inner 9; };" ++
+            "break :wrapper x; }; break :outside n; }; }";
+        var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+        defer tree.deinit(testing.allocator);
+        try testing.expectEqual(0, tree.errors.len);
+        var zir = try frontend.AstGen.generate(testing.allocator, tree);
+        defer zir.deinit(testing.allocator);
+        try testing.expect(!zir.hasCompileErrors());
+        const keyword = std.mem.findScalar(Ast.Node.Tag, tree.nodes.items(.tag), .@"comptime").?;
+        const node = tree.nodeData(@fromBackingInt(@intCast(keyword))).node;
+        const block = std.mem.findScalar(Inst.Tag, zir.instructions.items(.tag), .block_comptime).?;
+        var buf: [2]Ast.Node.Index = undefined;
+        const plan = valueBlock(tree, zir, node, @fromBackingInt(@intCast(block)), &buf);
+        if (std.mem.eql(u8, target, "inner")) {
+            try testing.expectEqual(1, (try plan).statements.len);
+        } else try testing.expectError(error.UnsupportedBody, plan);
+    }
 }
 
 test "non-block comptime calls are not file declarations in Zig 0.17" {

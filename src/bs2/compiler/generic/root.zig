@@ -907,7 +907,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 if (elem != end.toRef()) return error.UnsupportedSignature;
                 if (ptr.size == .slice and body.len == 2) {
                     const child = zir.instructions.get(@backingInt(end));
-                    if (child.tag != .decl_val and captureSlot(zir, end) == null and !(child.tag == .ptr_type and child.data.ptr_type.size == .slice)) return error.UnsupportedSignature;
+                    const union_child = child.tag == .extended and child.data.extended.opcode == .union_decl;
+                    if (!union_child and child.tag != .decl_val and captureSlot(zir, end) == null and !(child.tag == .ptr_type and child.data.ptr_type.size == .slice)) return error.UnsupportedSignature;
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
                 if (ptr.size != .one) return error.UnsupportedSignature;
@@ -1161,6 +1162,18 @@ fn function(zir: Zir) Inst.Index {
         else => {},
     };
     unreachable;
+}
+
+test "a comptime slice retains its anonymous union declaration" {
+    var zir = try lower("fn read(comptime xs: []const union(enum) { n: u8, flag: bool }) []const u8 { _ = xs; unreachable; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [1]Parameter = undefined;
+    const sig = try decode(zir, function(zir), &buf);
+    const param = sig.params[0];
+    try testing.expect(param.is_comptime and !param.ty.slice.writable);
+    const child = zir.instructions.get(@backingInt(param.ty.slice.elem.toIndex().?));
+    try testing.expectEqual(.union_decl, child.data.extended.opcode);
+    try testing.expectEqual(.u8_type, sig.result.slice.elem);
 }
 
 test "a forwarding helper retains the original argument slots and rejects extra work" {
