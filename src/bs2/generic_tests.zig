@@ -7002,6 +7002,30 @@ test "reflection distinguishes tuples reified from type arrays from named struct
     , "start", 42);
 }
 
+test "reflected argument tuples preserve enum identity and supply the backing type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Index = enum(u8) { none = 255, _ };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn take(index: Index) u8 { return @backingInt(index); }
+        \\fn apply(f: anytype, args: Args(@TypeOf(f))) u8 { return @call(.auto, f, args); }
+        \\export fn start() u8 { return run(42); }
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn run(i: usize) u8 { return apply(take, .{@fromBackingInt(@intCast(i))}); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        \\const Other = enum(u8) { none = 255, _ };
+        \\fn run(i: usize) u8 { return apply(take, .{@as(Other, @fromBackingInt(@intCast(i)))}); }
+    , "start"));
+}
+
 test "reflected argument tuples preserve integer and local record pointers through erasure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

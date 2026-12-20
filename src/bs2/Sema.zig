@@ -23950,6 +23950,9 @@ pub const NamedParams = struct {
                 // The erased tuple carries no per-variant borrow information.
                 if (tagged.has_slice or tagged.mayBorrowPointer()) return error.UnsupportedSignature;
                 break :blk .{ .tagged = tagged };
+            } else if (item.ty == .tuple_enum) blk: {
+                const e = item.ty.tuple_enum;
+                break :blk .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = try e.runtimeTag(), .captured = e } };
             } else if (item.ty == .tuple_record or item.ty.nestedTuple() != null) .{
                 .record = try s.tupleFieldRecord(item.ty),
             } else if (item.ty == .tuple_pointer and try s.tuplePointerEnum(item.ty) != null) .{
@@ -44669,7 +44672,7 @@ fn inferEnumField(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !Local {
     defer s.contextual_enum = previous;
     if (ref.toIndex()) |i| if (p.tag(i) == .from_backing_int) {
         const target = p.storeOperands(i).lhs;
-        if (target.toIndex()) |idx| if (p.tag(idx) == .struct_init_field_type or p.tag(idx) == .elem_type) {
+        if (target.toIndex()) |idx| if (p.tag(idx) == .struct_init_field_type or p.tag(idx) == .array_init_elem_type or p.tag(idx) == .elem_type) {
             s.contextual_enum = .{ .target = target, .ty = ty };
         };
     };
@@ -62665,6 +62668,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         },
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
+                        .enum_type => |e| .{ .value = .{ .tuple_enum = e } },
                         .optional_record_type => |r| .{ .optional_record = r },
                         .nominal_type => |ty| .{ .value = try ty.tupleField() },
                         .union_type => |u| blk: {
@@ -80738,6 +80742,7 @@ const CallOperands = struct {
     fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, sig: *const Program.Signature, member: bool, decl: ?Files.Decl, depth: u32) !void {
         const len = if (args.tuple) |ref| blk: {
             var value = try s.infer(ref, depth + 1, null);
+            if (value == .tuple_storage) value = try value.tuple_storage.snapshot(s);
             if (value == .record and value.record.ty.kind == .tuple)
                 value = try s.coerceTuple(try s.parameterFields(value.record.ty), value);
             if (value != .tuple) return s.expectedTuple(args.nodes[0], value);
@@ -80989,7 +80994,7 @@ const CallOperand = struct {
 
     fn tupleValues(op: *const CallOperand, s: *Sema, frame: *CallArguments, record: *const Program.Record, fields: []const TupleField, depth: u32) ![]const Local {
         const p = &s.file.program;
-        // Nested record literals need the formal's field types before inference.
+        // Nested record literals and enum conversions need the formal's field types before inference.
         if (op.value == null) if (op.ref.toIndex()) |i| if (p.tag(i) == .array_init and !s.locals.contains(op.ref)) {
             const literal = try aggregate.arrayInit(&p.zir, i);
             // Resolve addresses before tuple inference discards the caller's bindings.
@@ -81021,7 +81026,7 @@ const CallOperand = struct {
                 return values;
             }
             if (literal.ty == op.call.toRef()) for (fields) |field| {
-                if (field.ty != .tuple_record and field.fixed == null) continue;
+                if (field.ty != .tuple_record and field.ty != .tuple_enum and field.fixed == null) continue;
                 return s.initFields(fields, null, .{ .positional = .{ .owner = i, .items = literal.operands } }, depth);
             };
         };
