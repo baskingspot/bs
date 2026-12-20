@@ -422,6 +422,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
                 try writeVectorSplat(p, row, v, operand);
                 row[(try v.layout()).size] = 1;
             },
+            .error_record => return error.UnsupportedSignature,
             .error_vector => |v| {
                 const value = operand.toIndex() orelse return error.UnsupportedExpression;
                 if (p.tag(value) == .error_value) {

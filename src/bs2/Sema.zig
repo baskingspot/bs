@@ -7737,7 +7737,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .packed_row, .vector_row, .vector, .optional_vector, .error_vector, .error_record, .callback, .address, .record_address, .named_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .union_storage => |u| .{ .tagged_field = .{ .ptr = try s.parameter(slot, .qword), .ty = u.tagged orelse return error.UnsupportedSignature, .borrows_local = false } },
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
@@ -8190,6 +8190,7 @@ fn parameter(s: *Sema, slot: u8, width: ir.Width) !ir.Ref {
 
 fn observeElement(s: *Sema, elem: Program.Element) !void {
     if (elem == .record) _ = try s.observeRecord(elem.record);
+    if (elem == .error_record) _ = try s.observeRecord(elem.error_record.payload);
     if (elem == .record_row) _ = try s.observeRecord(elem.record_row.record);
     if (elem == .slice and elem.slice.child == .record) _ = try s.observeRecord(elem.slice.child.record);
 }
@@ -11005,6 +11006,17 @@ const LayoutQuery = struct {
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) {
+            if (q.file == q.sema.file) if (try q.sema.unionTarget(ref)) |target| {
+                if (target.ty != .error_record or target.ty.error_record.wrapper != .plain) return error.UnsupportedSignature;
+                const r = target.ty.error_record;
+                const info = try q.sema.symbols.create(Program.Element.ErrorRecord);
+                info.* = .{
+                    .payload = r.payload,
+                    .storage = try Layout.errorUnion(r.payload.layout, Program.ErrorSet.layout),
+                    .errors = r.errors orelse return error.UnsupportedSignature,
+                };
+                return .{ .error_record = info };
+            };
             if (ref.toIndex()) |i| if (q.file == q.sema.file and p.tag(i) == .optional_type) {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
                 if (child.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load or p.tag(idx) == .decl_val) {
@@ -43042,7 +43054,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
                 if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
             },
-            .record_address, .named_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
+            .record_address, .named_address, .const_indirect, .packed_record, .optional_vector, .error_vector, .error_record => return error.UnsupportedBody,
             .optional_address, .optional_record_address => {
                 const value = if (elem == .optional_record_address)
                     try s.optionalSingleValue(.recordPointer(elem.optional_record_address, true), operand, depth)
@@ -46109,6 +46121,7 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
             break :blk s.runtimeOptionalVector(v, ptr, present);
         },
+        .error_record => return error.UnsupportedBody,
         .error_vector => |v| .{ .fallible = .{
             .ty = .{ .error_vector = .{ .payload = v.payload, .errors = v.errors } },
             .value = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = v.storage.error_offset } } }),
@@ -64028,7 +64041,8 @@ fn unionTarget(s: *Sema, ref: Inst.Ref) !?UnionTarget {
         const child = try Program.intType(ptr.elem);
         return .{ .ty = .{ .error_single = .{ .payload = .scalar(.{ .integer = child }, ptr.passing), .errors = errors } } };
     };
-    if (try s.contextRecordType(try p.typeOperand(bin.rhs))) |record| return .{ .ty = .{ .error_record = .{ .payload = record, .errors = errors } } };
+    const child = try p.typeOperand(bin.rhs);
+    if (try s.contextRecordType(child) orelse try s.tryImportRecord(child)) |record| return .{ .ty = .{ .error_record = .{ .payload = record, .errors = errors } } };
     const payload = try s.typeBinding(bin.rhs);
     if (payload == .struct_type and payload.struct_type == .tuple) {
         var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };

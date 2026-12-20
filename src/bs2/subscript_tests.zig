@@ -38,6 +38,25 @@ test "shifted array dimensions preserve nested record width and length" {
     }
 }
 
+test "undefined error union arrays use the aligned record stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Entry = @import("lib.zig").Entry;
+        \\export fn start() usize {
+        \\    var items: [3]Entry.Failure!Entry = undefined;
+        \\    const bytes: []u8 = @ptrCast(&items);
+        \\    return bytes.len;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Entry = struct { word: u64, pub const Failure = error{Closed}; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[1].bytes = "pub const Entry = struct { word: u8, pub const Failure = error{Closed}; };";
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
 test "a method lends an array of sibling records to a slice parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2608,6 +2608,7 @@ pub const Element = union(enum) {
     vector: Vector,
     optional_vector: Vector,
     error_vector: *const ErrorVector,
+    error_record: *const ErrorRecord,
     record: *const Record,
     record_address: *const Record,
     named_address: struct { identity: *const Inst.Data, writable: bool },
@@ -2626,6 +2627,7 @@ pub const Element = union(enum) {
 
     pub const ConstIndirect = struct { record: *const Record, depth: u8, writable: bool };
     pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
+    pub const ErrorRecord = struct { payload: *const Record, storage: Layout.ErrorUnion, errors: ErrorSet };
     pub const OptionalAddress = struct {
         identity: *const Inst.Data,
         passing: pointer.Passing,
@@ -2767,6 +2769,11 @@ pub const Element = union(enum) {
         if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.writable == b.const_indirect.writable and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
+        if (a == .error_record and b == .error_record) {
+            const x = a.error_record;
+            const y = b.error_record;
+            return x.payload.same(y.payload) and x.errors.members.len == y.errors.members.len and x.errors.missing(y.errors) == null;
+        }
         if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
         if (a == .error_vector and b == .error_vector) {
             const x = a.error_vector;
@@ -2811,6 +2818,7 @@ pub const Element = union(enum) {
         if (e == .wide_integer) return e.wide_integer.layout;
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .error_vector) return e.error_vector.storage.layout;
+        if (e == .error_record) return e.error_record.storage.layout;
         if (e == .optional_vector) {
             const payload = e.optional_vector.layout() catch unreachable;
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
