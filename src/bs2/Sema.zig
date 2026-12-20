@@ -64712,10 +64712,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 });
                 if (returned != .emitted) {
                     try s.bindConst(ref, switch (returned) {
-                        .literal => |n| numberLocal(n),
-                        .enum_value => |e| .{ .enum_value = e },
-                        .inline_vector => |v| v,
-                        .vector => |v| try s.constantVector(v),
+                        .literal, .extended_float, .enum_value, .inline_vector, .vector => try s.callLocal(i, .{}, returned),
                         else => return error.TypeMismatch,
                     });
                     return s.returnExpr(ref, result, node, depth + 1);

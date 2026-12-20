@@ -133,6 +133,24 @@ test "optional extended float results forward presence independently of both wor
     , "run", 42);
 }
 
+test "a folded extended float call supplies a fallible return payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn constant(T: type) T { return 1.25; }
+        \\fn parse(T: type, ok: bool) error{Bad}!T {
+        \\    if (!ok) return error.Bad;
+        \\    return constant(T);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = parse(f128, true) catch return 1;
+        \\    if (a != 1.25) return 2;
+        \\    _ = parse(f128, false) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "generic extended float output pointers preserve both words and access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
