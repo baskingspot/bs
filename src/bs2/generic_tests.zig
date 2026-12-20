@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory scalar members follow the type parameter specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Bucket(comptime T: type, comptime n: usize) type {
+        \\    return struct {
+        \\        items: [2]T,
+        \\        pub const capacity: usize = n;
+        \\    };
+        \\}
+        \\fn size(comptime B: type) usize { return @as(usize, B.capacity); }
+        \\export fn start() usize { return size(Bucket(u8, 4)) + size(Bucket(u8,
+    ;
+    try tests.checkSource(&s, source ++ " 11)); }", "start", 15);
+    try tests.checkSource(&s, source ++ " 21)); }", "start", 25);
+}
+
 test "factory constant blocks mutate local arrays before returning a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

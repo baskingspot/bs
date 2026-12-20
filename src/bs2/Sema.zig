@@ -70446,27 +70446,34 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMemberType(obj.nominal_type, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
-    if (obj == .record_type) {
-        const ty = obj.record_type;
-        const record = ty.record;
-        if (record.factory) |factory| return s.factoryLiteral(&s.file.program, .{
-            .source = null,
-            .prefix = ty.symbol,
-            .owner = record.inst,
-            .factory = factory,
-            .factory_file = s.files.by_path.get(record.file).?,
-        }, name, 0);
-    }
-    if (obj == .factory) {
-        const file = obj.factory.factory_file.?;
-        const f = obj.factory.factory.?;
+    if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null)) {
+        const scope: Program.Enclosing = if (obj == .factory) obj.factory.* else blk: {
+            const ty = obj.record_type;
+            const record = ty.record;
+            break :blk .{
+                .source = null,
+                .prefix = ty.symbol,
+                .owner = record.inst,
+                .factory = record.factory,
+                .factory_file = s.files.by_path.get(record.file).?,
+            };
+        };
+        const file = scope.factory_file.?;
+        const f = scope.factory.?;
         const owner = &file.program;
         const index = try names.findMember(&owner.zir, f.scope, owner.zir.typeDecls(f.owner), name) orelse return error.MissingMember;
         const decl = owner.zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         try owner.checkDecl(decl);
-        if (try s.memberType(owner, obj.factory.*, index)) |ty| return ty;
-        if (try capturedSlicePointer(obj.factory.*, decl)) |ptr| return ptr;
+        if (decl.value_body) |body| if ((try owner.result(body)).toIndex()) |init_inst| switch (owner.tag(init_inst)) {
+            .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
+            .block => if (decl.type_body) |annotation| {
+                if (try f.isSelf(owner, try owner.result(annotation))) return s.factoryLiteral(&s.file.program, scope, name, 0);
+            },
+            else => {},
+        };
+        if (try s.memberType(owner, scope, index)) |ty| return ty;
+        if (try capturedSlicePointer(scope, decl)) |ptr| return ptr;
         var walk: ScalarWalk = .specialization(file, f);
         const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = f.owner }, &walk, 0);
         try s.visit(walk.reached.items);
