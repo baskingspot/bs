@@ -4486,6 +4486,41 @@ test "factory pointers read the nested record in each specialization across layo
     }
 }
 
+test "a nested cursor points back to the exact enclosing specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type, comptime U: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        other: U,
+        \\        const Cursor = struct {
+        \\            box: *Box(
+    ;
+    const suffix =
+        \\            ),
+        \\            pos: usize,
+        \\            fn next(it: *Cursor) ?T {
+        \\                if (it.pos != 0) return null;
+        \\                it.pos += 1;
+        \\                return it.box.value;
+        \\            }
+        \\        };
+        \\        fn cursor(self: *@This()) Cursor { return .{ .box = self, .pos = 0 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Box(u8, i8) = .{ .value = 7, .other = 3 };
+        \\    var it = b.cursor();
+        \\    b.value = 42;
+        \\    return it.next().?;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "T, U" ++ suffix, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "U, T" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "T, U" ++ suffix, "start", 42);
+}
+
 test "a nested record pointer requires the same factory arguments even at equal width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

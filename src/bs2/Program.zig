@@ -5575,7 +5575,7 @@ pub const Factory = struct {
             return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
         if (body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef()) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
-            if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.recursiveCall(p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
+            if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.forwardsCall(f, p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
             return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
         }
         if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and field.ty == body[0].toRef()) {
@@ -5665,6 +5665,12 @@ pub const Factory = struct {
             }
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        if (body.len == 5 and p.tag(body[3]) == .ptr_type) {
+            const parent = f.parent orelse return error.UnsupportedSignature;
+            const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.forwardsCall(parent, p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
+            return .{ .record_pointer = .{ .target = null, .captured = parent.record orelse return error.UnsupportedSignature, .writable = ptr.passing == .writable } };
+        }
         if ((body.len == 3 or body.len == 4) and p.tag(body[body.len - 2]) == .ptr_type) {
             const ty = p.data(body[body.len - 2]).ptr_type;
             if (ty.size == .slice and ty.flags.has_align) {
@@ -5759,14 +5765,15 @@ pub const Factory = struct {
         return f.record.?;
     }
 
-    // A direct call forwarding each original parameter denotes this very
-    // specialization. Resolve the pointer without asking for its layout.
-    fn recursiveCall(f: *const Factory, p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !bool {
-        if (f.origin != .file or f.parent != null or p.tag(body[2]) != .call) return false;
+    // A nested record has its own capture slots. Compare the original
+    // parameter identities in the target factory, not the slot numbers.
+    fn forwardsCall(f: *const Factory, target: *const Factory, p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !bool {
+        if (target.origin != .file or target.parent != null or p.tag(body[2]) != .call) return false;
         const call = try generic.directCall(p.zir, body, ref, &.{});
-        if (p.decls.getIndex(call.name) != f.origin.file or call.count != f.params.len) return false;
+        if (p.decls.getIndex(call.name) != target.origin.file or call.count != target.params.len) return false;
         if (try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), call.name) != null) return false;
-        for (f.params, 0..) |param, i| {
+        if (target != f and try names.findMember(&p.zir, target.scope, p.zir.typeDecls(target.owner), call.name) != null) return false;
+        for (target.params, 0..) |param, i| {
             const arg = call.argument(p.zir, i);
             if (arg.len != 2 or try p.result(arg) != arg[0].toRef()) return false;
             const slot = generic.captureSlot(p.zir, arg[0]) orelse return false;
@@ -9700,7 +9707,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 sig.va_lists.set(index);
                 nested = .{ .incomplete = null };
             }
-            if (context) |c| if ((passing == .read_only or passing == .writable) and param_body.len == 5 and param_body[3].toRef() == try p.result(param_body) and try c.factory.recursiveCall(p, param_body[0..3], ref)) {
+            if (context) |c| if ((passing == .read_only or passing == .writable) and param_body.len == 5 and param_body[3].toRef() == try p.result(param_body) and try c.factory.forwardsCall(c.factory, p, param_body[0..3], ref)) {
                 nested = .{ .record = try c.factory.resolveLayout(c.arena, p, resolver) };
             };
             if (passing == .read_only and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
