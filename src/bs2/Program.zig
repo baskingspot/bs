@@ -7219,13 +7219,27 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             if (!ty.is(.void_type)) _ = try ty.valueScalar();
             arg.* = .{ .type_arg = ty };
         } else {
-            if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
             const ty = switch (param.ty) {
                 .parameter => |i| if (args[i] == .type_arg) args[i].type_arg else return null,
                 .ref => |ty| callee.typeValue(ty),
                 else => return null,
             };
-            arg.* = try p.scalarArgument(ty, ref);
+            if (expr.len != 1) {
+                if (expr.len != 2 or ref != expr[0].toRef()) return null;
+                switch (p.tag(expr[0])) {
+                    .int => {},
+                    .int_big => if (ty.wordPair() == null) return null,
+                    else => return null,
+                }
+            }
+            if (ty.wordPair()) |int| {
+                const n = try p.integerLiteral(arena, ref);
+                if (!n.fits(int)) return error.ArgumentOutOfRange;
+                arg.* = switch (n) {
+                    .small => |v| .{ .wide_int = .{ .ty = int, .number = v } },
+                    .spill => |v| .{ .spill = .{ .ty = int, .number = v } },
+                };
+            } else arg.* = try p.scalarArgument(ty, ref);
         }
     }
     return {};

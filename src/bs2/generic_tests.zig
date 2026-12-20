@@ -8,6 +8,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory captures a wide integer of a dependent type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type, comptime value: T) type {
+        \\    return struct {
+        \\        n: T,
+        \\        pub fn init() @This() { return .{ .n = value }; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intCast(Item.init().n >> 120); }
+        \\const Item = Box(
+    ;
+    try tests.checkSource(&s, source ++ "u128, 0x07000000000000000000000000000003);", "start", 7);
+    try tests.checkSource(&s, source ++ "u128, 0x87000000000000000000000000000003);", "start", 135);
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(source ++ "u127, 0x87000000000000000000000000000003);", "start"));
+}
+
+test "comptime anytype supplies the return type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime U: type) type {
+        \\    return struct {
+        \\        n: U,
+        \\        pub fn init(n: U) @This() { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\const Item = Box(u8);
+        \\fn make(comptime T: anytype, n: anytype) T { return T.init(n); }
+        \\fn read(comptime T: anytype) u8 { return make(T, @as(u8, 7)).n; }
+        \\export fn start() u8 { return read(
+    ;
+    try tests.checkSource(&s, source ++ "Item); }", "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "3); }", "start"));
+}
+
 test "dependent overflow tuples pass multiword vectors at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

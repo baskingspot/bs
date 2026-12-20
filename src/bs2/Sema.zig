@@ -82177,6 +82177,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
                 continue;
             }
+            // A direct return type requires a type value. Bind it like an
+            // explicit type parameter so forwarded factories get a layout.
+            if (param.is_comptime and param.ty == .any_type and g.result == .parameter and g.result.parameter == index)
+                param.ty = .{ .ref = .type_type };
             if (param.is_comptime and !param.optional and param.ty == .ref) {
                 if (try callee.prototypeAlias(param.ty.ref, decl.enclosing, .optional)) |proto| {
                     param.ty = .{ .prototype = proto };
@@ -83929,6 +83933,8 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
+        .wide_int => |v| if (!v.ty.isWordPair()) return error.UnsupportedSignature,
+        .spill => |v| if (v.ty == null or !v.ty.?.isWordPair()) return error.UnsupportedSignature,
         .factory_type, .record_type, .function, .options, .value_arg, .array_arg, .vector_arg, .literal, .enum_arg, .unnamed_enum, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void, .explicit_error_record => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
