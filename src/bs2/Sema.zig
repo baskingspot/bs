@@ -22532,7 +22532,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         if (s.pointerLocal(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
         if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
     };
-    if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
+    if (ref.toIndex()) |i| if (isTypeQuery(p, i) or p.tag(i) == .optional_payload_unsafe) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
     if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
         return s.fileEnum(s.file, i, null);

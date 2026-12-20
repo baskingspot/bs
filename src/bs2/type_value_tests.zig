@@ -5020,6 +5020,24 @@ test "generated union tags have their own namespace" {
     , "start", 42);
 }
 
+test "captured reflected tag type is a cast target" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union(enum) { blank, filled: u8 };
+        \\fn first(value: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(value))) {
+        \\        .@"union" => |info| {
+        \\            if (info.tag_type) |Tag| return @tagName(@as(Tag, value))[0];
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return first(U{ .filled = 7 }); }
+    , "start", 'f');
+}
+
 test "computed result preserves the tag enum of an inferred union" {
     var session = Session.init(gpa);
     defer session.deinit();
