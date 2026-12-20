@@ -27,6 +27,73 @@ test "a deferred scalar write reaches the loop step and the next iteration" {
     , "start", 69);
 }
 
+test "both record arms of an indexed assignment use the element result location" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { value: u16, tag: u8 };
+        \\fn put(rows: []Row, i: usize, n: u16) void {
+        \\    rows[i] = if (n < 10) Row{ .value = n + 7, .tag = 1 } else Row{ .value = n - 10, .tag = 2 };
+        \\}
+        \\export fn start() u16 {
+        \\    var rows: [2]Row = undefined;
+        \\    put(&rows, 1, 5);
+        \\    put(&rows, 0, 40);
+        \\    if (rows[1].tag != 1 or rows[0].tag != 2) return 1;
+        \\    return rows[0].value + rows[1].value;
+        \\}
+    , "start", 42);
+}
+
+test "an integer block arm keeps loop-carried definitions live through exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(limit: u16) u16 {
+        \\    var total: u16 = 0;
+        \\    var i: u16 = 0;
+        \\    while (i < limit) {
+        \\        const n = if (i < 2) i else more: {
+        \\            const extra = i * 4;
+        \\            break :more extra + 1;
+        \\        };
+        \\        total += n;
+        \\        i += 1;
+        \\    }
+        \\    return total + i;
+        \\}
+        \\export fn start() u16 {
+        \\    if (sum(0) != 0) return 1;
+        \\    return sum(4);
+        \\}
+    , "start", 27);
+}
+
+test "integer block arms join writes alongside a widened signed result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(take: bool, x: i8, y: i16) i16 {
+        \\    var n: i16 = 10;
+        \\    const extra = if (take) a: {
+        \\        n += 3;
+        \\        const small = x;
+        \\        break :a small;
+        \\    } else b: {
+        \\        n += 6;
+        \\        const large = y;
+        \\        break :b large;
+        \\    };
+        \\    return n + extra;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(true, -5, 300) != 8) return 1;
+        \\    if (run(false, -5, 300) != 316) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a loop local can be undefined and written again without touching the back edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

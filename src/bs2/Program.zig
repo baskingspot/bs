@@ -4128,7 +4128,7 @@ pub const FixedArray = struct {
     len: u32,
 
     pub fn init(elem: Int, len: u64) !FixedArray {
-        if (elem.bits() != @backingInt(storageWidth(elem))) return error.UnsupportedSignature;
+        if (elem.bits() == 0 or elem.bits() > 64) return error.UnsupportedSignature;
         const scalar: Scalar = .{ .integer = elem };
         _ = try scalar.layout().array(len);
         return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
@@ -5085,6 +5085,14 @@ pub const Enclosing = struct {
 
     pub fn container(e: Enclosing) names.Container {
         return .{ .owner = e.owner, .scope = if (e.factory) |f| f.scope else if (e.source == null) .file else .checked };
+    }
+
+    // A nested union's own name is declared in its parent.
+    pub fn nestedUnionSelf(e: Enclosing, p: *const Program, name: []const u8) bool {
+        const parent = e.parent orelse return false;
+        if (e.source != null or e.factory != null or p.data(e.owner).extended.opcode != .union_decl) return false;
+        const self = namespace.declaringName(&p.zir, p.zir.typeDecls(parent), e.owner) orelse return false;
+        return std.mem.eql(u8, p.zir.nullTerminatedString(self), name);
     }
 
     pub fn capturedRecord(e: Enclosing, p: *const Program, slot: u16) !?*const Record {
@@ -9521,6 +9529,7 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
     if (p.tag(i) == .decl_val) {
         const name = try p.declName(ref);
         if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.enclosing) |e| {
+            if (e.nestedUnionSelf(p, name)) return try resolver.declaredTagged(resolver.file, name, e.owner);
             if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), name)) |member| {
                 const child = namespace.container(&p.zir, p.zir.getDeclaration(member)) orelse return null;
                 if (p.data(child).extended.opcode != .union_decl) return null;

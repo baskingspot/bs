@@ -31,6 +31,28 @@ test "a captured catch can continue before initializing a mutable loop local" {
     , "start", 38);
 }
 
+test "a nested union method returns its own name as an error payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Item = union(enum) {
+        \\        one: []const u8,
+        \\        pair: [2][]const u8,
+        \\        fn make(bytes: []const u8) !Item {
+        \\            if (bytes.len < 2) return error.Short;
+        \\            return .{ .pair = .{ bytes[0..1], bytes[1..] } };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const item = Outer.Item.make("a*b") catch return 1;
+        \\    _ = Outer.Item.make("") catch return item.pair[1][0];
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "a captured catch return leaves the destination untouched on error" {
     var s = Session.init(gpa);
     defer s.deinit();

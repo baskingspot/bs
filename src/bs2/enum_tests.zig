@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested method resolves qualified enum and error types through its parent namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        const Mode = enum(u2) { a, b, c, d };
+        \\        const Failure = error{BadMode};
+        \\        fn decode(n: u8) Inner.Failure!u8 {
+        \\            const mode: Inner.Mode = @fromBackingInt(@intCast(n >> 6));
+        \\            if (mode != .c) return error.BadMode;
+        \\            return 42;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const result = Outer.Inner.decode(129) catch return 1;
+        \\    _ = Outer.Inner.decode(64) catch return result;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "an inferred tuple forwards a constant enum pointer through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

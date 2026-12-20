@@ -10,6 +10,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fixed array pointers preserve narrow element widths and stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(a: *[3]u4) void { a[1] +%= 3; }
+        \\fn sum(a: *const [3]u4) u8 {
+        \\    return @as(u8, a[0]) + @as(u8, a[1]) * 10 + a[2];
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [3]u4 = .{ 9, 15, 13 };
+        \\    change(&a);
+        \\    return sum(&a);
+        \\}
+    , "start", 42);
+}
+
 test "row pointer captures write through while iteration snapshots the dereferenced records" {
     var s = Session.init(gpa);
     defer s.deinit();

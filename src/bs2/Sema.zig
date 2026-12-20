@@ -10486,7 +10486,11 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             const path = names.readLexical(&p.zir, child, null, &fields) catch return null;
             walk.named_type = true;
             var origin: Files.Origin = .empty;
-            break :blk s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
+            var scope = walk.container;
+            if (scope) |ns| if (ns.scope == .file and !path.explicit_container and path.fields.len != 0) {
+                scope = try namespace.lexicalScope(&p.zir, &p.decls, ns.owner, path) orelse ns;
+            };
+            break :blk s.files.memberType(s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
                 error.UnsupportedDeclaration, error.OutOfRange => {
                     try s.checkFailedDecl(origin);
                     return err;
@@ -19626,6 +19630,17 @@ const NamedParams = struct {
             argument = try SetWalk.path(p, body[0 .. body.len - 1], arg, &arg_fields);
             break :blk try names.read(&p.zir, call.callee, call.field, &fields);
         } else try names.read(&p.zir, ref, null, &fields);
+        if (params.enclosing) |scope| if (scope.source == null and scope.factory == null and argument == null and target.fields.len != 0) {
+            if (try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, target)) |outer| {
+                var walk: SetWalk = .{ .sema = s };
+                var builder: Program.SetBuilder = .empty;
+                var origin: Files.Origin = .empty;
+                const bound = try s.files.bindScoped(.scalar, s.arena, params.file, outer, target, &walk.reached, &origin);
+                try builder.visit(&bound.file.program, bound.decl, bound.owner, &walk);
+                if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                return builder.finish(s.symbols);
+            }
+        };
         const set = try s.importSet(params.file, target, argument, s.next_order, params.call);
         if (params.call == null) s.next_order += 1;
         return .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} };
@@ -20457,7 +20472,7 @@ const NamedParams = struct {
                 }
             };
             if (scope.factory == null and p.tag(i) == .decl_val) {
-                if (scope.source == null and nestedUnionSelf(p, scope, try p.declName(ref)))
+                if (scope.nestedUnionSelf(p, try p.declName(ref)))
                     return .{ .union_type = try s.namedUnion(params.file, scope.owner) };
                 if (try params.siblingResult(ref)) |ty| return ty;
             }
@@ -20642,14 +20657,6 @@ const NamedParams = struct {
         if (!full) return error.UnsupportedSignature;
     }
 
-    // A nested union's own name is declared in its parent.
-    fn nestedUnionSelf(p: *const Program, scope: Program.Enclosing, name: []const u8) bool {
-        const parent = scope.parent orelse return false;
-        if (p.data(scope.owner).extended.opcode != .union_decl) return false;
-        const self = namespace.declaringName(&p.zir, p.zir.typeDecls(parent), scope.owner) orelse return false;
-        return std.mem.eql(u8, p.zir.nullTerminatedString(self), name);
-    }
-
     pub fn unionResult(params: *NamedParams, ref: Inst.Ref, c_abi: bool) !?Program.Result {
         const p = &params.file.program;
         if (p.tag(ref.toIndex().?) == .field_ptr_load) {
@@ -20690,7 +20697,7 @@ const NamedParams = struct {
         if (scope.source == null) {
             if (c_abi) return null;
             const name = try p.declName(ref);
-            if (nestedUnionSelf(p, scope, name)) return .{ .tagged = try params.declaredTagged(params.file, name, scope.owner) };
+            if (scope.nestedUnionSelf(p, name)) return .{ .tagged = try params.declaredTagged(params.file, name, scope.owner) };
             const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(scope.owner), name) orelse return null;
             const child = taggedSibling(p, member) orelse return null;
             try p.checkDecl(p.zir.getDeclaration(member));
@@ -24937,7 +24944,14 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
             const child = try s.localContainer(ref) orelse return s.localReifiedEnum(field.owner, field.name);
             return if (p.data(child).extended.opcode == .enum_decl) try s.fileEnum(s.file, child, null) else null;
         }
-        return s.namedEnum(try s.importPath(ref) orelse return null, false);
+        if (try s.importPath(ref)) |path| return s.namedEnum(path, false);
+        const scope = s.caller.enclosing orelse return null;
+        if (scope.source != null or scope.factory != null) return null;
+        var walk: ScalarWalk = .lexical(s);
+        const ty = try s.nominalType(s.file, ref, &walk) orelse return null;
+        if (ty.file.program.data(ty.index).extended.opcode != .enum_decl) return null;
+        try s.visit(walk.reached.items);
+        return s.fileEnum(ty.file, ty.index, null);
     };
     // A qualified tag such as linux.E.BADF shares the result's declaration.
     // Probe only the owner: ordinary namespace fields still use rootLocal.
@@ -44090,12 +44104,17 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
             const dst = try s.fieldPtr(ptr, base);
             if (a.elem == .slice) {
                 const rhs = item.operand.toIndex() orelse return error.TypeMismatch;
-                if (p.tag(rhs) != .array_init) return error.UnsupportedBody;
-                const literal = try aggregate.arrayInit(&p.zir, rhs);
-                if (!isUnionFieldType(p, item, literal.ty)) return error.UnsupportedBody;
-                if (literal.operands.len != a.len) return error.ArrayLengthMismatch;
+                const components = if (p.tag(rhs) == .validate_ptr_array_init) aggregate.Stores.components(&p.zir, rhs) else null;
+                const operands = if (components == null) blk: {
+                    if (p.tag(rhs) != .array_init) return error.UnsupportedBody;
+                    const literal = try aggregate.arrayInit(&p.zir, rhs);
+                    if (!isUnionFieldType(p, item, literal.ty)) return error.UnsupportedBody;
+                    break :blk literal.operands;
+                } else null;
+                if ((if (components) |parts| parts.len else operands.?.len) != a.len) return error.ArrayLengthMismatch;
                 var local = false;
-                for (literal.operands, 0..) |operand, j| {
+                for (0..a.len) |j| {
+                    const operand = if (components) |parts| try (stores orelse return error.UnsupportedBody).take(parts[j].toRef()) else operands.?[j];
                     const pos: u32 = @intCast(j * a.elem.layout().size);
                     if (try s.storeDescriptor(.{ .ptr = dst, .child = a.elem.slice, .ownership = .owned }, pos, operand, depth + 1)) local = true;
                 }
@@ -91658,6 +91677,7 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         const live = try s.coerce(.{ .literal = 0 }, byte);
         const empty = try s.coerce(.{ .literal = 0 }, width);
         const words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, .{ live, empty, a.ref }, s.variables);
+        if (scoped) second.incoming = &incoming;
         return s.joinIntegerPeer(i, split, first, second, depth, arg_type, words);
     }
     if (guarded and (first == .optional or (first == .optional_enum and second.ref == .null_value))) {
@@ -92006,7 +92026,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
                     else => {},
                 };
             };
-            break :other try s.infer(else_ref, depth + 1, null);
+            break :other try s.conditionalOperand(else_ref, depth + 1, null, null);
         };
         const b = switch (other) {
             .record => |r| r,
@@ -92091,9 +92111,11 @@ fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer: Local, second: 
     // its definition here so it stays inside the correct block.
     const first = if (guarded) |words| words[2] else if (left == .value) left.value.ref else try s.add(undefined);
     const lhs = guarded orelse if (width) |w| [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), first } else undefined;
-    const widened = if (width != null and left == .value and Program.storageWidth(left.value.ty) != .qword) try s.coerce(.{ .literal = 0 }, byte) else undefined;
+    const widened = if ((width != null or second.incoming != null) and left == .value and Program.storageWidth(left.value.ty) != .qword) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     const yes = try s.endArm(first);
     try s.beginElse(split);
+    const left_vars = s.variables;
+    if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
     const pending = s.early_returns.items.len;
     const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
@@ -92106,7 +92128,28 @@ fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer: Local, second: 
         return s.runtimePeer(node, s.file, s.runtime_condition orelse syntax.ast.cond_expr, "comptime_int");
     };
     if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
-    if (guarded != null or s.early_returns.items.len != pending) {
+    const returns = guarded != null or s.early_returns.items.len != pending;
+    if (second.incoming) |incoming| {
+        // Loop headers retain pointers into the incoming table, even if
+        // neither block assigns an outer variable.
+        var plan = try assignment_join.plan(incoming.*, left_vars, s.variables);
+        s.variables = incoming.*;
+        if (plan.len != 0 and returns) return error.UnsupportedBody;
+        if (plan.len != 0) {
+            const last = try s.coerce(right, ty);
+            const no = try s.endArm(last);
+            var value = first;
+            if (left == .value and Program.storageWidth(left.value.ty) != Program.storageWidth(ty)) {
+                s.values.items[widened] = .{ .width = Program.storageWidth(ty), .kind = if (left.value.ty.signedness() == .signed) .{ .widen_signed = first } else .{ .widen = first } };
+                value = widened;
+            }
+            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ value, last }});
+            const joined = try s.merge(split, yes, no, Program.storageWidth(ty));
+            if (enumeration) |e| return .{ .enum_value = .{ .ty = e, .ref = joined } };
+            return .{ .integer = Operand.typed(ty, joined) };
+        }
+    }
+    if (returns) {
         const w = width orelse return error.UnsupportedBody;
         // Multi-word edges require exact widths, unlike a scalar jump.
         var words = lhs;
