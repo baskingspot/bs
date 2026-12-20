@@ -7251,13 +7251,39 @@ fn isConcat(p: *const Program, decl: Program.Decl) bool {
     return body.len >= 2 and p.tag(body[body.len - 2]) == .array_cat;
 }
 
-fn appendStringPart(s: *Sema, file: *const Files.File, ref: Inst.Ref, parts: *std.ArrayList([]const u8), walk: *ScalarWalk, depth: u32) !bool {
+const StringParts = struct {
+    chunks: std.ArrayList([]const u8) = .empty,
+    has_pointer: bool = false,
+    remaining: usize = Comptime.max_values,
+};
+
+fn appendStringPart(s: *Sema, query: LayoutQuery, ref: Inst.Ref, parts: *StringParts, depth: u32) !bool {
     if (depth >= 64) return error.ExpressionTooDeep;
+    const file = query.file;
+    const walk = query.scalar.?.walk;
     const p = &file.program;
     const i = ref.toIndex() orelse return false;
     if (p.tag(i) == .array_cat) {
         const bin = p.storeOperands(i);
-        return try s.appendStringPart(file, bin.lhs, parts, walk, depth + 1) and try s.appendStringPart(file, bin.rhs, parts, walk, depth + 1);
+        return try s.appendStringPart(query, bin.lhs, parts, depth + 1) and try s.appendStringPart(query, bin.rhs, parts, depth + 1);
+    }
+    if (p.tag(i) == .as_node) {
+        const cast = p.storeOperands(i);
+        const op = cast.rhs.toIndex() orelse return false;
+        if (p.tag(op) != .splat or p.storeOperands(op).lhs != cast.lhs) return false;
+        const ty = cast.lhs.toIndex() orelse return false;
+        if (p.tag(ty) != .array_type) return false;
+        const array = try p.arrayType(cast.lhs);
+        if (array.elem_type != .u8_type) return false;
+        const len = try query.length(array.len, 0);
+        if (len > parts.remaining) return error.NoSpaceLeft;
+        parts.remaining -= len;
+        const value = try s.scalarExpr(file, p.splatOperand(p.storeOperands(op).rhs), walk, 0, query.scalar.?.baseline);
+        const fill = try s.scalarBits(value, .{ .integer = byte });
+        const bytes = try s.arena.alloc(u8, len);
+        @memset(bytes, @intCast(fill));
+        try parts.chunks.append(s.arena, bytes);
+        return true;
     }
     const bytes = if (p.tag(i) == .str) p.data(i).str.get(p.zir) else blk: {
         if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return false;
@@ -7270,11 +7296,14 @@ fn appendStringPart(s: *Sema, file: *const Files.File, ref: Inst.Ref, parts: *st
         if (str != .literal) return false;
         break :blk str.literal;
     };
-    try parts.append(s.arena, bytes);
+    parts.has_pointer = true;
+    try parts.chunks.append(s.arena, bytes);
     return true;
 }
 
-fn computedString(s: *Sema, bound: Files.Decl, owner: ?Inst.Index, walk: *ScalarWalk) !?Program.StringInit {
+fn computedString(s: *Sema, query: LayoutQuery, owner: ?Inst.Index) !?Program.StringInit {
+    const bound = query.scalar.?.owner.?;
+    const walk = query.scalar.?.walk;
     const p = &bound.file.program;
     const decl = bound.decl;
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
@@ -7283,13 +7312,15 @@ fn computedString(s: *Sema, bound: Files.Decl, owner: ?Inst.Index, walk: *Scalar
         if (!try p.acceptsString(decl)) return null;
         for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
             .str, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load, .array_cat => {},
+            .array_type, .int, .as_node, .splat_op_result_ty, .splat => {},
             else => return null,
         };
         walk.container = if (bound.enclosing) |e| e.container() else if (owner) |i| .{ .owner = i, .scope = .file } else null;
         defer walk.container = null;
-        var parts: std.ArrayList([]const u8) = .empty;
-        if (!try s.appendStringPart(bound.file, try p.result(body), &parts, walk, 0)) return null;
-        return .{ .literal = try std.mem.concat(s.symbols, u8, parts.items) };
+        var parts: StringParts = .{};
+        // Two array values produce an array, not a sentinel-terminated pointer.
+        if (!try s.appendStringPart(query, try p.result(body), &parts, 0) or !parts.has_pointer) return null;
+        return .{ .literal = try std.mem.concat(s.symbols, u8, parts.chunks.items) };
     }
     if (decl.type_body != null or bound.enclosing != null) return null;
     if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
@@ -7334,10 +7365,10 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         try s.checkGlobalStorage(bound.file, decl);
         try comptime_reference.check(s, bound.file, decl);
     }
-    const str = try p.constantString(decl) orelse try s.computedString(bound, owner, &walk);
+    const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
+    const str = try p.constantString(decl) orelse try s.computedString(query, owner);
     const block = if (scope == .lexical) p.arrayBlock(decl) orelse try s.qualifiedArrayCall(bound) else null;
     const cell = p.hasStorage(decl);
-    const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
     var local_cell: ?Program.Global = null;
     const computed = if (block) |root| try s.blockArray(bound, root, query) else if (decl.kind == .@"var" and decl.type_body != null) blk: {
         const body = decl.value_body orelse return error.UnsupportedDeclaration;
@@ -16657,6 +16688,14 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
         // Let fieldLocal project the value rather than a namespace.
         if (std.mem.eql(u8, path.fields[0], "len")) {
             const sibling = p.zir.getDeclaration(member);
+            if (isConcat(p, sibling)) {
+                // Observe the shape without emitting a runtime address for a comptime argument.
+                const binding = try s.bindData(.decl(path.start.decl), s.next_order) orelse return null;
+                if (binding.dependency.kind != .string) return null;
+                try s.queries.append(s.arena, binding);
+                s.next_order += 1;
+                return .typed(.{ .integer = usize_type }, try s.coerce(.{ .literal = binding.dependency.kind.string.bytes().len }, usize_type));
+            }
             if (fieldListInitializer(p, sibling) != null or p.arrayBlock(sibling) != null) return null;
         }
         if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| literal: {

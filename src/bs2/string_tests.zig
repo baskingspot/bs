@@ -7,6 +7,23 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constant byte splat concatenation tracks sibling length edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\    const text = @as([count]u8, @splat('Q')) ++ "xy";
+        \\    fn read() usize {
+        \\        return size(text.len) + text[1] + text[count];
+        \\    }
+        \\};
+        \\fn size(comptime n: usize) usize { return n; }
+        \\export fn start() usize { return Box.read(); }
+    ;
+    const head = "const Box = struct { const count = ";
+    try tests.checkSource(&s, head ++ "4;\n" ++ body, "start", 6 + 'Q' + 'x');
+    try tests.checkSource(&s, head ++ "7;\n" ++ body, "start", 9 + 'Q' + 'x');
+}
+
 test "comptime block flattens splatted rows into an array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
