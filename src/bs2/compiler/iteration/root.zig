@@ -281,6 +281,47 @@ pub fn exitsFunction(tag: Inst.Tag) bool {
     };
 }
 
+/// A mutable slot can prove a decision runtime even if lowering its
+/// undefined value failed. Other inputs need Sema's evaluated edge.
+pub fn runtimeTest(zir: Zir, ref: Inst.Ref) bool {
+    const z: Reader = .{ .zir = zir };
+    const i = ref.toIndex() orelse return false;
+    return switch (z.tag(i)) {
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => blk: {
+            const bin = z.bin(i);
+            break :blk z.runtimeLoad(bin.lhs) or z.runtimeLoad(bin.rhs);
+        },
+        .is_non_null, .is_non_err, .bool_not => z.runtimeLoad(z.data(i).un_node.operand),
+        else => z.runtimeLoad(ref),
+    };
+}
+
+pub fn checkedContinue(zir: Zir, body: []const Inst.Index, baseline: Node, step: Inst.Index) ?Node {
+    const z: Reader = .{ .zir = zir };
+    for (body) |inst| {
+        if (z.tag(inst) != .check_comptime_control_flow) continue;
+        const check = z.data(inst).un_node;
+        if (check.operand.toIndex() == step) return check.src_node.toAbsolute(baseline);
+    }
+    return null;
+}
+
+pub const WhileContinue = struct { condition: Inst.Ref, action: Node };
+
+/// A transfer to an enclosing inline step isn't a runtime carried edge.
+pub fn whileContinue(zir: Zir, loop: Inst.Index, baseline: Node, step: Inst.Index) ?WhileContinue {
+    const z: Reader = .{ .zir = zir };
+    const parts = z.block(loop);
+    if (parts.len == 0 or z.tag(parts[0]) != .block) return null;
+    const branch = Branch.read(zir, parts[0]) catch return null;
+    for (branch.yes) |part| {
+        if (z.tag(part) != .block) continue;
+        const action = checkedContinue(zir, z.block(part), baseline, step) orelse continue;
+        return .{ .condition = branch.condition, .action = action };
+    }
+    return null;
+}
+
 pub const Branch = struct {
     condition: Inst.Ref,
     yes: []const Inst.Index,
@@ -749,7 +790,7 @@ fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
         .builtin_call => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
-        .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.nodeTag(node) == .@"catch" or tree.fullIf(node) != null else simpleIf(tree, node, false),
+        .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.nodeTag(node) == .@"catch" or tree.nodeTag(node) == .@"orelse" or tree.fullIf(node) != null else simpleIf(tree, node, false),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);
@@ -777,6 +818,13 @@ const Reader = struct {
 
     fn bin(z: Reader, i: Inst.Index) Inst.Bin {
         return z.zir.extraData(Inst.Bin, z.data(i).pl_node.payload_index).data;
+    }
+
+    fn runtimeLoad(z: Reader, ref: Inst.Ref) bool {
+        const load = ref.toIndex() orelse return false;
+        if (z.tag(load) != .load) return false;
+        const ptr = z.data(load).un_node.operand.toIndex() orelse return false;
+        return z.tag(ptr) == .alloc_mut or z.tag(ptr) == .alloc_inferred_mut;
     }
 
     fn afterRef(z: Reader, body: []const Inst.Index, n: usize, ref: Inst.Ref) usize {
@@ -857,6 +905,29 @@ const Fixture = struct {
         return error.MissingLoop;
     }
 };
+
+test "a while guard controls only the checked inline step" {
+    var f = try Fixture.init(
+        \\fn run() void {
+        \\    var n: usize = undefined;
+        \\    _ = &n;
+        \\    outer: inline for (0..2) |_| {
+        \\        while (11 == n) continue :outer;
+        \\    }
+        \\}
+    );
+    defer f.deinit();
+    const baseline = f.tree.nodeData(f.tree.rootDecls()[0]).node_and_node[0];
+    const tags = f.zir.instructions.items(.tag);
+    const loop: Inst.Index = @fromBackingInt(@intCast(std.mem.findScalar(Inst.Tag, tags, .loop).?));
+    const i = std.mem.findScalar(Inst.Tag, tags, .check_comptime_control_flow).?;
+    const step = f.zir.instructions.items(.data)[i].un_node.operand.toIndex().?;
+    const check = whileContinue(f.zir, loop, baseline, step).?;
+    try testing.expectEqual(Ast.Node.Tag.@"continue", f.tree.nodeTag(check.action));
+    try testing.expect(runtimeTest(f.zir, check.condition));
+    try testing.expect(!runtimeTest(f.zir, .bool_true));
+    try testing.expect(whileContinue(f.zir, loop, baseline, loop) == null);
+}
 
 test "a label exit changes arm order but cannot supply a surrounding value" {
     var f = try Fixture.init("fn run(x: bool) void { out: { if (x) {} else break :out; } }");

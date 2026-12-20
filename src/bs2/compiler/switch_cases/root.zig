@@ -186,6 +186,23 @@ pub fn armEnd(zir: Zir, target: Inst.Index, body: []const Inst.Index) ArmEnd {
     return if (local) .{ .live = br.operand } else .{ .transfer = .outer_break };
 }
 
+/// Inspect exits before resolving the switch operand or its labels.
+pub fn exitArm(zir: Zir, block: Zir.UnwrappedSwitchBlock, target: Inst.Index) ?[]const Inst.Index {
+    var reader: Reader = .{ .zir = zir, .target = target, .offset = block.end };
+    if (block.else_case) |fallback| if (reader.breaksToTarget(fallback.body)) return fallback.body;
+    var it = block.iterateCases();
+    while (it.next()) |case| {
+        const body = reader.take(case.prong_info.body_len);
+        if (reader.breaksToTarget(body)) return body;
+        for (case.item_infos) |item| reader.offset += item.bodyLen() orelse 0;
+        for (case.range_infos) |range| {
+            reader.offset += range[0].bodyLen() orelse 0;
+            reader.offset += range[1].bodyLen() orelse 0;
+        }
+    }
+    return null;
+}
+
 pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
     body: []const Inst.Index,
@@ -892,6 +909,12 @@ const Reader = struct {
         const body = r.zir.bodySlice(r.offset, len);
         r.offset += len;
         return body;
+    }
+
+    fn breaksToTarget(r: Reader, body: []const Inst.Index) bool {
+        const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+        if (end.tag != .@"break" and end.tag != .break_inline) return false;
+        return r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst == r.target;
     }
 
     fn result(r: Reader, body: []const Inst.Index, tag: Inst.Tag) !Inst.Ref {

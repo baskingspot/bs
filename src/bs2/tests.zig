@@ -4032,7 +4032,15 @@ test "inline ranges charge expanded back edges and require comptime continue" {
     const runtime = "export fn answer() usize { return run(1); } fn run(n: usize) usize { ";
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..n) |_| {} return n; }", "answer"));
     try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { comptime if (n == i) break; } return n; }", "answer"));
-    try testing.expectError(error.UnsupportedCondition, s.begin(runtime ++ "inline for (0..2) |i| { if (n == i) continue; } return n; }", "answer"));
+    try testing.expectError(error.ComptimeControlFlow, s.begin(runtime ++ "\ninline for (0..2) |i| { if (n == i) continue; } return n; }", "answer"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("comptime control flow inside runtime block", d.reason.lowering);
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(37, d.location.column);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("runtime control flow here", d.notes[0].message);
+    try testing.expectEqual(2, d.notes[0].location.line);
+    try testing.expectEqual(31, d.notes[0].location.column);
     const guarded = "inline for (0..2) |i| { if (n == i) break; } return n; }";
     try testing.expectError(error.BranchQuotaExceeded, s.begin(runtime ++ "inline for (0..999) |_| {} " ++ guarded, "answer"));
     try s.begin(runtime ++ "inline for (0..998) |_| {} " ++ guarded, "answer");
@@ -4075,6 +4083,49 @@ test "inline while needs a known condition and charges the backwards branch quot
     ;
     try testing.expectError(error.UnsupportedCondition, s.begin(prefix ++ "j < total" ++ suffix, "answer"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
+}
+
+test "a runtime decision outside the target inline loop does not restrict its continue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn visit(stop: bool) void {
+        \\    outer: inline for (0..2) |i| {
+        \\        if (i == 1) break :outer;
+        \\        if (stop) {
+        \\            inline for (0..2) |j| {
+        \\                if (j == 0) continue
+    ;
+    const suffix =
+        \\;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+        \\export fn answer() u8 { visit(true); return 1; }
+    ;
+    try s.begin(prefix ++ suffix, "answer");
+    s.cancel();
+    try testing.expectError(error.ComptimeControlFlow, s.begin(prefix ++ " :outer" ++ suffix, "answer"));
+    try testing.expectEqual(6, s.diagnostic.?.location.line);
+    try testing.expectEqual(4, s.diagnostic.?.notes[0].location.line);
+}
+
+test "a runtime optional while cannot continue the outer inline loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeControlFlow, s.begin(
+        \\export fn answer() u8 {
+        \\    var item: ?usize = undefined;
+        \\    _ = &item;
+        \\    outer: inline for (0..2) |_| {
+        \\        while (item) |_| continue :outer;
+        \\    }
+        \\    return 1;
+        \\}
+    , "answer"));
+    try testing.expectEqual(26, s.diagnostic.?.location.column);
+    try testing.expectEqual(16, s.diagnostic.?.notes[0].location.column);
 }
 
 test "inline exits keep the effects before the selected break and skip later trips" {

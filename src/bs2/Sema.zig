@@ -2095,6 +2095,7 @@ discarded_binding: Inst.Ref,
 // Only enclosing runtime decisions restrict comptime writes. An inline
 // loop step is back at the body's entry depth even if it emitted joins.
 runtime_depth: u32,
+runtime_condition: ?Ast.Node.Index = null,
 in_loop: bool,
 loop_address: ?struct { block: usize, cast: Failure } = null,
 status_read: ?linux_calls.Read,
@@ -7716,7 +7717,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (s.loop_continue != null or s.inline_loop != null or s.switch_loop != null) {
                         const mode: switch_cases.Mode = if (s.inline_loop) |loop|
-                            if (loop.target == s.value_block and switchBreaksTo(p, dispatch, loop.target)) .known_statement else .inline_loop
+                            if (loop.target == s.value_block and switch_cases.exitArm(p.zir, dispatch, loop.target) != null) .known_statement else .inline_loop
                         else
                             .loop_statement;
                         if (try s.runtimeStatementSwitch(block, stmt, result, depth, mode)) return true;
@@ -7740,7 +7741,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         }
                     }
                     const operand = try s.infer(p.zir.getSwitchBlock(block).main_operand, depth + 1, null);
-                    if (s.value_block) |owner| if (count == statements.len and switchBreaksTo(p, dispatch, owner)) {
+                    if (s.value_block) |owner| if (count == statements.len and switch_cases.exitArm(p.zir, dispatch, owner) != null) {
                         // A terminal switch can break directly to the value block.
                         // Keep the whole prong so its statements and cleanups run
                         // before joining only the edges that reach the label.
@@ -8079,7 +8080,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     const ty = s.variableType(bound) catch |err| return s.localTypeFailure(local, err);
                     if (ty.wideOptional()) {
-                        try s.bindOptionalSlot(ref, try s.wideOptionalValue(ty.optional, init_store.rhs, 0));
+                        try s.bindWideOptional(ref, ty.optional, init_store.rhs);
                         continue;
                     }
                     break :blk .{ .ty = ty, .ref = try s.initialScalar(ty, init_store.rhs) };
@@ -27117,6 +27118,14 @@ const OptionalSlot = struct {
 };
 
 // Wide and address-taken optionals use the same layout as embedded values.
+fn bindWideOptional(s: *Sema, ref: Inst.Ref, payload: Program.Payload, rhs: Inst.Ref) !void {
+    if (rhs != .undef) return s.bindOptionalSlot(ref, try s.wideOptionalValue(payload, rhs, 0));
+    const layout = try payload.optionalLayout();
+    const ptr = try s.stackSpace(layout);
+    try s.poison(ptr, try s.coerce(.{ .literal = layout.size }, usize_type));
+    try s.locals.put(s.arena, ref, .{ .optional_slot = .{ .ptr = ptr, .ty = payload } });
+}
+
 fn bindOptionalSlot(s: *Sema, ref: Inst.Ref, opt: Local.Optional) !void {
     const ptr = try s.stackSpace(try opt.ty.optionalLayout());
     try s.storeOptional(ptr, 0, opt);
@@ -46370,6 +46379,9 @@ fn catchArm(s: *Sema, block: Inst.Index, failed: Edge, body: []const Inst.Index,
     const p = &s.file.program;
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
     const handler = p.tree.nodeData(node).node_and_node[1];
+    const previous = s.runtime_condition;
+    defer s.runtime_condition = previous;
+    if (failed == .runtime) s.runtime_condition = node;
     s.runtime_depth += @intFromBool(failed == .runtime);
     defer s.runtime_depth -= @intFromBool(failed == .runtime);
     if (can_resume) return switch (failed) {
@@ -47590,6 +47602,20 @@ const LoopHeader = struct {
 
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, destination: ?LoopDestination) anyerror!bool {
     const p = &s.file.program;
+    if (s.inline_loop != null and p.tag(block) == .loop) if (p.tree.fullWhile(stmt)) |loop| {
+        var dest = s.inline_loop;
+        while (dest) |outer| : (dest = outer.parent) {
+            const check = iteration.whileContinue(p.zir, block, s.baseline, outer.step orelse continue) orelse continue;
+            const edge = s.branch(check.condition, 0) catch |err| {
+                if ((err == error.Uninitialized or err == error.UnsupportedCondition) and iteration.runtimeTest(p.zir, check.condition)) return s.invalidControl(check.action, loop.ast.cond_expr);
+                return err;
+            };
+            if (edge == .runtime) return s.invalidControl(check.action, loop.ast.cond_expr);
+            if (edge.known) return s.invalidControl(check.action, stmt);
+            if (loop.ast.else_expr.unwrap() != null or destination != null) return error.UnsupportedBody;
+            return false;
+        }
+    };
     const candidate = if (destination != null and destination.? == .value) destination.?.value else null;
     const field = if (destination != null and destination.? == .field) destination.?.field else null;
     const outer_block = if (candidate) |v| v.outer else null;
@@ -48114,7 +48140,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     }
                     const ty = try s.variableType(bound);
                     if (ty.wideOptional()) {
-                        try s.bindOptionalSlot(store.lhs, try s.wideOptionalValue(ty.optional, store.rhs, 0));
+                        try s.bindWideOptional(store.lhs, ty.optional, store.rhs);
                         continue;
                     }
                     // An implicit comptime local can narrow a known index.
@@ -49493,6 +49519,22 @@ fn joinOperands(s: *Sema, yes: ir.Ref, no: ir.Ref, lhs: []const ir.Ref, rhs: []c
 
 const exitsFunction = iteration.exitsFunction;
 
+fn inlineControl(s: *Sema, body: []const Inst.Index) ?Ast.Node.Index {
+    var dest = s.inline_loop;
+    while (dest) |loop| : (dest = loop.parent) {
+        if (iteration.checkedContinue(s.file.program.zir, body, s.baseline, loop.step orelse continue)) |action| return action;
+    }
+    return null;
+}
+
+fn invalidControl(s: *Sema, action: Ast.Node.Index, condition: Ast.Node.Index) anyerror {
+    const tree = s.file.program.tree;
+    var d = sourceDiagnostic(s.file, tree.nodeToSpan(action), .{ .lowering = "comptime control flow inside runtime block" });
+    try s.addNote(&d, s.file, tree.nodeToSpan(condition), "runtime control flow here");
+    s.diagnostic = d;
+    return error.ComptimeControlFlow;
+}
+
 // A null result denotes an explicit comptime block, whose wrapper returns
 // the failing instruction rather than a function result.
 fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Program.Result, depth: u32) anyerror!bool {
@@ -49508,6 +49550,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (p.tree.nodeTag(stmt) == .@"orelse" and p.tag(block) == .block) {
         const cond = try p.conditional(block);
         const edge = try s.branch(cond.condition, depth + 1);
+        if (edge == .runtime and s.inline_loop != null) if (s.inlineControl(cond.no)) |action| return s.invalidControl(action, stmt);
         if (edge != .known or edge.known) return unsupported;
         return s.selectedStatements(block, p.tree.nodeData(stmt).node_and_node[1], cond.no, result, depth);
     }
@@ -49552,10 +49595,13 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
     const saved = try s.saveTrace(cond.no);
-    const split: ValueBranch = if (branch_ast.error_token != null) blk: {
-        if (result == null) return unsupported;
-        break :blk try s.errorBranch(branch_ast, &cond, depth);
-    } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
+    if (branch_ast.error_token != null and result == null) return unsupported;
+    const split = s.statementSplit(block, branch_ast, &cond, depth) catch |err| {
+        if (err == error.Uninitialized and s.inline_loop != null and iteration.runtimeTest(p.zir, cond.condition)) {
+            if (s.inlineControl(cond.yes) orelse s.inlineControl(cond.no)) |action| return s.invalidControl(action, branch_ast.ast.cond_expr);
+        }
+        return err;
+    };
     // A break bypasses the normal restoration of every enclosing error arm.
     const label = s.catch_label;
     const previous = if (label) |l| l.trace else null;
@@ -49715,6 +49761,9 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     }
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
+    const previous = s.runtime_condition;
+    defer s.runtime_condition = previous;
+    s.runtime_condition = branch_ast.ast.cond_expr;
     const fallback_node = branch_ast.ast.else_expr.unwrap();
     const then_last = cond.yes[cond.yes.len - 1];
     const last = cond.no[cond.no.len - 1];
@@ -50034,7 +50083,10 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         var loop = s.inline_loop.?;
         while (dest != loop.target and dest != loop.step) loop = loop.parent orelse return error.UnsupportedBody;
         const is_step = dest == loop.step;
-        if (is_step and loop.runtime_depth != s.runtime_depth) return error.UnsupportedCondition;
+        if (is_step and loop.runtime_depth != s.runtime_depth) {
+            if (s.runtime_condition) |condition| return s.invalidControl(ungroup(p.tree, inner[inner.len - 1]), condition);
+            return error.UnsupportedCondition;
+        }
         if (p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) != (if (is_step) Ast.Node.Tag.@"continue" else Ast.Node.Tag.@"break")) return error.UnsupportedBody;
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
@@ -52038,6 +52090,11 @@ fn invertBranch(s: *Sema, split: ir.Ref) void {
 
 fn conditionBranch(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) !Edge {
     return s.branch(ref, depth) catch |err| return s.conditionFailure(owner, ref, .first, err);
+}
+
+fn statementSplit(s: *Sema, block: Inst.Index, syntax: Ast.full.If, cond: *iteration.Branch, depth: u32) !ValueBranch {
+    if (syntax.error_token != null) return s.errorBranch(syntax, cond, depth);
+    return .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
 }
 
 fn conditionValue(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) !ir.Ref {
@@ -69325,7 +69382,18 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
     const key, const sw = if (try s.switchPointee(i)) |slot| try s.pointeeSwitch(i, depth, mode, slot) else blk: {
         const block = s.file.program.zir.getSwitchBlock(i);
         const ref = block.main_operand;
-        const input = try s.infer(ref, depth + 1, null);
+        const input = s.infer(ref, depth + 1, null) catch |err| {
+            const p = &s.file.program;
+            if (err == error.Uninitialized and iteration.runtimeTest(p.zir, ref)) {
+                var dest = s.inline_loop;
+                while (dest) |loop| : (dest = loop.parent) {
+                    const step = loop.step orelse continue;
+                    const arm = switch_cases.exitArm(p.zir, block, step) orelse continue;
+                    if (iteration.checkedContinue(p.zir, arm, s.baseline, step)) |action| return s.invalidControl(action, p.tree.fullSwitch(node).?.ast.condition);
+                }
+            }
+            return err;
+        };
         if (input == .tagged_field) return s.taggedStatement(i, input, result, node, depth);
         // An if capture can be the unbound optional payload itself. Keep
         // its snapshot for the prongs instead of evaluating the field again.
@@ -70304,6 +70372,9 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     const zir = s.file.program.zir;
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
+    const previous = s.runtime_condition;
+    defer s.runtime_condition = previous;
+    if (s.file.program.tree.fullSwitch(stmt)) |syntax| s.runtime_condition = syntax.ast.condition;
     // A two-way switch with an empty arm is a guard. Use its existing
     // return and assignment join when a try can leave an expanded call.
     if (s.inline_depth != 0 and sw.cases.len == 1 and dispatch.errors == null and !dispatch.hasDestination() and s.switch_loop == null) {
@@ -71596,23 +71667,6 @@ fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scal
     }
     const target = slice orelse return s.infer(if (scalar == null) s.armOperand(ref) else ref, depth, scalar);
     return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target, depth) };
-}
-
-fn switchBreaksTo(p: *const Program, sw: frontend.Zir.UnwrappedSwitchBlock, owner: Inst.Index) bool {
-    if (sw.else_case) |fallback| if (valueTarget(p, fallback.body) == @backingInt(owner)) return true;
-    var offset = sw.end;
-    var it = sw.iterateCases();
-    while (it.next()) |case| {
-        const arm = p.zir.bodySlice(offset, case.prong_info.body_len);
-        if (valueTarget(p, arm) == @backingInt(owner)) return true;
-        offset += arm.len;
-        for (case.item_infos) |item| offset += item.bodyLen() orelse 0;
-        for (case.range_infos) |range| {
-            offset += range[0].bodyLen() orelse 0;
-            offset += range[1].bodyLen() orelse 0;
-        }
-    }
-    return false;
 }
 
 fn valueTarget(p: *const Program, body: []const Inst.Index) ?u32 {
