@@ -11,6 +11,19 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array assignment checks the call result length before copying" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn fill() [3]f32 { return @splat(42.0); }\nexport fn start() u8 { var a: [";
+    const tail = "]f32 = undefined; a = fill(); return @intFromFloat(a[1]); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "7" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '[7]f32', found '[3]f32'", d.reason.lowering);
+    try testing.expectEqualStrings("destination has length 7", d.notes[0].message);
+    try testing.expectEqualStrings("source has length 3", d.notes[1].message);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 42);
+}
+
 test "cast context rounds at the inner block type before widening" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -7081,6 +7081,11 @@ pub const Signature = struct {
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
         const elem = try arrayElement(instance, p, array.params, array.elem, resolver);
         if (elem == .vector) return .vectors(elem.vector, std.math.cast(u32, len) orelse return error.UnsupportedSignature);
+        if (elem == .ref) if (floatWidth(elem.ref)) |width| {
+            const scalar: Scalar = .{ .float = width };
+            _ = try scalar.layout().array(len);
+            return .fixed(.{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature });
+        };
         return .fixed(try .init(try elem.integer(), len));
     }
 

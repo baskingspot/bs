@@ -26,6 +26,16 @@ pub fn instruction(zir: Zir, baseline: Ast.Node.Index, ref: Inst.Ref) ?Ast.Node.
     return if (offset == .zero) null else offset.toAbsolute(baseline);
 }
 
+/// A struct initializer coerces at the field's `=`, unlike a store to an
+/// existing field, which coerces at the right-hand expression.
+pub fn coercionSpan(tree: Ast, node: Ast.Node.Index) Ast.Span {
+    const first = tree.firstToken(node);
+    if (tree.isTokenPrecededByTags(first, &.{ .l_brace, .period, .identifier, .equal }) or
+        tree.isTokenPrecededByTags(first, &.{ .comma, .period, .identifier, .equal }))
+        return tree.tokensToSpan(first - 3, tree.lastToken(node), first - 1);
+    return tree.nodeToSpan(node);
+}
+
 /// AstGen also lowers individual arms of a conditional as exits. Only the
 /// operand of an explicit return gets a note at the function prototype.
 pub fn returnType(tree: Ast, baseline: Ast.Node.Index, expr: Ast.Node.Index) ?Ast.Node.Index {

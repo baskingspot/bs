@@ -55,6 +55,39 @@ test "file field selects an anonymous enum and replays its conditional default" 
     }
 }
 
+test "return coercion locates each nominal type in the current revision" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib = "pub const Item = struct { n: u8 };\npub fn read() Item { return .{ .n = 42 }; }";
+    const head = "const lib = @import(\"lib.zig\");\nconst Row = struct { n: u8 };\nfn get() ";
+    const tail = " { return lib.read(); }\nexport fn start() u8 { return get().n; }";
+    const good = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "lib.Item" ++ tail },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    try helpers.checkFiles(&s, &good, "start", 42);
+    for ([_]bool{ false, true }) |moved| {
+        const bad = head ++ "Row" ++ tail;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = if (moved) "\n" ++ bad else bad },
+            .{ .path = "lib.zig", .bytes = if (moved) "\n\n" ++ lib else lib },
+        };
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        for ([_]*Session{ &s, &fresh }) |session| {
+            try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+            var buf: [384]u8 = undefined;
+            var w = Io.Writer.fixed(&buf);
+            try session.diagnostic.?.write(&w);
+            try testing.expectEqualStrings(if (moved)
+                "root.zig:4:31: error: expected type 'root.Row', found 'lib.Item'\nlib.zig:3:18: note: struct declared here\nroot.zig:3:13: note: struct declared here\nroot.zig:4:10: note: function return type declared here\n"
+            else
+                "root.zig:3:31: error: expected type 'root.Row', found 'lib.Item'\nlib.zig:1:18: note: struct declared here\nroot.zig:2:13: note: struct declared here\nroot.zig:3:10: note: function return type declared here\n", w.buffered());
+        }
+    }
+    try helpers.checkFiles(&s, &good, "start", 42);
+}
+
 test "an imported factory method rebinds its caller-local record across successive edits" {
     var s = Session.init(gpa);
     defer s.deinit();

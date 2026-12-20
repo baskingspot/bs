@@ -14773,7 +14773,7 @@ fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
 }
 
 fn typeDiagnostic(s: *Sema, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
-    return s.typeDiagnosticAt(s.file, node, fmt, args, messages);
+    return s.typeDiagnosticAt(s.file, s.file.program.tree.nodeToSpan(node), fmt, args, messages);
 }
 
 fn literalSet(p: *const Program, ref: Inst.Ref) !?error_sets.Set {
@@ -14784,14 +14784,14 @@ fn literalSet(p: *const Program, ref: Inst.Ref) !?error_sets.Set {
 }
 
 fn unionToPayload(s: *Sema, file: *const Files.File, node: Ast.Node.Index, payload: []const u8, set: error_sets.Set) anyerror {
-    return s.typeDiagnosticAt(file, node, "expected type '{s}', found '{s}!{s}'", .{ payload, try s.errorSetName(set), payload }, &.{ "cannot convert error union to payload type", "consider using 'try', 'catch', or 'if'" });
+    return s.typeDiagnosticAt(file, file.program.tree.nodeToSpan(node), "expected type '{s}', found '{s}!{s}'", .{ payload, try s.errorSetName(set), payload }, &.{ "cannot convert error union to payload type", "consider using 'try', 'catch', or 'if'" });
 }
 
-fn typeDiagnosticAt(s: *Sema, file: *const Files.File, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
+fn typeDiagnosticAt(s: *Sema, file: *const Files.File, span: Ast.Span, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
     // A comptime frame can disappear before the session clones its diagnostic.
     const scratch = s.evaluation.scratch;
     const message = try scratch.print(fmt, args);
-    var d = sourceDiagnostic(file, file.program.tree.nodeToSpan(node), .{ .lowering = message });
+    var d = sourceDiagnostic(file, span, .{ .lowering = message });
     const notes = try scratch.alloc(Diagnostic.Note, messages.len);
     for (notes, messages) |*note, text| note.* = .{ .file = null, .location = d.location, .span = d.span, .message = text };
     d.notes = notes;
@@ -28059,15 +28059,19 @@ fn localTypeName(s: *Sema, owner: Inst.Index) ![]const u8 {
     return namespace.localName(&p.zir, s.arena, try s.lexicalTypePrefix(), decl, func, owner);
 }
 
-pub fn containerNote(s: *Sema, file: *const Files.File, i: Inst.Index) !void {
-    const p = &file.program;
-    const decl, const message = switch (p.data(i).extended.opcode) {
+fn containerSite(p: *const Program, i: Inst.Index) ?struct { Ast.Node.Index, []const u8 } {
+    return switch (p.data(i).extended.opcode) {
         .struct_decl => .{ p.zir.getStructDecl(i).src_node, "struct declared here" },
         .enum_decl => .{ p.zir.getEnumDecl(i).src_node, "enum declared here" },
         .union_decl => .{ p.zir.getUnionDecl(i).src_node, "union declared here" },
         .opaque_decl => .{ p.zir.getOpaqueDecl(i).src_node, "opaque declared here" },
-        else => return,
+        else => null,
     };
+}
+
+pub fn containerNote(s: *Sema, file: *const Files.File, i: Inst.Index) !void {
+    const p = &file.program;
+    const decl, const message = containerSite(p, i) orelse return;
     try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(decl), message);
 }
 
@@ -38446,11 +38450,17 @@ fn recordCast(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, site: Ast.Node.Index, dep
     return error.TypeMismatch;
 }
 
+fn recordName(s: *Sema, owner: NominalType, record: *const Program.Record) ![]const u8 {
+    if (record.factory) |factory| if (factory.origin == .file)
+        return s.factoryName(owner.file, factory, try owner.file.typePrefix(s.arena));
+    return s.containerName(owner.file, owner.index);
+}
+
 fn recordMismatch(s: *Sema, span: Ast.Span, ty: *const Program.Record, source: Local) !void {
     const dest = s.recordOwner(ty) orelse return;
     const from = if (source == .record and source.record.borrow == .none) s.recordOwner(source.record.ty) else null;
-    const actual = if (from) |t| try s.containerName(t.file, t.index) else if (source == .tuple) try s.tupleSpelling(source.tuple.fields orelse return) else return;
-    const expected = try s.containerName(dest.file, dest.index);
+    const actual = if (from) |t| try s.recordName(t, source.record.ty) else if (source == .tuple) try s.tupleSpelling(source.tuple.fields orelse return) else return;
+    const expected = try s.recordName(dest, ty);
     s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found '{s}'", .{ expected, actual }) });
     if (from) |t| try s.structNote(t);
     try s.structNote(dest);
@@ -45724,7 +45734,17 @@ fn initArrayField(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sent
 
 fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel: ?u64, operand: Inst.Ref, depth: u32) !void {
     const src = try s.arraySource(null, operand, elem, len, sentinel, depth);
-    if (len != try src.fixedLen(s)) return error.TypeMismatch;
+    const actual = try src.fixedLen(s);
+    if (len != actual) {
+        if (elem != .scalar or sentinel != null or src.sentinel != null) return error.TypeMismatch;
+        const node = expression_site.instruction(s.file.program.zir, s.baseline, operand) orelse return error.TypeMismatch;
+        const name = try s.typeSpelling(try scalarTypeValue(elem.scalar));
+        const scratch = s.evaluation.scratch;
+        return s.typeDiagnostic(node, "expected type '[{d}]{s}', found '[{d}]{s}'", .{ len, name, actual, name }, &.{
+            try scratch.print("destination has length {d}", .{len}),
+            try scratch.print("source has length {d}", .{actual}),
+        });
+    }
     if (elem == .record) {
         if (src.elem != .record or !src.elem.record.sameType(elem.record)) return error.TypeMismatch;
         if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
@@ -50226,7 +50246,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (store.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
         if (seq.elem == .vector or seq.elem == .wide_integer) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
-        if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load)
+        if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load or error_flow.isCall(s.file.program.tag(rhs)))
             return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .tuple_storage) {
@@ -51496,21 +51516,6 @@ fn tryCallResult(s: *Sema, operand: Inst.Index, depth: u32, result: Program.Resu
     return returned.emitted;
 }
 
-fn invalidPropagation(s: *Sema, node: Ast.Node.Index, result: Program.Result, call: Emitted) anyerror {
-    const tree = s.file.program.tree;
-    var buf: [1]Ast.Node.Index = undefined;
-    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
-    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
-    const expected = switch (result) {
-        .plain_void => "void",
-        .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
-        else => return error.TypeMismatch,
-    };
-    const failure = s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ expected, try s.callSetName(call) }, &.{});
-    if (failure == error.TypeMismatch) try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "function cannot return an error");
-    return failure;
-}
-
 // A null result denotes an isolated comptime block: report the failing
 // instruction instead of propagating its status out of the surrounding fn.
 // True means the path ended, either on failure or by forwarding a return.
@@ -51583,24 +51588,28 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
     };
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
     if (!call.ty.fallible()) return error.TypeMismatch;
-    if ((use == .payload or use == .nested) and !call.ty.hasErrorPayload()) return error.TypeMismatch;
     const raw = try s.errorStatus(call);
     // Only depend on the callee body when the error edge affects analysis.
     const needs_proof = result != null and (!result.?.fallible() or defers.len != 0);
     var edge: Edge = if (needs_proof and s.emptyCatch(call)) .{ .known = false } else try s.failureEdge(call.ty, raw);
-    // Keep a typed success path for the enclosing expression even when an inline call always fails.
-    if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
+    // Propagation fails before the success payload can be discarded.
     if (edge == .runtime or edge.known) {
         if (inside and s.evaluation.depth == 0) {
             s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
             return error.ComptimeError;
         }
+        if (result) |r| if (bare_codes == null and !r.fallible())
+            return s.invalidErrorReturn(r, p.tree.nodeToSpan(node), try s.callSetName(call));
+    }
+    if ((use == .payload or use == .nested) and !call.ty.hasErrorPayload()) return error.TypeMismatch;
+    // Keep a typed success path for the enclosing expression even when an inline call always fails.
+    if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
+    if (edge == .runtime or edge.known) {
         if (bare_codes) |codes| {
             try s.checkPropagation(result.?, call, node);
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = raw } });
             try s.endExit(word, defers, word);
         } else if (result) |r| {
-            if (!r.fallible()) return s.invalidPropagation(node, r, call);
             try s.checkPropagation(r, call, node);
             const status = if (s.error_names != null) raw else try s.translateErrors(call.ty, raw, .byte, .{ .dest = r.errors() });
             try s.endFailure(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status, if (call.identity_in_slot) call.result_ptr else null);
@@ -57764,8 +57773,28 @@ fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: As
     try s.endFailure(code, s.error_defers orelse s.exit_defers, code, null);
 }
 
+fn returnNote(s: *Sema, message: []const u8) !void {
+    const tree = s.file.program.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, s.baseline) orelse return;
+    const ty = proto.ast.return_type.unwrap() orelse return;
+    try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), message);
+}
+
+fn invalidErrorReturn(s: *Sema, result: Program.Result, span: Ast.Span, found: []const u8) anyerror {
+    const ty: Program.Scalar = switch (result) {
+        .plain_void => .void_value,
+        .scalar => |scalar| scalar,
+        else => return error.TypeMismatch,
+    };
+    const expected = try s.typeSpelling(try scalarTypeValue(ty));
+    s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found '{s}'", .{ expected, found }) });
+    try s.returnNote("function cannot return an error");
+    return error.TypeMismatch;
+}
+
 fn checkedStatus(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !u8 {
-    if (!result.fallible()) return error.TypeMismatch;
+    if (!result.fallible()) return s.invalidErrorReturn(result, span, try s.errorSetName(.{ .members = &.{name} }));
     if (result.errors()) |set| {
         if (!set.contains(name)) try s.missingError(span, name);
     }
@@ -58820,14 +58849,19 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (call != .emitted) return error.TypeMismatch;
             if (call.emitted.ty != .record and call.emitted.ty != std.meta.activeTag(result)) return error.TypeMismatch;
             const value = call.emitted.recordValue();
-            if (!ty.sameType(value.ty)) return error.TypeMismatch;
+            if (!ty.sameType(value.ty)) return s.recordReturnMismatch(node, ty, value);
             if (value.borrows_local) return error.UnsupportedBody;
             // Optional calls return zero on absence, leaving the slot untouched.
             return s.endReturn(if (call.emitted.ty == .optional_record) value.ptr else s.return_ptr.?);
         };
         const dest = s.return_ptr.?;
         if (isSourceLocation(ty.file, ty.name) and try s.storeSourceLocation(dest, ty, ref, depth)) return s.endAggregateReturn(result);
-        const record = try s.recordOperand(ref, ty, depth + 1);
+        const record = s.recordOperand(ref, ty, depth + 1) catch |err| {
+            if (err == error.TypeMismatch and s.diagnostic == null) if (s.rejected) |r| {
+                if (r.ref == ref and r.value == .record) return s.recordReturnMismatch(node, ty, r.value.record);
+            };
+            return err;
+        };
         if (record.borrows_local) {
             // A local array owns the descriptors, not necessarily their data.
             // Check every write reaching the caller's result slot on each revision.
@@ -58879,6 +58913,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     };
     if (result == .scalar) return s.endReturn(value);
     try s.endReturn(try s.successWord(s.return_ptr, value, byte));
+}
+
+fn recordReturnMismatch(s: *Sema, node: Ast.Node.Index, ty: *const Program.Record, value: RecordValue) anyerror {
+    try s.recordMismatch(s.file.program.tree.nodeToSpan(node), ty, .{ .record = value });
+    if (s.diagnostic != null) try s.returnNote("function return type declared here");
+    return error.TypeMismatch;
 }
 
 fn returnUndefinedPointer(s: *Sema, allocation: ?ir.Ref) !void {
@@ -62724,7 +62764,10 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
     if (obj != .record or obj.record.borrow != .none) return error.TypeMismatch;
     const source = obj.record;
     if (ty.sameType(source.ty)) return source;
-    if (ty.kind != .tuple or source.ty.kind != .tuple or ty.fields.len != source.ty.fields.len) return error.TypeMismatch;
+    if (ty.kind != .tuple or source.ty.kind != .tuple or ty.fields.len != source.ty.fields.len) {
+        s.rejected = .{ .ref = arg, .value = obj };
+        return error.TypeMismatch;
+    }
 
     // Tuple coercion is positional. Optional errors use the owning set's
     // codes, so even equally sized fields may need a name-based remap.
@@ -64477,6 +64520,17 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
     const last = body[body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     const load = p.data(last).un_node.operand;
+    if (namespace.containerIndex(&p.zir, load)) |container| {
+        const proto = try s.declaredPrototype(decl, spec.result.prototype, args);
+        const expected = try s.functionName(proto);
+        const node, _ = containerSite(p, container) orelse return error.ExpectedFunction;
+        var buf: [1]Ast.Node.Index = undefined;
+        const fn_proto = p.tree.fullFnProto(&buf, decl.decl.src_node).?;
+        const ty = fn_proto.ast.return_type.unwrap().?;
+        s.report(file, p.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found 'type'", .{expected}) });
+        try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(ty), "function return type declared here");
+        return error.TypeMismatch;
+    }
     const method = namespace.projection(&p.zir, load) orelse return error.ExpectedFunction;
     const owner = method.owner;
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
@@ -70911,7 +70965,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             const key = try s.symbols.create(Program.Argument.Callback);
             key.* = .{ .file = decl.file.path, .name = callee.zir.nullTerminatedString(decl.decl.name), .factory_args = instance, .local = null };
-            const source = try s.callback(key);
+            const source = s.callback(key) catch |err| {
+                if (err == error.TypeMismatch and s.diagnostic != null) {
+                    const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                    try s.addNote(&s.diagnostic.?, s.file, s.file.program.tree.nodeToSpan(node), "called at comptime here");
+                }
+                return err;
+            };
             try sig.checkCallback(callee, spec.?.result.prototype, &try s.declSignature(source), &named, source);
             return .{ .function = key };
         }
@@ -72399,6 +72459,11 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     }
     if (!address and value.arrayValue() and target.passing.isSlice()) s.rejected = .{ .ref = arg, .value = value };
     if (target.passing.isC() and (value == .integer or value == .wide or value == .wide_int or value == .spill or value == .field_address)) return value;
+    if (value == .fallible and target.passing.isSlice() and target.elem == .scalar and target.alignment == null and target.sentinel() == null) {
+        const node = expression_site.instruction(p.zir, s.baseline, arg) orelse return error.TypeMismatch;
+        const expected = try s.sliceName(target.passing, "[]", try s.typeSpelling(try scalarTypeValue(target.elem.scalar)));
+        return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ expected, try s.errorUnionName(value.fallible) }, &.{});
+    }
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
 }
@@ -72913,7 +72978,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             if (sentinel != null and sentinel != base.sequence.exactSentinel(s)) return error.TypeMismatch;
             return base.sequence;
         },
-        .decl_val, .field_ptr_load, .as_node, .array_cat => try s.infer(arg, depth, null),
+        .decl_val, .field_ptr_load, .as_node, .array_cat, .call, .field_call, .builtin_call => try s.infer(arg, depth, null),
         .negate, .negate_wrap, .bit_not, .bool_not => {
             const v = try s.infer(arg, depth, null);
             if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;
@@ -73129,7 +73194,21 @@ fn diagnosticInt(ty: Int) Reason.Integer {
 }
 
 fn scalarFailure(s: *Sema, err: anyerror, expected: Program.Scalar, ref: Inst.Ref) anyerror {
-    if (s.diagnostic != null or s.error_file != null) return err;
+    if (s.diagnostic != null or s.error_file != null or err == error.OutOfMemory) return err;
+    if (s.rejected) |r| if (r.ref == ref and r.value == .fallible) {
+        const call = r.value.fallible;
+        const p = &s.file.program;
+        const node = expression_site.instruction(p.zir, s.baseline, ref) orelse return err;
+        const name = try s.typeSpelling(try scalarTypeValue(expected));
+        const found = try s.errorUnionName(call);
+        const payload = call.ty == .error_scalar and std.meta.eql(call.ty.error_scalar.payload, expected);
+        const span = expression_site.coercionSpan(p.tree, node);
+        const failure = s.typeDiagnosticAt(s.file, span, "expected type '{s}', found '{s}'", .{ name, found }, if (payload) &.{ "cannot convert error union to payload type", "consider using 'try', 'catch', or 'if'" } else &.{});
+        if (failure == error.TypeMismatch) if (expression_site.returnType(p.tree, s.baseline, node)) |ty| {
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(ty), "function cannot return an error");
+        };
+        return failure;
+    };
     if (expected == .integer and (err == error.Overflow or err == error.OutOfRange or err == error.UnsupportedExpression)) {
         const local = if (s.rejected) |r| (if (r.ref == ref) r.value else null) else s.locals.get(ref);
         if (local) |value| if (value == .spill and value.spill.ty == null) return s.spillRange(value, expected.integer, .{ .scalar = ref });
