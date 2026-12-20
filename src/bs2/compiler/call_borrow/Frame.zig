@@ -698,9 +698,10 @@ const Address = struct {
     // the test until substitution, before applying any later arithmetic.
     fn transfer(p: Address, off: Offset, checked_byte: bool) ?Address {
         var value = p.shift(off);
-        // A checked unsigned pointer index still yields a whole address.
+        // Both a fixed positive displacement and a checked unsigned
+        // pointer index still yield a whole address.
         // Masking and truncation lose that guarantee and use .any.
-        if (checked_byte and (p.offset == .zero or p.offset.forwardOnly())) {
+        if (checked_byte and (@backingInt(p.offset) <= std.math.maxInt(i16) or p.offset.forwardOnly())) {
             if (p.base >= local) return null;
             value.fragment_only = true;
         }

@@ -502,6 +502,30 @@ test "factory Self constant with a field computed by a sibling factory" {
     , "start", 42);
 }
 
+test "enum label loop supplies a tuple field to the result dimension" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(args: anytype) usize { return args[0] + 1; }
+        \\inline fn name(args: anytype) *const [count(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [count(args):0]u8 = @splat('x');
+        \\        buf[0] = 'y';
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, labels: {
+        \\        var names: [2][]const u8 = undefined;
+        \\        for (&names, 0..) |*item, i| item.* = name(.{i});
+        \\        break :labels &names;
+        \\    }, &.{ 5, 37 });
+        \\    return @backingInt(E.y) + @backingInt(E.yx);
+        \\}
+    , "start", 42);
+}
+
 test "reified enum consumes arrays populated in labeled argument blocks" {
     var s = Session.init(gpa);
     defer s.deinit();

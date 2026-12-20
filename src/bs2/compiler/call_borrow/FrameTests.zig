@@ -50,6 +50,27 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "checked byte casts reject whole interior stack addresses but not masked fragments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .narrow = .{ .operand = 0, .bits = 8, .checked = true } } },
+        .{ .width = .qword, .kind = .{ .widen = 1 } },
+    }, &.{}, 2);
+    for ([_]ir.Op{ .add, .bit_and }) |op| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = op, .lhs = 0, .rhs = 1 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{2}, 3);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(op == .add, summaries[1].closed());
+    }
+}
+
 test "a copied argument closes a publication only for the field with static storage" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

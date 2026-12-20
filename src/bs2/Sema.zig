@@ -2612,6 +2612,7 @@ folded_return: ?*?Inst.Ref = null,
 folded_record_owner: ?Inst.Index = null,
 local_type_node: ?Ast.Node.Index = null,
 value_block: ?Inst.Index = null,
+reifying_names: bool = false,
 value_label: ?*const ValueArm.Label = null,
 value_base: usize,
 catch_label: ?*CatchLabel = null,
@@ -3354,6 +3355,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                     // Reification consumes the elements before the block's local
                     // array expires. Never expose its address to the caller.
                     s.value_block = root;
+                    s.reifying_names = elem.same(string_element);
                     if (try s.wrapStatements(plan.statements, plan.body, 0)) return error.UnsupportedBody;
                     const cast = plan.fallback.toIndex() orelse return error.TypeMismatch;
                     if (p.tag(cast) != .as_node) return error.UnsupportedBody;
@@ -3365,7 +3367,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                     const len = try seq.fixedLen(s);
                     if (len > Comptime.max_values) return error.NoSpaceLeft;
                     if (elem.same(string_element)) {
-                        result.* = .{ .table_slice = .{ .elem = elem, .len = try s.stackScalar(.{ .integer = usize_type }, seq.len, 8) } };
+                        result.* = .{ .labels = len };
                     } else {
                         result.* = .{ .integer_lanes = .{ .lane = elem.scalar.integer, .refs = try s.loadLaneRefs(seq.ptr, elem.scalar, len, false) } };
                     }
@@ -14136,7 +14138,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .field_types, .aggregate, .array, .records, .enum_slice, .table_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .labels, .field_types, .aggregate, .array, .records, .enum_slice, .table_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -24594,15 +24596,7 @@ fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
 }
 
 fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
-    if (try s.reifiedBlock(operand, string_element)) |result| {
-        const table = result.table_slice.table;
-        const labels = try s.arena.alloc([]const u8, table.slots.len);
-        for (labels, table.slots) |*label, slot| {
-            const len = std.mem.readInt(u64, table.bytes[slot.offset + 8 ..][0..8], .little);
-            label.* = table.bytes[slot.target.interior..][0..len];
-        }
-        return labels;
-    }
+    if (try s.reifiedBlock(operand, string_element)) |result| return result.labels;
     if (s.inlineArrayOperand(operand)) |a| return a.labels(s.arena);
     return if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
 }
@@ -62914,6 +62908,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if ((s.folded_return != null or s.evaluation.depth != 0) and s.writesComptimeLocal(e.body)) captures.unroll = true;
         if (s.evaluation.depth != 0 and (s.borrows_comptime_record or ForInputs.shiftsLiteral(p, inputs, e.body))) captures.unroll = true;
         limit = try captures.prepare(s, inputs, syntax.?);
+        // A label producer's return type can depend on this iteration's
+        // index. Bind it before evaluating the result dimension.
+        if (s.reifying_names and s.knownInt(.typed(usize_type, limit.?)) != null) {
+            for (e.body) |inst| if (error_flow.isCall(p.tag(inst))) {
+                captures.unroll = true;
+                break;
+            };
+        }
         if (captures.unroll) {
             if (field != null) return error.UnsupportedBody;
             const count = s.knownInt(.typed(usize_type, limit.?)) orelse {

@@ -72,6 +72,7 @@ pub const Result = union(enum) {
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
+    labels: []const []const u8,
     field_types: []const Program.TupleField,
     aggregate: Aggregate,
     array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, bytes: []const ?u8 },
@@ -604,6 +605,7 @@ pub const Outputs = struct {
         records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
         table_slice: struct { elem: Program.Element, len: ir.Ref },
+        labels: usize,
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
@@ -1019,6 +1021,22 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk ty;
         },
         .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
+        .labels => |len| blk: {
+            // Reification consumes bytes, not pointers. Computed labels may
+            // still live in the interpreter's private storage.
+            if (len > max_values / 16) return error.NoSpaceLeft;
+            var remaining = max_values - len * 16;
+            const labels = try parent.arena.alloc([]const u8, len);
+            for (labels, 0..) |*label, i| {
+                const at = bits + i * 16;
+                const address = try graph.mem.load(at, 8);
+                const size = try graph.mem.load(at + 8, 8);
+                if (size > remaining) return error.NoSpaceLeft;
+                remaining -= size;
+                label.* = try readBytes(parent.arena, &graph.mem, address, size);
+            }
+            break :blk .{ .labels = labels };
+        },
         .table_slice => |slice| blk: {
             const len = try graph.mem.load(slots[slice.len], 8);
             if (len > max_values / 8) return error.NoSpaceLeft;
