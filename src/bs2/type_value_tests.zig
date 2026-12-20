@@ -11,6 +11,23 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local array length reads a constant from a file factory alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct { pub const width = opts.size + 1; };
+        \\}
+        \\const A = Page(.{ .size = 2 });
+        \\export fn start() usize {
+        \\    var buf: [A.width]u8 = undefined;
+        \\    @memset(&buf, 4);
+        \\    return buf.len + buf[2];
+        \\}
+    , "start", 7);
+}
+
 test "nested method returns a sibling record specialized by its parent" {
     var s = Session.init(gpa);
     defer s.deinit();

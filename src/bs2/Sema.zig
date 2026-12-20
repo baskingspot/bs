@@ -17037,6 +17037,14 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             try s.visit(walk.reached.items);
             return .{ .factory = try s.boundFactoryScope(factory) };
         }
+        const root = s.file.declaration(p.decls.getIndex(target.start.decl).?);
+        if (root.decl.kind == .@"const" and root.decl.type_body == null and root.decl.linkage == .normal) {
+            if ((try p.result(root.decl.value_body.?)).toIndex()) |call| if (p.tag(call) == .call or p.tag(call) == .field_call) {
+                try p.checkDecl(root.decl);
+                if (try s.fileTypeCall(root, call)) |ty| if (ty == .factory)
+                    return s.loadLocalMember(i, base, ty, target.fields[0]);
+            };
+        }
     }
     const bound = try s.bindConstant(s.file, target, &walk, expr);
     if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) {
