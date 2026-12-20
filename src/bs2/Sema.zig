@@ -14510,19 +14510,22 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
             const arg = try outer.capture(p, slot);
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (arg == .inline_struct) {
-                const owner = arg.inline_struct.declaration() orelse return error.UnsupportedCapture;
+            if (arg == .inline_struct or arg == .record_type) {
+                const owner = s.nominalIdentity(if (arg == .inline_struct)
+                    .{ .struct_type = arg.inline_struct }
+                else
+                    .{ .record_type = arg.record_type }) orelse return error.UnsupportedCapture;
                 const target = &owner.file.program;
-                const member = try names.findMember(&target.zir, .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
+                const member = try names.findMember(&target.zir, .file, target.zir.typeDecls(owner.index), name) orelse return error.MissingMember;
                 const decl = target.zir.getDeclaration(member);
                 if (owner.file != file and !decl.is_pub) return error.PrivateFunction;
                 try target.checkDecl(decl);
-                const root = owner.inst == .main_struct_inst;
+                const root = owner.index == .main_struct_inst;
                 const scalar = try s.resolveScalar(.{
                     .file = owner.file,
                     .decl = decl,
                     .index = if (root) target.decls.getIndex(name) else null,
-                    .owner = if (root) null else owner.inst,
+                    .owner = if (root) null else owner.index,
                 }, walk, depth + 1);
                 return scalar;
             }

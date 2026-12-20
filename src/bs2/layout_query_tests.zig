@@ -4127,6 +4127,33 @@ test "layout factories bind named options and recompute defaults in the defining
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "factory reads a nested constant through an imported type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\fn Row(comptime T: type, comptime extra: usize) type {
+        \\    const n = T.cell.width;
+        \\    comptime { if (n == 0) @compileError("empty"); }
+        \\    return struct { pub const size = T.stride + extra; };
+        \\}
+        \\export fn start() usize {
+        \\    const R = Row(@import("lib.zig").Table, 2);
+        \\    return R.size;
+        \\}
+    ;
+    const table = "pub const Table = struct { pub const cell = Cell; ";
+    const cell = "const stride: usize = 5; }; const Cell = struct { pub const width = 3; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = table ++ "pub " ++ cell },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = table ++ cell;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[1].bytes = table ++ "pub const stride: usize = 9; }; const Cell = struct { pub const width = 0; };";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
 test "sibling aliases follow a factory's forwarded type arguments across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
