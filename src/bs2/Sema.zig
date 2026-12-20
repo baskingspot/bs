@@ -31837,6 +31837,11 @@ pub fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]co
     if (owner == .main_struct_inst) return prefix;
     if (namespace.containerIndex(&file.program.zir, owner.toRef()) == null) return error.UnsupportedExpression;
     const name = fileContainerName(file, owner) catch {
+        var parts: [64][]const u8 = undefined;
+        if (namespace.containerPath(&file.program.zir, owner, &parts)) |path| {
+            const qualified = try std.mem.join(s.arena, ".", path.names);
+            return s.arena.print("{s}.{s}", .{ prefix, qualified });
+        } else |err| if (err != error.UnknownNamespace) return err;
         // A generic callee can reflect a type from a local namespace in
         // another file. Look up the binding in the defining function.
         const p = &file.program;

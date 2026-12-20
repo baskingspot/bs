@@ -2734,6 +2734,35 @@ test "a generic in another file names a pointer child from a test-local namespac
     if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
 }
 
+test "type name of a reflected pointer child preserves nested declarations across files" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Group = struct { const Entry = struct { id: u8 }; };
+        \\const Alias = Group.Entry;
+        \\export fn start() u8 {
+        \\    const item: Alias = .{ .id = 7 };
+        \\    return @import("format.zig").inspect(&item);
+        \\}
+        },
+        .{ .path = "format.zig", .bytes =
+        \\pub fn inspect(ptr: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(ptr))) {
+        \\        .pointer => |info| {
+        \\            const actual = @typeName(info.child) ++ "@";
+        \\            const expected = "root.Group.Entry@";
+        \\            if (actual.len != expected.len) return 1;
+        \\            for (expected, 0..) |b, i| if (actual[i] != b) return 2;
+        \\            return 0;
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        },
+    }, "start", 0);
+}
+
 test "type name of a reflected factory member includes the callback and the member" {
     var s = Session.init(gpa);
     defer s.deinit();
