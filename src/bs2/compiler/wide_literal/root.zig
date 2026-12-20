@@ -329,6 +329,74 @@ pub const Number = union(enum) {
     }
 };
 
+/// Closed switch interval. Spilled endpoints borrow the caller's limbs.
+pub const SwitchRange = struct {
+    first: Number,
+    last: Number,
+
+    pub fn init(ty: Int, first: Number, last: Number, previous: []const SwitchRange) !SwitchRange {
+        if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
+        if (first.order(last) == .gt) return error.UnsupportedExpression;
+        for (previous) |prev| {
+            if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
+        }
+        return .{ .first = first, .last = last };
+    }
+
+    pub fn contains(ranges: []const SwitchRange, key: Number) bool {
+        for (ranges) |range| {
+            if (key.order(range.first) != .lt and key.order(range.last) != .gt) return true;
+        }
+        return false;
+    }
+};
+
+test "wide switch ranges agree with native interval arithmetic" {
+    inline for (.{ i65, u128, i130, u130, i193, u256, i500 }) |T| {
+        const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        const lo: i502 = std.math.minInt(T);
+        const hi: i502 = std.math.maxInt(T);
+        const points = [_]i502{ lo - 1, lo, lo + 1, lo + 2, -1, 0, 1, (1 << 129) - 1, 1 << 129, hi - 2, hi - 1, hi, hi + 1 };
+        var storage: [points.len][big.calcTwosCompLimbCount(502)]Limb = undefined;
+        var numbers: [points.len]Number = undefined;
+        for (points, &storage, &numbers) |x, *limbs, *n| {
+            n.* = if (std.math.cast(Small, x)) |v|
+                .{ .small = v }
+            else
+                .{ .spill = .{ .value = big.Mutable.init(limbs, x).toConst() } };
+        }
+        const previous = [_]SwitchRange{
+            try SwitchRange.init(ty, numbers[2], numbers[3], &.{}),
+            try SwitchRange.init(ty, numbers[9], numbers[10], &.{}),
+        };
+        for (points, numbers) |a, first| {
+            const in_group = (lo + 1 <= a and a <= lo + 2) or (hi - 2 <= a and a <= hi - 1);
+            try testing.expectEqual(in_group, SwitchRange.contains(&previous, first));
+            for (points, numbers) |b, last| {
+                const result = SwitchRange.init(ty, first, last, &.{});
+                if (a < lo or a > hi or b < lo or b > hi) {
+                    try testing.expectError(error.OutOfRange, result);
+                    continue;
+                }
+                if (a > b) {
+                    try testing.expectError(error.UnsupportedExpression, result);
+                    continue;
+                }
+                const range = try result;
+                for (points, numbers) |x, key| {
+                    try testing.expectEqual(x >= a and x <= b, SwitchRange.contains(&.{range}, key));
+                }
+                const next = SwitchRange.init(ty, first, last, &previous);
+                if (@max(a, lo + 1) <= @min(b, lo + 2) or @max(a, hi - 2) <= @min(b, hi - 1)) {
+                    try testing.expectError(error.DuplicateSwitchValue, next);
+                } else {
+                    _ = try next;
+                }
+            }
+        }
+    }
+}
+
 test "integer domain comparisons agree with Zig at and around both endpoints" {
     inline for (.{ u0, u1, i1, u4, i4, u65, i65, u128, i128, u129, i130, u130, i131, u256, i257 }) |T| {
         const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));

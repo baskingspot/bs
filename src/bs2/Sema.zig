@@ -82742,7 +82742,7 @@ const UnionDispatch = struct {
 };
 
 const WideDispatch = struct {
-    const Range = struct { first: Number, last: Number };
+    const Range = @import("wide_literal").SwitchRange;
     seen: []Range,
     used: usize = 0,
     record: ?PackedType = null,
@@ -82770,12 +82770,7 @@ const WideDispatch = struct {
         for (bounds) |pair| {
             const first = if (d.record) |record| try packedLabel(s, owner, record, pair.first, depth) else try s.switchNumber(owner, ty, pair.first, depth + 1);
             const last = if (pair.last == pair.first) first else try s.switchNumber(owner, ty, pair.last, depth + 1);
-            if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
-            if (first.order(last) == .gt) return error.UnsupportedExpression;
-            for (d.seen[0..d.used]) |prev| {
-                if (first.order(prev.last) != .gt and last.order(prev.first) != .lt) return error.DuplicateSwitchValue;
-            }
-            d.seen[d.used] = .{ .first = first, .last = last };
+            d.seen[d.used] = try Range.init(ty, first, last, d.seen[0..d.used]);
             d.used += 1;
         }
         return d.seen[start..d.used];
@@ -82819,9 +82814,7 @@ const WideDispatch = struct {
             labels[i] = .{ .first = index, .last = index };
             case.* = .{ .arm = item.arm, .ranges = labels[i..][0..1] };
             if (known) |n| {
-                for (ranges) |range| {
-                    if (n.order(range.first) != .lt and n.order(range.last) != .gt) ordinal = .{ .literal = index };
-                }
+                if (Range.contains(ranges, n)) ordinal = .{ .literal = index };
             } else {
                 const hit = try matches(s, owner, bits, ranges);
                 const code = try s.binary(.mul_wrap, byte, .typed(byte, hit), .{ .literal = index });
