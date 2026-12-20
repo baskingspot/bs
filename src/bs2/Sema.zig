@@ -25438,9 +25438,38 @@ fn reifiedBlock(s: *Sema, operand: Inst.Ref, elem: Program.Element) !?Comptime.R
     return (try s.evaluateExpression(s.caller, root, .{ .node = node, .reify_element = elem })).result;
 }
 
+fn reifiedSlice(s: *Sema, operand: Inst.Ref) !?InlineArray {
+    const p = &s.file.program;
+    const root = (try p.typeOperand(operand)).toIndex() orelse return null;
+    if (p.tag(root) != .slice_end) return null;
+    const op = subscript.read(&p.zir, root).?;
+    const local = s.locals.get(op.slice_end.lhs) orelse return null;
+    if (local != .comptime_array) return null;
+    if (p.comptimeBody(operand)) |body| for (body[0 .. body.len - 1]) |inst| {
+        if (inst != root and p.tag(inst) != .load and p.tag(inst) != .int) return error.UnsupportedExpression;
+    };
+    var view = local.comptime_array;
+    const start, const end = try s.comptimeSliceBounds(op, op.slice_end.start, 0, view.len());
+    switch (view.slots) {
+        .names => |*items| items.* = items.*[start..end],
+        .scalars => |*items| items.values = items.values[start..end],
+        else => return error.TypeMismatch,
+    }
+    view.slice = true;
+    return view;
+}
+
 fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
     const p = &s.file.program;
     if (try s.reifiedBlock(operand, .{ .scalar = .{ .integer = tag } })) |result| return result.vector.words.values;
+    if (try s.reifiedSlice(operand)) |a| {
+        if (a.slots != .scalars) return error.TypeMismatch;
+        const items = a.slots.scalars;
+        if (items.lane != .integer or items.lane.integer != tag) return error.TypeMismatch;
+        const tags = try s.arena.alloc(Int.Literal, items.values.len);
+        for (tags, items.values) |*dest, bits| dest.* = decode(tag, bits orelse return error.Uninitialized);
+        return tags;
+    }
     const ptr = try p.typeOperand(operand);
     if (ptr.toIndex()) |index| if (p.tag(index) == .ref) {
         const root = referenceBase(p, ptr).toIndex() orelse return error.TypeMismatch;
@@ -25464,6 +25493,7 @@ fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
 
 fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
     if (try s.reifiedBlock(operand, string_element)) |result| return result.labels;
+    if (try s.reifiedSlice(operand)) |a| return a.labels(s.arena);
     if (s.inlineArrayOperand(operand)) |a| return a.labels(s.arena);
     return if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
 }
@@ -40196,12 +40226,17 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
         };
     }
     const spec = try query.arraySpec(i.toRef());
-    if (s.type_result and spec.sentinel == null and (spec.elem == .type_value or spec.elem.same(string_element))) {
+    const int_slots = spec.elem == .scalar and spec.elem.scalar == .integer and spec.elem.scalar.integer.bits() <= 64;
+    if (s.type_result and spec.sentinel == null and (spec.elem == .type_value or spec.elem.same(string_element) or int_slots)) {
         if (spec.len > Comptime.max_values) return error.NoSpaceLeft;
         var array: InlineArray = .{ .runtime_depth = s.runtime_depth, .slots = undefined };
         if (spec.elem == .type_value) {
             array.slots = .{ .types = try s.arena.alloc(?InlineArray.Type, spec.len) };
             @memset(array.slots.types, null);
+        } else if (int_slots) {
+            const values = try s.arena.alloc(?u64, spec.len);
+            @memset(values, null);
+            array.slots = .{ .scalars = .{ .lane = spec.elem.scalar, .values = values } };
         } else {
             array.slots = .{ .names = try s.arena.alloc(?[]const u8, spec.len) };
             @memset(array.slots.names, null);

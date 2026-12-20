@@ -2530,6 +2530,29 @@ test "@Enum factory identity depends on the evaluated backing and tags" {
     , "start", 42);
 }
 
+test "@Enum reads only initialized ranges of mutable comptime arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn make(comptime end: usize) type {
+        \\    var names: [3][]const u8 = undefined;
+        \\    var values: [3]i8 = undefined;
+        \\    var n = 1;
+        \\    names[n] = "low";
+        \\    values[n] = -7;
+        \\    n += 1;
+        \\    return @Enum(i8, .exhaustive, names[1..n], values[1..end]);
+        \\}
+        \\export fn start() u8 {
+        \\    const E = make(limit);
+        \\    return @intFromBool(@backingInt(E.low) == -7);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const limit = 2;", "start", 1);
+    try testing.expectError(error.Uninitialized, s.compile(source ++ "const limit = 3;", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile(source ++ "const limit = 4;", "start"));
+}
+
 test "@Enum preserves site identity and reads only the selected const elements across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
