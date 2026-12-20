@@ -1811,6 +1811,23 @@ test "layout queries distinguish logical bits from ABI storage and fold before c
     }
 }
 
+test "a second inhabited union arm adds storage even when it carries no bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("api.zig").U;
+        \\export fn start() usize { return @sizeOf(U) * 100 + @alignOf(U); }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ noreturn, void, noreturn }) |Other| {
+        files[1].bytes = "pub const U = union(enum) { a: u32, b: " ++ @typeName(Other) ++ " };";
+        const U = union(enum) { a: u32, b: Other };
+        try tests.checkFiles(&s, &files, "start", @sizeOf(U) * 100 + @alignOf(U));
+    }
+}
+
 test "imported union takes size and alignment from different sibling records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

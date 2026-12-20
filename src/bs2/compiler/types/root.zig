@@ -60,6 +60,34 @@ pub const Layout = struct {
         return explicit;
     }
 
+    /// The presence byte follows the padded child. Children with a null
+    /// niche and uninhabited children need no additional storage.
+    pub fn withPresence(child: Layout, separate: bool) error{Overflow}!Layout {
+        if (!separate) return child;
+        return .{ .size = try std.math.add(u32, child.size, child.alignment), .alignment = child.alignment };
+    }
+
+    pub const UnionPayload = struct {
+        extent: Layout = .{ .size = 0, .alignment = 1 },
+        inhabited: usize = 0,
+
+        /// Include void, but skip noreturn. An explicit alignment replaces
+        /// the field's natural alignment without changing its byte size.
+        pub fn add(payload: *UnionPayload, field: Layout, explicit: ?std.mem.Alignment) void {
+            const alignment: u32 = if (explicit) |a| @intCast(a.toByteUnits()) else field.alignment;
+            payload.extent.size = @max(payload.extent.size, field.size);
+            payload.extent.alignment = @max(payload.extent.alignment, alignment);
+            payload.inhabited += 1;
+        }
+
+        pub fn finish(payload: UnionPayload, target: *const std.Target, auto: bool, declared: usize, backing: ?Int) !Union {
+            if (!auto or payload.inhabited < 2) return unionStorage(payload.extent, null);
+            // Discriminants retain their original numbers across noreturn arms.
+            const tag = backing orelse try Int.init(.unsigned, std.math.log2_int_ceil(usize, declared));
+            return unionStorage(payload.extent, .{ .size = tag.abiSize(target), .alignment = tag.abiAlignment(target) });
+        }
+    };
+
     pub const Union = struct { layout: Layout, payload_offset: u32, tag_offset: ?u32 };
 
     /// The largest field and the most aligned field may differ. Don't
@@ -150,13 +178,53 @@ test "error union stride and code placement across the alignment tie" {
     }
 }
 
+test "optional storage follows the padded payload unless null fits" {
+    inline for (.{ void, [0]u64, struct { a: u32, b: u8 }, *allowzero u8, ?*u8 }) |Child| {
+        try testing.expectEqual(native(?Child), try native(Child).withPresence(true));
+    }
+    inline for (.{ *u8, []u8, anyerror }) |Child| {
+        try testing.expectEqual(native(?Child), try native(Child).withPresence(false));
+    }
+    try testing.expectEqual(native(?noreturn), try native(u0).withPresence(false));
+    const full: Layout = .{ .size = std.math.maxInt(u32), .alignment = 1 };
+    try testing.expectError(error.Overflow, full.withPresence(true));
+    try testing.expectEqual(full, try full.withPresence(false));
+}
+
+test "union storage distinguishes void from noreturn and honors explicit tag width" {
+    var payload: Layout.UnionPayload = .{};
+    payload.add(native(void), null);
+    const single = try payload.finish(&builtin.target, true, 2, null);
+    try testing.expectEqual(native(union(enum) { dead: noreturn, live: void }), single.layout);
+    try testing.expectEqual(null, single.tag_offset);
+    payload.add(native(void), null);
+    try testing.expectEqual(native(union(enum) { a, b }), (try payload.finish(&builtin.target, true, 2, null)).layout);
+    const wide = try payload.finish(&builtin.target, true, 2, try Int.init(.unsigned, 16));
+    try testing.expectEqual(native(union(enum(u16)) { a, b }), wide.layout);
+}
+
+test "union storage replaces natural field alignment in either direction" {
+    inline for (.{ 1, 16 }) |alignment| {
+        const U = union(enum) { a: u64 align(alignment), b: u8 };
+        var value: U = .{ .a = 42 };
+        var payload: Layout.UnionPayload = .{};
+        payload.add(native(u64), .fromByteUnits(alignment));
+        payload.add(native(u8), null);
+        const result = try payload.finish(&builtin.target, true, 2, null);
+        try testing.expectEqual(native(U), result.layout);
+        try testing.expectEqual(@intFromPtr(&value.a) - @intFromPtr(&value), result.payload_offset);
+    }
+}
+
 test "Debug union tag placement and final stride" {
-    const payload: Layout = .{ .size = 9, .alignment = 4 };
-    const ordinary = try Layout.unionStorage(payload, native(u8));
+    var payload: Layout.UnionPayload = .{};
+    payload.add(native([9]u8), null);
+    payload.add(native(u32), null);
+    const ordinary = try payload.finish(&builtin.target, true, 2, null);
     try testing.expectEqual(native(union { a: [9]u8, b: u32 }), ordinary.layout);
     try testing.expectEqual(9, ordinary.tag_offset.?);
     try testing.expectEqual(0, ordinary.payload_offset);
-    const external = try Layout.unionStorage(payload, null);
+    const external = try payload.finish(&builtin.target, false, 2, null);
     try testing.expectEqual(native(extern union { a: [9]u8, b: u32 }), external.layout);
     try testing.expectEqual(null, external.tag_offset);
     const tie = try Layout.unionStorage(native(u8), native(u8));

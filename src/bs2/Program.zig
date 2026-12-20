@@ -927,7 +927,7 @@ pub const byte_tag: Layout = .{ .size = 1, .alignment = 1 };
 
 /// Reified variants belong to the analysis. Only the caller may cache a declared type.
 pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, variants: []Record.Tagged.Variant, tag_layout: ?Layout) !*Record.Tagged {
-    var payload: Layout = .{ .size = 0, .alignment = 1 };
+    var payload: Layout.UnionPayload = .{};
     var has_slice = false;
     var direct = true;
     for (variants) |*variant| {
@@ -957,10 +957,9 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             .record_pointer => .{ .size = 8, .alignment = 8 },
             else => unreachable,
         } else (try Scalar.fromElementRef(variant.ty)).layout();
-        payload.size = @max(payload.size, layout.size);
-        payload.alignment = @max(payload.alignment, layout.alignment);
+        payload.add(layout, null);
     }
-    const storage = try Layout.unionStorage(payload, tag_layout);
+    const storage = try Layout.unionStorage(payload.extent, tag_layout);
     const tagged = try arena.create(Record.Tagged);
     tagged.* = .{
         .captured = false,
@@ -1645,9 +1644,7 @@ pub const Payload = union(enum) {
 
     // A zero-bit child still needs a presence byte unless it has no values.
     pub fn optionalLayout(ty: Payload) !Layout {
-        const child = ty.scalar().layout();
-        if (ty == .never) return child;
-        return .{ .size = try std.math.add(u32, child.size, child.alignment), .alignment = child.alignment };
+        return ty.scalar().layout().withPresence(ty != .never);
     }
 
     pub fn scalar(ty: Payload) Scalar {

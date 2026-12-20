@@ -8468,7 +8468,7 @@ const LayoutQuery = struct {
         has_null_niche: bool = false,
 
         fn optional(payload: Shape) !Shape {
-            return .{ .layout = try PointerLayout.payloadLayout(payload.layout, !payload.has_null_niche), .bits = null };
+            return .{ .layout = try payload.layout.withPresence(!payload.has_null_niche), .bits = null };
         }
     };
     const error_shape: Shape = .{ .layout = Program.ErrorSet.layout, .bits = Program.ErrorSet.layout.size * 8, .has_null_niche = true };
@@ -9348,7 +9348,7 @@ const LayoutQuery = struct {
             break :blk if (ty == .layout_int) ty.layout_int else try ty.integer();
         } else null;
         var overlay: PackedLayout = .{ .overlay = true };
-        var payload: Layout = .{ .size = 0, .alignment = 1 };
+        var payload: Layout.UnionPayload = .{};
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
             var factory_layout: ?Layout = null;
@@ -9411,20 +9411,11 @@ const LayoutQuery = struct {
                 const bits = child.bits orelse return error.NoBitSize;
                 _ = try overlay.place(try Int.init(.unsigned, std.math.cast(u16, bits) orelse return error.Overflow));
             }
-            payload.size = @max(payload.size, child.layout.size);
-            const alignment = if (field.align_body) |body| (try q.sema.unionFieldAlignment(q.file, owner, body)).toByteUnits() else child.layout.alignment;
-            payload.alignment = @max(payload.alignment, @as(u32, @intCast(alignment)));
+            payload.add(child.layout, if (field.align_body) |body| try q.sema.unionFieldAlignment(q.file, owner, body) else null);
         }
         if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape((try overlay.finish(backing)).bits()) };
-        return .{ .storage = try q.finishUnion(payload, decl.kind.layout() == .auto, decl.field_names.len, explicit_tag) };
-    }
-
-    fn finishUnion(q: LayoutQuery, payload: Layout, auto: bool, count: usize, explicit_tag: ?*const Enum) !Layout.Union {
-        const tag = if (auto and count > 1)
-            q.integerShape(if (explicit_tag) |e| e.tag.bits() else std.math.log2_int_ceil(usize, count)).layout
-        else
-            null;
-        return Layout.unionStorage(payload, tag);
+        const abi = backend.target(q.sema.files.abi, q.sema.files.cpu);
+        return .{ .storage = try payload.finish(&abi, decl.kind.layout() == .auto, decl.field_names.len, if (explicit_tag) |e| e.tag else null) };
     }
 
     fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
@@ -9437,7 +9428,7 @@ const LayoutQuery = struct {
             .walk = &walk,
             .baseline = if (ty.reified()) ty.info().origin.reified.node else q.file.program.zir.getUnionDecl(ty.owner).fields_baseline_src_node,
         };
-        var payload: Layout = .{ .size = 0, .alignment = 1 };
+        var payload: Layout.UnionPayload = .{};
         for (ty.fields.values(), 0..) |ref, index| {
             if (ref == .noreturn_type) continue;
             const field = blk: {
@@ -9464,12 +9455,11 @@ const LayoutQuery = struct {
                 }
                 break :blk (try query.shape(ref, depth + 1, shapes)).layout;
             };
-            payload.size = @max(payload.size, field.size);
-            const explicit = if (ty.alignments.len == 0) null else ty.alignments[index];
-            payload.alignment = @max(payload.alignment, if (explicit) |a| @as(u32, @intCast(a.toByteUnits())) else field.alignment);
+            payload.add(field, if (ty.alignments.len == 0) null else ty.alignments[index]);
         }
         if (walk.reached.items.len != 0) try q.sema.visit(walk.reached.items);
-        return q.finishUnion(payload, ty.kind != .@"extern", ty.fields.count(), ty.tag);
+        const abi = backend.target(q.sema.files.abi, q.sema.files.cpu);
+        return payload.finish(&abi, ty.kind != .@"extern", ty.fields.count(), if (ty.tag) |e| e.tag else null);
     }
 
     fn payloadLayout(q: LayoutQuery, file: *const Files.File, inst: Inst.Index, depth: u32) !Layout {
@@ -10167,7 +10157,7 @@ const LayoutQuery = struct {
             const child = ty.optional.scalar();
             if (child.zeroBit()) return .{ .layout = try ty.optional.optionalLayout(), .bits = null };
             const layout = if (child == .integer) PointerLayout.integerLayout(q.sema, child.integer) else child.layout();
-            return .{ .layout = try PointerLayout.payloadLayout(layout, true), .bits = null };
+            return .{ .layout = try layout.withPresence(true), .bits = null };
         }
         const t = if (ty == .array) ty.array.ty.elem else try ty.scalar();
         const bits: u64 = switch (t) {
@@ -15569,7 +15559,7 @@ const NamedParams = struct {
             if (binding.arg != .inline_local or binding.param != f.params[element]) return error.UnsupportedSignature;
             try params.sema.visit(walk.reached.items);
             const child = params.inline_locals[element].optional_record_type;
-            const stride = try PointerLayout.payloadLayout(child.layout, true);
+            const stride = try child.layout.withPresence(true);
             return .{ .optional_records = .{ .payload = child, .layout = try stride.array(len) } };
         }
         const i = array.elem_type.toIndex();
@@ -29247,7 +29237,7 @@ const UnionElementType = struct { ty: *const UnionType, optional: bool = false }
 
 fn unionArray(s: *Sema, elem: UnionElementType, len: u64) !Local {
     const storage = try s.unionStorage(elem.ty);
-    const layout = try PointerLayout.payloadLayout(storage.layout, elem.optional);
+    const layout = try storage.layout.withPresence(elem.optional);
     const first: UnionSlot = .{ .ty = elem.ty, .storage = storage, .ptr = try s.stackSpace(try layout.array(len)) };
     const count = try s.coerce(.{ .literal = len }, usize_type);
     if (elem.optional) return .{ .optional_union_array = .{ .first = first, .len = count, .stride = layout.size } };
@@ -29446,7 +29436,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
                 .slice => |slice| if (slice.writable or slice.elem != .scalar) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             };
-            const ptr = try s.stackSpace(try PointerLayout.payloadLayout(r.ty.layout, true));
+            const ptr = try s.stackSpace(try r.ty.layout.withPresence(true));
             try s.storeOptionalRecord(ptr, r, try s.optionalCompare(.neq, value));
             value = .{ .optional_record_storage = .{ .ptr = ptr, .ty = r.ty, .borrow = .writable, .local_projection = true, .borrows_local = true } };
         } else {
@@ -30084,7 +30074,7 @@ fn nullRecordArray(s: *Sema, target: Inst.Index) !?Local {
     const payload = try PointerLayout.optionalRecordPayload(query.file, walk.container, array.elem_type) orelse return null;
     const len = try query.length(array.len, 0);
     try s.visit(walk.reached.items);
-    const layout = try (try PointerLayout.payloadLayout(payload.layout, true)).array(len);
+    const layout = try (try payload.layout.withPresence(true)).array(len);
     const ptr = try s.stackSpace(layout);
     try s.clearOptionalRecords(ptr, layout);
     const records = try s.optionalRecordArray(ptr, .{ .payload = payload, .layout = layout }, false);
@@ -30802,7 +30792,7 @@ const OptionalFieldInit = struct {
         };
         if (member.ty == .optional_storage) {
             const storage = member.ty.optional_storage;
-            if (storage.presence != layout.size or !std.meta.eql(storage.layout, try PointerLayout.payloadLayout(layout, true))) return error.TypeMismatch;
+            if (storage.presence != layout.size or !std.meta.eql(storage.layout, try layout.withPresence(true))) return error.TypeMismatch;
         }
         var edge = try s.conditionBranch(i, field.condition, depth);
         if (field.inverted) switch (edge) {
@@ -35113,7 +35103,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
-                const stride = (try PointerLayout.payloadLayout(a.payload.layout, true)).size;
+                const stride = (try a.payload.layout.withPresence(true)).size;
                 const len = @divExact(a.layout.size, stride);
                 if (s.locals.get(s.recordSource(init_field.operand))) |src| if (src == .optional_records) {
                     const items = src.optional_records;
@@ -38672,7 +38662,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         // Snapshot the optional, including its presence byte, before the first store.
         const value = try s.optionalRecordValue(array.payload, bin.rhs, null);
         if (value.borrows_local) return error.UnsupportedBody;
-        const tmp = try s.stackSpace(try PointerLayout.payloadLayout(array.payload.layout, true));
+        const tmp = try s.stackSpace(try array.payload.layout.withPresence(true));
         try s.storeOptionalRecord(tmp, value, try s.optionalCompare(.neq, .{ .optional_record = value }));
         return s.storeSplat(.{
             .ptr = array.ptr,
@@ -39885,7 +39875,7 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
 fn optionalRecordArray(s: *Sema, ptr: ir.Ref, a: @FieldType(Program.Record.FieldType, "optional_records"), local: bool) !Local {
     // A single-field factory has the array's layout but cannot be indexed as one.
     if (a.wrapped) return error.UnsupportedBody;
-    const stride = (try PointerLayout.payloadLayout(a.payload.layout, true)).size;
+    const stride = (try a.payload.layout.withPresence(true)).size;
     return .{ .optional_records = .{
         .ptr = ptr,
         .len = try s.coerce(.{ .literal = @divExact(a.layout.size, stride) }, usize_type),
@@ -39898,7 +39888,7 @@ fn optionalRecordArray(s: *Sema, ptr: ir.Ref, a: @FieldType(Program.Record.Field
 fn snapshotOptionalRecords(s: *Sema, a: @FieldType(Local, "optional_records")) !@FieldType(Local, "optional_records") {
     if (a.writer == .none) return a;
     const len = s.knownInt(.typed(usize_type, a.len)) orelse return error.UnsupportedBody;
-    const layout = try (try PointerLayout.payloadLayout(a.payload.layout, true)).array(@intCast(len));
+    const layout = try (try a.payload.layout.withPresence(true)).array(@intCast(len));
     var copy = a;
     copy.writer = .none;
     copy.ptr = try s.stackSpace(layout);
@@ -40576,12 +40566,6 @@ const PointerLayout = struct {
         return .{ .size = int.abiSize(&target), .alignment = int.abiAlignment(&target) };
     }
 
-    fn payloadLayout(payload: Layout, optional: bool) !Layout {
-        if (!optional) return payload;
-        // The presence byte follows the entire payload, including tail padding.
-        return .{ .size = try std.math.add(u32, payload.size, payload.alignment), .alignment = payload.alignment };
-    }
-
     // memberType's prefix starts at the lookup, which may be an alias. Only
     // qualify an enum under the container that actually declares it.
     fn siblingEnumName(s: *Sema, file: *const Files.File, scope: ?names.Container, member: Files.MemberType, index: Inst.Index) !?[]const u8 {
@@ -40767,7 +40751,7 @@ const PointerLayout = struct {
             const backing: @FieldType(Program.Record.FieldType, "tag") = .{ .file = bound.file.path, .name = name, .ty = tag, .inst = owner };
             f.value = if (optional) .{ .optional_tag = backing } else .{ .tag = backing };
         }
-        return if (optional) try payloadLayout(layout, true) else layout;
+        return try layout.withPresence(optional);
     }
 
     fn errorStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!struct { set: Program.ErrorSet, child: Inst.Ref, storage: Layout.ErrorUnion } {
@@ -40934,10 +40918,10 @@ const PointerLayout = struct {
         if (passing) |mode| {
             const word = (Program.Scalar{ .integer = usize_type }).layout();
             const layout = if (mode.isSlice()) try word.array(2) else word;
-            return payloadLayout(layout, child != ref and mode.acceptsZero());
+            return layout.withPresence(child != ref and mode.acceptsZero());
         }
         const ty = p.typeValue(child);
-        if (ty == .layout_int) return payloadLayout(integerLayout(s, ty.layout_int), child != ref);
+        if (ty == .layout_int) return integerLayout(s, ty.layout_int).withPresence(child != ref);
         if (ref == .void_type) {
             if (field) |f| f.value = .void_value;
             return .{ .size = 0, .alignment = 1 };
@@ -40949,7 +40933,7 @@ const PointerLayout = struct {
             };
             const scalar = if (ty == .small) try ty.scalar() else try Program.Scalar.fromRef(child);
             if (field != null and child == ref) field.?.value = .{ .scalar = scalar };
-            return payloadLayout(scalar.layout(), child != ref);
+            return scalar.layout().withPresence(child != ref);
         }
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
@@ -41043,7 +41027,7 @@ const PointerLayout = struct {
                     if (field) |f| if (member.prefix) |name| {
                         if (sibling == null and e.tag.bits() > 0 and e.tag.bits() <= 64 and member.file.program.decls.contains(name)) {
                             f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
-                            return payloadLayout(integerLayout(s, e.tag), true);
+                            return integerLayout(s, e.tag).withPresence(true);
                         }
                     };
                     return optionalStorage(integerLayout(s, e.tag), field);
@@ -41168,7 +41152,7 @@ const PointerLayout = struct {
 
     fn optionalRecords(file: *const Files.File, scope: ?names.Container, elem: Inst.Ref, layout: Layout, field: *Field) !void {
         const payload = try optionalRecordPayload(file, scope, elem) orelse return;
-        const stride = try payloadLayout(payload.layout, true);
+        const stride = try payload.layout.withPresence(true);
         if (layout.alignment != stride.alignment or layout.size % stride.size != 0) return error.TypeMismatch;
         field.value = .{ .optional_records = .{ .layout = layout, .payload = payload } };
     }
@@ -41192,7 +41176,7 @@ const PointerLayout = struct {
     }
 
     fn optionalStorage(payload: Layout, field: ?*Field) !Layout {
-        const layout = try payloadLayout(payload, true);
+        const layout = try payload.withPresence(true);
         if (field) |f| f.value = .{ .optional_storage = .{ .layout = layout, .presence = payload.size } };
         return layout;
     }
@@ -41289,8 +41273,7 @@ const PointerLayout = struct {
         var only_byte_views = true;
         var only_const_views = true;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
-        var payload: Layout = .{ .size = 0, .alignment = 1 };
-        var inhabited = count;
+        var payload: Layout.UnionPayload = .{};
         var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
         while (try decl.next()) |variant| {
             if (variant.value != null) return error.UnsupportedUnionTag;
@@ -41326,8 +41309,11 @@ const PointerLayout = struct {
                 }
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
-            if (ref == .noreturn_type) inhabited -= 1;
-            if (ref == .void_type or ref == .noreturn_type) continue;
+            if (ref == .noreturn_type) continue;
+            if (ref == .void_type) {
+                payload.add(.{ .size = 0, .alignment = 1 }, null);
+                continue;
+            }
             if (namespace.structIndex(&p.zir, ref)) |inst| {
                 record = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
             } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) {
@@ -41390,14 +41376,11 @@ const PointerLayout = struct {
                 }
                 break :blk storage_layout;
             } else (try Program.Scalar.fromRef(ref)).layout();
-            payload.size = @max(payload.size, layout.size);
-            payload.alignment = @max(payload.alignment, layout.alignment);
+            payload.add(layout, null);
         }
         try reached.appendSlice(s.arena, walk.reached.items);
-        const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
-        // Tag numbers include noreturn arms, but a single possible arm
-        // needs no runtime discriminant.
-        const shape = try Layout.unionStorage(payload, if (inhabited > 1) integerLayout(s, tag) else null);
+        const abi = backend.target(s.files.abi, s.files.cpu);
+        const shape = try payload.finish(&abi, true, count, if (explicit) |e| e.tag else null);
         if (variants) |items| {
             const tagged = try arena.create(Program.Record.Tagged);
             tagged.* = .{
@@ -55575,7 +55558,7 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
             .optional_record => |r| blk: {
                 const key = try s.recordTypeArgument(r) orelse return error.UnsupportedSignature;
                 try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
-                layout.* = try PointerLayout.payloadLayout(r.layout, true);
+                layout.* = try r.layout.withPresence(true);
                 break :blk .{ .optional_record = r };
             },
             .operand => |item| blk: {
