@@ -15346,6 +15346,26 @@ test "generic peer types preserve runtime checks, literals and mixed widths" {
     try testing.expectError(error.TypeMismatch, s.compile(bad ++ "export fn start() u8 { return pick(true, 2); }", "start"));
 }
 
+test "runtime vector reduction guards a generic vector return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\fn checked(a: anytype, b: anytype) @TypeOf(a) {
+        \\    check(@reduce(.And, a <= b));
+        \\    return a;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = @Vector(3, f32){ 1, 42, -3 };
+        \\    const b = @Vector(3, f32){ 2, 42,
+    ;
+    const tail = " }; return @intFromFloat(checked(a, b)[1]); }";
+    try tests.checkSource(&s, source ++ "0" ++ tail, "start", 42);
+    const trap = try s.compile(source ++ "-4" ++ tail, "start");
+    defer testing.allocator.free(trap);
+    if (tests.native) try tests.execute(trap, .{ .signal = .ILL });
+}
+
 test "generic vector result peers widen lanes in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

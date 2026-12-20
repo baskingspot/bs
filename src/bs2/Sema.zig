@@ -3980,9 +3980,11 @@ fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !voi
 }
 
 fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
-    if (s.type_result or (s.folded_return != null and s.outer == null) or (s.comptime_argument and s.evaluation.depth == 0)) {
-        // A folded function has no frame to execute effects. A comptime
-        // wrapper does, even when selecting a return for its parent.
+    // Runtime expansions also select a return operand, but their calls
+    // execute in the caller's frame. Only a fold without a wrapper needs
+    // to evaluate its effects separately.
+    const frameless = s.folded_return != null and s.outer == null and s.evaluation.depth != 0;
+    if (s.type_result or frameless or (s.comptime_argument and s.evaluation.depth == 0)) {
         try s.comptimeStatementResult(stmt, inst);
         return false;
     }
