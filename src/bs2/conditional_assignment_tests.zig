@@ -7,6 +7,31 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled block conditionally writes before breaking with a bound enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Offset = enum(u32) { _ };
+        \\fn pick(found: bool, p: *const Offset, count: *u8) u32 {
+        \\    const fresh: Offset = @fromBackingInt(17);
+        \\    const result = if (found) h: {
+        \\        count.* += 1;
+        \\        const old = p.*;
+        \\        if (count.* == 1) count.* += 2;
+        \\        break :h old;
+        \\    } else fresh;
+        \\    return @backingInt(result);
+        \\}
+        \\export fn start() u32 {
+        \\    const old: Offset = @fromBackingInt(22);
+        \\    var count: u8 = 0;
+        \\    if (pick(false, &old, &count) != 17 or count != 0) return 1;
+        \\    if (pick(true, &old, &count) != 22 or count != 3) return 2;
+        \\    return pick(true, &old, &count) + count;
+        \\}
+    , "start", 26);
+}
+
 test "a flag written under an error capture guards later iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -43629,7 +43629,21 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
     }
     const parent = blk: {
         if (s.cursorAt(field.lhs)) |cursor| if (cursor.packed_view != null) break :blk (try s.loadCursor(field.lhs, cursor)).packed_ptr;
-        break :blk try s.packedTarget(if (p.tag(base) == .ref) p.data(base).un_tok.operand else field.lhs, depth + 1) orelse return null;
+        const object = if (p.tag(base) == .ref) p.data(base).un_tok.operand else field.lhs;
+        if (try s.packedTarget(object, depth + 1)) |target| break :blk target;
+        // An ordinary record contributes a byte offset before the packed
+        // member chain starts contributing bit offsets within its carrier.
+        if (depth == 0) return null;
+        const local = s.locals.get(object) orelse return null;
+        if (local != .incomplete_pointer) return null;
+        const ptr = local.incomplete_pointer;
+        const id = ptr.identity orelse return null;
+        if (id.extended.opcode != .struct_decl) return null;
+        const f = try s.pointerField(id, p.zir.nullTerminatedString(field.field_name_start));
+        if (f.value != .packed_record) return null;
+        if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
+        const child = try s.packedChild(f.value.packed_record);
+        return .{ .ptr = try s.fieldPtr(ptr.ptr, f.offset), .carrier = child.carrier, .slot = .{ .ty = .{ .record = child }, .offset = 0 }, .writable = ptr.writable, .borrowed = true };
     };
     const member = try parent.member(p.zir.nullTerminatedString(field.field_name_start));
     return member;
@@ -97437,13 +97451,6 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             try arm.bind(s);
             return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
         }
-        const return_guard = guard: {
-            if (p.tree.nodeTag(effect) != .if_simple) break :guard false;
-            const then = p.tree.ifSimple(effect).ast.then_expr;
-            var arm_buf: [2]Ast.Node.Index = undefined;
-            const arm = p.tree.blockStatements(&arm_buf, then) orelse &.{then};
-            break :guard arm.len != 0 and p.tree.nodeTag(arm[arm.len - 1]) == .@"return";
-        };
         const binding = p.tree.fullVarDecl(effect) != null or p.tree.nodeTag(effect) == .assign_destructure;
         // A deferred action runs after the break operand. Lower the whole
         // scope, keeping arm-local definitions off the other edge.
@@ -97464,7 +97471,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         };
         const loop = p.tree.fullFor(effect) != null or p.tree.fullWhile(effect) != null;
         const discarded_try = p.tree.nodeTag(discardRhs(p.tree, effect) orelse effect) == .@"try";
-        if (binding or discarded_try or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or trailingValueGuard(p.tree, stmts) or (arg_type != null and arg_type.? == .boolean))
+        if (binding or discarded_try or p.tree.nodeTag(effect) == .if_simple or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or trailingValueGuard(p.tree, stmts) or (arg_type != null and arg_type.? == .boolean))
             return s.scopedValueBlock(i, all, depth);
         const prefix = stmts[0 .. stmts.len - 2];
         for (prefix) |stmt| {

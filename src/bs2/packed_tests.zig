@@ -39,6 +39,26 @@ test "a packed field initialized in one branch is readable only there" {
     try testing.expectError(error.Uninitialized, s.begin(prefix ++ tail, "probe"));
 }
 
+test "a packed member store through an extern record pointer preserves adjacent bytes and bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Flags = packed struct(u8) { a: bool, b: bool, c: u6 };
+        \\const Header = extern struct { x: u8, flags: Flags };
+        \\fn clear(h: *
+    ;
+    const tail =
+        \\Header) void { h.flags.b = false; }
+        \\export fn start() u8 {
+        \\    var h = Header{ .x = 1, .flags = .{ .a = true, .b = true, .c = 10 } };
+        \\    clear(&h);
+        \\    return @as(u8, @bitCast(h.flags)) + h.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const " ++ tail, "start"));
+}
+
 test "bitcast to an imported packed specialization keeps its enum captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
