@@ -150,6 +150,31 @@ test "switch on a reflected union tag returns immutable enum slices" {
     , "start", 42);
 }
 
+test "a runtime switch initializes a qualified union with an explicit tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u8) { small = 4, large = 7, number = 3 };
+        \\const Item = struct {
+        \\    const Value = union(Kind) { small: void, large: void, number: u8 };
+        \\};
+        \\fn read(kind: Kind, n: u8) u8 {
+        \\    const value: Item.Value = switch (kind) {
+        \\        inline else => |tag| @unionInit(Item.Value, @tagName(tag), {}),
+        \\        .number => blk: {
+        \\            const sum = n + 3;
+        \\            break :blk .{ .number = sum };
+        \\        },
+        \\    };
+        \\    return switch (value) { .small => 1, .large => 6, .number => |x| x };
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.small, 0) != 1 or read(.large, 0) != 6) return 0;
+        \\    return read(.number, 39);
+        \\}
+    , "start", 42);
+}
+
 test "nested inline switch joins tagged union payloads and discriminants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

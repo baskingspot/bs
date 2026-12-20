@@ -11261,8 +11261,12 @@ const NominalType = struct {
 
     fn isTaggedUnion(t: NominalType) bool {
         const p = &t.file.program;
-        return t.pointer_mutable == null and p.tag(t.index) == .extended and p.data(t.index).extended.opcode == .union_decl and
-            p.zir.getUnionDecl(t.index).kind == .tagged_enum and namespace.captures(&p.zir, t.index).len == 0;
+        if (t.pointer_mutable != null or p.tag(t.index) != .extended or p.data(t.index).extended.opcode != .union_decl) return false;
+        const decl = p.zir.getUnionDecl(t.index);
+        return switch (decl.kind) {
+            .tagged_enum, .tagged_explicit, .tagged_enum_explicit => decl.captures.len == 0,
+            else => false,
+        };
     }
 
     fn structDeclaration(t: NominalType) ?Program.StructFields.Declaration {
@@ -54960,6 +54964,11 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
             const sel = (if (catching) null else try s.typeSwitch(i)) orelse {
                 const ty = runtime_type orelse return .{ .runtime_switch = i };
                 if (stores.values.count() != 0) return error.UnsupportedExpression;
+                const result = s.body_result orelse return error.UnsupportedBody;
+                if (!catching) if (try s.initializerUnion(try p.typeOperand(ty))) |tagged| {
+                    if (tagged.tag == null) return error.UnsupportedUnionTag;
+                    return .{ .local = .{ .union_slot = try s.switchUnionSlot(i, dest, result, tagged, depth) } };
+                };
                 const elem = try s.recordElement(ty);
                 if (elem != .record) return error.UnsupportedExpression;
                 var local: RecordValue = .{ .ptr = try s.stackSpace(elem.record.layout), .ty = elem.record };
@@ -54968,7 +54977,6 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                     .target = i,
                     .slot = .{ .record = .{ .ptr = local.ptr, .ty = elem.record, .local_borrow = &local.borrows_local } },
                 };
-                const result = s.body_result orelse return error.UnsupportedBody;
                 if (catching) {
                     if (try s.capturedCatch(node, i.toRef(), result, depth, .{ .destination = target })) return error.UnsupportedBody;
                 } else try target.dispatch(s, i, result, depth);
@@ -68574,9 +68582,13 @@ const SwitchDestination = struct {
                     if (!singleBreak(p.tree, node) or try p.breakTarget(inner[inner.len - 1]) != i) return error.UnsupportedBody;
                     rhs = try p.result(inner);
                 };
-                if (rhs.toIndex()) |idx| if (p.tag(idx) == .switch_block) {
-                    const input = try s.infer(p.zir.getSwitchBlock(idx).main_operand, depth + 1, null);
-                    return s.unionSwitchInto(d.slot.tagged, idx, depth + 1, input);
+                if (rhs.toIndex()) |idx| switch (p.tag(idx)) {
+                    .switch_block => {
+                        const input = try s.infer(p.zir.getSwitchBlock(idx).main_operand, depth + 1, null);
+                        return s.unionSwitchInto(d.slot.tagged, idx, depth + 1, input);
+                    },
+                    .union_init => break :val try s.aggregateInit(idx, depth + 1, null),
+                    else => {},
                 };
                 break :val try s.unionMemberValue(d.slot.tagged.ty, try literalName(p, rhs), depth, null);
             },
