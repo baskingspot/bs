@@ -1967,6 +1967,7 @@ pub const Binding = struct {
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
     local_table: ?ir.Ref = null,
+    local_scalars: ?ir.Ref = null,
     frozen_record: ?*const Comptime.RecordOutput = null,
 };
 
@@ -54817,7 +54818,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         else
             s.sequenceAs(ref, slice, depth + 1) catch |err| return if (result == .slice) s.viewFailureAt(node, ref, slice, null, err) else err;
         if (s.discard_result) return s.endReturn(seq.ptr);
-        if (seq.local_storage) return error.UnsupportedBody;
+        if (seq.local_storage) {
+            // A local argument need not back the result. Require the exact
+            // success load and recheck its producer on every revision.
+            if (slice.elem != .scalar or slice.elem.scalar == .optional_context) return error.UnsupportedBody;
+            for (s.bindings.items) |*b| {
+                if (b.local_scalars != seq.ptr) continue;
+                try s.requireExternalSlice(b);
+                break;
+            } else return error.UnsupportedBody;
+        }
         if (result == .error_slice) {
             try s.storePair(s.return_ptr.?, 0, seq.ptr, seq.len);
             return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
@@ -58847,8 +58857,15 @@ fn requireExternalResult(s: *Sema, address: ir.Ref) !void {
     const args = s.arguments.items[call.start..][0..call.len];
     if (args[args.len - 1] != load.ptr) return error.UnsupportedBody;
     const index = call_borrow.bindingIndex(s.bindings.items, producer) orelse return error.UnsupportedBody;
-    const dep = &s.bindings.items[index].dependency;
+    try s.requireExternalSlice(&s.bindings.items[index]);
+}
+
+fn requireExternalSlice(s: *Sema, binding: *Binding) !void {
+    const dep = &binding.dependency;
     if (dep.kind != .call or dep.kind.call.result != .error_slice) return error.UnsupportedBody;
+    const values = s.values.items;
+    const call = values[binding.call_ref.?].kind.call;
+    const args = s.arguments.items[call.start..][0..call.len];
     dep.require_external = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .args = call_borrow.words(values, args) };
 }
 
@@ -58859,8 +58876,14 @@ fn sliceResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = if (call.ty == .error_slice) 8 else 0 } } });
     var seq: Sequence = .sliceValue(slice, ref, ptr, len);
     seq.local_storage = call.borrows_local;
-    if (slice.elem == .address and call.ty == .error_slice and seq.local_storage and s.query_depth == 0 and s.evaluation.depth == 0) {
-        if (call.binding) |index| s.bindings.items[index].local_table = ptr;
+    if (call.ty == .error_slice and seq.local_storage and s.query_depth == 0 and s.evaluation.depth == 0) {
+        if (call.binding) |index| switch (slice.elem) {
+            .address => s.bindings.items[index].local_table = ptr,
+            .scalar => |ty| if (ty != .optional_context) {
+                s.bindings.items[index].local_scalars = ptr;
+            },
+            else => {},
+        };
     }
     // The result may select any input table. Only its own views share this identity.
     if (slice.elem == .slice) seq.table = @fromBackingInt(@intCast(ptr));

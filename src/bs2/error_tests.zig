@@ -7420,6 +7420,28 @@ test "fallible slices with a fixed child retain the comptime sentinel and caller
     , "start"));
 }
 
+test "a fallible slice returned after a local argument must outlive the frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn wrap() ![]const u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    const bytes = try make(&buf);
+        \\    return bytes;
+        \\}
+        \\export fn start() usize {
+        \\    const bytes = wrap() catch return 0;
+        \\    return bytes.len + bytes[1];
+        \\}
+        \\fn make(src: []const u8) error{Bad}![]const u8 {
+        \\    if (src.len == 0) return error.Bad;
+    ;
+    const external = head ++ "return \"a'b\"; }";
+    try tests.checkSource(&s, external, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src; }", "start"));
+    try tests.checkSource(&s, external, "start", 42);
+}
+
 test "fallible optional slices distinguish failure, null, empty and caller storage" {
     var s = Session.init(gpa);
     defer s.deinit();
