@@ -950,6 +950,27 @@ const UnionType = struct {
     }
 
     fn qualifiedPayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
+        return ty.qualifiedType(s, ref) catch |err| {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const set = try ty.qualifiedErrors(s, ref, &reached, err);
+            try s.visit(reached.items);
+            return .{ .bare_error = try set.fieldCodes(s.arena) };
+        };
+    }
+
+    fn qualifiedErrors(ty: *const UnionType, s: *Sema, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace), err: anyerror) !Program.ErrorSet {
+        if (ty.kind != .tagged or (err != error.UnsupportedSignature and err != error.UnsupportedUnionType)) return err;
+        const p = &ty.file.program;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, ref, null, &fields);
+        const scope = if (ty.reified()) null else try namespace.lexicalScope(&p.zir, &p.decls, ty.owner, path);
+        return PointerLayout.fieldErrors(s, p, scope, path, reached) catch |failure| switch (failure) {
+            error.UnsupportedSignature => return err,
+            else => return failure,
+        };
+    }
+
+    fn qualifiedType(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         if (ty.file.program.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
@@ -1327,6 +1348,7 @@ const UnionSlot = struct {
     fn read(slot: UnionSlot, s: *Sema, ty: Program.Record.FieldType, name: []const u8) !Local {
         if (ty == .scalar and ty.scalar == .void_value) return .void_value;
         const offset = slot.storage.payload_offset;
+        if (ty == .bare_error) return .{ .captured_error = try s.loadFieldError(slot.ptr, offset, ty.bare_error) };
         if (ty == .packed_record) return s.loadPackedField(slot.ptr, offset, ty.packed_record);
         if (ty == .record) return s.recordCopy(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
@@ -12053,18 +12075,10 @@ const LayoutQuery = struct {
             const field = blk: {
                 if (ty.factory_layouts.len != 0) if (ty.factory_layouts[index]) |layout| break :blk layout;
                 if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
-                const qualified = ty.qualifiedPayload(q.sema, ref) catch |err| {
-                    if (ty.kind != .tagged or (err != error.UnsupportedSignature and err != error.UnsupportedUnionType)) return err;
+                const qualified = ty.qualifiedType(q.sema, ref) catch |err| {
                     // A merged error set has no single type declaration. Prove
                     // its layout without materializing codes for an inactive arm.
-                    const p = &ty.file.program;
-                    var fields: [names.max_fields][]const u8 = undefined;
-                    const path = try names.read(&p.zir, ref, null, &fields);
-                    const scope = if (ty.reified()) null else try namespace.lexicalScope(&p.zir, &p.decls, ty.owner, path);
-                    _ = PointerLayout.fieldErrors(q.sema, p, scope, path, &walk.reached) catch |failure| switch (failure) {
-                        error.UnsupportedSignature => return err,
-                        else => return failure,
-                    };
+                    _ = try ty.qualifiedErrors(q.sema, ref, &walk.reached, err);
                     break :blk Program.ErrorSet.layout;
                 };
                 if (qualified) |member| break :blk switch (member) {
@@ -20317,7 +20331,17 @@ pub const NamedParams = struct {
             .struct_decl, .opaque_decl, .union_decl => {},
             .enum_decl => {
                 try s.visit(reached.items);
-                const e = try s.fileEnum(def.file, owner, def.prefix);
+                // Member lookup returns a dotted path. Computed tags need the
+                // declaring symbol, including any implicit lexical parents.
+                const name = if (def.parent == .main_struct_inst) def.prefix else blk: {
+                    var parts: [64][]const u8 = undefined;
+                    const path = namespace.containerPath(&p.zir, owner, &parts) catch |err| switch (err) {
+                        error.UnknownNamespace => break :blk null,
+                        else => return err,
+                    };
+                    break :blk try std.mem.join(s.arena, ":", path.names);
+                };
+                const e = try s.fileEnum(def.file, owner, name);
                 _ = try e.runtimeTag();
                 return .{ .enumeration = e };
             },
@@ -24825,6 +24849,8 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
             leaf.wide.hi = try s.runtimeValue(leaf.wide.hi);
         } else if (leaf.* == .enum_value) {
             leaf.enum_value.ref = try s.runtimeValue(leaf.enum_value.ref);
+        } else if (leaf.* == .captured_error) {
+            leaf.captured_error.ref = try s.runtimeValue(leaf.captured_error.ref);
         } else if (leaf.* == .record) {
             // A second expansion copies the immutable parameter, not the
             // original literal. Keep its proof across that copy.
@@ -25049,6 +25075,11 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
     const factory = try owner.factoryPayload(s, active);
     const aggregate_member: ?Program.Record.FieldType = if (factory) |record| .{ .record = record } else try owner.aggregatePayload(s, ty);
     if (aggregate_member) |member| {
+        if (member == .bare_error) {
+            const code = try s.fieldErrorCode(member.bare_error, try s.infer(operand, depth + 1, null));
+            payload.* = .{ .captured_error = .{ .names = member.bare_error, .ref = code } };
+            return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+        }
         if (member == .scalar) {
             payload.* = .typed(member.scalar, try s.scalarValue(member.scalar, operand, depth + 1));
             return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
@@ -25329,6 +25360,10 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     const first = s.values.items.len;
     switch (v.payload.*) {
         .void_value => {},
+        .captured_error => |e| {
+            const bits = try s.coerce(.typed(byte, e.ref), ir.Width.word.integer());
+            _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = bits } } });
+        },
         .enum_value => |e| if (e.ty.tag.bits() != 0) {
             _ = try s.add(.{ .width = Program.storageWidth(try e.ty.runtimeTag()), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = e.ref } } });
         },

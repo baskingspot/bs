@@ -9,6 +9,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a tagged union retains a caught error from a qualified error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Diagnostic = union(enum) { empty, problem: api.Failure };
+        \\fn fail(ptr: *Diagnostic, value: Diagnostic) error{Failed} {
+        \\    ptr.* = value;
+        \\    return error.Failed;
+        \\}
+        \\fn read(n: u8) error{Busy, Closed}!u8 {
+        \\    if (n == 0) return error.Busy;
+        \\    return error.Closed;
+        \\}
+        \\fn run(ptr: *Diagnostic, n: u8) error{Failed}!u8 {
+        \\    return read(n) catch |e| return fail(ptr, .{ .problem = e });
+        \\}
+        \\export fn start() u8 {
+        \\    var d: Diagnostic = .empty;
+        \\    _ = run(&d, 0) catch 0;
+        \\    if (d.problem != error.Busy) return 1;
+        \\    _ = run(&d, 1) catch 0;
+        \\    return if (d.problem == error.Closed) 42 else 2;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Failure = error{Other, Closed} || error{Busy};" },
+    }, "start", 42);
+}
+
 test "break from a labeled error union success arm falls through to the loop tail" {
     var s = Session.init(gpa);
     defer s.deinit();

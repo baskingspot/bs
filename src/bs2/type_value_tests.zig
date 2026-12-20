@@ -10541,6 +10541,26 @@ test "sibling extern layout honors field alignment through imports" {
     }, "start", 42);
 }
 
+test "enum backed index selects a global enum field slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const limit = 254;
+        \\const Node = struct {
+        \\    const Index = enum(u8) { _ };
+        \\    const Link = enum(u8) { none = limit + 1, _ };
+        \\    fn at(i: Node.Index) *Node.Link { return &table.slots[@backingInt(i)]; }
+        \\};
+        \\const Table = struct { slots: [3]Node.Link };
+        \\var table: Table = .{ .slots = undefined };
+        \\export fn start() u8 {
+        \\    @atomicStore(Node.Link, Node.at(@fromBackingInt(2)), @fromBackingInt(42), .monotonic);
+        \\    @atomicStore(Node.Link, Node.at(@fromBackingInt(0)), .none, .monotonic);
+        \\    return @backingInt(@atomicLoad(Node.Link, Node.at(@fromBackingInt(2)), .monotonic));
+        \\}
+    , "start", 42);
+}
+
 test "qualified enum pointer result keeps the addressed slot" {
     var s = Session.init(gpa);
     defer s.deinit();
