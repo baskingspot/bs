@@ -4901,6 +4901,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
             continue;
         }
         if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info or field.* == .enum_literal) continue;
+        if (field.* == .record_attrs or field.* == .union_attrs or field.* == .reified_attrs or field.* == .tuple_attrs) continue;
         if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .nominal_type or field.* == .void_value) continue;
         const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
         field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
@@ -21759,7 +21760,7 @@ const NamedParams = struct {
             .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
             .inline_local => {
                 const value = params.inline_locals[i].*;
-                if (value == .union_type or (value == .anonymous and value.anonymous.types_only) or
+                if (value == .union_type or value == .error_set or (value == .anonymous and value.anonymous.types_only) or
                     (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .null_value)) or
                     (p.tag(call.params[i]) == .param_comptime and value == .record and value.record.frozen != null) or
                     (p.tag(call.params[i]) == .param_comptime and value == .enum_value and s.knownEnumTag(value) != null))
@@ -23889,7 +23890,10 @@ fn reflectedOperand(s: *Sema, ref: Inst.Ref) !?ReflectedList {
     };
     const value = Program.generic.castTarget(p.zir, ref) catch return null;
     if (try s.findLocal(value)) |local| return ReflectedList.from(local);
-    if (p.tag(value.toIndex() orelse return null) != .field_ptr_load) return null;
+    switch (p.tag(value.toIndex() orelse return null)) {
+        .field_ptr_load, .optional_payload_safe, .optional_payload_unsafe => {},
+        else => return null,
+    }
     return ReflectedList.from(try s.infer(value, 0, null));
 }
 
@@ -40176,7 +40180,7 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
     if (try s.isArrayType(ref.toIndex() orelse return error.TypeMismatch)) {
         if (declared == null and p.tag(ref.toIndex().?) == .array_type) {
             const spec = try p.arrayType(ref);
-            if (spec.len == .zero and try s.isStructAttrs(try p.typeOperand(spec.elem_type))) return .empty_struct_attrs;
+            if (spec.len == .zero and try s.isFieldAttrs(try p.typeOperand(spec.elem_type), "Struct")) return .empty_struct_attrs;
         }
         return s.initArray(try query.array(.{ .ty = ty, .operands = &.{} }, declared, node), null, depth);
     }
@@ -50679,8 +50683,12 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth);
                 return .{ .local = .{ .record = local } };
             };
-            defer s.endSelection(i, sel);
-            if (sel.capture != .none or sel.tag_capture) return error.UnsupportedExpression;
+            // A folded return consumes the stores after selection, while
+            // evaluating the fields in this same (terminal) frame.
+            if (sel.tag_capture or (sel.capture != .none and (runtime_type != null or s.folded_return == null))) {
+                s.endSelection(i, sel);
+                return error.UnsupportedExpression;
+            }
             break :blk .{ sel.body, try switch_cases.statement(sel.index, p.tree, node) };
         } else blk: {
             var buf: [2]Ast.Node.Index = undefined;
@@ -81402,7 +81410,16 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 const coercion = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
                 if (coercion.dest_type != .type_type) return error.UnsupportedSignature;
                 const owner = namespace.structIndex(&p.zir, coercion.operand) orelse return error.UnsupportedSignature;
-                if (!p.hasComptimeField(owner)) return error.UnsupportedSignature;
+                if (!p.hasComptimeField(owner)) {
+                    // A selected record of immutable strings can use the
+                    // same folded representation, retaining the caller's IR.
+                    const decl_info = p.zir.getStructDecl(owner);
+                    const fields = try aggregate.structFields(&p.zir, owner, try child.arena.alloc(aggregate.Field, decl_info.field_names.len), false);
+                    for (fields) |field| {
+                        const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+                        if (ptr.elem != .u8_type or ptr.passing != .slice_z) return error.UnsupportedSignature;
+                    }
+                }
                 child.return_aggregate = coercion.operand;
             }
         };
@@ -83545,7 +83562,7 @@ fn foldedRecordCall(s: *Sema, i: Inst.Index, owner: Inst.Index, depth: u32) !Loc
 fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto) return error.UnsupportedDeclaration;
-    const scope: ?*Program.Enclosing = if (comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
+    const scope: ?*Program.Enclosing = if (s.return_aggregate == owner.toRef() or comptimeField(p, owner.toRef()) or p.hasComptimeField(owner)) null else blk: {
         if (p != &s.file.program or (s.evaluation.depth == 0 and !s.comptime_argument) or decl.captures.len == 0) return error.UnsupportedDeclaration;
         const e = try s.arena.create(Program.Enclosing);
         e.* = try s.localScope(s.localOrdinal(owner) catch return error.UnsupportedDeclaration);
@@ -83622,6 +83639,16 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             continue;
         }
         if (!optional and field.ty != .type_type and field.ty != .comptime_int_type) {
+            if (p == &s.file.program and try s.isFieldAttrs(field.ty, "Struct")) {
+                value.* = try s.infer(ref, depth + 1, null);
+                if (value.* != .record_attrs and value.* != .reified_attrs and value.* != .tuple_attrs) return error.TypeMismatch;
+                continue;
+            }
+            if (p == &s.file.program and try s.isFieldAttrs(field.ty, "Union")) {
+                value.* = try s.infer(ref, depth + 1, null);
+                if (value.* != .union_attrs) return error.TypeMismatch;
+                continue;
+            }
             if (p == &s.file.program and s.folded_record_owner != null) {
                 const child = if (field.ty.toIndex()) |i| if (p.tag(i) == .optional_type) p.data(i).un_node.operand else field.ty else field.ty;
                 if (p.comptimeRecordOwner(child, null)) |nested| {
@@ -83704,16 +83731,15 @@ fn typeFields(s: *Sema, site: Inst.Index, fields: []const aggregate.InitField, d
     return .{ .anonymous = .{ .ty = .{ .labels = labels, .site = .{ .file = s.file, .inst = site }, .fields = if (leaf) types else null }, .values = values, .inferred = true, .types_only = true } };
 }
 
-fn isStructAttrs(s: *Sema, elem: Inst.Ref) !bool {
+fn isFieldAttrs(s: *Sema, elem: Inst.Ref, container: []const u8) !bool {
     var path = try s.importPath(elem) orelse return false;
     const n = path.fields.len;
-    if (n < 2 or !std.mem.eql(u8, path.fields[n - 1], "FieldAttributes") or !std.mem.eql(u8, path.fields[n - 2], "Struct")) return false;
+    if (n < 2 or !std.mem.eql(u8, path.fields[n - 1], "FieldAttributes") or !std.mem.eql(u8, path.fields[n - 2], container)) return false;
     path.fields = path.fields[0 .. n - 2];
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    var origin: Files.Origin = .empty;
-    const bound = try s.files.bind(.scalar, s.arena, s.file, path, &reached, &origin);
+    const def = try s.typeDefinition(s.file, path, &reached);
     try s.visit(reached.items);
-    return bound.isTypeInfo();
+    return def.is_info;
 }
 
 fn structOperands(s: *Sema, ref: Inst.Ref, kind: enum { labels, types, attrs }, count: usize) ![]const Inst.Ref {

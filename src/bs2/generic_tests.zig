@@ -6031,9 +6031,12 @@ test "a type switch returns the name and value selected by a computed enum param
         \\    .@"enum" => struct { name: [:0]const u8, value: comptime_int },
         \\    else => void,
         \\} {
-        \\    return .{
-        \\        .name = @typeInfo(T).@"enum".field_names[@backingInt(key)],
-        \\        .value = @typeInfo(T).@"enum".field_values[@backingInt(key)],
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"enum" => |info| .{
+        \\            .name = info.field_names[@backingInt(key)],
+        \\            .value = info.field_values[@backingInt(key)],
+        \\        },
+        \\        else => unreachable,
         \\    };
         \\}
         \\export fn start() u8 {
@@ -6042,6 +6045,66 @@ test "a type switch returns the name and value selected by a computed enum param
         \\    return b.name[0] + b.value;
         \\}
     , "start", 'B' + 19);
+}
+
+test "a computed enum parameter sees the error set of a name record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Index(comptime T: type) type {
+        \\    return @Enum(u1, .exhaustive, @typeInfo(T).error_set.error_names.?, &.{0, 1});
+        \\}
+        \\fn get(comptime T: type, comptime key: Index(T)) switch (@typeInfo(T)) {
+        \\    .error_set => struct { name: [:0]const u8 },
+        \\    else => void,
+        \\} {
+        \\    return switch (@typeInfo(T)) {
+        \\        .error_set => |info| .{ .name = info.error_names.?[@backingInt(key)] },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 { return get(error{ A, Beta }, .
+    ;
+    try tests.checkSource(&s, source ++ "Beta).name[1]; }", "start", 'e');
+    try testing.expectError(error.MissingMember, s.compile(source ++ "Missing).name[1]; }", "start"));
+}
+
+test "selected field records preserve the attribute declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Type = @import("std").lang.Type;
+        \\fn field(comptime T: type) switch (@typeInfo(T)) {
+        \\    .@"struct" => struct { child: type, attrs: Type.
+    ;
+    const tail =
+        \\.FieldAttributes },
+        \\    else => void,
+        \\} {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| .{ .child = info.field_types[0], .attrs = info.field_attrs[0] },
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = field(struct { a: u16 align(8) });
+        \\    if (comptime x.child != u16) return 1;
+        \\    return x.attrs.@"align" orelse 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Struct" ++ tail },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes =
+        \\pub const Type = union(enum) {
+        \\    pub const Struct = struct { pub const FieldAttributes = struct { @"align": ?usize }; };
+        \\    pub const Union = struct { pub const FieldAttributes = struct { @"align": ?usize }; };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = head ++ "Union" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
 test "recursive factory member traversal stops at a runtime depth" {
