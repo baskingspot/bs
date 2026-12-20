@@ -8532,6 +8532,27 @@ test "an inline short circuit joins nested try errors before the caller catches 
     }
 }
 
+test "try narrows a method's inferred errors to one name across edits" {
+    const head =
+        \\const A = struct {
+        \\    n: u8,
+        \\    fn get(self: A) !u8 { if (self.n == 0) return error.
+    ;
+    const tail =
+        \\; return self.n; }
+        \\};
+        \\fn run(a: A) error{Empty}!u8 { return try a.get(); }
+        \\export fn start() u8 {
+        \\    const value = run(.{ .n = 37 }) catch return 1;
+        \\    return run(.{ .n = 0 }) catch value + 5;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "Empty" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "try reports the inferred set or anyerror at the propagation site" {
     var s = Session.init(gpa);
     defer s.deinit();

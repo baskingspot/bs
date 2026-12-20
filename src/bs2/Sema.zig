@@ -67512,7 +67512,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const narrow = fallible and call_context.dest != null and (if (spec) |g|
         g.error_set == .none
     else
-        (s.inline_depth != 0 or call_context.dest.?.members.len > 1) and sig.result.errors() == null);
+        (s.inline_depth != 0 or decl.enclosing != null or call_context.dest.?.members.len > 1) and sig.result.errors() == null);
     // A declared set already has stable status codes. Translate them at
     // the call site without changing how the producer is lowered.
     const stable_codes = ordinary and (if (spec) |g|
