@@ -17944,6 +17944,15 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
     if (target.start == .decl and target.fields.len != 0) {
         const last = target.fields.len - 1;
         const binding = if (last == 0) try s.caller.lookup(target.start.decl) else null;
+        if (binding != null and binding.? == .sibling) if (walk.factory(s.file)) |outer| {
+            var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+            if (try params.projectedSignature(outer, p.zir.getDeclaration(binding.?.sibling))) |ty| {
+                if (ty == .record and ty.record.factory != null) {
+                    const record = try s.recordTypeArgument(ty.record) orelse return error.UnsupportedSignature;
+                    return s.loadLocalMember(i, base, .{ .record_type = record }, target.fields[last]);
+                }
+            }
+        };
         if (binding != null and binding.? == .file) if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
             try s.visit(walk.reached.items);
             return .{ .factory = try s.boundFactoryScope(factory) };
@@ -44943,7 +44952,7 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
         const name = try p.declName(ref);
         const binding = try s.caller.lookup(name);
         if (binding == .file) return err;
-        if (binding == .missing or try p.isThisAlias(binding.sibling)) {
+        if (binding == .missing or try p.isThisAlias(binding.sibling) or s.caller.enclosing.?.factory != null) {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             const resolved = try params.siblingResult(ref) orelse return err;
             if (resolved != .record) return err;

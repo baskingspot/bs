@@ -21403,6 +21403,42 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "record initializer reads a constant of a projected factory type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Row(comptime n: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        cells: [n]u8,
+        \\        used: usize,
+        \\        pub const blank: Self = .{ .cells = @splat(40), .used = n };
+        \\    };
+        \\}
+        \\fn Table(comptime n: usize) type {
+        \\    return struct { const Line = Row(n); row: Line };
+        \\}
+        \\fn Page(comptime n: usize) type {
+        \\    return struct {
+        \\        const Data = Table(n);
+        \\        const Entry = Data.Line;
+        \\        fn read() usize {
+        \\            const data = Data{ .row = Entry.
+    ;
+    const end =
+        \\ };
+        \\            return data.row.cells[0] + data.row.used;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize { return Page(width).read(); }
+        \\const width =
+    ;
+    try tests.checkSource(&s, source ++ "blank" ++ end ++ "2;", "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(source ++ "absent" ++ end ++ "2;", "start"));
+    try tests.checkSource(&s, source ++ "blank" ++ end ++ "3;", "start", 43);
+}
+
 test "by-value parameter follows a sibling factory member across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
