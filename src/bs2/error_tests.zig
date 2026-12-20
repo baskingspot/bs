@@ -12930,6 +12930,22 @@ test "nested try uses the callee's sibling error set" {
     , "start", 42);
 }
 
+test "file container comptime blocks allow qualified sibling error set aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sink = struct { const Failure = error{Closed}; };
+        \\const Writer = struct {
+        \\    comptime { if (@sizeOf(u32) != 4) @compileError("size"); }
+        \\    const Failure = Sink.Failure;
+        \\    fn write(ok: bool) Failure!u8 { return if (ok) 39 else error.Closed; }
+        \\};
+        \\export fn start() u8 {
+        \\    return (Writer.write(true) catch 0) + (Writer.write(false) catch 2);
+        \\}
+    , "start", 41);
+}
+
 test "factory methods resolve private sibling error set aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

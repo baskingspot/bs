@@ -21259,7 +21259,7 @@ pub const NamedParams = struct {
         const s = params.sema;
         var walk: SetWalk = .{ .sema = s };
         var builder: Program.SetBuilder = .empty;
-        builder.visit(p, p.zir.getDeclaration(member), container.owner, &walk) catch |err| {
+        builder.visit(p, p.zir.getDeclaration(member), container, &walk) catch |err| {
             // Parameter classification also probes aliases like Order.Item,
             // where Order is another specialization, not a file namespace.
             if (scope.factory != null and (err == error.UnknownNamespace or err == error.ExpectedNamespace)) return error.UnsupportedSignature;
@@ -21349,7 +21349,7 @@ pub const NamedParams = struct {
                 var builder: Program.SetBuilder = .empty;
                 var origin: Files.Origin = .empty;
                 const bound = try s.files.bindScoped(.scalar, s.arena, params.file, outer, target, &walk.reached, &origin);
-                try builder.visit(&bound.file.program, bound.decl, bound.owner, &walk);
+                try walk.visitBound(&builder, bound);
                 if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
                 return builder.finish(s.symbols);
             }
@@ -24602,7 +24602,7 @@ const SetWalk = struct {
                         const member = z.getDeclaration(index);
                         if (file != bound.file and !member.is_pub) return error.PrivateFunction;
                         try w.reached.append(s.arena, .init(s.files.by_path.getIndex(r.file).?, r.inst, if (r.inst == .main_struct_inst) null else r.name));
-                        try builder.visit(&file.program, member, if (r.inst == .main_struct_inst) null else r.inst, w);
+                        try builder.visit(&file.program, member, if (r.inst == .main_struct_inst) null else .{ .owner = r.inst, .scope = .file }, w);
                         continue;
                     }
                     const argument = arg.named;
@@ -24612,7 +24612,7 @@ const SetWalk = struct {
                     const projection: names.Path = .init(argument.start, fields[0 .. argument.fields.len + 1]);
                     const member = try s.files.bind(.scalar, s.arena, owner, projection, &w.reached, &origin);
                     if (member.file != bound.file and !member.decl.is_pub) return error.PrivateFunction;
-                    try builder.visit(&member.file.program, member.decl, member.owner, w);
+                    try w.visitBound(builder, member);
                 } else {
                     try w.visit(builder, p, null, try path(p, steps[0 .. steps.len - 1], ref, &fields));
                 }
@@ -24626,7 +24626,15 @@ const SetWalk = struct {
         const file = s.files.by_path.get(p.file_path).?;
         var origin: Files.Origin = .empty;
         const bound = try s.files.bindScoped(.scalar, s.arena, file, scope, target, &w.reached, &origin);
-        try builder.visit(&bound.file.program, bound.decl, bound.owner, w);
+        try w.visitBound(builder, bound);
+    }
+
+    fn visitBound(w: *SetWalk, builder: *Program.SetBuilder, bound: Files.ScalarDecl) !void {
+        const scope: ?names.Container = if (bound.owner) |owner| .{
+            .owner = owner,
+            .scope = if (bound.factory) |factory| factory.scope else .file,
+        } else null;
+        try builder.visit(&bound.file.program, bound.decl, scope, w);
     }
 };
 
@@ -56707,7 +56715,7 @@ const PointerLayout = struct {
         var builder: Program.SetBuilder = .empty;
         if (try namespace.siblingDecl(&p.zir, scope, path)) |idx| {
             if (path.fields.len != 0) return error.UnsupportedSignature;
-            try builder.visit(p, p.zir.getDeclaration(idx), scope.?.owner, &walk);
+            try builder.visit(p, p.zir.getDeclaration(idx), scope, &walk);
         } else try walk.visit(&builder, p, null, path);
         try reached.appendSlice(s.arena, walk.reached.items);
         return builder.finish(s.arena);
