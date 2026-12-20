@@ -26129,6 +26129,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 } };
             };
             if (try s.opaqueTarget(cast.dest_type, depth)) |target| {
+                if (target.optional and target.ty.child.incomplete == null and !target.ty.writable() and target.ty.alignment == null)
+                    if (s.constantOptionalAddress(cast.operand)) |addr| return addr;
                 if (target.optional) return .{ .optional_single = try s.optionalSingleValue(target.ty, cast.operand, depth) };
                 return s.opaqueValue(target.ty, cast.operand, depth);
             }
@@ -41445,6 +41447,11 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (reified_default) |n| {
             if (overridden) continue;
             initialized += 1;
+            if (field.ty == .optional) {
+                const ref = try s.coerce(.{ .literal = n }, usize_type);
+                try s.storeOptional(ptr, offset + field.offset, .{ .ty = field.ty.optional, .ref = ref });
+                continue;
+            }
             const value = try s.coerce(.{ .literal = n }, field.ty.scalar.integer);
             _ = try s.add(.{ .width = s.values.items[value].width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
             continue;
@@ -75190,7 +75197,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             else => return error.UnsupportedSignature,
         } };
         const runtime: Program.Record.FieldType = switch (field.ty) {
-            .scalar => |t| .{ .scalar = try t.scalar() },
+            .scalar => |t| if (t == .optional and layout == .auto) .{ .optional = t.optional } else .{ .scalar = try t.scalar() },
             .record => |r| .{ .record = r },
             .type_fields => |a| .{ .type_fields = a },
         };
@@ -75206,6 +75213,12 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
                 alignment = a.operand;
             } else if (std.mem.eql(u8, a.name, "default_value_ptr")) {
                 if (a.operand == .null_value) continue;
+                if (runtime == .optional) {
+                    const ptr = try s.infer(a.operand, 0, null);
+                    if (ptr != .default_ptr or !std.meta.eql(ptr.default_ptr.ty, field.ty.scalar)) return error.TypeMismatch;
+                    field.default = ptr.default_ptr.fixed.?.bits;
+                    continue;
+                }
                 const addr = a.operand.toIndex() orelse return error.TypeMismatch;
                 if (p.tag(addr) != .ref) return error.UnsupportedExpression;
                 if (runtime != .scalar) return error.UnsupportedSignature;
@@ -75238,7 +75251,13 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             }) catch return error.Overflow;
             continue;
         }
-        slot.* = if (runtime == .type_fields) .{ .size = 0, .alignment = 1 } else if (runtime == .record) runtime.record.layout else runtime.scalar.layout();
+        slot.* = switch (runtime) {
+            .type_fields => .{ .size = 0, .alignment = 1 },
+            .record => |r| r.layout,
+            .optional => |payload| try payload.optionalLayout(),
+            .scalar => |scalar| scalar.layout(),
+            else => unreachable,
+        };
         if (field.alignment) |a| slot.alignment = std.math.cast(u32, a.toByteUnits()) orelse return error.InvalidAlignment;
         member.* = .{ .name = field.name, .ty = runtime, .alignment = field.alignment, .fixed = false, .default_body = null, .offset = undefined, .empty_slice_default = false };
     }
@@ -75884,13 +75903,34 @@ fn publicNames(s: *Sema, zir: *const frontend.Zir, decls: []const Inst.Index) !L
     return .{ .field_names = .{ .anonymous = .{ .labels = public.items } } };
 }
 
+// A comptime capture has no runtime address. Preserve its type and packed
+// word until reflection reads the default or the pointer is materialized.
+fn constantOptionalAddress(s: *Sema, ref: Inst.Ref) ?Local {
+    const p = &s.file.program;
+    if (p.tag(ref.toIndex() orelse return null) != .ptr_cast) return null;
+    const cast = PointerCast.read(p, ref) orelse return null;
+    if (p.tag(cast.source.toIndex() orelse return null) != .ref) return null;
+    const base = referenceBase(p, cast.source).toIndex() orelse return null;
+    if (p.tag(base) != .optional_payload_unsafe) return null;
+    const outer = s.locals.get(p.data(base).un_node.operand) orelse return null;
+    if (outer != .optional_present) return null;
+    const value = outer.optional_present.*;
+    if (value != .optional or value.optional.status != null) return null;
+    const word = s.values.items[value.optional.ref].kind;
+    if (word != .constant) return null;
+    return .{ .default_ptr = .{ .ty = .{ .optional = value.optional.ty }, .fixed = .{ .bits = word.constant } } };
+}
+
 fn defaultAddress(s: *Sema, field: TupleField) !ir.Ref {
     const scalar = try field.ty.scalar();
     const fixed = field.fixed orelse return error.TypeMismatch;
-    const layout = scalar.layout();
+    const layout = if (scalar == .optional) try scalar.optional.optionalLayout() else scalar.layout();
     if (fixed != .bits or layout.size > @sizeOf(u64)) return error.UnsupportedExpression;
     const bytes = try s.arena.alloc(u8, layout.size);
-    constant_data.writeBits(bytes, @intCast(fixed.bits & scalar.storage().mask()));
+    if (scalar == .optional) {
+        constant_data.writeBits(bytes, @intCast(fixed.bits >> 8));
+        bytes[scalar.optional.scalar().layout().size] = @intFromBool(fixed.bits != 1);
+    } else constant_data.writeBits(bytes, @intCast(fixed.bits & scalar.storage().mask()));
     return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
 }
 

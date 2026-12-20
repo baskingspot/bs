@@ -1327,6 +1327,23 @@ test "reflected container layouts retain their enum type through anytype" {
     }, "start", 42);
 }
 
+test "@Struct optional defaults retain the captured value and allow overrides" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime T: type, comptime initial: ?T) type {
+        \\    const ptr: ?*const anyopaque = if (initial) |v| @ptrCast(&v) else null;
+        \\    return @Struct(.auto, null, &.{ "first", "last" }, &@splat(T), &@splat(.{ .default_value_ptr = ptr }));
+        \\}
+        \\export fn start() u8 {
+        \\    const a: Row(?u32, @as(?u32, null)) = .{ .last = 5 };
+        \\    const b: Row(?u32, 37) = .{};
+        \\    if (a.first != null) return 1;
+        \\    return @intCast(a.last.? + b.first.?);
+        \\}
+    , "start", 42);
+}
+
 test "@Struct keeps declaration order separate from storage order and type identity" {
     var s = Session.init(gpa);
     defer s.deinit();
