@@ -36579,7 +36579,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             if (std.mem.eql(u8, name, "ptr") and s.undefinedSliceLength(field.lhs)) {
                 if (s.sliceField(base)) |addr| return try addr.load(s);
             }
-            const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
+            const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs, null) orelse break :blk try s.importedData(base, .value);
             const obj = try s.projectionBase(field.lhs, storage);
             if (obj == .options) return try s.optionMember(inst, obj.options, name);
             if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null))
@@ -60569,12 +60569,36 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     return root;
 }
 
-fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
+fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record) !?Local {
     const p = &s.file.program;
     const name = p.declName(ref) catch return null;
     const found = try s.caller.lookup(name);
+    const decl = switch (found) {
+        .file => |index| p.decls.values()[index],
+        .sibling => |index| p.zir.getDeclaration(index),
+        .missing => return null,
+    };
+    // A catch selects a record at comptime, not a scalar branch. Check its
+    // nominal type in the graph and freeze it using the caller's layout.
+    if (expected) |ty| caught: {
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :caught;
+        const body = decl.value_body orelse break :caught;
+        if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) break :caught;
+        if (p.tree.nodeTag(p.data(body[0]).pl_node.src_node.toAbsolute(decl.src_node)) != .@"catch") break :caught;
+        const root = if (found == .file) s.file.declaration(found.file) else blk: {
+            const e = s.caller.enclosing.?;
+            // Frozen receivers are keyed by declaration, not specialization.
+            if (e.factory != null or e.source != null) return null;
+            var member: Files.Decl = .init(s.file, decl, try e.memberSymbol(s.symbols, name));
+            member.enclosing = e;
+            break :blk member;
+        };
+        try p.checkDecl(decl);
+        try s.visit(&.{});
+        const frozen = try s.frozenReceiver(root, body[0], ty);
+        return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
+    }
     if (found != .file) return null;
-    const decl = p.decls.values()[found.file];
     if (decl.type_body != null and p.tag(ref.toIndex().?) == .decl_val) return null;
     if (decl.type_body != null) if (decl.value_body) |body| {
         if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .block) {
@@ -77215,7 +77239,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
             break :blk try s.factoryLiteral(p, scope.factory.*, name, depth + 1);
         },
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
-        .decl_val => try s.constructorReceiver(arg) orelse try s.rootLocal(inst),
+        .decl_val => try s.constructorReceiver(arg, ty) orelse try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
         .optional_payload_safe, .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),

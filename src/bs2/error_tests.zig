@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling constant catches a fallible record constructor before passing the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: T,
+        \\        pub fn make(n: T) error{Empty}!Self {
+        \\            if (n == 0) return error.Empty;
+        \\            return .{ .n = n };
+        \\        }
+        \\    };
+        \\}
+        \\const Store = struct {
+        \\    const Item = Box(u8);
+        \\    const default = Item.make(42) catch unreachable;
+        \\    fn read() u8 { return get(default); }
+        \\    fn get(item: Item) u8 { return item.n; }
+        \\};
+        \\export fn start() u8 { return Store.read(); }
+    , "start", 42);
+}
+
 test "fallible type parameter returns a nullable pointer to a local record" {
     var s = Session.init(gpa);
     defer s.deinit();
