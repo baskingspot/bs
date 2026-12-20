@@ -2197,6 +2197,27 @@ test "discarding a merged error set follows a sibling import" {
     try testing.expectEqualStrings("source.test.selected", selected[1].name);
 }
 
+test "a nested namespace alias reaches the struct behind a private sibling import" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("nested.zig", &.{"selected"});
+    try testing.expectEqualStrings("types.zig", (try s.supply(
+        \\const api = struct {
+        \\    const source = @import("types.zig");
+        \\    pub const Widget = source.Widget;
+        \\};
+        \\test { _ = api.Widget; }
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub const Widget = struct {
+        \\    test "selected" {}
+        \\};
+    ));
+    const selected = s.state.building.tests.?;
+    try testing.expectEqual(2, selected.len);
+    try testing.expectEqualStrings("types.Widget.test.selected", selected[1].name);
+}
+
 test "discarding a public alias discovers the defining struct's tests on replay" {
     const owners =
         \\const A = struct { test {} };

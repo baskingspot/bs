@@ -1538,13 +1538,13 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                         if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init or p.tag(value) == .struct_init_anon or p.tag(value) == .call or p.tag(value) == .field_call)
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
                     }
-                    // Replace the member with its imported path, retaining
-                    // the selectors that follow it in the original query.
+                    // Resolve a qualified alias in the member's own scope:
+                    // its first name may be a private sibling import.
                     if (nested.len > 2 or (nested.len == 2 and p.tag(nested[0]) == .import)) {
                         const value = try p.result(nested);
                         try checkAlias(p, nested[0 .. nested.len - 1], value);
                         const alias = try names.read(&p.zir, value, null, fields[0 .. rest + 1]);
-                        if (alias.start != .import) return error.ExpectedNamespace;
+                        scope = .{ .owner = i, .scope = .file };
                         start = alias.start;
                         rest = rest + 1 - alias.fields.len;
                         origin.* = Origin.path(.{ .file = file, .node = found.src_node }, origins[rest..][0..alias.fields.len]);
