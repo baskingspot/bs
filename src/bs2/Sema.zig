@@ -55095,7 +55095,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
         if (s.locals.get(target.lhs)) |base| if (base.arrayValue() and base.sequence.writer == target.lhs and
-            (base.sequence.elem == .named_address or base.sequence.elem == .extended or base.sequence.elem == .wide_integer or (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float)))
+            (base.sequence.elem == .named_address or base.sequence.elem == .extended or base.sequence.elem == .wide_integer))
         {
             const seq = base.sequence;
             const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);
@@ -55109,8 +55109,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return;
             }
             if (seq.elem == .extended) return s.storeExtended(ptr, seq.elem.extended, try s.infer(store.rhs, 0, null));
-            if (seq.elem == .wide_integer) return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
-            return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
+            return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
         };
         const addr = try s.checkedElement(store.lhs, target, 0, .store);
         if (addr == .row) {

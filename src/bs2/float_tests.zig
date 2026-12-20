@@ -11,6 +11,24 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "floating compound assignment evaluates the subscript once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(index: *usize) usize {
+        \\    index.* += 1;
+        \\    return index.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var values = [_]f64{ 3, 4.5, 7 };
+        \\    var i: usize = 0;
+        \\    values[next(&i)] += 1;
+        \\    if (i != 1 or values[1] != 5.5 or values[2] != 7) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "generic switch results carry floating builtin operand types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
