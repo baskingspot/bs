@@ -1362,9 +1362,14 @@ test "a guarded helper can store an arena handle in the arena's own allocation" 
     try f.validate();
     const bindings: []const struct { call_ref: ?ir.Ref } = &.{ .{ .call_ref = 3 }, .{ .call_ref = 4 } };
     const caller = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
-    const Case = enum { own, unrelated, global };
+    const Case = enum { own, unrelated, global, return_handle, return_clean };
     for (std.enums.values(Case)) |case| {
         errdefer print("case={t}\n", .{case});
+        const stored: ir.Ref = switch (case) {
+            .unrelated => 1,
+            .return_clean => 5,
+            else => 2,
+        };
         const helper = try allocatorCall(a, .alloc, &.{
             .{ .width = .qword, .kind = .{ .parameter = 0 } },
             .{ .width = .qword, .kind = .{ .parameter = 1 } },
@@ -1374,8 +1379,8 @@ test "a guarded helper can store an arena handle in the arena's own allocation" 
             .{ .width = .qword, .kind = .{ .constant = 1 } },
             .{ .width = .qword, .kind = .{ .call = .{ .target = 4, .start = 0, .len = 4 } } },
             .{ .width = .qword, .kind = .{ .data = 0 } },
-            .{ .width = .qword, .kind = .{ .store = .{ .ptr = if (case == .global) 7 else 6, .offset = 0, .value = if (case == .unrelated) 1 else 2 } } },
-        }, &.{ 2, 5, 5, 5 }, 5);
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = if (case == .global) 7 else 6, .offset = 0, .value = stored } } },
+        }, &.{ 2, 5, 5, 5 }, if (case == .return_clean or case == .return_handle) 6 else 5);
         // Replay the same bodies after changing each target and restoring it.
         const Target = enum { arena, other_factory, custom };
         for ([_]Target{ .arena, .other_factory, .custom, .arena }) |target| {
@@ -1385,8 +1390,9 @@ test "a guarded helper can store an arena handle in the arena's own allocation" 
                 .init(helper, &.{&.{0}}),
                 .init(caller, &.{ &.{1}, &.{2} }),
             });
-            try testing.expectEqual(case == .own and target == .arena, actual[3].consumes(false));
-            try testing.expect(!actual[3].closed());
+            const clean = case == .return_clean and target != .custom;
+            try testing.expectEqual(clean or (case == .own and target == .arena), actual[3].consumes(false));
+            try testing.expectEqual(clean, actual[3].closed());
         }
     }
 }

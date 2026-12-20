@@ -859,8 +859,21 @@ const Scan = struct {
     const Allocation = struct {
         lent: bool = false,
         scoped_buffer: bool = false,
+        arena_use: ?ArenaUse = null,
         reach: enum { unseen, escaped, borrowed } = .unseen,
     };
+
+    // The backing can outlive the local arena. Publishing it exposes the
+    // handle only if that same arena stored its handle there, in either order.
+    const ArenaUse = enum { stored_handle, published_backing };
+
+    fn arenaUse(s: *Scan, arena: Ref, use: ArenaUse) void {
+        const previous = s.allocations[arena].arena_use;
+        s.allocations[arena].arena_use = use;
+        if (previous == null or previous == use) return;
+        s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, arena);
+        s.summary.guarded_escape = true;
+    }
 
     // An escape matters to this loan if the published object and the
     // loan can reach the same stack allocation. Follow both graphs
@@ -1153,19 +1166,18 @@ const Scan = struct {
                 s.memory_version += 1;
             }
         } else if (from.base < local) {
-            // Publishing a local arena's backing to a symbol, caller or
-            // result also publishes the handle stored in that backing.
             if (from.owner.isLocal() and from.owner != to.owner and (to.data or to.base != outside)) {
                 const arena = @backingInt(from.owner) & ~@as(u32, Owner.stack);
-                s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, arena);
-                s.summary.guarded_escape = true;
+                s.arenaUse(arena, .published_backing);
             }
             try s.expose(to, from);
         } else {
             // The arena owns the copy of its own handle. This discharges
             // the call's loan only; the frame still wrote a stack address.
             const self_store = to.base == outside and to.allocator == .backing and to.owner != .none and to.owner == Owner.identify(&.{from});
-            if (!self_store) {
+            if (self_store) {
+                s.arenaUse(from.allocation(), .stored_handle);
+            } else {
                 s.summary.guarded_escape = s.summary.guarded_escape or s.guarded or from.base & loan != 0;
                 s.summary.store_escape = s.summary.store_escape or s.current.op != .call;
                 s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, from.allocation());
