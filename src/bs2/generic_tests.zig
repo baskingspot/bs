@@ -5093,6 +5093,28 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
     , "start", 42);
 }
 
+test "an allocation header pointer keeps the factory member's captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = packed struct { key: u7, used: u1 };
+        \\        const Header = struct { keys: [*]T, capacity: u32 };
+        \\        items: ?[*]Entry = null,
+        \\        fn header(self: @This()) *Header {
+        \\            return @ptrCast(@as([*]Header, @ptrCast(@alignCast(self.items.?))) - 1);
+        \\        }
+        \\        fn read(self: @This()) u32 {
+        \\            if (self.items == null) return 42;
+        \\            return self.header().capacity;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { const t: Table(u8) = .{}; return @intCast(t.read()); }
+    , "start", 42);
+}
+
 test "a bound record local uses its specialization's storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

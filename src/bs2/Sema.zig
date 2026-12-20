@@ -32623,7 +32623,16 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     }
     if (elem == .record and elem.record.hasBorrow(.any)) {
         if (s.evaluation.depth != 0) return error.TypeMismatch;
-        const allowed = switch (source) {
+        // An external run of packed elements may follow an allocation
+        // header. Its pointer fields refer to storage outside this frame.
+        const header = runtime_many and !source.slice_ptr.local_storage and source.slice_ptr.elem == .packed_record and
+            for (elem.record.fields) |field| switch (field.ty) {
+                .scalar, .many => {},
+                else => break false,
+            } else true;
+        const same_record = single and source == .slice_ptr and source.slice_ptr.elem == .record and
+            source.slice_ptr.elem.record.sameType(elem.record);
+        const allowed = same_record or header or switch (source) {
             .slice_ptr => |ptr| ptr.elem.same(.byte) and !ptr.local_storage and switch (target.passing) {
                 .read_only, .writable => elem.record.kind == .@"extern",
                 .many, .mutable_many => elem.record.byteView(.relocate) or elem.record.byteView(.many),

@@ -9300,6 +9300,17 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 }
                 if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or qualified or (body.len == 2 and ptr.elem == .anyopaque_type))) {
                     if (qualified) _ = try names.setPrefix(&p.zir, body, ptr.elem);
+                    if (named) if (context) |c| {
+                        // A namespace alone cannot distinguish two specializations.
+                        const name = try p.declName(ptr.elem);
+                        if (try c.factory.memberStruct(p, name)) |inst| {
+                            const member = p.zir.getStructDecl(inst);
+                            if (member.layout == .auto and member.captures.len != 0) {
+                                const child = try c.factory.memberRecord(c.arena, p, name, resolver) orelse return error.UnsupportedSignature;
+                                return .{ .single = .init(.{ .record = child }, ptr.passing) };
+                            }
+                        }
+                    };
                     if ((named or qualified) and @TypeOf(resolver) != @TypeOf(null)) {
                         const elem = try resolver.nestedSelfPointer(ptr.elem) orelse try resolver.pointerIdentity(ptr.elem);
                         if (elem == .incomplete) return .{ .single = .init(elem, ptr.passing) };
