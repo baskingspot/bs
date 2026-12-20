@@ -2290,6 +2290,15 @@ test "fallible generic single pointers preserve errors and borrows" {
         \\}
         \\export fn start() u8 { var x: u8 = 0; return run(&x) catch 3; }
     , "start", 42);
+    try tests.checkSource(&s, head ++
+        \\export fn start() usize {
+        \\    var a = [_]u32{ 1, 2, 3 };
+        \\    const q = get([3]u32, &a, false) catch return 0;
+        \\    q[2] = 39;
+        \\    _ = get([3]u32, &a, true) catch return a[2] + q.len;
+        \\    return 1;
+        \\}
+    , "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++
         \\fn leak() E!*u8 { var x: u8 = 0; return get(u8, &x, false); }
         \\export fn start() u8 { return (leak() catch return 1).*; }

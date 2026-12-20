@@ -8484,17 +8484,21 @@ pub const Signature = struct {
         if (spec.result == .pointer and (spec.result.pointer.child == .parameter or spec.result.pointer.child == .named)) {
             const ptr = spec.result.pointer;
             if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;
-            const elem: Element = if (ptr.child == .named) blk: {
+            const passing: pointer.Passing = .forSingle(ptr.writable, false);
+            var single = if (ptr.child == .named) blk: {
                 const i = ptr.child.named;
-                if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
+                if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk Result.Single.init(.{ .record = record }, passing);
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-                break :blk try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
+                break :blk Result.Single.init(try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature, passing);
             } else switch (sig.instance[ptr.child.parameter]) {
-                .record_type => |ty| .{ .record = ty.record },
-                .type_arg => |ty| .{ .scalar = .{ .integer = try ty.integer() } },
+                .record_type => |ty| Result.Single.init(.{ .record = ty.record }, passing),
+                .type_arg => |ty| if (ty == .array) blk: {
+                    var array = Result.arrayPointer(ty.array.ty, if (ptr.writable) .writable else .read_only);
+                    array.array_sentinel = ty.array.sentinel;
+                    break :blk array;
+                } else Result.Single.scalar(.{ .integer = try ty.integer() }, passing),
                 else => return error.UnsupportedSignature,
             };
-            var single = Result.Single.init(elem, .forSingle(ptr.writable, false));
             if (ptr.aligned) |inst| {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 single.alignment = try resolver.resultAlignment(decl, inst, sig.instance);
