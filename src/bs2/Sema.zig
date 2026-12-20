@@ -10899,6 +10899,7 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
         if (namespace.containerIndex(&p.zir, body[0].toRef())) |idx| return .{ .nominal = .{ .file = def.file, .index = idx } };
     }
     const ref = try p.scalarBody(body);
+    if (try p.literalSentinelSlice(body, ref)) |ptr| return .{ .ty = .{ .pointer = ptr } };
     // A local container is covered by the function source, but an alias
     // used in its field type can change outside the function.
     for (body) |inst| switch (p.tag(inst)) {
@@ -45380,6 +45381,15 @@ fn optionalSentinelBytes(ty: Program.Record.FieldType) bool {
     return ty == .sentinel_slice and ty.sentinel_slice.optional and ty.sentinel_slice.end == .zero_byte;
 }
 
+fn integerSentinelSlice(ty: Program.Record.FieldType) ?Program.Result.Slice {
+    if (ty != .sentinel_slice or ty.sentinel_slice.optional) return null;
+    return switch (ty.sentinel_slice.end) {
+        .zero_byte => .{ .elem = .byte, .passing = ty.sentinel_slice.passing },
+        .integer => |ptr| Program.Result.fromSlice(ptr).slice,
+        .null_pointer => null,
+    };
+}
+
 fn nullableStrings(ty: Program.Record.FieldType) bool {
     return ty == .sentinel_slice and !ty.sentinel_slice.optional and ty.sentinel_slice.end == .null_pointer;
 }
@@ -46743,8 +46753,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .sentinel_slice => {
                 const seq = if (optionalSentinelBytes(field.ty))
                     try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
-                else if (field.ty.sentinel_slice.end == .zero_byte)
-                    try s.sequenceAs(init_field.operand, .{ .elem = .byte, .passing = field.ty.sentinel_slice.passing }, depth + 1)
+                else if (integerSentinelSlice(field.ty)) |slice|
+                    try s.sequenceAs(init_field.operand, slice, depth + 1)
                 else if (nullableStrings(field.ty))
                     try s.sequenceAs(init_field.operand, .{
                         .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
@@ -57524,15 +57534,15 @@ const PointerField = struct {
     fn loadSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
         const strings = nullableStrings(f.value);
         const ty = try f.sliceType(s);
-        const terminated = ty == .sentinel_slice and !ty.sentinel_slice.optional and ty.sentinel_slice.end == .zero_byte;
-        if (!strings and !terminated and ty != .slice and f.aligned_bytes == null) return null;
+        const sentinel = integerSentinelSlice(ty);
+        if (!strings and sentinel == null and ty != .slice and f.aligned_bytes == null) return null;
         const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
         const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8, .numeric_field = true } } });
         if (strings) return Local.strings(addr, len, true);
         const slice: Program.Result.Slice = if (f.aligned_bytes) |bytes|
             .{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }
-        else if (terminated)
-            .{ .elem = .byte, .passing = ty.sentinel_slice.passing }
+        else if (sentinel) |target|
+            target
         else
             .{ .elem = ty.slice.elem, .passing = .forSlice(!ty.slice.writable, false), .alignment = ty.slice.alignment };
         var seq: Sequence = .sliceValue(slice, ref, addr, len);
@@ -59197,10 +59207,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             s.retention.stores_descriptor = true;
             return s.storePair(field.ptr, field.offset, seq.ptr, seq.len);
         }
-        const terminated = field.ty == .sentinel_slice and !field.ty.sentinel_slice.optional and field.ty.sentinel_slice.end == .zero_byte;
+        const sentinel = integerSentinelSlice(field.ty);
+        const terminated = sentinel != null;
         if (field.ty == .slice or terminated) {
-            const local = if (terminated) blk: {
-                const seq = try s.sequenceAs(store.rhs, .{ .elem = .byte, .passing = field.ty.sentinel_slice.passing }, 0);
+            const local = if (sentinel) |target| blk: {
+                const seq = try s.sequenceAs(store.rhs, target, 0);
                 try s.writeSliceField(field.ptr, field.offset, seq);
                 break :blk seq.local_storage;
             } else if (field.pointer_only) blk: {
@@ -91021,8 +91032,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             if (f.ty == .slice_string) break :blk .strings(ptr, len, false);
             if (nullableStrings(f.ty)) break :blk .strings(ptr, len, true);
             if (f.ty == .sentinel_slice) {
-                if (f.ty.sentinel_slice.optional or f.ty.sentinel_slice.end != .zero_byte) return error.UnsupportedBody;
-                var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = f.ty.sentinel_slice.passing }, owner, ptr, len);
+                var seq: Sequence = .sliceValue(integerSentinelSlice(f.ty) orelse return error.UnsupportedBody, owner, ptr, len);
                 seq.local_storage = record.borrows_local;
                 break :blk .{ .sequence = seq };
             }

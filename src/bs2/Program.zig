@@ -361,7 +361,20 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     return value;
 }
 
+pub fn literalSentinelSlice(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?pointer.Info {
+    if (body.len < 2 or body[body.len - 2].toRef() != ref) return null;
+    const ptr = try pointer.terminated(&p.zir, ref) orelse return null;
+    if (ptr.passing != .slice_z or ptr.elem.toIndex() != null) return null;
+    const end = try p.literalSentinel(body[0 .. body.len - 2], ptr.elem, ptr.sentinel);
+    const info = try pointer.Info.init(try intType(ptr.elem), .slice, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, end);
+    return info;
+}
+
 pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
+    if (try p.literalSentinelSlice(body, ref)) |ptr| {
+        if (ptr.child == ir.Width.byte.integer() and ptr.sentinel == 0) return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
+        return .{ .sentinel_slice = .{ .optional = false, .end = .{ .integer = ptr } } };
+    }
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
     // Named aligned slices need the declaring container's lookup in autoField.
     if (body.len == 3 and p.tag(body[0]) == .decl_val and p.tag(body[1]) == .ptr_type and p.data(body[1]).ptr_type.flags.has_align) return null;
@@ -2272,7 +2285,11 @@ pub const Record = struct {
         optional_tag: EnumTag,
         slice: struct { elem: Element, writable: bool, optional: bool = false, alignment: ?std.mem.Alignment = null },
         slice_string,
-        sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer }, passing: pointer.Passing = .slice_z },
+        sentinel_slice: struct {
+            optional: bool,
+            end: union(enum) { zero_byte, null_pointer, integer: pointer.Info },
+            passing: pointer.Passing = .slice_z,
+        },
         record_slice: struct { target: ?names.Path, writable: bool, alignment: ?std.mem.Alignment = null, optional_element: bool = false },
         type_fields: *const Anonymous,
         array_storage: struct { layout: Layout, copy: enum { unsupported, plain, byte_views } = .unsupported },

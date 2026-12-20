@@ -14148,6 +14148,27 @@ test "editing only the sentinel binding retypes the caller's anonymous array" {
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 2001);
 }
 
+test "local record type arguments retain integer slice sentinels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(comptime T: type) i32 {
+        \\    var v: T = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_types) |F| {
+        \\        const data: F = &[_:99]i32{ 1, 2 };
+        \\        v.data = data;
+        \\    }
+        \\    return v.data[v.data.len];
+        \\}
+        \\export fn start() i32 {
+        \\    const R = struct { data:
+    ;
+    const tail = "const i32 }; return read(R); }";
+    try tests.checkSource(&s, head ++ "[:99]" ++ tail, "start", 99);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "[:98]" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "[]" ++ tail, "start", error.OutOfBounds);
+}
+
 test "factory sentinel slices keep the bound across a method call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
