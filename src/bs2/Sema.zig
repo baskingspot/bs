@@ -44373,7 +44373,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     switch (seq.elem) {
-        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_row, .vector_row, .vector, .address => {},
+        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .packed_row, .vector_row, .vector, .address, .optional_record_address => {},
         .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }

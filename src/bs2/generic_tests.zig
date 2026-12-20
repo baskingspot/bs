@@ -1335,6 +1335,32 @@ test "factory pointer arrays default every slot to null" {
     , "start", 41);
 }
 
+test "optional pointer array iteration snapshots slots but not pointees" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime n: usize) type {
+        \\    return struct {
+        \\        heads: [n]?*Item = @splat(null),
+        \\        const Item = struct { value: u8 };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const L = List(3);
+        \\    var list = L{};
+        \\    var items: [1]L.Item = undefined;
+        \\    items[0].value = 17;
+        \\    list.heads[2] = &items[0];
+        \\    for (list.heads, 0..) |head, i| {
+        \\        list.heads[2] = null;
+        \\        items[0].value = 43;
+        \\        if (head) |it| return it.value + @as(u8, @intCast(i));
+        \\    }
+        \\    return 1;
+        \\}
+    , "start", 45);
+}
+
 test "factory pointer arrays keep nested record types through collisions and zero-bit keys" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
