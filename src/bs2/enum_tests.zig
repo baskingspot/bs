@@ -483,6 +483,21 @@ test "qualified enum slice results retain their stride and tag identity" {
     , "start", 42);
 }
 
+test "a generic enum slice can view a subslice of its backing integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = enum(u32) { a = 9, b = 42, _ };
+        \\fn cast(words: []const u32, comptime T: type) []const T { return @ptrCast(words[1..]); }
+        \\export fn start() u32 {
+        \\    const words = [_]u32{ 111, 9, 42 };
+        \\    const indices = cast(&words, Index);
+        \\    if (indices.len != 2) return 0;
+        \\    return @intFromEnum(indices[1]);
+        \\}
+    , "start", 42);
+}
+
 test "a mutable qualified enum slice writes through its byte view" {
     var s = Session.init(gpa);
     defer s.deinit();
