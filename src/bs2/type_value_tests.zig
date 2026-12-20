@@ -11,6 +11,29 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested method returns an array sized by a parent factory constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        const width = opts.size + 1;
+        \\        pub const Writer = struct {
+        \\            pub fn fill(value: u8) [width]u8 { return @splat(value); }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(.{ .size = 2 });
+        \\const B = Page(.{ .size = 4 });
+        \\export fn start() usize {
+        \\    const a = A.Writer.fill(7);
+        \\    const b = B.Writer.fill(9);
+        \\    return a.len * 10 + b.len + a[2] + b[4];
+        \\}
+    , "start", 51);
+}
+
 test "factory method indexes a captured integer array" {
     var s = Session.init(gpa);
     defer s.deinit();

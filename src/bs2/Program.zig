@@ -10872,7 +10872,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (elem.is(.type_type) and !c_abi and @TypeOf(resolver) != @TypeOf(null)) return resolver.optionalTypeResult();
             return .{ .scalar = .{ .optional = if (elem.is(.void_type)) .void_value else try Payload.fromScalar(try elem.scalar()) } };
         }
-        return c.factory.capturedPointer(p, body[0], body[1].toRef(), resolver);
+        if (p.tag(body[1]) != .array_type) return c.factory.capturedPointer(p, body[0], body[1].toRef(), resolver);
     };
     if (context) |c| if (body.len == 4 and generic.captureSlot(p.zir, body[0]) != null and p.tag(body[2]) == .optional_type and try p.result(body) == body[2].toRef()) {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
