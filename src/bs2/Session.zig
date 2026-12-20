@@ -2002,6 +2002,15 @@ pub fn setModules(s: *Session, modules: import_path.Modules) void {
     d.snapshot.files.modules = modules;
 }
 
+/// When the main module is inside std, check both import closures for
+/// ownership. Reading std for that check does not select its tests.
+pub fn setOverlappingRoots(s: *Session, main_dir: []const u8, std_dir: []const u8) !void {
+    const snapshot = &s.state.discovering.snapshot;
+    assert(snapshot.files.observed == 0);
+    snapshot.files.overlap = .{ .main = main_dir, .standard = std_dir };
+    try snapshot.files.enqueue(snapshot.arena.allocator(), import_path.std_prefix ++ "std.zig");
+}
+
 /// Syntax caches must skip byte demands, even for a file named *.zig.
 pub fn wantsBytes(s: *const Session) bool {
     const need = s.state.discovering.snapshot.files.missing orelse return false;
@@ -2133,6 +2142,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         return error.ComptimeError;
     }
     files.modules = .empty;
+    files.overlap = null;
     files.retry = null;
     files.selections = null;
     queue.work.deinit(s.gpa);

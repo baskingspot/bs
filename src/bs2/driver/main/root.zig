@@ -340,15 +340,21 @@ const Revision = struct {
         session.collect_object_errors = command == .build_obj;
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| tests: {
-                if (std.mem.eql(u8, basename, "std.zig")) {
-                    const cwd = try host.currentPath(r.arena);
-                    const root = try Dir.path.resolveAlloc(r.arena, &.{ cwd, r.root });
-                    if (std.mem.endsWith(u8, root, "/std/std.zig")) {
-                        const lib = try host.library(r, t.zig_lib_dir);
-                        r.zig_lib_dir = lib;
-                        const standard = try Dir.path.resolveAlloc(r.arena, &.{ cwd, lib, "std", "std.zig" });
-                        if (std.mem.eql(u8, root, standard))
+                const cwd = try host.currentPath(r.arena);
+                const directory = try Dir.path.resolveAlloc(r.arena, &.{ cwd, Dir.path.dirname(r.root) orelse "." });
+                if (std.mem.endsWith(u8, directory, "/std") or std.mem.find(u8, directory, "/std/") != null) {
+                    const lib = try host.library(r, t.zig_lib_dir);
+                    r.zig_lib_dir = lib;
+                    const standard = try Dir.path.resolveAlloc(r.arena, &.{ cwd, lib, "std" });
+                    if (std.mem.cutPrefix(u8, directory, standard)) |suffix| {
+                        if (suffix.len == 0 and std.mem.eql(u8, basename, "std.zig"))
                             break :tests try session.requestSelectedTests("std:std.zig", .{ .filters = t.filters });
+                        if (suffix.len == 0 or suffix[0] == '/') {
+                            const first = try session.requestTests(basename, t.filters);
+                            errdefer session.cancel();
+                            try session.setOverlappingRoots(directory, standard);
+                            break :tests first;
+                        }
                     }
                 }
                 break :tests try session.requestTests(basename, t.filters);
@@ -593,6 +599,64 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
                 try stdout.writeStreamingAll(io, response);
                 break;
             }
+        }
+    }
+}
+
+test "a test root under std conflicts only when both modules claim the same source" {
+    const testing = std.testing;
+    const Replay = struct {
+        expect_std: bool,
+
+        fn currentPath(_: @This(), _: Allocator) ![]const u8 {
+            return "/work";
+        }
+
+        fn library(_: @This(), _: *Revision, _: ?[]const u8) ![]const u8 {
+            return "/work/lib";
+        }
+
+        fn readSource(h: @This(), gpa: Allocator, path: []const u8) ![:0]const u8 {
+            if (!h.expect_std and std.mem.startsWith(u8, path, "/work/lib/std/")) return error.UnexpectedLibraryRead;
+            if (std.mem.eql(u8, path, "/work/lib/std/std.zig"))
+                return gpa.dupeSentinel(u8, "pub const leaf = @import(\"./leaf.zig\");", 0);
+            if (std.mem.eql(u8, path, "/work/lib/std/leaf.zig"))
+                return gpa.dupeSentinel(u8, "const inner = @import(\"sub/deep/inner.zig\"); const unused = @import(\"sub/deep/common.zig\");", 0);
+            if (std.mem.endsWith(u8, path, "/suite.zig"))
+                return gpa.dupeSentinel(u8, "const unused = @import(\"./common.zig\");", 0);
+            if (std.mem.endsWith(u8, path, "/common.zig"))
+                return gpa.dupeSentinel(u8, "const inner = @import(\"inner.zig\");", 0);
+            return gpa.dupeSentinel(u8, "test \"hidden\" { @compileError(\"filtered\"); }", 0);
+        }
+
+        fn linkInputs(_: @This(), _: *Revision, _: *const cli.Build) !void {
+            unreachable;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    const Case = struct { root: []const u8, conflict: ?[]const u8 = null, expect_std: bool = true };
+    for ([_]Case{
+        .{ .root = "lib/std/leaf.zig", .conflict = "/work/lib/std/leaf.zig" },
+        .{ .root = "lib/std/sub/deep/suite.zig", .conflict = "/work/lib/std/sub/deep/common.zig" },
+        .{ .root = "lib/std/other.zig" },
+        .{ .root = "lib/std/sub/suite.zig" },
+        .{ .root = "src/std/leaf.zig", .expect_std = false },
+        .{ .root = "lib/std-copy/sub/deep/suite.zig", .expect_std = false },
+    }) |case| {
+        const root = case.root;
+        const host = Replay{ .expect_std = case.expect_std };
+        const command = try cli.parse(arena.allocator(), &.{ "test", root, "--test-filter", "none", "-fno-emit-bin" });
+        var revision = Revision.init(arena.allocator(), root);
+        if (case.conflict) |conflict| {
+            try testing.expectError(error.ModuleConflict, revision.analyze(host, &session, command));
+            try testing.expectEqualStrings("file exists in modules 'test' and 'std'", session.diagnostic.?.reason.lowering);
+            try testing.expectEqualStrings(conflict, try revision.path(session.diagnostic.?.file));
+        } else {
+            try revision.analyze(host, &session, command);
+            session.cancel();
         }
     }
 }

@@ -36,11 +36,13 @@ is_test: bool,
 output_mode: std.lang.OutputMode,
 reads_output_mode: bool = false,
 observed: usize,
-owners: std.StringHashMapUnmanaged(usize),
+/// Module index, or null for the implicit std module.
+owners: std.StringHashMapUnmanaged(?usize),
 parsed: usize,
 root_module: []const u8,
 /// Borrowed only during discovery.
 modules: import_path.Modules,
+overlap: ?struct { main: []const u8, standard: []const u8 } = null,
 /// Snapshot-owned, indexed by logical path independently of source parsing.
 embeds: Inputs,
 /// Like by_path, only the observed prefix is initialized. ZON contributes
@@ -1446,18 +1448,25 @@ pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
 
-fn claim(files: *Files, gpa: Allocator, arena: Allocator, modules: *const import_path.Modules, path: []const u8, failure: *?Diagnostic) !void {
-    const named = import_path.named(path);
-    const owner = if (named) |n| modules.getIndex(n.module).? else 0;
-    const dir = modules.values()[owner].directory orelse return;
-    const source = try Io.Dir.path.join(arena, &.{ dir, if (named) |n| n.relative else path });
+fn ownerName(files: *const Files, owner: ?usize) []const u8 {
+    const index = owner orelse return "std";
+    return if (index == 0) files.root_module else files.modules.keys()[index];
+}
+
+fn claim(files: *Files, gpa: Allocator, arena: Allocator, path: []const u8, failure: *?Diagnostic) !void {
+    const owner: ?usize = if (import_path.stdRelative(path) != null) null else if (import_path.named(path)) |n| files.modules.getIndex(n.module).? else 0;
+    const dir = if (owner) |index| switch (index) {
+        0 => if (files.overlap) |dirs| dirs.main else files.modules.values()[0].directory orelse return,
+        else => files.modules.values()[index].directory orelse return,
+    } else files.overlap.?.standard;
+    const source = try Io.Dir.path.join(arena, &.{ dir, import_path.packageRelative(path) });
     const entry = try files.owners.getOrPut(arena, source);
     if (!entry.found_existing) {
         entry.value_ptr.* = owner;
         return;
     }
     if (entry.value_ptr.* == owner) return;
-    const message = try gpa.print("file exists in modules '{s}' and '{s}'", .{ modules.keys()[entry.value_ptr.*], modules.keys()[owner] });
+    const message = try gpa.print("file exists in modules '{s}' and '{s}'", .{ files.ownerName(entry.value_ptr.*), files.ownerName(owner) });
     const file = gpa.dupe(u8, path) catch |err| {
         gpa.free(message);
         return err;
@@ -1520,21 +1529,37 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     files.by_path.keys()[files.observed] = file.path;
     files.by_path.values()[files.observed] = file;
     files.observed += 1;
+    // The main file must keep index zero. Zig claims both roots before
+    // following imports breadth-first, std first, so the first conflict
+    // identifies the same source even when its dependencies also collide.
+    if (files.observed == 1) {
+        if ((modules.count() > 1 or files.overlap != null) and import_path.isMain(path)) try files.claim(gpa, arena, path, failure.first);
+        if (files.overlap != null) return;
+    }
+    if (files.overlap != null and files.observed == 2) {
+        try files.claim(gpa, arena, path, failure.first);
+        try files.followImports(gpa, arena, file, failure);
+        return files.followImports(gpa, arena, files.by_path.values()[0], failure);
+    }
+    try files.followImports(gpa, arena, file, failure);
+}
+
+fn followImports(files: *Files, gpa: Allocator, arena: Allocator, file: *const File, failure: Program.Diagnostics) !void {
     // Ownership follows syntactic imports, even unused ones. A new graph can
     // move a module without changing any cached logical import targets.
-    if (modules.count() > 1 and import_path.library(path) == null) {
-        if (files.observed == 1) try files.claim(gpa, arena, modules, path, failure.first);
+    const path = file.path;
+    const walk_std = files.overlap != null and import_path.stdRelative(path) != null;
+    if (walk_std or ((files.modules.count() > 1 or files.overlap != null) and import_path.library(path) == null)) {
         for (file.program.imports) |literal| {
             const target = file.named.get(literal) orelse file.imports.get(literal) orelse continue;
-            try files.claim(gpa, arena, modules, target, failure.first);
+            try files.claim(gpa, arena, target, failure.first);
         }
     }
-    // Only demand pulls files from library namespaces. Loading std.zig
-    // must not read every std module or register their tests.
+    // Outside the overlapping directory case, library imports stay lazy.
     for (file.imports.values()) |dep| {
         if (import_path.isZon(dep)) {
             _ = try files.zon.getOrPut(arena, dep);
-        } else if (import_path.isMain(path)) try files.enqueue(arena, dep);
+        } else if (walk_std or import_path.isMain(path)) try files.enqueue(arena, dep);
     }
     for (file.named.values()) |dep| {
         if (import_path.isZon(dep)) _ = try files.zon.getOrPut(arena, dep);
