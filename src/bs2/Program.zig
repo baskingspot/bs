@@ -341,6 +341,21 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
     return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
 }
 
+pub fn siblingManyField(p: *const Program, owner: Inst.Index, field: aggregate.Field) !?Record.FieldType {
+    const body = field.type_body;
+    if (body.len != 3 or p.tag(body[0]) != .decl_val or body[1].toRef() != field.ty or p.tag(body[1]) != .ptr_type) return null;
+    const ptr = (pointer.decode(&p.zir, field.ty) catch return null) orelse return null;
+    if ((ptr.passing != .many and ptr.passing != .mutable_many) or ptr.elem != body[0].toRef()) return null;
+    const index = try p.signatureMember(.{ .owner = owner, .scope = .file }, ptr.elem) orelse return null;
+    const decl = p.zir.getDeclaration(index);
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const alias = decl.value_body orelse return null;
+    if (alias.len != 1) return null;
+    try p.checkDecl(decl);
+    const int = intType(try p.result(alias)) catch return null;
+    return .{ .many = .{ .elem = .{ .scalar = .{ .integer = int } }, .passing = ptr.passing } };
+}
+
 fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.type_body != null) return error.UnsupportedSignature;

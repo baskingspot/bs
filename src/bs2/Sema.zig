@@ -41715,9 +41715,8 @@ const PointerLayout = struct {
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
                     .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record, .array_storage, .optional_records => {},
-                    .many => if (body.len != 1 or try p.result(body) != .undef) {
-                        ty = .layout_only;
-                    },
+                    // Copies preserve the address without evaluating the default.
+                    .many => {},
                     .void_value => if (body.len != 1 or try p.result(body) != .void_value) {
                         ty = .layout_only;
                     },
@@ -43661,7 +43660,7 @@ const PointerLayout = struct {
                 };
                 // A pointer's layout stays usable even if its element type
                 // cannot be represented as a record value.
-                if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse .layout_only;
+                if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse try p.siblingManyField(ns.container, f.*) orelse .layout_only;
             }
             if (f.align_body) |body| {
                 const explicit = p.fieldAlignment(ns.container, body, null) catch |err| switch (err) {

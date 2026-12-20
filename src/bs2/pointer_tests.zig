@@ -32,6 +32,39 @@ test "a returned record gives an indexed byte cast its pointer field type" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "&bytes[offset]" ++ tail, "start"));
 }
 
+test "a value receiver copies a many pointer independently of its default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Buffer = struct {
+        \\    const Word = usize;
+        \\    const data = [_]Word{ 0, undefined };
+        \\    const empty = @constCast(data[1..2]);
+        \\    items: [*]Word =
+    ;
+    const body =
+        \\    n: usize,
+        \\    fn read(b: Buffer) usize { return b.n; }
+        \\};
+        \\export fn start() usize {
+        \\    var b: Buffer = undefined;
+        \\    b.n = 42;
+        \\    return b.read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "empty," ++ body, "start", 42);
+    try tests.checkSource(&s, prefix ++ "undefined," ++
+        \\    n: usize,
+        \\    fn read(b: Buffer) usize { return b.n + b.items[1]; }
+        \\};
+        \\export fn start() usize {
+        \\    var words = [_]usize{ 9, 34 };
+        \\    const b = Buffer{ .items = &words, .n = 8 };
+        \\    return b.read();
+        \\}
+    , "start", 42);
+}
+
 test "generic borrow of an integer call result evaluates the call once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
