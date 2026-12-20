@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "row pointer captures write through while iteration snapshots the dereferenced records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var cases = [2][2]Item{ .{ .{ .n = 1 }, .{ .n = 2 } }, .{ .{ .n = 3 }, .{ .n = 4 } } };
+        \\    var sum: u8 = 0;
+        \\    for (&cases) |*row| {
+        \\        for (row.*) |item| {
+        \\            row.*[1].n += 5;
+        \\            sum += item.n;
+        \\        }
+        \\    }
+        \\    return sum + cases[0][1].n + cases[1][1].n;
+        \\}
+    , "start", 36);
+}
+
 test "a one-element slice borrows an enum payload through its union pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

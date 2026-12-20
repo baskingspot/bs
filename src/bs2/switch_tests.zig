@@ -907,6 +907,25 @@ test "a selected type switch returns an inline loop's break or fallback" {
     , "start", 42);
 }
 
+test "a selected type switch prong breaks directly out of a labeled block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn visit(comptime T: type, input: u8) u8 {
+        \\    numeric: {
+        \\        switch (@typeInfo(T)) {
+        \\            .int, .float => {},
+        \\            else => break :numeric,
+        \\        }
+        \\        return input;
+        \\    }
+        \\    return input + 3;
+        \\}
+        \\export fn start() u8 { return visit(Item, 4) + visit(u16, 11); }
+    , "start", 18);
+}
+
 test "a selected type switch block can return a scalar from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

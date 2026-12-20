@@ -9597,6 +9597,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     continue;
                 }
+                if (label) |scope| if (scope.continue_block == null and p.tree.nodeTag(target) == .@"break") {
+                    if ((p.voidTarget(sel.body[sel.body.len - 1]) catch null) == scope.target) {
+                        s.exit_defers = cleanups.firstRun(p.zir, sel.body);
+                        scope.ends_break = true;
+                        return false;
+                    }
+                };
                 // An unbraced switch arm can guard a break from the
                 // enclosing labeled block with a captured type property.
                 if (label) |scope| if (scope.continue_block == null and iteration.guardedExit(p.tree, target)) {
@@ -27606,7 +27613,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (base == .type_slot) return .{ .type_id = try s.wordAt(base.type_slot, 0) };
             if (base != .sequence or !base.sequence.array_ptr) return s.invalidProjection(i, operand, base, error.TypeMismatch);
             const seq = base.sequence;
-            if (seq.elem == .row) return s.arrayCopy(seq);
+            if (seq.elem == .row or seq.elem == .record) return s.arrayCopy(seq);
             if (seq.elem != .scalar) return error.TypeMismatch;
             if (seq.writer == .none) if (try s.staticAddress(seq.ptr)) |addr| {
                 const storage = s.values.items[addr.base].kind;
@@ -58853,7 +58860,7 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
     }
     if (unroll or s.comptime_argument) return s.infer(elem.iterable, 0, null);
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
+    if (p.tag(i) == .field_ptr_load or p.tag(i) == .deref) return s.infer(ref, 0, null);
     return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
 }
 
@@ -59359,6 +59366,7 @@ const ForInputs = struct {
                         break :view ptr.view(item.borrow, item.len.?);
                     };
                     if (item.borrow != .none) {
+                        if (seq.elem.rowInfo() != null) break :blk arrayAddress(try s.rowElement(seq, item.borrow, index, item.capture));
                         if (seq.elem == .incomplete) break :blk (try s.incompleteElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
                         if (seq.elem == .packed_record) break :blk .{ .packed_ptr = try s.packedElement(seq, item.borrow, index) };
