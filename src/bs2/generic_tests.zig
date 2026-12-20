@@ -722,6 +722,28 @@ test "comptime anytype supplies the return type" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "3); }", "start"));
 }
 
+test "a comptime anytype supplies the record type of a later argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime n: usize) type {
+        \\    return struct {
+        \\        pub const width = n;
+        \\        base: u8,
+        \\        fn init(b: u8) @This() { return .{ .base = b }; }
+        \\    };
+        \\}
+        \\fn read(comptime T: anytype, ctx: T, data: [T.width]u8) u8 {
+        \\    return ctx.base + data[T.width - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    const ctx = Box(3).init(14);
+        \\    return read(@TypeOf(ctx),
+    ;
+    try tests.checkSource(&s, source ++ "ctx, .{ 1, 2, 9 }); }", "start", 23);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Box(2).init(14), .{ 1, 2, 9 }); }", "start"));
+}
+
 test "comptime scratch array of captured records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -85978,10 +85978,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
                 continue;
             }
-            // A direct return type requires a type value. Bind it like an
-            // explicit type parameter so forwarded factories get a layout.
-            if (param.is_comptime and param.ty == .any_type and g.result == .parameter and g.result.parameter == index)
-                param.ty = .{ .ref = .type_type };
+            // A parameter or result typed directly by this argument needs
+            // its layout, even if the function spells it as anytype.
+            if (param.is_comptime and param.ty == .any_type) {
+                const used_as_type = for (g.params[index + 1 ..]) |later| {
+                    if (later.ty == .parameter and later.ty.parameter == index) break true;
+                } else g.result == .parameter and g.result.parameter == index;
+                if (used_as_type) param.ty = .{ .ref = .type_type };
+            }
             if (param.is_comptime and !param.optional and param.ty == .ref) {
                 if (try callee.prototypeAlias(param.ty.ref, decl.enclosing, .optional)) |proto| {
                     param.ty = .{ .prototype = proto };
