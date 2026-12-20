@@ -28,6 +28,21 @@ test "comptime range uses the final mutable bound" {
     , "start", 84);
 }
 
+test "undefined comptime buffer initializes its sentinel beyond the logical length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn value() u8 {
+        \\    comptime {
+        \\        var bytes: [3:47]u8 = undefined;
+        \\        bytes[0] = 12;
+        \\        return bytes[bytes.len] - bytes[0];
+        \\    }
+        \\}
+        \\export fn start() u8 { return value(); }
+    , "start", 35);
+}
+
 test "constant record table constructors charge one branch per call" {
     var s = Session.init(gpa);
     defer s.deinit();

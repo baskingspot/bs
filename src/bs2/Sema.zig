@@ -3595,16 +3595,16 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (store.rhs == .undef and try s.bindRecordArray(store.lhs, target)) continue;
                 if (s.folded_return != null and store.rhs == .undef) if (target.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
                     const array = try p.arrayType(target);
-                    if (array.sentinel != .none) return error.UnsupportedBody;
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, 0);
                     if (try s.enumTarget(array.elem_type)) |e| {
-                        if (e.tag.bits() > 64) return error.UnsupportedBody;
+                        if (array.sentinel != .none or e.tag.bits() > 64) return error.UnsupportedBody;
                         const seq = try s.arrayStorage(.{ .enumeration = e }, len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     }
                     if (s.outer != null) if (try pointer.decode(&p.zir, array.elem_type)) |element| if (element.passing.isSlice()) {
+                        if (array.sentinel != .none) return error.UnsupportedBody;
                         const seq = try s.arrayStorage(try query.element(array.elem_type), len, null);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
@@ -3622,11 +3622,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     // A wrapper executes stores and borrows in one frame. A
                     // folded expansion discards its IR and needs literal lanes.
                     if (s.outer != null and lane == .integer) {
-                        const seq = try s.arrayStorage(.{ .scalar = lane }, len, null);
+                        const seq = try s.arrayStorage(.{ .scalar = lane }, len, try query.sentinel(array, 0));
+                        if (seq.sentinel) |bits| try s.storeSentinel(seq.ptr, seq.elem, @intCast(len), bits);
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     }
-                    if (len > max_vector_lanes) return error.UnsupportedBody;
+                    if (array.sentinel != .none or len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?u64, len);
                     @memset(values, null);
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .scalars = .{ .lane = lane, .values = values } } } });
