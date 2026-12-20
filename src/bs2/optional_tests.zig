@@ -5718,6 +5718,24 @@ test "nested methods forward optional fixed byte arrays by value" {
     , "start", 42);
 }
 
+test "returned array field types the splat fallback of an optional parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Row = struct { bytes: ";
+    const tail =
+        \\    fn make(opt: ?[3]u8) Row { return Row{ .bytes = opt orelse @splat(5) }; }
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Row.make(null);
+        \\    const b = Row.make(.{ 1, 2, 39 });
+        \\    if (a.bytes[0] != 5 or a.bytes[1] != 5 or a.bytes[2] != 5) return 0;
+        \\    return b.bytes[0] + b.bytes[1] + b.bytes[2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[3]u8," ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "[4]u8," ++ tail, "start"));
+}
+
 test "optional arrays snapshot the payload and keep writes on the taken path" {
     var s = Session.init(gpa);
     defer s.deinit();

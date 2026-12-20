@@ -48987,6 +48987,13 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 } else if (p.tag(rhs) == .struct_init_empty_result and !s.locals.contains(init_field.operand)) {
                     if (a.len != 0) return error.ArrayLengthMismatch;
                 } else {
+                    // AstGen passes the field type into the arms of a value block.
+                    if (p.tag(rhs) == .block and a.elem == .scalar) if (init_field.result_location.toIndexAllowNone()) |target| {
+                        if (p.tag(target) == .struct_init_field_type) try s.bindConst(target.toRef(), .{ .type_value = .{ .array = .{
+                            .ty = .{ .len = a.len, .elem = a.elem.scalar },
+                            .sentinel = a.sentinel,
+                        } } });
+                    };
                     try s.initArrayField(dst, a.elem, a.len, a.sentinel, init_field.operand, depth + 1);
                     continue;
                 }
@@ -99850,6 +99857,7 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
             break :blk try s.aggregateLoadType(local) orelse return error.TypeMismatch;
         },
         .array_init => try s.boundType(try p.typeOperand((try p.arrayInit(i)).ty)),
+        .splat => try s.boundType(p.storeOperands(i).lhs),
         // Check length now, then check field types in the tuple's own
         // arm so element expressions and their bounds checks stay there.
         .array_init_anon => return .{ .tuple_len = (try aggregate.arrayInit(&p.zir, i)).operands.len },
