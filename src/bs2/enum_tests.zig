@@ -9,6 +9,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflected sibling enum fields select qualified type labels by declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    const Index = enum(u32) { _ };
+        \\    const Other = enum(u32) { _ };
+        \\    const Extra = struct { item: Index, next: Other };
+        \\};
+        \\fn read(comptime T: type, i: u32) T {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    var result: T = undefined;
+        \\    inline for (info.field_names, info.field_types) |name, ty| {
+        \\        @field(result, name) = switch (ty) {
+        \\            Node.Index => @fromBackingInt(i),
+        \\            Node.Other => @fromBackingInt(7),
+        \\            else => unreachable,
+        \\        };
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u32 {
+        \\    const extra = read(Node.Extra, 49);
+        \\    return @intFromEnum(extra.item) - @intFromEnum(extra.next);
+        \\}
+    , "start", 42);
+}
+
 test "a slice forwarded through a record borrows the output buffer, not a copied enum array" {
     var s = Session.init(gpa);
     defer s.deinit();

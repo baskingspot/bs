@@ -26927,6 +26927,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) {
                     return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null));
                 };
+                if (try s.fieldTarget(ptr, false)) |field| if (field.ty == .tag and field.record != null) {
+                    const ty = try s.fieldEnum(field.record.?, field.ty);
+                    return .{ .enum_value = .{ .ty = ty, .ref = try s.enumFieldValue(ty, cast.operand, depth + 1) } };
+                };
                 const ty = try s.resultLocationType(index, expected);
                 if (ty == .optional) return .{ .optional = try s.optionalValue(ty.optional, cast.operand, depth + 1) };
                 return .typed(ty, try s.scalarValue(ty, cast.operand, depth + 1));
@@ -38074,8 +38078,10 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
     const tag = p.tag(i);
     if (tag == .switch_block and !s.locals.contains(ref)) {
         if (depth >= 63) return error.ExpressionTooDeep;
-        if (try s.platformSwitch(p.zir.getSwitchBlock(i))) |sel|
+        if (try s.typeSwitch(i)) |sel| {
+            defer s.endSelection(i, sel);
             return s.enumFieldValue(ty, try sel.expression(p.zir, i), depth + 1);
+        }
         const key, const sw = try s.decodeSwitch(i, depth, .expression);
         const value = try s.switchValue(key, sw, depth, .{ .enum_type = ty });
         return value.integer.value.ref;
