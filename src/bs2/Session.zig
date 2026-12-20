@@ -1486,6 +1486,15 @@ const Snapshot = struct {
             const unit = s.units.getPtr(edge.target) orelse return .unknown;
             switch (unit.retention.storage) {
                 .forward => |binding| edge = unit.relocations[binding],
+                .nested => |handles| {
+                    for (unit.relocations) |call| {
+                        if (call.kind != .call) return .unknown;
+                        const child = s.units.getPtr(call.target) orelse return .unknown;
+                        if (child.retention.hidden_result != 1 or child.retention.storage != .constructor or
+                            !child.retention.storage.constructor.isSet(0)) return .unknown;
+                    }
+                    return .{ .constructor = handles };
+                },
                 else => return unit.retention.storage,
             }
         }
@@ -2666,6 +2675,39 @@ test "synchronous supply preserves the runner channel and needs no worker jobs" 
         try testing.expectEqualSlices(u8, expected, image);
         try testing.expectEqual(step.reused, s.committed.?.reused);
         try testing.expectEqual(step.units, s.committed.?.units.count());
+    }
+}
+
+test "nested constructors recheck each handle destination after a leaf edit" {
+    const testing = std.testing;
+    const tests = @import("tests.zig");
+    const head =
+        \\const Handle = struct { ptr: *anyopaque, tag: usize };
+        \\const View = struct { bytes: []u8 };
+        \\const Stack = struct { h: Handle, len: u8 };
+        \\const Stream = struct { view: *View, left: Stack, right: Stack };
+        \\fn left(h: Handle) Stack { return Stack{ .h = h, .len = 1 }; }
+        \\fn stream(h: Handle, v: *View) Stream { return .{ .view = v, .left = left(h), .right = right(h) }; }
+        \\fn run(h: Handle) u8 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    var view = View{ .bytes = &bytes };
+        \\    const s = stream(h, &view);
+        \\    return s.view.bytes[s.left.h.tag] + s.right.len;
+        \\}
+        \\export fn start() u8 { var dst: u8 = 0; return run(.{ .ptr = &dst, .tag = 1 }) + dst; }
+        \\fn right(h: Handle) Stack {
+    ;
+    const tail = "return Stack{ .h = h, .len = 1 }; }";
+    const write = "const p: *u8 = @ptrCast(h.ptr); p.* = 2; ";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var required: call_borrow.Inputs = .empty;
+    required.set(0);
+    inline for (.{ "", write, "" }) |edit| {
+        try tests.checkSource(&s, head ++ edit ++ tail, "start", if (edit.len == 0) 43 else 45);
+        const snap = s.committed.?;
+        const run = snap.units.get("root.zig:run").?;
+        try testing.expectEqual(edit.len == 0, snap.excludesDestinations(run.relocations[0], .empty, required));
     }
 }
 

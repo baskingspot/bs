@@ -9,7 +9,7 @@ const ir = @import("ir");
 
 const borrow = @import("root.zig");
 
-pub const Source = union(enum) { unknown, managed, constructor: borrow.Inputs, forward: u32 };
+pub const Source = union(enum) { unknown, managed, constructor: borrow.Inputs, nested: borrow.Inputs, forward: u32 };
 
 // A record wrapper inherits the destination proof only when it forwards
 // every input and the hidden output in the same slots, with no other uses.
@@ -24,7 +24,7 @@ pub fn record(f: ir.Function, bindings: anytype, output: ir.Ref, handles: borrow
         }
         return .{ .forward = borrow.bindingIndex(bindings, @intCast(last)) orelse return .unknown };
     }
-    return .{ .constructor = borrow.constructorHandles(f, output, handles) };
+    return borrow.constructorHandles(f, output, handles);
 }
 
 // The empty allocation takes the other arm of the byte-count guard. Its
@@ -117,6 +117,29 @@ pub fn analyze(f: ir.Function, bindings: anytype, output: ir.Ref, allocators: bo
         .enter, .repeat => return .unknown,
     };
     return writer(f, bindings, output, f.values.len, 0, allocators, last orelse return .unknown);
+}
+
+test "a nested field constructor needs its own proof for the forwarded handle" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 5, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 8, .value = 6 } } },
+    };
+    var args = [_]ir.Ref{ 0, 4 };
+    const f: ir.Function = .{ .values = &values, .arguments = &args, .result = .qword, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 2 } }} };
+    const bindings = [_]struct { call_ref: ?ir.Ref }{.{ .call_ref = 5 }};
+    var handles: borrow.Inputs = .empty;
+    handles.set(0);
+    try testing.expectEqual(handles, record(f, &bindings, 2, handles).nested);
+    for ([_]ir.Ref{ 0, 1, 2 }) |dst| {
+        args[1] = dst;
+        try testing.expect(record(f, &bindings, 2, handles) == .unknown);
+    }
 }
 
 test "an empty result and an allocation must use the same count, alignment and handle" {

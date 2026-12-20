@@ -1061,31 +1061,40 @@ pub fn unusedInputs(f: ir.Function) Inputs {
 }
 
 // A constructor may copy a handle into its borrowed result without using
-// it as a destination. Only the hidden result receives stores. Nested
-// calls may build other fields, but never see the result or a handle word.
-// The retention graph still checks those calls for descriptor publication.
-pub fn constructorHandles(f: ir.Function, output: ir.Ref, handles: Inputs) Inputs {
+// it as a destination. A leaf may stage the result on its stack. Nested
+// calls taking a handle must themselves construct into private storage.
+// The snapshot rechecks those callees before granting the proof.
+pub fn constructorHandles(f: ir.Function, output: ir.Ref, handles: Inputs) Storage.Source {
     if (f.values[output].kind != .parameter or f.blocks.len != 1 or
-        f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return .empty;
+        f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return .unknown;
+    var nested = false;
+    var private_outputs = true;
     for (f.values) |v| switch (v.kind) {
         .parameter, .constant, .alloc, .load => {},
-        .binary => |b| if (b.op != .add or f.values[b.rhs].kind != .constant) return .empty,
+        .binary => |b| if (b.op != .add or f.values[b.rhs].kind != .constant) return .unknown,
         .store => |st| {
             var ptr = st.ptr;
             while (f.values[ptr].kind == .binary) ptr = f.values[ptr].kind.binary.lhs;
-            if (ptr != output) return .empty;
+            if (ptr != output and (f.arguments.len != 0 or f.values[ptr].kind != .alloc)) return .unknown;
         },
+        .copy_bytes => |copy| if (copy.dst != output or f.values[copy.src].kind != .alloc) return .unknown,
         .call => |c| {
-            if (c.target != null or c.variadic or c.abi.extended_result != null) return .empty;
-            for (f.arguments[c.start..][0..c.len]) |arg| switch (f.values[arg].kind) {
+            if (c.target != null or c.variadic or c.abi.extended_result != null) return .unknown;
+            const args = f.arguments[c.start..][0..c.len];
+            if (args.len != 2 or f.values[args[1]].kind != .alloc) private_outputs = false;
+            for (args) |arg| switch (f.values[arg].kind) {
                 .alloc, .constant => {},
-                .parameter => |slot| if (arg == output or handles.isSet(slot)) return .empty,
-                else => return .empty,
+                .parameter => |slot| {
+                    if (arg == output) return .unknown;
+                    if (handles.isSet(slot)) nested = true;
+                },
+                else => return .unknown,
             };
         },
-        else => return .empty,
+        else => return .unknown,
     };
-    return handles;
+    if (!nested) return .{ .constructor = handles };
+    return if (private_outputs) .{ .nested = handles } else .unknown;
 }
 
 // A by-value scalar record can supply a word across a back edge only
