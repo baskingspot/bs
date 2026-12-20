@@ -4443,6 +4443,23 @@ test "a labeled switch passes the replacement record address to a mutating call"
         \\}
     ;
     try tests.checkSource(&s, head ++ mutation, "start", 38);
+    const incoming =
+        \\fn bump(a: *Box, c: *State.Count) error{Bad}!u32 {
+        \\    c.n += 2;
+        \\    return a.state.next.n;
+        \\}
+        \\fn step(a: *Box) error{Bad}!u32 {
+        \\    again: switch (a.state) {
+        \\        .first => { a.state = .{ .next = .{ .n = 6, .extra = .{ .delta = 5 } } }; continue :again a.state; },
+        \\        .next => |*c| return bump(a, c),
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var a: Box = .{ .state = .{ .first = .{ .n = 1, .extra = .{ .delta = 4 } } } };
+        \\    return step(&a) catch 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ incoming, "start", 8);
     const escape =
         \\fn pass(c: *State.Count) *State.Count { return c; }
         \\fn leak(a: *Box) *State.Count {

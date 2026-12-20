@@ -87318,9 +87318,34 @@ fn dispatchUnion(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, slot: UnionS
 const UnionDispatch = struct {
     ty: *const UnionType,
     by_ref: ?Layout.Union = null,
+    storage_local: bool = true,
     payload: ir.Ref,
     // Record fields carry the whole value, including payloads wider than a word.
     tagged: ?*const Program.Record.Tagged = null,
+
+    fn incomingField(s: *const Sema, ref: Inst.Ref) bool {
+        const projection = s.localProjection(ref) orelse return false;
+        const ptr = switch (projection.obj) {
+            .incomplete_pointer => |v| if (!v.local) v.ptr else return false,
+            .record => |r| if (r.borrow != .none and r.writer == null and !r.local_projection and !r.borrows_local) r.ptr else return false,
+            else => return false,
+        };
+        return s.values.items[ptr].kind == .parameter;
+    }
+
+    // A capture can precede the arm that replaces its address. Include
+    // nested and guarded continues, matching their actual ZIR target.
+    fn incomingStorage(s: *const Sema, owner: Inst.Index, main: Inst.Ref) bool {
+        if (!incomingField(s, main)) return false;
+        const p = &s.file.program;
+        var start: usize = @backingInt(owner);
+        while (std.mem.findScalarPos(Inst.Tag, p.tags, start, .switch_continue)) |index| : (start = index + 1) {
+            const br = p.payloads[index].@"break";
+            if (p.zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) continue;
+            if (!incomingField(s, br.operand)) return false;
+        }
+        return true;
+    }
 
     fn reference(s: *Sema, ref: Inst.Ref) !UnionSlot {
         if (try s.findLocal(ref)) |local| return switch (local) {
@@ -87408,7 +87433,7 @@ const UnionDispatch = struct {
             if (sel.capture != .none) {
                 var value: Local = .void_value;
                 if (@TypeOf(d) == UnionSlot or d.by_ref != null) {
-                    const slot: UnionSlot = if (@TypeOf(d) == UnionSlot) d else .{ .ty = d.ty, .storage = d.by_ref.?, .ptr = d.payload, .writable = true };
+                    const slot: UnionSlot = if (@TypeOf(d) == UnionSlot) d else .{ .ty = d.ty, .storage = d.by_ref.?, .ptr = d.payload, .writable = true, .storage_local = d.storage_local };
                     // The branch proves the member active at the current address.
                     const name = d.ty.fields.keys()[index];
                     value = if (sel.capture == .by_ref)
@@ -87773,6 +87798,7 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
         dispatch = .{
             .ty = ty,
             .by_ref = if (by_ref) operand.union_slot.storage else null,
+            .storage_local = !by_ref or !UnionDispatch.incomingStorage(s, i, main),
             .payload = if (by_ref) operand.union_slot.ptr else try s.stackSpace(.{ .size = 8, .alignment = 8 }),
         };
         const key_ref, dispatch.?.payload = try dispatch.?.replace(s, operand);
