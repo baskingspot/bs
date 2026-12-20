@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "labeled argument gives each pointer cast the record parameter type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = extern struct { a: u8, b: u8 };
+        \\fn read(p: *const Pair) u8 { return p.b; }
+        \\fn choose(first: bool) u8 {
+        \\    var data = [4]u8{ 1, 7, 2, 31 };
+        \\    return read(pick: {
+        \\        if (first) {
+        \\            data[1] += 2;
+        \\            break :pick @ptrCast(data[0..2]);
+        \\        } else {
+        \\            data[3] += 3;
+        \\            break :pick @ptrCast(data[2..4]);
+        \\        }
+        \\    });
+        \\}
+        \\export fn start() u8 { return choose(false) - choose(true); }
+    , "start", 25);
+}
+
 test "a computed array field on a recursive pointer lends its records to a writable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

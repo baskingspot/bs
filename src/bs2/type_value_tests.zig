@@ -4383,6 +4383,22 @@ test "computed slice result takes its record child from a type argument" {
     , "start", 'i');
 }
 
+test "reified many pointer casts bytes with record stride" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Row = extern struct { a: u8, b: u8 };
+        \\fn rows(comptime T: type, data: []const u8) []const T {
+        \\    const P = @Pointer(.many, @typeInfo([]const u8).pointer.attrs, T, null);
+        \\    return @as(P, @ptrCast(data))[0..@divExact(data.len, @sizeOf(T))];
+        \\}
+        \\fn read() u8 { return rows(Row, "abcd")[1].a; }
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&session, head ++ "export fn start() u8 { return " ++ mode ++ "read(); }", "start", 'c');
+    }
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

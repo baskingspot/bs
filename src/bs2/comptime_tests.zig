@@ -11,6 +11,41 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime loop passes varying array pointers to anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn last(items: anytype) u8 { return items[items.len - 1]; }
+        \\fn total() u8 {
+        \\    var data = [4]u8{ 2, 5, 11, 23 };
+        \\    var sum: u8 = 0;
+        \\    for (1..4) |n| sum += last(data[1..][0..n]);
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return comptime total(); }
+    , "start", 39);
+}
+
+test "comptime loop reflects array pointer attributes before the extent is known" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    if (@alignOf(info.child) != 2) @compileError("wrong alignment");
+        \\    return @Pointer(.slice, info.attrs, u16, null);
+        \\}
+        \\fn view(items: anytype) View(@TypeOf(items)) { return items; }
+        \\fn total() u8 {
+        \\    var data = [3]u16{ 2, 5, 11 };
+        \\    var sum: u8 = 0;
+        \\    for (1..4) |n| sum += @intCast(view(data[0..n]).len);
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return comptime total(); }
+    , "start", 6);
+}
+
 test "comptime requirements blame the use, the runtime operand and the enclosing demand" {
     var s = Session.init(gpa);
     defer s.deinit();

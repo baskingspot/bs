@@ -12462,9 +12462,10 @@ const LayoutQuery = struct {
                 if (local == .inline_array_type) {
                     const a = local.inline_array_type;
                     if (a.attrs) |attrs| return pointerShape(false, attrs.allow_zero);
-                    const layout = try a.elem.layout().array(a.len);
+                    const len = a.len orelse return error.RuntimeArgument;
+                    const layout = try a.elem.layout().array(len);
                     const bits = switch (a.elem) {
-                        .row => |row| try scalarBitSize(row.leaf.elem) * row.count() * a.len,
+                        .row => |row| try scalarBitSize(row.leaf.elem) * row.count() * len,
                         .slice, .optional_record_address => @as(u64, layout.size) * 8,
                         else => null,
                     };
@@ -13015,7 +13016,17 @@ const LayoutQuery = struct {
         };
         if (q.scalar == null and p.tag(i) == .align_of) {
             if (ref.toIndex()) |idx| if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
-            if (try q.sema.findLocal(ref)) |local| if (local == .function_type) return 1;
+            if (ref.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load) {
+                const field = p.zir.extraData(Inst.Field, p.data(idx).pl_node.payload_index).data;
+                if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "child")) {
+                    if (try q.sema.infoOwner(field.lhs)) |info| if (info == .inline_array_type and info.inline_array_type.attrs != null)
+                        return info.inline_array_type.elem.layout().alignment;
+                }
+            };
+            if (try q.sema.findLocal(ref)) |local| {
+                if (local == .function_type) return 1;
+                if (local == .inline_array_type and local.inline_array_type.attrs == null) return local.inline_array_type.elem.layout().alignment;
+            }
         }
         const result = q.shape(ref, depth, &shapes);
         if (p.tag(i) != .bit_size_of) if (q.layoutFailure(ref, result)) |issue| {
@@ -19419,6 +19430,13 @@ const NamedParams = struct {
         const s = params.sema;
         if (value.sequence.array_ptr) {
             try s.includeSequence(frame, arg, value.sequence);
+            // The caller tracks the loan on the call result. In the expanded
+            // body this pointer is a parameter, not storage owned by the body.
+            if (InlineArrayType.deferred(s, value) != null) {
+                var input = value;
+                input.sequence.local_storage = false;
+                return params.inlineLocal(index, input);
+            }
             return params.inlineLocal(index, value);
         }
         const elem = value.sequence.elem;
@@ -21668,6 +21686,7 @@ const NamedParams = struct {
                 const value = params.inline_locals[index].*;
                 if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot or value == .pointer_word)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
+                if (InlineArrayType.deferred(params.sema, value)) |ty| return ty;
                 if (value == .sequence or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
                 if (value == .immutable_ptr) break :blk .{ .reflected_pointer = .{ .child = value.immutable_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
                 if (value == .scalar_ptr) {
@@ -28858,11 +28877,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const dest = try s.typeBinding(ptr.dest);
                 if (dest == .reflected_pointer) {
                     const ty = dest.reflected_pointer;
-                    if (ty.child != .optional_many or ty.size != .many or ty.attrs.allow_zero or ty.attrs.is_volatile or ty.sentinel != null) return error.UnsupportedExpression;
-                    var target = try Program.Result.Slice.optionalMany(ty.child.optional_many, ty.attrs.is_const, null);
-                    target.passing = .forMany(ty.attrs.is_const, false);
-                    target.alignment = ty.attrs.alignment;
-                    return s.pointerCast(ref, target, source, ptr.flags);
+                    if (ty.size != .many or ty.attrs.allow_zero or ty.attrs.is_volatile or ty.sentinel != null) return error.UnsupportedExpression;
+                    const elem: Program.Element = switch (ty.child) {
+                        .optional_many => |child| (try Program.Result.Slice.optionalMany(child, ty.attrs.is_const, null)).elem,
+                        .tuple_record => .{ .record = try s.tupleFieldRecord(ty.child) },
+                        else => return error.UnsupportedExpression,
+                    };
+                    return s.pointerCast(ref, .{ .elem = elem, .passing = .forMany(ty.attrs.is_const, false), .alignment = ty.attrs.alignment }, source, ptr.flags);
                 }
                 if (dest == .type_value and dest.type_value == .packed_pointer) {
                     const view = dest.type_value.packed_pointer.slice();
@@ -37516,6 +37537,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     const writable = mode.isMutableSlice() or mode.isMutableMany();
     if (writable and !view.writable and !flags.const_cast) return error.TypeMismatch;
     if (s.evaluation.depth != 0 and mode.isMany() and elem == .record and
+        !(view.elem.same(.byte) and elem.record.kind == .@"extern") and
         (view.elem != .record or !view.elem.record.sameType(elem.record))) return error.TypeMismatch;
     const between_slices = mode.isSlice() and source == .sequence and !source.sequence.array_ptr;
     const alignment = alignmentBytes(elem, target.alignment);
@@ -59408,6 +59430,7 @@ const LoopValue = struct {
     slice: ?*Cursor = null,
     wide: ?Int = null,
     address: ?OptionalSingle = null,
+    record_argument: bool = false,
     union_slot: ?*const UnionSlot = null,
     optional_address: bool = false,
     optional_errors: ?*ErrorNames = null,
@@ -59457,6 +59480,13 @@ const LoopValue = struct {
         if (operand == .null_value and v.outer != null and v.allow_descriptor) {
             v.null_break = true;
             return s.coerce(.{ .literal = 0 }, usize_type);
+        }
+        if (v.record_argument) {
+            const target = &v.address.?;
+            const addr = try s.recordAddress(s.armOperand(operand), target.ty.child, target.ty.writable(), false, target.ty.alignment, v.depth + 1);
+            if (addr.temporary or addr.recovered_field or addr.base != null) return error.UnsupportedBody;
+            target.local_storage = target.local_storage or addr.local;
+            return addr.ptr;
         }
         if (v.optional_address and v.outer == null) {
             const addr = try s.optionalSingleValue(v.address.?.ty, returnOperand(&s.file.program, operand), v.depth + 1);
@@ -67897,8 +67927,17 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
 // ArrayInfo describes scalar elements. Keep richer elements in the caller's arena.
 const InlineArrayType = struct {
     elem: Program.Element,
-    len: u32,
+    // A comptime interpreter loop can supply a different extent on each
+    // iteration. Pointer attributes and element alignment do not depend on it.
+    len: ?u32,
     attrs: ?pointer.Attributes = null,
+
+    fn deferred(s: *const Sema, value: Local) ?Local {
+        if (value != .sequence or s.evaluation.depth == 0) return null;
+        const seq = value.sequence;
+        if (!seq.array_ptr or seq.elem != .scalar or seq.sentinel != null or s.knownInt(.typed(usize_type, seq.len)) != null) return null;
+        return .{ .inline_array_type = .{ .elem = seq.elem, .len = null, .attrs = attributes(seq) } };
+    }
 
     fn attributes(seq: Sequence) ?pointer.Attributes {
         if (!seq.array_ptr) return null;
@@ -67923,11 +67962,13 @@ const InlineArrayType = struct {
     }
 
     fn check(ty: InlineArrayType, s: *Sema, value: Local) !void {
+        if (ty.len == null) return error.RuntimeArgument;
         if (!accepts(value) or !std.meta.eql(ty.attrs, attributes(value.sequence)) or !ty.matches(value.sequence.elem) or try value.sequence.fixedLen(s) != ty.len)
             return error.TypeMismatch;
     }
 
     fn same(ty: InlineArrayType, other: Local) !bool {
+        if (ty.len == null or (other == .inline_array_type and other.inline_array_type.len == null)) return error.RuntimeArgument;
         if (other == .inline_array_type) return std.meta.eql(ty.attrs, other.inline_array_type.attrs) and ty.len == other.inline_array_type.len and ty.matches(other.inline_array_type.elem);
         if (ty.elem != .record or other != .type_value or other.type_value != .record_array) {
             _ = try typeId(other);
@@ -68726,6 +68767,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             return try s.localShape(local) orelse error.UnsupportedSignature;
         }
         const array_pointer = local == .undef and local.undef == .array_pointer;
+        if (args.len == 1) if (InlineArrayType.deferred(s, local)) |ty| {
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return ty;
+        };
         if (((local == .pointer or local == .optional_single or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
             if (index != singletons) return error.TypeMismatch;
             var pointers: PointerPeers = .{ .rules = .{ .has_null = nulls != 0 } };
@@ -73666,6 +73711,22 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     };
     if (pointer_expr) {
         const value = s.locals.get(arg) orelse blk: {
+            if (p.tag(address) == .block and elem == .record and !optional) {
+                const node = p.data(address).pl_node.src_node.toAbsolute(s.baseline);
+                var buf: [2]Ast.Node.Index = undefined;
+                if (p.tree.blockStatements(&buf, node)) |stmts| {
+                    if (stmts.len != 0 and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"if") {
+                        const ty: Program.Result.OptionalSingle = .{ .child = elem, .passing = .forSingle(writable, false), .alignment = alignment, .nested = false };
+                        break :blk try s.loopValue(address, .{
+                            .depth = depth,
+                            .arg_type = null,
+                            .address = .{ .ty = ty, .ptr = undefined },
+                            .record_argument = true,
+                            .ty = .{ .integer = usize_type },
+                        });
+                    }
+                }
+            }
             if (p.tag(address) == .call) {
                 const call = p.zir.extraData(Inst.Call, p.data(address).pl_node.payload_index).data;
                 if (call.callee.toIndex()) |callee| if (p.tag(callee) == .decl_literal_no_coerce) {
@@ -78081,7 +78142,7 @@ const ArgumentBinding = struct {
         if (value == .sequence) {
             var seq = value.sequence;
             if (!seq.array and !seq.array_ptr) seq.elem = try s.sliceElement(seq.elem);
-            if (InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address) or
+            if (InlineArrayType.deferred(s, value) != null or InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address) or
                 (seq.array_ptr and seq.elem == .record and seq.sentinel == null))
             {
                 return named.inlineArray(index, arg, value, frame);
@@ -84808,10 +84869,11 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
                 return error.UnsupportedExpression;
             }
-            if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
+            if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len orelse return error.RuntimeArgument } };
             if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return switch (a.elem) {
+                .scalar => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
                 .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
