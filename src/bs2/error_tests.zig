@@ -1790,6 +1790,51 @@ test "an immediate tuple lends a fallible record pointer to its consumer" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
 }
 
+test "factory fields preserve mutable terminated byte views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime T: type) type { return struct { text: T }; }
+        \\export fn start() u8 {
+        \\    var view = View([:0]u8){ .text = undefined };
+    ;
+    try tests.checkSource(&s, head ++
+        \\    var bytes = [2:0]u8{ 1, 41 };
+        \\    view.text = &bytes;
+        \\    view.text[1] += 1;
+        \\    return bytes[1] + view.text[view.text.len];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    view.text = "no";
+        \\    return view.text[1];
+        \\}
+    , "start"));
+}
+
+test "an immediate tuple preserves a captured record's terminated byte view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { text: [:0]const u8 };
+        \\fn get(ok: bool) error{Empty}!View {
+        \\    if (!ok) return error.Empty;
+        \\    return .{ .text = "ok" };
+        \\}
+        \\fn read(args: anytype) u8 {
+        \\    const text = args[0].text;
+        \\    if (text.len != 2 or text[text.len] != 0) return 0;
+        \\    return text[1];
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |v| return read(.{v}) else |err| return if (err == error.Empty) 2 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(get(true)) + check(get(false));
+        \\}
+    , "start", 'k' + 2);
+}
+
 test "an immediate tuple lends a captured record with many and optional pointers" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2272,7 +2272,7 @@ pub const Record = struct {
         optional_tag: EnumTag,
         slice: struct { elem: Element, writable: bool, optional: bool = false, alignment: ?std.mem.Alignment = null },
         slice_string,
-        sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
+        sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer }, passing: pointer.Passing = .slice_z },
         record_slice: struct { target: ?names.Path, writable: bool, alignment: ?std.mem.Alignment = null, optional_element: bool = false },
         type_fields: *const Anonymous,
         array_storage: struct { layout: Layout, copy: enum { unsupported, plain, byte_views } = .unsupported },
@@ -2473,7 +2473,8 @@ pub const Record = struct {
                 .writable_table => slice.writable and slice.elem.carriesBorrow(),
                 .scalar_pointer, .record_address, .address_word, .context, .writable_context => false,
             }) return true,
-            .slice_string, .sentinel_slice => if (access == .any or access == .slice) return true,
+            .slice_string => if (access == .any or access == .slice) return true,
+            .sentinel_slice => |view| if (access == .any or access == .slice or (access == .writable and view.passing.isMutableSlice())) return true,
             .record_slice => |slice| if (access == .any or access == .slice or access == .descriptor or (access == .writable and slice.writable)) return true,
             else => {},
         };
@@ -6519,8 +6520,8 @@ pub const Factory = struct {
         if (try f.memberSlice(p, body, resolver)) |slice| {
             if (slice.passing.allowZero()) return error.UnsupportedSignature;
             if (slice.sentinel()) |end| {
-                if (end != 0 or slice.passing != .slice_z or !slice.elem.same(.byte) or slice.alignment != null) return error.UnsupportedSignature;
-                return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } };
+                if (end != 0 or !slice.passing.terminated() or !slice.elem.same(.byte) or slice.alignment != null) return error.UnsupportedSignature;
+                return .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte, .passing = slice.passing } };
             }
             return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice, .alignment = slice.alignment } };
         }
