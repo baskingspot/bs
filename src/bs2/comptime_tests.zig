@@ -11,6 +11,19 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime integer result evaluates a typed generic call before widening" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn small(x: anytype) u4 { return @intCast(x / 10); }
+        \\fn digits(x: anytype) @TypeOf(x) {
+        \\    const T = @Int(.unsigned, 16);
+        \\    return @as(comptime_int, small(@as(T, x)));
+        \\}
+        \\export fn start() u8 { return digits(123); }
+    , "start", 12);
+}
+
 test "comptime range uses the final mutable bound" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -26730,6 +26730,9 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 return s.checkArrayValue(try p.typeOperand(cast.dest_type), try s.infer(cast.operand, depth + 1, null));
             }
             if (target.is(.comptime_int_type) or (target == .layout_int and !target.layout_int.isWordPair())) {
+                const previous = s.comptime_argument;
+                defer s.comptime_argument = previous;
+                if (target.is(.comptime_int_type) and s.folded_return != null) s.comptime_argument = true;
                 const input = try s.infer(cast.operand, depth + 1, null);
                 if (target == .layout_int) if (s.runtimeInteger(input)) |from| return s.coerceWords(input, target.layout_int, from);
                 return s.integerResult(target, arg_type, try s.coercedInteger(input, if (target == .layout_int) target.layout_int else null));
