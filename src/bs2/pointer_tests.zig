@@ -18501,6 +18501,35 @@ test "a scalar output needs a store on every ordinary return across edits" {
     try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
 }
 
+test "two scalar outputs require independent full stores across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn fill(x: *u64, ready: *u1, n: u64) void { ";
+    const tail =
+        \\}
+        \\fn use(ready: u1, n: u64) u8 { return if (ready == 1) @intCast(n) else 0; }
+        \\export fn start() u8 {
+        \\    var x: u64 = undefined;
+        \\    var ready: u1 = undefined;
+        \\    fill(&x, &ready, 42);
+        \\    var next: u64 = undefined;
+        \\    var flag: u1 = undefined;
+        \\    fill(&next, &flag, use(ready, x));
+        \\    return use(flag, next);
+        \\}
+    ;
+    const good = head ++ "x.* = n; ready.* = 1;" ++ tail;
+    try tests.checkSource(&s, good, "start", 42);
+    inline for (.{
+        "x.* = n; _ = ready;",
+        "_ = x; ready.* = @truncate(n);",
+        "if (n == 0) x.* = n; ready.* = 1;",
+        "x.* = n; if (n == 0) ready.* = 1;",
+        "x.* = ready.*; ready.* = @truncate(n);",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "a by-value array input still requires a definite word output across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

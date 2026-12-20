@@ -1075,6 +1075,7 @@ const Snapshot = struct {
             const data_base = s.data.count();
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
+                bindings[index].require_outputs = try proofs.dupe(Sema.Dependency.Output, binding.dependency.require_outputs);
                 if (reuse) if (binding.dependency.receiver_loan) |loan| {
                     const saved = try a.create(call_borrow.Receiver.Loan);
                     saved.* = .{ .factory = loan.factory, .edges = try a.dupe(call_borrow.Receiver.Edge, loan.edges) };
@@ -2072,7 +2073,7 @@ const Snapshot = struct {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
                 if (dep.require_managed) |site| if (s.resultStorage(r) != .managed) return s.rejectRetention(session, name, site);
-                if (dep.require_output) |proof| if (!s.writesOutput(r, proof.slot, proof.width)) {
+                for (dep.require_outputs) |proof| if (!s.writesOutput(r, proof.slot, proof.width)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                     return error.Uninitialized;
                 };

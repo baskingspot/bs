@@ -1304,6 +1304,9 @@ pub const Output = struct {
 
     pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs, error_void: bool) ![]const Output {
         var candidates = writable.intersectWith(scanInputs(f, .output, null));
+        // A second writable parameter may actually supply the first one's
+        // value. Never certify a copy from a potentially undefined input.
+        if (!error_void and candidates.count() != writable.count()) return &.{};
         if (candidates.count() == 0) return &.{};
         var sources: [ir.max_arguments]?Output = @splat(null);
         const missing = try scratch.alloc(Inputs, f.blocks.len);

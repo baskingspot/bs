@@ -2441,6 +2441,8 @@ pub const Retention = struct {
 };
 
 pub const Dependency = struct {
+    pub const Output = struct { slot: u8, width: ir.Width, site: Location };
+
     pub const Reads = struct {
         site: Location,
         slots: call_borrow.Inputs,
@@ -2479,7 +2481,7 @@ pub const Dependency = struct {
     require_external: ?struct { site: Location, args: call_borrow.Words, allow_frame: bool = false } = null,
     local_source: ?u8 = null,
     require_managed: ?Location = null,
-    require_output: ?struct { slot: u8, width: ir.Width, site: Location } = null,
+    require_outputs: []const Output = &.{},
     require_reads: ?Reads = null,
     receiver_loan: ?*const call_borrow.Receiver.Loan = null,
     table_loan: ?TableLoan = null,
@@ -55068,13 +55070,16 @@ fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
             var writer = false;
             for (sig.passing, 0..) |passing, i| {
                 if (!sig.runtime(i) or passing == .value or passing == .array_value) continue;
-                if (writer or passing != .writable) return null;
+                if (passing != .writable or sig.parameter(i).elem != .scalar) return null;
                 writer = true;
             }
             if (!writer) return null;
         }
         for (s.values.items[after..]) |v| switch (v.kind) {
-            .constant, .load, .binary, .copy, .widen, .widen_signed, .narrow => {},
+            // Preparing fresh outputs for the next call cannot poison this one.
+            .alloc => {},
+            .poison => |fill| if (fill.dst < after or s.values.items[fill.dst].kind != .alloc) return null,
+            .constant, .load, .binary, .shift, .copy, .widen, .widen_signed, .narrow => {},
             else => return null,
         };
         return .{ .binding = binding, .slot = @intCast(output) };
@@ -55148,9 +55153,15 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
             if (s.callOutput(slot)) |output| {
-                const required = &output.binding.dependency.require_output;
-                if (required.* != null and required.*.?.slot != output.slot) return error.Uninitialized;
-                required.* = .{ .slot = output.slot, .width = current.ty.storage(), .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+                const required = &output.binding.dependency.require_outputs;
+                for (required.*) |proof| {
+                    if (proof.slot == output.slot) break;
+                } else {
+                    const proofs = try s.arena.alloc(Dependency.Output, required.len + 1);
+                    @memcpy(proofs[0..required.len], required.*);
+                    proofs[required.len] = .{ .slot = output.slot, .width = current.ty.storage(), .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+                    required.* = proofs;
+                }
                 return s.loadScalar(slot, current.ty);
             }
             // Defer one possible status read until the full CFG (including
