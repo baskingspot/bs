@@ -76166,7 +76166,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional, .function_pointer => {},
-            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
+            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .wide_enum, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| {
                 if (r.borrow == .none and !r.ty.hasBorrow(.any)) continue;
                 // The descriptor is a snapshot, but its backing storage still
@@ -76337,6 +76337,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         },
         inline .enum_value, .packed_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
+            needs_expansion = true;
+        },
+        .wide_enum => |e| {
+            if (is_comptime and s.knownWide(e.bits) == null) return error.RuntimeArgument;
             needs_expansion = true;
         },
         .optional => |opt| {
@@ -82333,6 +82337,20 @@ const ArgumentBinding = struct {
         return ctx.named.inlineLocal(index, value);
     }
 
+    // Keep the declaration and both tag words together through expansion.
+    fn wideEnum(ctx: ArgumentBinding, index: usize, value: Local, comptime_param: bool) !Program.Argument {
+        const s = ctx.named.sema;
+        var e = value.wide_enum;
+        if (comptime_param) {
+            if (s.knownWide(e.bits) == null) return error.RuntimeArgument;
+        } else if (ctx.ordinary) {
+            e.bits.lo = try s.runtimeValue(e.bits.lo);
+            e.bits.hi = try s.runtimeValue(e.bits.hi);
+        }
+        ctx.named.enums[index] = e.ty;
+        return ctx.named.inlineLocal(index, .{ .wide_enum = e });
+    }
+
     fn typed(ctx: ArgumentBinding, op: *const CallOperand, param: Program.generic.Parameter, depth: u32, call_context: CallContext, returns_names: bool) anyerror!?Program.Argument {
         const s = ctx.named.sema;
         const p = &s.file.program;
@@ -82349,6 +82367,13 @@ const ArgumentBinding = struct {
         const index = op.index;
         const arg = op.ref;
         const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
+        if (!param.optional) if (try named.enumOf(param.ty, instance)) |e| {
+            if (e.tag.isWordPair()) {
+                const input = if (op.value) |v| v.* else try s.enumArgument(i, arg, depth + 1, e);
+                const bound = try ctx.wideEnum(index, try s.enumValue(op.node(s), e, input), param.is_comptime);
+                return bound;
+            }
+        };
         if (!param.optional and !param.is_comptime and param.ty == .type_of and instance[param.ty.type_of] == .inline_local) {
             if (UnionType.of(named.inline_locals[param.ty.type_of].*)) |ty| {
                 const value = if (op.value) |v|
@@ -83066,6 +83091,7 @@ const ArgumentBinding = struct {
             op.inferred = .{ .word = try s.bareErrorWord(ty.bare_error, value) };
             return .fixed;
         }
+        if (value == .wide_enum) return ctx.wideEnum(index, value, param.is_comptime);
         if (value == .anonymous and value.anonymous.inferred) {
             // Enum identities belong to the frame that consumes the fields.
             if (value.anonymous.ty.fields == null)

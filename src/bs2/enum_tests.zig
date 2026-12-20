@@ -2938,6 +2938,32 @@ test "enum rules: wide tags compare both words and preserve signedness" {
     , "start", 42);
 }
 
+test "generic arguments keep wide enum identity and both words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: anytype, b: anytype) bool {
+        \\    return compare(@TypeOf(a, b), a, b);
+        \\}
+        \\fn compare(comptime T: type, a: T, b: T) bool {
+        \\    if (@typeInfo(T) != .@"enum") return false;
+        \\    return pairEqual(.{ a, b });
+        \\}
+        \\fn pairEqual(pair: anytype) bool {
+        \\    return pair[0] == pair[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(u128) { a, b, _ };
+        \\    var x: E = @fromBackingInt(0x80000000000000000000000000000001);
+        \\    if (same(x, E.b)) return 1;
+        \\    const y = x;
+        \\    if (!same(x, y)) return 2;
+        \\    x = @fromBackingInt(0x80000000000000000000000000000000);
+        \\    return if (same(x, y)) 3 else 42;
+        \\}
+    , "start", 42);
+}
+
 test "enum rules: field indices never escape as 257-bit tags" {
     var s = Session.init(gpa);
     defer s.deinit();
