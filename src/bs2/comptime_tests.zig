@@ -1882,6 +1882,40 @@ test "type-producing calls lend comptime integer slices to expanded helpers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "items: []const comptime_int" ++ body ++ end, "start"));
 }
 
+test "a borrowed comptime slice uses the pivot written before the comparison" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn less(_: void, a: comptime_int, b: comptime_int) bool { return a < b; }
+        \\fn move(c: anytype, pivot: *usize) void {
+        \\    pivot.* = 2;
+        \\    c.exchange(pivot.*);
+        \\}
+        \\fn sort(comptime T: type, items: []T) void {
+        \\    const C = struct {
+        \\        data: []T,
+        \\        pub fn exchange(c: @This(), i: usize) void {
+        \\            if (less({}, c.data[i], c.data[0])) swap(T, &c.data[0], &c.data[i]);
+        \\        }
+        \\    };
+        \\    var pivot: usize = 1;
+        \\    move(C{ .data = items }, &pivot);
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    var values = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    sort(comptime_int, &values);
+        \\    if (values[0] != 3 or values[1] != 5 or values[2] != 9) @compileError("wrong pivot");
+        \\    return u32;
+        \\}
+        \\export fn start() usize { return @sizeOf(Select(enum(u8) { a = 9, b = 5, c = 3 })); }
+    , "start", 4);
+}
+
 test "for reads signed comptime integers through a shared slice" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5122,6 +5156,35 @@ fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     _ = try sema.analyze(null);
     try testing.expectEqual(expected, evaluation.budget.graph.limit - evaluation.budget.graph.remaining);
     try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
+}
+
+test "reified labels release temporary graphs but share branch charges" {
+    const source =
+        \\fn size(args: anytype) usize { return 1 + @as(usize, @intFromBool(args[0] > 0)); }
+        \\inline fn label(args: anytype) *const [size(args):0]u8 {
+        \\    comptime {
+        \\        var buf: [size(args):0]u8 = undefined;
+        \\        buf[0] = 'a';
+        \\        if (buf.len > 1) buf[1] = 'b';
+        \\        buf[buf.len] = 0;
+        \\        const final = buf;
+        \\        return &final;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, names: {
+        \\        var names: [2][]const u8 = undefined;
+        \\        for (&names, 0..) |*name, i| name.* = label(.{i});
+        \\        break :names &names;
+        \\    }, &.{9, 33});
+        \\    return @backingInt(E.a) + @backingInt(E.ab);
+        \\}
+    ;
+    // One names block plus two dimensions and two frozen byte arrays.
+    try checkLowerings(source, 5, 8);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "integer helpers share lowering without sharing values or branch charges" {

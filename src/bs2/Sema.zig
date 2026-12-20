@@ -48790,7 +48790,14 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
 }
 
 fn tupleIndex(s: *Sema, ref: Inst.Ref, depth: u32, len: usize) !usize {
-    return subscript.knownIndex(s.knownInt(try s.expression(ref, depth + 1, usize_type)), len);
+    const operand = try s.expression(ref, depth + 1, usize_type);
+    // A helper can receive an index loaded through a pointer while borrowing
+    // a comptime array. Its closed prefix includes the caller's last store.
+    const index = s.knownInt(operand) orelse if (s.borrows_comptime_record and s.runtime_depth == 0 and s.evaluation.depth != 0 and s.query_depth == 0 and !s.replaying)
+        try s.evaluation.prefixWord(s, try s.coerce(operand, usize_type))
+    else
+        return error.RuntimeArgument;
+    return subscript.knownIndex(index, len);
 }
 
 fn overflowField(s: *Sema, base: Local, index: Literal) !Local {
@@ -79884,17 +79891,25 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
 // in both arms, even though the interpreter only executes one.
 fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir.FnInfo {
     if (decl.decl.linkage != .normal or sig.result != .scalar or sig.result.scalar != .boolean) return null;
-    if (sig.count == 0 or sig.count > 2) return null;
-    for (0..sig.count) |j| {
-        if (!sig.runtime(j) or sig.passing[j] != .value or sig.vector_lens[j] != 0) return null;
-        if (sig.extended[j] == .none and sig.scalars[j] != .float) return null;
+    if (sig.count == 0) return null;
+    if (!sig.runtime(0)) {
+        // A comparator may also take a zero-sized context. Fold literal
+        // comparisons once instead of lowering them again on every prefix.
+        if (sig.instance.len == 0) return null;
+        for (sig.instance) |arg| if (arg != .literal and arg != .void_value) return null;
+    } else {
+        if (sig.count > 2) return null;
+        for (0..sig.count) |j| {
+            if (!sig.runtime(j) or sig.passing[j] != .value or sig.vector_lens[j] != 0) return null;
+            if (sig.extended[j] == .none and sig.scalars[j] != .float) return null;
+        }
     }
     const p = &decl.file.program;
     const func = (p.result(decl.decl.value_body orelse return null) catch return null).toIndex() orelse return null;
     const info = p.zir.getFnInfo(func);
     var comparison = false;
     for (info.body) |inst| switch (p.tag(inst)) {
-        .dbg_stmt, .restore_err_ret_index_unconditional, .ret_node, .float, .float128, .int => {},
+        .dbg_stmt, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry, .ret_node, .float, .float128, .int => {},
         else => |tag| {
             if (comparison or Program.comparisonOp(tag) == null) return null;
             comparison = true;

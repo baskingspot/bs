@@ -26,7 +26,7 @@ pub const Branches = struct {
     }
 };
 
-const Graph = struct {
+pub const Graph = struct {
     remaining: usize = initial_limit,
     limit: usize = initial_limit,
     wrappers: usize = 0,
@@ -67,6 +67,16 @@ pub const Budget = struct {
     pub fn endInitializer(b: *Budget, saved: Initializer, outcome: enum { success, failure }) void {
         if (saved.graph) |graph| b.graph = graph;
         if (outcome == .success) b.restore(saved.branches);
+    }
+
+    /// Label expressions release their temporary graph, but unlike declarations
+    /// they spend branches from the enclosing block, including on failure.
+    pub fn beginLabelExpression(b: *Budget) !?Graph {
+        if (b.graph.initializer) return null;
+        try b.chargeLowering();
+        const saved = b.graph;
+        b.graph = .{ .initializer = true };
+        return saved;
     }
 
     pub fn loweringLimit(b: *const Budget) u32 {
@@ -183,6 +193,17 @@ test "named records release sibling graphs without replenishing nested initializ
     }
     for (0..1024) |_| try b.chargeLowering();
     try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+}
+
+test "label graphs charge the parent and cannot replenish nested work" {
+    var b: Budget = .{};
+    b.graph.remaining = 1;
+    const outer = (try b.beginLabelExpression()).?;
+    for (0..1024) |_| try b.chargeLowering();
+    try std.testing.expect(try b.beginLabelExpression() == null);
+    try std.testing.expectError(error.BudgetExceeded, b.chargeLowering());
+    b.graph = outer;
+    try std.testing.expectError(error.BudgetExceeded, b.beginLabelExpression());
 }
 
 test "nested restores cannot refund lowerings or grant the same increase twice" {

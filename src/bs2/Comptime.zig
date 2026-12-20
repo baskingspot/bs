@@ -749,6 +749,14 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     defer ctx.depth -= 1;
     const mark = ctx.overflow_sites.items.len;
     defer ctx.overflow_sites.shrinkRetainingCapacity(mark);
+    // A reified name can need separate graphs for its length and bytes.
+    // Only their frozen results survive in the unrolled label producer.
+    var frame: ?*Sema = parent;
+    while (frame) |f| : (frame = f.inline_parent) if (f.reifying_names) break;
+    const saved_graph = if (frame != null) try ctx.budget.beginLabelExpression() else null;
+    defer if (saved_graph) |graph| {
+        ctx.budget.graph = graph;
+    };
     var local: std.heap.ArenaAllocator = undefined;
     const arena = ctx.takeArena(&local);
     defer ctx.returnArena(arena, &local);
