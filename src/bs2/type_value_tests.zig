@@ -226,6 +226,51 @@ test "a recursive union dispatches nested values to a generic writer" {
     , "start", 142);
 }
 
+test "recursive consumers pass dependent and inferred union arguments in runtime frames" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const visit = @import("visit.zig").visit;
+        \\inline fn check(a: anytype, b: anytype) error{Different}!void {
+        \\    const T = @TypeOf(a, b);
+        \\    return compare(T, a, b);
+        \\}
+        \\fn compare(comptime T: type, a: T, b: T) error{Different}!void {
+        \\    switch (a) {
+        \\        .leaf => if (b != .leaf) return error.Different,
+        \\        .next => |n| try check(n.ptr.*, b.next.ptr.*),
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const Tree = struct {
+        \\        const Node = union(enum) { leaf: Leaf, next: Link };
+        \\        const Leaf = struct {};
+        \\        const Link = struct { ptr: *const Node };
+        \\    };
+        \\    const x = Tree.Node{ .leaf = .{} };
+        \\    const a = Tree.Node{ .next = .{ .ptr = &x } };
+        \\    check(a, a) catch return 1;
+        \\    visit(a, 1) catch return 2;
+        \\    check(x, a) catch {
+        \\        visit(a, 2) catch return 42;
+        \\        return 3;
+        \\    };
+        \\    return 4;
+        \\}
+        },
+        .{ .path = "visit.zig", .bytes =
+        \\pub fn visit(v: anytype, depth: u8) error{Bad}!void {
+        \\    switch (v) {
+        \\        .leaf => if (depth != 0) return error.Bad,
+        \\        .next => |n| try visit(n.ptr.*, depth - 1),
+        \\    }
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "reflected pointer alignment survives optional child projection" {
     var s = Session.init(gpa);
     defer s.deinit();

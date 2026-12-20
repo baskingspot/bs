@@ -813,6 +813,7 @@ const UnionType = struct {
     factory_layouts: []?Layout = &.{},
     alignments: []?std.mem.Alignment = &.{},
     payload_scopes: []const ?names.Container = &.{},
+    payload_context: ?*Sema = null,
     overlay: ?*const PackedType = null,
 
     fn reified(ty: *const UnionType) bool {
@@ -1057,6 +1058,9 @@ const UnionType = struct {
         const inst = namespace.structIndex(&p.zir, ref) orelse return null;
         if (try p.recordType(inst)) |record| return if (ty.file == s.file) null else .{ .record = record };
         if (s.forwardedPayload(ty.file, inst)) |record| return .{ .record = record };
+        if (ty.file != s.file) if (ty.payload_context) |context| {
+            if (try context.bodyRecord(inst)) |record| return .{ .record = record };
+        };
         const name = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), inst);
         var ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file.path).?, inst, if (name) |n| p.zir.nullTerminatedString(n) else null);
         if (name == null and ty.kind == .ordinary and !ty.reified()) {
@@ -7898,10 +7902,14 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     if (inputs == null and s.evaluation.depth == 0) try comptime_reference.check(s, s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
-    for (s.caller.instance) |arg| if (arg == .inline_enum or arg == .inline_union or arg.packedDeclaration()) {
+    for (s.caller.instance) |arg| if (arg == .inline_enum or arg == .inline_union or arg == .inferred_union or arg.packedDeclaration()) {
         // A declaration can keep its ZIR index while its tags or fields change.
         try s.visit(&.{});
-        if (arg == .inline_enum) try s.resolved_enums.put(s.arena, arg.inline_enum.key, arg.inline_enum);
+        switch (arg) {
+            .inline_enum => |e| try s.resolved_enums.put(s.arena, e.key, e),
+            inline .inline_union, .inferred_union => |key| if (key.scope) |owner| try s.bindUnionScope(key.file, key.index, owner),
+            else => {},
+        }
     };
     const inline_body = if (inputs != null) p.inlineBody(decl) else null;
     var deferred_abi: ?Program.generic.Site = null;
@@ -24684,6 +24692,10 @@ fn checkUnionLayout(s: *Sema, file: *const Files.File, decl: frontend.Zir.Unwrap
 }
 
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
+    return .{ .union_type = try s.buildUnion(file, i) };
+}
+
+fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
     const p = &file.program;
     const union_decl_info = p.zir.getUnionDecl(i);
     try s.checkBackingBody(file, union_decl_info.arg_baseline_src_node, union_decl_info.arg_type_body);
@@ -24701,7 +24713,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         while (fields.next()) |field| {
             try ty.addField(s, record.fields[field.idx].name, try packedTypeBody(p, field.type_body.?));
         }
-        return .{ .union_type = ty };
+        return ty;
     }
     var decl = try union_decl.readWithAlignment(&p.zir, i);
     ty.* = .{ .file = file, .owner = i, .kind = switch (decl.tag) {
@@ -24788,7 +24800,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         }
         try ty.explicitTag(s, try s.fileEnum(file, tag.?, null));
     }
-    return .{ .union_type = ty };
+    return ty;
 }
 
 fn unionList(s: *Sema, ref: Inst.Ref, count: usize) ![]const Inst.Ref {
@@ -25050,7 +25062,57 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     return if (local == .union_type and local.union_type.overlay == null) local.union_type else null;
 }
 
+// Only declaration captures in a closed namespace survive a call frame.
+// Rebuild the union and its sibling records together in the defining file.
+fn bindUnionScope(s: *Sema, file: *const Files.File, index: Inst.Index, owner: Inst.Index) !void {
+    const key: UnionType.Key = .{ .file = file, .index = index };
+    if (s.resolved_unions.contains(key)) return;
+    const context = if (file == s.file) s else blk: {
+        const child = try s.arena.create(Sema);
+        child.* = init(s.arena, s.symbols, s.files, s.caller, s.evaluation);
+        child.file = file;
+        break :blk child;
+    };
+    try context.namespaces.append(s.arena, .{ .name = "", .owner = owner, .decls = file.program.zir.typeDecls(owner), .captures = &.{} });
+    const u = try context.buildUnion(file, index);
+    if (context != s) u.payload_context = context;
+    try context.locals.put(s.arena, index.toRef(), .{ .union_type = u });
+    try s.resolved_unions.put(s.arena, key, u);
+}
+
+fn expandingDecl(s: *Sema, decl: Files.Decl) bool {
+    var ancestor: ?*Sema = s;
+    while (ancestor) |parent| : (ancestor = parent.inline_parent) {
+        if (parent.caller.file == decl.file and parent.caller.decl.src_node == decl.decl.src_node) return true;
+    }
+    return false;
+}
+
+fn recursiveUnion(s: *Sema, u: *const UnionType) !?@FieldType(Program.Argument, "inferred_union") {
+    if (u.kind != .tagged or u.comptime_payload or u.reified() or u.bare) return null;
+    const captures = namespace.captures(&u.file.program.zir, u.owner);
+    if (captures.len == 0) return .{ .file = u.file, .index = u.owner };
+    for (captures) |capture| if (capture.tag != .decl_val) return null;
+    const owner = s.unionScope(u) orelse return null;
+    try s.resolved_unions.put(s.arena, .{ .file = u.file, .index = u.owner }, u);
+    return .{ .file = u.file, .index = u.owner, .scope = owner };
+}
+
+fn unionScope(s: *const Sema, u: *const UnionType) ?Inst.Index {
+    var parent: ?*const Sema = s;
+    while (parent) |cur| : (parent = cur.inline_parent) {
+        for (cur.caller.instance) |arg| switch (arg) {
+            inline .inline_union, .inferred_union => |key| if (key.file == u.file and key.index == u.owner and key.scope != null) return key.scope,
+            else => {},
+        };
+        if (cur.file != u.file) continue;
+        for (cur.namespaces.items) |ns| if (ns.captures.len == 0 and namespace.declaringName(&u.file.program.zir, ns.decls, u.owner) != null) return ns.owner;
+    }
+    return null;
+}
+
 fn forwardedUnion(s: *const Sema, file: *const Files.File, child: Inst.Index) ?*const UnionType {
+    if (s.resolved_unions.get(.{ .file = file, .index = child })) |u| if (u.payload_context != null) return u;
     var frame = s.inline_parent;
     while (frame) |current| : (frame = current.inline_parent) {
         if (current.file != file) continue;
@@ -81592,14 +81654,14 @@ const ArgumentBinding = struct {
         // Recursive consumers need a runtime tag, not another expansion
         // with the active field of this particular argument.
         if (!param.is_comptime and param.ty == .any_type and ordinary and !expanding and !ctx.inline_only.* and s.query_depth == 0 and
-            index + 1 == g.params.len and g.wrapper != .optional and g.result == .ref and g.result.ref == .void_type and
-            (value == .tagged_field or UnionType.of(value) != null))
-        {
-            var ancestor: ?*Sema = s;
-            while (ancestor) |parent| : (ancestor = parent.inline_parent) {
-                if (parent.caller.file != decl.file or parent.caller.decl.src_node != decl.decl.src_node) continue;
-                const ty = try s.unionShapeOf(value) orelse break;
-                if (ty.kind != .tagged or ty.comptime_payload or ty.reified() or namespace.captures(&ty.file.program.zir, ty.owner).len != 0) break;
+            g.wrapper != .optional and g.result == .ref and g.result.ref == .void_type and
+            (value == .tagged_field or UnionType.of(value) != null) and s.expandingDecl(decl))
+        frame_union: {
+            // A later argument that needs expansion cannot use a frame slot.
+            for (g.params[index + 1 ..]) |tail| {
+                if (tail.is_comptime or tail.optional or tail.ty != .ref or tail.ty.ref.toIndex() != null) break :frame_union;
+            }
+            if (try s.unionShapeOf(value)) |ty| if (try s.recursiveUnion(ty)) |key| {
                 const slot = try s.unionSlot(ty, null);
                 switch (value) {
                     .tagged_field => |field| {
@@ -81618,8 +81680,8 @@ const ArgumentBinding = struct {
                     else => unreachable,
                 }
                 op.inferred = .{ .word = slot.ptr };
-                return .{ .inferred_union = .{ .file = ty.file, .index = ty.owner } };
-            }
+                return .{ .inferred_union = key };
+            };
         }
         if (!param.is_comptime) if (UnionType.of(value)) |ty| return named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
         if (value == .tagged_field) {
@@ -82944,8 +83006,20 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
                 continue;
             }
-            // An uncaptured union has a declaration key. A recursive call
-            // can target the same specialization without expanding its body.
+            // A consumer taking (comptime T: type, a: T, ...) needs the same
+            // runtime snapshots as a recursive anytype consumer.
+            if (ordinary and expansion == null and !inline_only and s.query_depth == 0 and index == 0 and param.isTypeArgument() and
+                g.wrapper != .optional and g.result == .ref and g.result.ref == .void_type and g.params.len > 1 and
+                instance[index] == .inline_local and named.inline_locals[index].* == .union_type and s.expandingDecl(decl))
+            {
+                for (g.params[1..]) |arg_param| {
+                    if (arg_param.ty != .parameter or arg_param.ty.parameter != index or arg_param.optional or arg_param.is_comptime) break;
+                } else if (try s.recursiveUnion(named.inline_locals[index].union_type)) |key| {
+                    instance[index] = .{ .inline_union = .{ .file = key.file, .index = key.index, .scope = key.scope } };
+                    union_frame = true;
+                    continue;
+                }
+            }
             if (ordinary and g.wrapper == .fallible and g.result == .parameter and g.result.parameter == index and instance[index] == .inline_local) {
                 if (s.nominalIdentity(named.inline_locals[index].*)) |t| if (t.isTaggedUnion()) {
                     instance[index] = .{ .inline_union = .{ .file = t.file, .index = t.index } };

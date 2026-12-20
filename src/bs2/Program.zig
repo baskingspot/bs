@@ -5586,7 +5586,7 @@ pub const Argument = union(enum) {
     inline_enum: *const Enum,
     // A factory captures the declaration. Expanded calls forwarding its
     // element type also need the payload layout resolved by that factory.
-    inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
+    inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null, scope: ?Inst.Index = null },
     factory_type: *const Enclosing,
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index, decl: ?*const Files.Decl },
     explicit_error_void: ErrorSet,
@@ -5613,7 +5613,7 @@ pub const Argument = union(enum) {
     inferred_extended: Inst.Ref,
     inferred_vector: Vector,
     inferred_record: InferredRecord,
-    inferred_union: struct { file: *const Files.File, index: Inst.Index },
+    inferred_union: struct { file: *const Files.File, index: Inst.Index, scope: ?Inst.Index = null },
     record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
@@ -8815,6 +8815,8 @@ pub const Signature = struct {
             }
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
+                if (@TypeOf(resolver) != @TypeOf(null) and ty == .inline_union and !param.optional and !param.is_comptime)
+                    return sig.setElement(index, try resolver.inferredUnion(index, ty.inline_union.file, ty.inline_union.index));
                 if (!param.optional) if (boundRecord(ty)) |record| return sig.setElement(index, .{ .record = record });
                 if (ty == .record_pointer_type and !param.optional) {
                     const ptr = ty.record_pointer_type;
