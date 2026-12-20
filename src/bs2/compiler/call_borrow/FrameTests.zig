@@ -71,6 +71,24 @@ test "checked byte casts reject whole interior stack addresses but not masked fr
     }
 }
 
+test "a bounded slice length excludes only a whole address checked in this block" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ir.Op{ .add, .bit_and }) |op| for ([_]ir.Ref{ 1, 2 }) |index| {
+        const body = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = op, .lhs = 0, .rhs = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 255 } },
+            .{ .width = .qword, .kind = .{ .bounds = .{ .index = index, .len = 3, .inclusive = true } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub, .lhs = 2, .rhs = 1 } } },
+        }, &.{}, 5);
+        const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(op == .add and index == 2, summaries[0].closed());
+    };
+}
+
 test "a checked union projection rules out only a different arm in the caller" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

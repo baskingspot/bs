@@ -2214,6 +2214,52 @@ test "expanded operation stores keep both tags and reject borrowed descriptors" 
     try testing.expectError(error.UnsupportedBody, s.begin(head[0..end] ++ "[0..0]" ++ head[end..start] ++ forward, "start"));
 }
 
+test "expanded union stores keep local buffer tables in the caller frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Payload = struct { value: u32, data: []const []u8 };
+        \\const Action = union(enum) {
+        \\    skip, read: Payload,
+        \\    const Slot = union { free: u32, used: Entry };
+        \\};
+        \\const Entry = struct { action: Action };
+        \\const Queue = struct {
+        \\    slots: []Action.Slot,
+        \\    fn init(slots: []Action.Slot) Queue { return .{ .slots = slots }; }
+        \\    fn put(q: *Queue, index: u32, action: Action) void {
+        \\        const slot = &q.slots[index];
+        \\        slot.* = .{ .used = .{ .action = action } };
+        \\    }
+        \\};
+    ;
+    const local =
+        \\export fn start() u32 {
+        \\    var a: [5]u8 = undefined;
+        \\    var b: [7]u8 = undefined;
+        \\    var slots: [2]Action.Slot = undefined;
+        \\    var q = Queue.init(&slots);
+        \\    q.put(1, .{ .read = .{ .value = 31, .data = &.{&a} } });
+        \\    q.put(0, .{ .read = .{ .value = 11, .data = &.{&b} } });
+        \\    return @intCast(slots[1].used.action.read.data[0].len * 2 + slots[0].used.action.read.data[0].len);
+        \\}
+    ;
+    const escape =
+        \\fn fill(slots: []Action.Slot) void {
+        \\    var a: [5]u8 = undefined;
+        \\    var q = Queue.init(slots);
+        \\    q.put(1, .{ .read = .{ .value = 31, .data = &.{&a} } });
+        \\}
+        \\export fn start() u32 {
+        \\    var slots: [2]Action.Slot = undefined;
+        \\    fill(&slots);
+        \\    return slots[1].used.action.read.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ local, "start", 17);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ escape, "start"));
+}
+
 test "assign a reflected union field to a slice element" {
     var s = Session.init(gpa);
     defer s.deinit();

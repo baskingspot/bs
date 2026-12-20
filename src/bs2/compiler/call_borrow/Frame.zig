@@ -500,6 +500,15 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 if (op.pointer_check == .distance) break :blk .{ .op = .distance, .dst = i, .src = op.lhs, .bytes = op.rhs };
                 if (op.op != .add and op.op != .sub_wrap and op.op != .sub and op.op != .add_wrap and op.op != .bit_or and op.op != .bit_and and op.op != .xor) continue;
                 if (op.pointer_check != .offset and f.values[op.rhs].kind != .constant) try steps.append(scratch, .{ .op = .move, .dst = i, .src = op.rhs, .offset = .any });
+                // A slice length subtracts its start from the checked end.
+                // As with a checked u8 cast, a whole stack address cannot
+                // survive a byte-sized bound, but masked fragments can.
+                if (op.op == .sub and f.values[op.rhs].kind == .constant) if (bound) |check| {
+                    const b = f.values[check].kind.bounds;
+                    const len = f.values[b.len].kind;
+                    if (b.index == op.lhs and len == .constant and len.constant <= std.math.maxInt(u8))
+                        break :blk .{ .op = .move, .dst = i, .src = op.lhs, .offset = .any, .refinement = .checked_byte };
+                };
                 // A checked index into a small array cannot touch adjacent
                 // fields. Keep every possible offset within insert's budget.
                 if (op.pointer_check == .offset and op.op == .add) if (bound) |check| {

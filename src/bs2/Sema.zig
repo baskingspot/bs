@@ -59968,7 +59968,7 @@ fn storeFactoryWord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.R
 }
 
 // Only the active payload is copied. Check every sibling too.
-fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const aggregate.InitField, private: ?ir.Ref) call_borrow.Descriptor {
+fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const aggregate.InitField, private: ?struct { before: usize, table: bool = false }) call_borrow.Descriptor {
     var source: call_borrow.Descriptor = .constant;
     for (record.fields) |field| switch (field.ty) {
         .scalar, .tag, .void_value => {},
@@ -59980,8 +59980,9 @@ fn storedDescriptors(s: *Sema, record: *const Program.Record, fields: []const ag
             if (s.file.program.tag(ref.toIndex() orelse return .unknown) != .param) return .unknown;
             const arg = s.locals.get(ref) orelse return .unknown;
             if (arg != .union_value or arg.union_value.payload.* != .record or arg.union_value.address != null) return .unknown;
-            if (private) |storage| {
-                if ((arg.union_value.local_snapshot orelse return .unknown) >= storage) return .unknown;
+            if (private) |proof| {
+                if ((arg.union_value.local_snapshot orelse return .unknown) >= proof.before) return .unknown;
+                if (proof.table and !arg.union_value.payload.record.ty.hasBorrow(.table)) return .unknown;
                 continue;
             }
             switch (arg.union_value.descriptors) {
@@ -60079,11 +60080,23 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     const scratch = try s.arena.alloc(aggregate.InitField, member.record.fields.len);
     const stored = try s.initRecordElement(slot.ptr, slot.storage.payload_offset, member.record, field.operand, scratch, components, 0);
     if (stored.local) {
-        const site: Location = .{ .line = s.debugLine() orelse return error.UnsupportedBody, .column = s.location.column };
-        const fresh = call_borrow.freshStorage(s.values.items, s.arguments.items, s.blocks.items, slot.ptr, slot.storage.layout.size) orelse return error.UnsupportedBody;
-        if (s.storedDescriptors(member.record, stored.literal orelse return error.UnsupportedBody, fresh.storage) != .constant) return error.UnsupportedBody;
-        const binding = call_borrow.bindingIndex(s.bindings.items, fresh.call) orelse return error.UnsupportedBody;
-        s.bindings.items[binding].dependency.require_storage = site;
+        const site = s.debugSite() orelse return error.UnsupportedBody;
+        const literal = stored.literal orelse return error.UnsupportedBody;
+        if (call_borrow.freshStorage(s.values.items, s.arguments.items, s.blocks.items, slot.ptr, slot.storage.layout.size)) |fresh| {
+            if (s.storedDescriptors(member.record, literal, .{ .before = fresh.storage }) == .constant) {
+                const binding = call_borrow.bindingIndex(s.bindings.items, fresh.call) orelse return error.UnsupportedBody;
+                s.bindings.items[binding].dependency.require_storage = site;
+                return;
+            }
+        }
+        // A descriptor table may postdate the storage, but must belong to
+        // the enclosing frame, not a helper expanded into it. Check every
+        // transfer in that frame once the call graph is resolved.
+        if (s.query_depth != 0) return error.UnsupportedBody;
+        var frame = s.inline_parent orelse return error.UnsupportedBody;
+        while (frame.inline_parent) |parent| frame = parent;
+        if (s.storedDescriptors(member.record, literal, .{ .before = frame.values.items.len, .table = true }) != .constant) return error.UnsupportedBody;
+        if (s.retention.check_frame == null) s.retention.check_frame = site;
         return;
     }
     if (!member.record.publishesBorrow()) return;
