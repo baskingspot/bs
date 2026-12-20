@@ -882,6 +882,14 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             return .{ .optional_record = r };
         };
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+        if (p.tag(child) == .array_type) {
+            const array = try generic.fixedArray(p.zir, steps[0 .. steps.len - 1], child.toRef(), &.{}) orelse return error.UnsupportedSignature;
+            const payload = if (array.elem.toIndex() == null)
+                try (try Scalar.fromElementRef(array.elem)).layout().array(try Signature.dimension(&.{}, p, &.{}, array.len, 0))
+            else
+                (try Signature.fixedArray(&.{}, p, array)).layout();
+            return .{ .optional_storage = .{ .layout = try payload.withPresence(true), .presence = payload.size } };
+        }
         if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
             _ = try names.setPrefix(&p.zir, steps, child.toRef());
             const set = try p.errorSet(child.toRef(), resolver) orelse return error.UnsupportedSignature;
@@ -6737,15 +6745,8 @@ pub const Factory = struct {
                 return .{ .slice = .{ .elem = .{ .record = arg.record_type.record }, .writable = !ptr.is_const, .alignment = alignment } };
             }
         }
-        if (body.len >= 3 and p.tag(body[body.len - 2]) == .optional_type) {
-            const steps = body[0 .. body.len - 2];
-            const child = steps[steps.len - 1];
-            if (p.tag(child) == .array_type and p.data(body[body.len - 2]).un_node.operand == child.toRef()) {
-                const array = try generic.fixedArray(p.zir, steps, child.toRef(), &.{}) orelse return error.UnsupportedSignature;
-                const payload = (try Signature.fixedArray(&.{}, p, array)).layout();
-                return .{ .optional_storage = .{ .layout = try payload.withPresence(true), .presence = payload.size } };
-            }
-        }
+        if (body.len >= 3 and p.tag(body[body.len - 2]) == .optional_type and p.tag(body[body.len - 3]) == .array_type)
+            return p.autoField(arena, field, f.owner, "", null);
         if (body.len == 3 and p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
             if (p.tag(body[0]) == .ptr_type) return p.autoField(arena, field, f.owner, "", resolver);
             if (generic.captureSlot(p.zir, body[0])) |slot| {

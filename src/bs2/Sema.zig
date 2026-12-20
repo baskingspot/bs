@@ -41562,11 +41562,11 @@ fn contextRecordType(s: *Sema, child: Inst.Ref) !?*const Program.Record {
 
 // Fields and globals own inline payload bytes followed by a presence byte.
 // A value owns a nullable snapshot, never an alias into mutable storage.
-fn loadOptionalSlices(s: *Sema, ptr: ir.Ref, array: @FieldType(Program.Record.FieldType, "array"), incoming: bool) !Local {
+fn loadOptionalArray(s: *Sema, ptr: ir.Ref, array: @FieldType(Program.Record.FieldType, "array"), incoming: bool) !Local {
     const size = (try array.elem.layout().array(array.len)).size;
     var payload = try s.arrayStorage(array.elem, array.len, null);
-    payload.incoming_descriptors = incoming;
-    // The null arm has no initialized descriptors to snapshot.
+    payload.incoming_descriptors = array.elem == .slice and incoming;
+    // The null arm has no initialized elements to snapshot.
     const split = (try s.optionalPresent(ptr, size)).runtime;
     try s.copyToFreshArray(payload.ptr, ptr, size);
     const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, byte));
@@ -47288,14 +47288,17 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (try s.storePointerField(ptr, offset + field.offset, record, .{ .optional_single = ty }, init_field.operand, depth)) borrows_local = true;
                 continue;
             }
-            if (try info.optionalSlices(&s.files.by_path.get(record.file).?.program)) |array| {
+            if (try info.optionalArray(&s.files.by_path.get(record.file).?.program)) |array| {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
-                if (p.tag(rhs) != .validate_ptr_array_init) return error.UnsupportedBody;
-                const parts = aggregate.Stores.components(&p.zir, rhs);
-                if (parts.len != array.len) return error.ArrayLengthMismatch;
-                if (try s.storeArrayElements(dst, array.elem, parts, stores orelse return error.UnsupportedBody, depth + 1)) borrows_local = true;
+                if (p.tag(rhs) == .validate_ptr_array_init) {
+                    const parts = aggregate.Stores.components(&p.zir, rhs);
+                    if (parts.len != array.len) return error.ArrayLengthMismatch;
+                    if (try s.storeArrayElements(dst, array.elem, parts, stores orelse return error.UnsupportedBody, depth + 1)) borrows_local = true;
+                } else if (array.elem == .scalar) {
+                    try s.copyArray(dst, array.elem, array.len, null, init_field.operand, depth + 1);
+                } else return error.UnsupportedBody;
                 try s.storeScalar(dst, field.ty.optional_storage.presence.?, .{ .integer = byte }, .one, depth);
                 continue;
             }
@@ -54983,15 +54986,18 @@ const PointerLayout = struct {
             return record;
         }
 
-        fn optionalSlices(f: Field, p: *const Program) !?@FieldType(Program.Record.FieldType, "array") {
+        fn optionalArray(f: Field, p: *const Program) !?@FieldType(Program.Record.FieldType, "array") {
             const opt = f.raw.ty.toIndex() orelse return null;
             if (p.tag(opt) != .optional_type) return null;
             const child = p.data(opt).un_node.operand;
             if (p.tag(child.toIndex() orelse return null) != .array_type) return null;
             const array = try p.arrayType(child);
-            const ptr = try pointer.decode(&p.zir, array.elem_type) orelse return null;
-            if (ptr.passing != .slice or f.underaligned) return error.UnsupportedSignature;
-            const elem = try Program.Element.sliceType(ptr);
+            if (f.underaligned) return error.UnsupportedSignature;
+            const elem: Program.Element = if (try pointer.decode(&p.zir, array.elem_type)) |ptr| blk: {
+                if (ptr.passing != .slice) return error.UnsupportedSignature;
+                break :blk try Program.Element.sliceType(ptr);
+            } else .{ .scalar = try Program.Scalar.fromElementRef(array.elem_type) };
+            if (elem.layout().size == 0) return error.UnsupportedSignature;
             return .{ .elem = elem, .len = @divExact(f.value.optional_storage.presence.?, elem.layout().size) };
         }
 
@@ -55080,7 +55086,8 @@ const PointerLayout = struct {
 
     fn recordMember(s: *Sema, ty: *const Program.Record, index: usize) !Field {
         const file = s.files.by_path.getIndex(ty.file).?;
-        const layout = try PointerLayout.resolve(s, .init(file, ty.inst, ty.name), 0);
+        const ns: Files.Namespace = .init(file, ty.inst, ty.name);
+        const layout = if (ty.factory) |factory| try factoryFields(s, ns, factory, null) else try PointerLayout.resolve(s, ns, 0);
         try s.visit(layout.reached);
         return layout.fields[index];
     }
@@ -55685,6 +55692,11 @@ const PointerLayout = struct {
                     break :blk resolved.storage.layout;
                 } else if (p.tag(payload) == .array_type) blk: {
                     const a = try p.arrayType(child);
+                    if (a.elem_type.toIndex() == null) {
+                        const scalar = try Program.Scalar.fromElementRef(a.elem_type);
+                        const len = try fieldDimension(s, file, scope, a.len, depth, reached);
+                        return optionalStorage(try scalar.layout().array(len), field);
+                    }
                     const elem = try pointer.decode(&p.zir, a.elem_type) orelse break :opaque_payload;
                     if (!elem.passing.isSlice()) break :opaque_payload;
                     const len = try fieldDimension(s, file, scope, a.len, depth, reached);
@@ -57377,7 +57389,7 @@ const PointerLayout = struct {
         return record;
     }
 
-    fn factoryFields(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, reached: *std.ArrayList(Files.Namespace)) anyerror!PointerLayout {
+    fn factoryFields(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, reached: ?*std.ArrayList(Files.Namespace)) anyerror!PointerLayout {
         // Recursive fields cannot reuse an unfinished layout. Completed
         // specializations also cannot share a cache keyed only by owner.
         const callee = &s.files.by_path.values()[ns.file].program;
@@ -57386,7 +57398,7 @@ const PointerLayout = struct {
         try s.pointer_layouts.put(s.arena, key, null);
         defer _ = s.pointer_layouts.remove(key);
         const layout = try compute(s, ns, 0, factory);
-        try reached.appendSlice(s.arena, layout.reached);
+        if (reached) |path| try path.appendSlice(s.arena, layout.reached);
         return layout;
     }
 
@@ -91125,9 +91137,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.optionalRecordArray(copy, a, ptr.local);
         }
         if (try f.loadSlice(s, ptr, i.toRef())) |slice| return slice;
-        if (f.value == .optional_storage) if (try f.field.optionalSlices(&f.file.program)) |array| {
+        if (f.value == .optional_storage) if (try f.field.optionalArray(&f.file.program)) |array| {
             if (ptr.optional or ptr.alignment != null) return error.TypeMismatch;
-            return s.loadOptionalSlices(try s.fieldPtr(ptr.ptr, f.offset), array, !ptr.local);
+            return s.loadOptionalArray(try s.fieldPtr(ptr.ptr, f.offset), array, !ptr.local);
         };
         if (f.value == .optional_storage) if (f.field.tagged_union) |u| {
             if (ptr.optional) return error.TypeMismatch;
@@ -91978,8 +91990,8 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                 if (record.field_alignment != null or info.underaligned) return error.UnsupportedUnionAlignment;
                 break :blk s.loadOptionalUnion(try s.fieldPtr(record.ptr, f.offset), u, record.borrows_local);
             }
-            if (try info.optionalSlices(&s.files.by_path.get(record.ty.file).?.program)) |array|
-                break :blk s.loadOptionalSlices(try s.fieldPtr(record.ptr, f.offset), array, !record.borrows_local and s.values.items[record.ptr].kind == .parameter);
+            if (try info.optionalArray(&s.files.by_path.get(record.ty.file).?.program)) |array|
+                break :blk s.loadOptionalArray(try s.fieldPtr(record.ptr, f.offset), array, !record.borrows_local and s.values.items[record.ptr].kind == .parameter);
             const child = try info.optionalPayload(s);
             var value = try s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child);
             // A snapshot copies descriptors, not the storage they reference.

@@ -5284,6 +5284,51 @@ test "a file singleton initializes an imported list without laying out its nodes
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "list.zig", .bytes = list } }, "start", 13);
 }
 
+test "optional array fields capture a record payload by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { id: usize, scores: ?[3]u16 = null };
+        \\fn pick(item: Item) usize {
+        \\    if (item.scores) |v| return item.id + v[0] + v[2];
+        \\    return item.id * 2;
+        \\}
+        \\export fn start() usize {
+        \\    return pick(.{ .id = 5 }) + pick(.{ .id = 3, .scores = .{ 12, 8, 17 } });
+        \\}
+    , "start", 42);
+    const source =
+        \\const Sample = struct { levels: ?[2]f32 };
+        \\fn check(p: *const Sample, i: usize) u8 {
+        \\    if (p.levels) |v| return if (v[i] == 2.5) 9 else 1;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(&.{ .levels = null }, 2) != 3) return 0;
+        \\    return check(&.{ .levels = .{ 1.0, 2.5 } },
+    ;
+    try tests.checkSource(&s, source ++ "1); }", "start", 9);
+    try tests.checkSource(&s, source ++ "2); }", "start", error.OutOfBounds);
+}
+
+test "optional array fields capture in a specialized nested record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime width: usize) type {
+        \\    return struct {
+        \\        const Settings = struct { border: ?[8]u8 = null, size: usize = width };
+        \\        pub fn read(settings: Settings) usize {
+        \\            if (settings.border) |b| return b[5];
+        \\            return settings.size;
+        \\        }
+        \\    };
+        \\}
+        \\const Small = Page(17);
+        \\export fn start() usize { return Small.read(.{}); }
+    , "start", 17);
+}
+
 test "optional arrays snapshot the payload and keep writes on the taken path" {
     var s = Session.init(gpa);
     defer s.deinit();
