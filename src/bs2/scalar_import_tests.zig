@@ -138,6 +138,25 @@ test "a selected void field accepts the corresponding void default" {
     , "main", 43);
 }
 
+test "file record literal resolves callback parameter aliases at file scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const Self = @This();
+        \\const Byte = u8;
+        \\const Table = struct { read: *const fn (u8) u8 };
+        \\table: *const Table,
+        \\pub const ready: Self = .{ .table = &.{ .read = read } };
+        \\fn read(n: Byte) u8 { return n + 1; }
+    ;
+    const root =
+        \\const Options = struct { device: @import("device.zig") };
+        \\fn run(opts: Options) u8 { return opts.device.table.read(41); }
+        \\export fn main() u8 { return run(.{ .device = .ready }); }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "device.zig", .bytes = lib } }, "main", 42);
+}
+
 test "nested defaults preserve the constructor's callback table and surrounding fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -35974,7 +35974,7 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
         try s.recordInit(.{ .record = record }, literal.fields, null, 0)
     else blk: {
         var source: Files.Decl = .init(file, decl, named.?.symbol);
-        source.enclosing = .{ .owner = owner, .prefix = source.symbol, .source = null, .factory = null };
+        if (owner != .main_struct_inst) source.enclosing = .{ .owner = owner, .prefix = source.symbol, .source = null, .factory = null };
         break :blk try s.emitLiteral(source, record, literal, 0, calls.items);
     };
     return if (optional) .{ .optional_record = value.record } else value;
