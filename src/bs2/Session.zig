@@ -1065,6 +1065,7 @@ const Snapshot = struct {
             for (seen_scalars, scalars) |scalar, *read| {
                 read.* = scalar.read;
                 read.target = try scalar.read.target.clone(a);
+                if (read.value == .enum_literal) read.value.enum_literal = try a.dupe(u8, read.value.enum_literal);
                 if (read.source == .member) read.source.member.name = try a.dupe(u8, read.source.member.name);
             }
             const deps = try proofs.alloc(Sema.Dependency, sema.bindings.items.len + sema.queries.items.len);

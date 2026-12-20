@@ -2561,6 +2561,7 @@ pub const FactoryConstants = std.StringHashMapUnmanaged(ScalarValue);
 const ScalarValue = union(enum) {
     info_type,
     info_tag,
+    enum_literal: []const u8,
     signedness: std.lang.Signedness,
     undefined_default,
     void_value,
@@ -2571,6 +2572,11 @@ const ScalarValue = union(enum) {
     // Replay compares bits, including signed zeros and NaN payloads.
     float_literal: u128,
     float: struct { width: ir.Width, bits: u64 },
+
+    fn eql(a: ScalarValue, b: ScalarValue) bool {
+        if (a == .enum_literal) return b == .enum_literal and std.mem.eql(u8, a.enum_literal, b.enum_literal);
+        return std.meta.eql(a, b);
+    }
 
     fn literal(x: f128) ScalarValue {
         return .{ .float_literal = @bitCast(x) };
@@ -8118,7 +8124,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
             else => return false,
         };
         const used = old.source != .default_field or !old.source.default_field.overridden;
-        if (used and !std.meta.eql(old.value, current.read.value)) return false;
+        if (used and !old.value.eql(current.read.value)) return false;
         s.scalars.appendAssumeCapacity(current);
     }
     return try s.replayBindings(bindings, &s.bindings) and try s.replayBindings(queries, &s.queries);
@@ -12260,7 +12266,7 @@ const LayoutQuery = struct {
                 .integer => |n| @intCast(n.number & elem.scalar.storage().mask()),
                 .float => |value_bits| value_bits.bits,
                 .void_value => return error.UnsupportedExpression,
-                .info_type, .info_tag, .signedness, .type_value, .float_literal, .null_value, .undefined_default => unreachable,
+                .info_type, .info_tag, .enum_literal, .signedness, .type_value, .float_literal, .null_value, .undefined_default => unreachable,
             };
         }
         return s.sentinelValue(elem, ref, depth);
@@ -14958,7 +14964,7 @@ fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !Scalar
     if (value == .void_value or ty == .void_value) return if (value == .void_value and ty == .void_value) value else error.TypeMismatch;
     if (ty == .float) return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, false) } };
     if (ty == .integer and value.isFloat()) return s.scalarInteger(try value.asQuad(false), ty.integer, false);
-    if (value.isFloat() or value == .type_value or value == .info_type or value == .info_tag or value == .signedness or value == .null_value) return error.TypeMismatch;
+    if (value.isFloat() or value == .type_value or value == .info_type or value == .info_tag or value == .enum_literal or value == .signedness or value == .null_value) return error.TypeMismatch;
     if (value == .boolean) {
         if (ty != .boolean) {
             s.reason = .{ .found_bool = diagnosticInt(ty.integer) };
@@ -15346,6 +15352,7 @@ fn scalarEnumEqual(s: *Sema, file: *const Files.File, value: Inst.Index, literal
         if (bound.decl.type_body != null) break;
         const ref = try s.selectedInitializer(bound, walk, &level);
         const i = ref.toIndex() orelse return error.UnsupportedExpression;
+        if (bound.file.program.tag(i) == .enum_literal) return std.mem.eql(u8, try literalName(&bound.file.program, ref), try literalName(&file.program, literal));
         if (bound.file.program.tag(i) != .decl_val and bound.file.program.tag(i) != .field_ptr_load) return error.UnsupportedExpression;
         bound = try s.scalarName(bound.file, i, walk, bound.decl.src_node);
     } else return error.ExpressionTooDeep;
@@ -15476,6 +15483,7 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
         return .{ .float = .{ .width = x.width, .bits = ir.floatUnaryBits(b.op, x.width, x.bits, true) } };
     };
     if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .enum_literal => return .{ .enum_literal = p.data(i).str_tok.get(p.zir) },
         .extended => if (Program.generic.captureSlot(p.zir, i)) |slot| {
             if (walk.local) |owner| if (file == s.file and walk.owner() == owner) {
                 if (s.replaying) return error.UnsupportedCapture;
@@ -17929,6 +17937,7 @@ fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
         .null_value => .null_value,
         .info_type => .info_type,
         .info_tag => .{ .enum_type = (try s.infoUnion()).tag.? },
+        .enum_literal => |name| .{ .enum_literal = name },
         .signedness => |sign| .{ .signedness = sign },
         .float_literal => |bits| .{ .float_literal = @bitCast(bits) },
         .float => |x| .{ .float = try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }) },
