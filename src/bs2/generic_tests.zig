@@ -96,6 +96,24 @@ test "factory conditional field retains a qualified enum layout" {
     , "start", 81);
 }
 
+test "factory method queries packed sibling layout without building a record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        const Flags = packed struct { code: u9, used: u1 };
+        \\        fn measure(_: @This()) usize { return @sizeOf(Flags) * 100 + @bitSizeOf(Flags); }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const table: Table(u32) = .{ .value = 7 };
+        \\    return table.measure();
+        \\}
+    , "start", 210);
+}
+
 test "factory method returns a sibling factory call alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

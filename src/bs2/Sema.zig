@@ -10801,14 +10801,17 @@ const LayoutQuery = struct {
             }
             if (try q.sema.tupleType(ref)) |fields| return .{ .layout = (try q.sema.fieldLayout(fields, .tuple)).layout, .bits = null };
             if (try q.sema.anonymousType(ref)) |a| return .{ .layout = (try q.sema.fieldLayout(a.fields.?, .auto)).layout, .bits = null };
-            if (q.sema.caller.decl.kind == .@"comptime") if (q.sema.caller.context(q.sema.symbols)) |c| {
-                if (try c.factory.isSelf(p, ref)) return q.recordLayout(try q.sema.factoryLayout(&q.sema.caller.enclosing.?));
+            if (q.file == q.sema.file) if (q.sema.caller.context(q.sema.symbols)) |c| {
+                const check = q.sema.caller.decl.kind == .@"comptime";
+                if (check and try c.factory.isSelf(p, ref)) return q.recordLayout(try q.sema.factoryLayout(&q.sema.caller.enclosing.?));
                 if (p.tag(i) == .decl_val) {
                     const name = try p.declName(ref);
                     // Packed layouts need the shape path. A child with checks
                     // must instead pass through siblingType below.
                     if (try c.factory.memberStruct(p, name)) |inst| {
-                        if (try q.containerShape(inst, depth, shapes)) |info| return info;
+                        if (check or isPacked(p, inst.toRef())) {
+                            if (try q.containerShape(inst, depth, shapes)) |info| return info;
+                        }
                     }
                 }
             };
