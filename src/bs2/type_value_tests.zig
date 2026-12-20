@@ -53,6 +53,74 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
 const union_head = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
 const union_note = "root.zig:1:11: note: union declared here\n";
 
+test "backing conversions require explicit packed storage in both directions" {
+    const head = "const Bits = packed union { byte: u8 };\n";
+    const notes = "root.zig:1:21: note: backing integer type of union is inferred\nroot.zig:1:21: note: consider explicitly specifying the backing integer type\n";
+    try expectUnionDiagnostic(head ++ "export fn read() u8 { return @backingInt(Bits{ .byte = 7 }); }", "root.zig:2:46: error: @backingInt is ambiguous for type 'root.Bits'\n" ++ notes);
+    try expectUnionDiagnostic(head ++ "export fn make() void { const b: Bits = @fromBackingInt(7); _ = b; }", "root.zig:2:41: error: @fromBackingInt is ambiguous for type 'root.Bits'\n" ++ notes);
+}
+
+test "backing conversions check signedness even at equal widths" {
+    try expectUnionDiagnostic(
+        \\const Mode = enum(i8) { a, b };
+        \\export fn narrow(n: u8) Mode { return @fromBackingInt(n); }
+    , "root.zig:2:55: error: expected type 'i8', found 'u8'\nroot.zig:2:55: note: signed 8-bit int cannot represent all possible unsigned 8-bit values\n");
+}
+
+test "backing conversions cannot implicitly turn a switch label into an integer" {
+    try expectUnionDiagnostic(
+        \\const Mode = enum(i8) { a, b };
+        \\export fn pick(n: i8) void { switch (n) { Mode.b => {}, else => {} } }
+    , "root.zig:2:47: error: expected type 'i8', found 'root.Mode'\nroot.zig:1:14: note: enum declared here\n");
+}
+
+test "backing conversions reject a runtime integer for an empty enum" {
+    try expectUnionDiagnostic(
+        \\const Never = enum(noreturn) {};
+        \\export fn impossible(n: u8) void { _ = @as(Never, @fromBackingInt(n)); }
+    , "root.zig:2:67: error: expected type 'noreturn', found 'u8'\nroot.zig:2:67: note: cannot coerce to uninstantiable type 'noreturn'\n");
+}
+
+test "backing conversions preserve undefined packed bits but require a defined tag" {
+    try expectUnionDiagnostic(
+        \\const Bits = packed struct(u16) { raw: u16 };
+        \\const E = enum(u16) { a, b };
+        \\export fn read() void {
+        \\    const bits: Bits = @fromBackingInt(@as(u16, undefined));
+        \\    @compileLog(bits);
+        \\    _ = @as(E, @fromBackingInt(@as(u16, undefined)));
+        \\}
+    , "root.zig:6:32: error: use of undefined value here causes illegal behavior\n\nCompile Log Output:\n@as(root.Bits, undefined)\n");
+}
+
+test "backing conversions widen before checking sparse enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(i16) { low = -7, high = 97 };
+        \\const Bits = packed struct(i16) { raw: u16 };
+        \\fn read(n: i8) u16 {
+        \\    const tag: Tag = @fromBackingInt(n);
+        \\    const bits: Bits = @fromBackingInt(@backingInt(tag));
+        \\    return bits.raw;
+        \\}
+        \\export fn start() u16 { return read(-7); }
+    , "start", 65529);
+}
+
+test "backing conversions leave undefined packed storage writable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bits = packed struct(u16) { raw: u16 };
+        \\export fn start() u16 {
+        \\    var bits: Bits = @fromBackingInt(undefined);
+        \\    bits.raw = 45;
+        \\    return @backingInt(bits);
+        \\}
+    , "start", 45);
+}
+
 test "enum-to-union coercion checks only the selected field for a known sparse tag" {
     try expectUnionDiagnostic(
         \\const Tag = enum(u8) { idle = 9, count = 3, flag = 7 };

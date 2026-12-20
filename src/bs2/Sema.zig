@@ -8425,6 +8425,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 } else rhs;
                 const initial_value = s.typedAggregateAt(ty, operand, &components, init_node) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
+                    if (mutable and initial == .undef and try s.bindUndefinedPacked(ref, ty)) {
+                        if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
+                        store = null;
+                        continue;
+                    }
                     var value = initial;
                     if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
                     if (mutable and initial.hasLanes()) value = .{ .vector_storage = try s.vectorArray(initial) };
@@ -16288,9 +16293,9 @@ const NamedParams = struct {
         reached: std.ArrayList(Files.Namespace),
     } = null,
 
-    // Only body analysis may use private lane storage to find semantic errors.
+    // Only body analysis may use private storage to find semantic errors.
     // Neither a call nor a successfully checked export can use it as a C ABI.
-    pub fn deferVectorAbi(params: *const NamedParams, site: Program.generic.Site) bool {
+    pub fn deferAbi(params: *const NamedParams, site: Program.generic.Site) bool {
         const first = params.deferred_abi orelse return false;
         if (first.* == null) first.* = site;
         return true;
@@ -18124,9 +18129,24 @@ const NamedParams = struct {
             error.ExpressionTooDeep => return error.UnsupportedSignature,
             else => return err,
         };
+        if (ty == .packed_type and ty.packed_type.carrier.bits() <= 64 and params.deferAbi(.result)) {
+            params.packed_result = .{ .record = ty.packed_type };
+            return .{ .scalar = .{ .integer = ty.packed_type.carrier } };
+        }
         if (ty != .enum_type) return error.UnsupportedSignature;
         try checkExternEnum(ty.enum_type);
         return params.enumResult(ty.enum_type, false);
+    }
+
+    pub fn deferredUnionParam(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
+        if (!params.deferAbi(.{ .parameter = index })) return error.UnsupportedSignature;
+        const s = params.sema;
+        var walk: ScalarWalk = .{};
+        const t = try s.nominalType(params.file, ref, &walk) orelse return error.UnsupportedSignature;
+        const p = &t.file.program;
+        if (p.data(t.index).extended.opcode != .union_decl or p.zir.getUnionDecl(t.index).kind.layout() != .@"extern") return error.UnsupportedSignature;
+        try s.visit(walk.reached.items);
+        return params.unionParameter(index, try s.namedUnion(t.file, t.index), false);
     }
 
     pub fn declaredRecord(params: *NamedParams, child: Program.StructFields.Declaration) anyerror!*const Program.Record {
@@ -21377,12 +21397,40 @@ fn rootEnum(s: *Sema, name: []const u8) !?*const Enum {
     return if (ty == .enum_type) ty.enum_type else null;
 }
 
+fn checkBackingContainer(s: *Sema, site: Ast.Node.Index, file: *const Files.File, owner: Inst.Index, from: bool) !void {
+    const p = &file.program;
+    const overlay = p.data(owner).extended.opcode == .union_decl;
+    const kind = if (overlay) "union" else "struct";
+    const node, const is_packed, const explicit = if (overlay) blk: {
+        const u = p.zir.getUnionDecl(owner);
+        break :blk .{ u.src_node, u.kind.layout() == .@"packed", u.arg_type_body != null };
+    } else blk: {
+        const st = p.zir.getStructDecl(owner);
+        break :blk .{ st.src_node, st.layout == .@"packed", st.backing_int_type_body != null };
+    };
+    if (is_packed and explicit) return;
+    const name = try s.containerName(file, owner);
+    const span = p.tree.nodeToSpan(node);
+    const arena = s.evaluation.scratch;
+    if (is_packed) {
+        try s.enumDiagnostic(site, "{s} is ambiguous for type '{s}'", .{ if (from) "@fromBackingInt" else "@backingInt", name });
+        try s.addNote(&s.diagnostic.?, file, span, try arena.print("backing integer type of {s} is inferred", .{kind}));
+        try s.addNote(&s.diagnostic.?, file, span, "consider explicitly specifying the backing integer type");
+    } else {
+        try s.enumDiagnostic(site, "non-packed {s} '{s}' does not have a backing integer", .{ kind, name });
+        if (overlay and !from) try s.addNote(&s.diagnostic.?, s.file, s.file.program.tree.nodeToSpan(site), try arena.print("untagged union '{s}' does not have an enum tag with a backing integer", .{name}));
+        try s.addNote(&s.diagnostic.?, file, span, if (overlay) "union declared here" else "struct declared here");
+    }
+    return error.TypeMismatch;
+}
+
 fn backingInt(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     var value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
     if (p.tag(i) == .backing_int and value == .tagged_field) value = try s.fieldDiscriminant(value);
     if (p.tag(i) == .backing_int and (value == .union_value or value == .union_slot)) {
         const ty = if (value == .union_slot) value.union_slot.ty else value.union_value.ty;
+        if (ty.tag == null and !ty.reified()) try s.checkBackingContainer(s.builtinArg(p.data(i).un_node.src_node, 0), ty.file, ty.owner, false);
         value = try s.enumValue(i, ty.tag orelse return error.UnsupportedUnionTag, value);
     }
     if (value == .enum_value) return .{ .integer = .typed(value.enum_value.ty.tag, value.enum_value.ref) };
@@ -21401,31 +21449,97 @@ fn backingInt(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .{ .packed_words = .{ .ty = .{ .integer = e.ty.tag }, .ptr = try s.indexPtr(table, e.ref, stride) } };
     }
     if (p.tag(i) != .backing_int) return error.TypeMismatch;
-    if (value == .packed_words and value.packed_words.ty == .record) {
-        const words = value.packed_words;
-        return .{ .packed_words = .{ .ty = .{ .integer = words.ty.record.backing }, .ptr = words.ptr } };
-    }
-    if (value != .packed_value) return error.TypeMismatch;
+    const site = s.builtinArg(p.data(i).un_node.src_node, 0);
+    const record = switch (value) {
+        .packed_value => |v| v.ty,
+        .packed_words => |v| if (v.ty == .record) v.ty.record else return error.TypeMismatch,
+        .record => |v| {
+            try s.checkBackingContainer(site, s.files.by_path.get(v.ty.file) orelse return error.TypeMismatch, v.ty.inst, false);
+            return error.TypeMismatch;
+        },
+        else => {
+            const name = switch (value) {
+                .integer => |n| if (n == .literal) "comptime_int" else try s.arena.print("{f}", .{diagnosticInt(n.value.ty)}),
+                .boolean => "bool",
+                else => return error.TypeMismatch,
+            };
+            try s.enumDiagnostic(site, "expected enum, tagged union, packed union or packed struct, found '{s}'", .{name});
+            return error.TypeMismatch;
+        },
+    };
+    try s.checkBackingContainer(site, record.def.file, record.def.ref.toIndex().?, false);
+    if (value == .packed_words) return .{ .packed_words = .{ .ty = .{ .integer = record.backing }, .ptr = value.packed_words.ptr } };
     const v = value.packed_value;
     const ty = v.ty.backing;
     return .{ .integer = .typed(ty, if (ty.signedness() == .signed) try s.restorePadding(ty, v.ref, .low) else v.ref) };
 }
 
+fn backingOperand(s: *Sema, i: Inst.Index, depth: u32, target: Int) !ir.Ref {
+    const p = &s.file.program;
+    errdefer s.scalarDiagnostic(s.builtinArg(p.data(i).pl_node.src_node, 0));
+    return s.scalarValue(.{ .integer = target }, p.storeOperands(i).rhs, depth + 1);
+}
+
+fn undefinedBacking(s: *Sema, ref: Inst.Ref, target: Int, depth: u32) !bool {
+    if (ref == .undef) return true;
+    const source = try s.undefinedType(ref, depth + 1) orelse return false;
+    return (try source.integer()).canCoerceTo(target);
+}
+
+// A computed type can still resolve to an enum in the surrounding @as.
+// Diagnose only destinations whose kind is already known.
+fn checkBackingTarget(s: *Sema, i: Inst.Index) !void {
+    const p = &s.file.program;
+    const target = try p.typeOperand(p.storeOperands(i).lhs);
+    const site = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    if (target.toIndex() == null) {
+        try s.enumDiagnostic(site, "expected enum, packed union or packed struct, found '{s}'", .{try s.typeSpelling(p.typeValue(target))});
+        return error.TypeMismatch;
+    }
+    var walk: ScalarWalk = .lexical(s);
+    const t = try s.nominalType(s.file, target, &walk) orelse return;
+    if (t.pointer_mutable != null) return;
+    switch (t.file.program.data(t.index).extended.opcode) {
+        .struct_decl, .union_decl => try s.checkBackingContainer(site, t.file, t.index, true),
+        else => {},
+    }
+}
+
 fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+    const site = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     if (try s.localPackedType(cast.lhs)) |ty| {
+        try s.checkBackingContainer(site, ty.def.file, ty.def.ref.toIndex().?, true);
+        if (try s.undefinedBacking(cast.rhs, ty.backing, depth)) return .{ .undef = .{ .tuple_record = .{ .file = ty.def.file.path, .inst = ty.def.ref.toIndex().?, .layout = null } } };
         if (ty.backing.bits() > 64) {
             const value = try s.infer(cast.rhs, depth + 1, null);
             const ptr = try s.wordPointer(.{ .integer = ty.backing }, value);
             return .{ .packed_words = .{ .ty = .{ .record = ty }, .ptr = ptr } };
         }
-        const input = try s.scalarValue(.{ .integer = ty.backing }, cast.rhs, depth + 1);
+        const input = try s.backingOperand(i, depth, ty.backing);
         const ref = if (ty.backing.signedness() == .signed) try s.restorePadding(ty.carrier, input, .low) else input;
         return .{ .packed_value = .{ .ty = ty, .ref = ref } };
     }
-    const ty = try s.enumTarget(cast.lhs) orelse return error.UnsupportedEnum;
+    const ty = try s.enumTarget(cast.lhs) orelse {
+        try s.checkBackingTarget(i);
+        return error.UnsupportedEnum;
+    };
     const tag = ty.tag;
+    if (!ty.nonexhaustive and ty.fields.count() == 0) {
+        const arg = s.builtinArg(p.data(i).pl_node.src_node, 0);
+        const name = if (cast.rhs == .undef) "@TypeOf(undefined)" else blk: {
+            const n = try s.expression(cast.rhs, depth + 1, null);
+            break :blk if (n == .literal) "comptime_int" else try s.arena.print("{f}", .{diagnosticInt(n.value.ty)});
+        };
+        try s.enumDiagnostic(arg, "expected type 'noreturn', found '{s}'", .{name});
+        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(arg), "cannot coerce to uninstantiable type 'noreturn'");
+        return error.InvalidEnumTag;
+    }
+    if (try s.undefinedBacking(cast.rhs, tag, depth)) {
+        try s.enumDiagnostic(s.builtinArg(p.data(i).pl_node.src_node, 0), "use of undefined value here causes illegal behavior", .{});
+        return error.Uninitialized;
+    }
     if (ty.large_values) |tags| {
         const input = try s.infer(cast.rhs, depth + 1, null);
         if (s.runtimeInteger(input) == null) {
@@ -21461,7 +21575,7 @@ fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const value: Local = if (tag.isWordPair())
         .{ .wide_enum = .{ .ty = ty, .bits = try s.wideValue(cast.rhs, depth + 1, tag) } }
     else
-        .{ .enum_value = .{ .ty = ty, .ref = try s.coerce(try s.expression(cast.rhs, depth + 1, try ty.runtimeTag()), tag) } };
+        .{ .enum_value = .{ .ty = ty, .ref = try s.backingOperand(i, depth, try ty.runtimeTag()) } };
     if (!ty.nonexhaustive) try s.checkNamedTag(i, depth, ty, value);
     return value;
 }
@@ -24656,6 +24770,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const dest: PackedParam = .{ .record = record };
                     return dest.local(try s.packedRecordOperand(record, cast.operand));
                 }
+                if (p.tag(op) == .from_backing_int and p.storeOperands(op).lhs == cast.dest_type) try s.checkBackingTarget(op);
             };
             // A qualified cast target can be a computed integer alias rather
             // than a nominal declaration. Bind it once for the scalar cast.
@@ -26875,6 +26990,7 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
         .vector => |v| return s.arena.print("@Vector({d}, {s})", .{ v.len, try s.typeSpelling(v.lane.child()) }),
+        .tuple_record => |r| return s.containerName(s.files.by_path.get(r.file) orelse return error.UnsupportedExpression, r.inst),
         .ref => |ref| {
             if (ref == .null_type) return "@TypeOf(null)";
             if (ref == .undefined_type) return "@TypeOf(undefined)";
@@ -34030,6 +34146,11 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         .from_backing_int, .bitcast, .extended => |tag| {
             if (tag == .extended and p.data(i).extended.opcode != .@"asm") return null;
             const record = try s.localPackedType(ty) orelse return if (tag == .bitcast) s.arrayBitCast(ty, i) else null;
+            if (tag == .from_backing_int) {
+                const target = try s.localPackedType(p.storeOperands(i).lhs) orelse return error.TypeMismatch;
+                if (!std.meta.eql(target.def, record.def)) return error.TypeMismatch;
+                return try s.infer(rhs, 0, null);
+            }
             const dest: PackedParam = .{ .record = record };
             return dest.local(try s.packedRecordOperand(record, rhs));
         },
@@ -41669,14 +41790,14 @@ fn atomicCast(p: *const Program, operand: Inst.Ref) ?Inst.As {
     return p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
 }
 
-fn atomicArg(s: *Sema, node: Ast.Node.Offset, index: usize) Ast.Node.Index {
+fn builtinArg(s: *Sema, node: Ast.Node.Offset, index: usize) Ast.Node.Index {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     return p.tree.builtinCallParams(&buf, node.toAbsolute(s.baseline)).?[index];
 }
 
 fn invalidAtomic(s: *Sema, node: Ast.Node.Offset, index: usize, message: []const u8) error{TypeMismatch} {
-    s.report(s.file, s.file.program.tree.nodeToSpan(s.atomicArg(node, index)), .{ .lowering = message });
+    s.report(s.file, s.file.program.tree.nodeToSpan(s.builtinArg(node, index)), .{ .lowering = message });
     return error.TypeMismatch;
 }
 
@@ -41889,7 +42010,7 @@ fn checkAtomicPointer(s: *Sema, node: Ast.Node.Offset, ref: Inst.Ref, elem: Inst
     const from = try atomicIntName(alloc, actual);
     const to = try atomicIntName(alloc, target);
     const alignment = if (misaligned) try alloc.print("align({d}) ", .{ptr.?.field_alignment.?.toByteUnits()}) else "";
-    const span = s.file.program.tree.nodeToSpan(s.atomicArg(node, 1));
+    const span = s.file.program.tree.nodeToSpan(s.builtinArg(node, 1));
     const err = s.invalidAtomic(node, 1, try alloc.print("expected type '*{s}{s}', found '*{s}{s}{s}'", .{ if (load) "const " else "", to, alignment, if (writable) "" else "const ", from }));
     if (actual != target) {
         try s.addNote(&s.diagnostic.?, s.file, span, try alloc.print("pointer type child '{s}' cannot cast into pointer type child '{s}'", .{ from, to }));
@@ -75186,7 +75307,18 @@ fn switchNumber(s: *Sema, owner: Inst.Index, ty: ?Int, ref: Inst.Ref, depth: u32
             return input;
         }
     };
-    return s.integerNumber(ref, depth);
+    const value = try s.infer(ref, depth, null);
+    if (ty) |expected| if (enumOfValue(value)) |e| {
+        if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            try s.enumDiagnostic(node, "expected type '{f}', found '{s}'", .{ diagnosticInt(expected), try s.containerName(e.key.file, e.key.index) });
+            try s.enumDeclarationNote(e, "enum declared here");
+        };
+        return error.TypeMismatch;
+    };
+    const n = try s.coercedInteger(value, null);
+    try s.discardComptimeArgument(start);
+    return n;
 }
 
 const SwitchLabels = struct {

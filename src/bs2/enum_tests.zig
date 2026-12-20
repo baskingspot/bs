@@ -332,6 +332,23 @@ test "an atomic exchange in a nested enum resolves its own name in the parent" {
     , "start", 5);
 }
 
+test "a backing integer cast in a local enum uses the method's container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = enum(u33) {
+        \\        a = 1, b = 42,
+        \\        fn copy(e: @This()) u8 {
+        \\            const again: @This() = @fromBackingInt(@backingInt(e));
+        \\            return @intCast(@backingInt(again));
+        \\        }
+        \\    };
+        \\    return E.copy(.b);
+        \\}
+    , "start", 42);
+}
+
 test "a switch arm converts the backing integer in the enum field's context" {
     var s = Session.init(gpa);
     defer s.deinit();

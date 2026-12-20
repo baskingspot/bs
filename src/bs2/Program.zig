@@ -9734,7 +9734,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature) try resolver.checkOpaqueResult(decl, info);
         if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature and decl.linkage == .@"export" and info.ret_ty_body.len != 0) {
             if (try p.vectorField(try p.result(info.ret_ty_body))) |field| {
-                if (!resolver.deferVectorAbi(.result)) return err;
+                if (!resolver.deferAbi(.result)) return err;
                 const v = field.vector;
                 break :result Result{ .array = .fixed(.{ .elem = try v.storageLane(), .len = v.len }) };
             }
@@ -10132,7 +10132,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value) return err;
             const i = ref.toIndex() orelse return err;
-            if (decl.linkage != .normal and !(decl.linkage == .@"export" and p.tag(i) == .vector_type and resolver.deferVectorAbi(.{ .parameter = index }))) return err;
+            if (decl.linkage == .@"export" and p.tag(i) == .decl_val) break :blk try resolver.deferredUnionParam(index, ref);
+            if (decl.linkage != .normal and !(decl.linkage == .@"export" and p.tag(i) == .vector_type and resolver.deferAbi(.{ .parameter = index }))) return err;
             if (!c_abi and p.tag(i) == .call) {
                 const call = try generic.directCall(p.zir, param_body[0 .. param_body.len - 1], ref, &.{});
                 break :blk .{ .scalar = switch (try resolver.computedResult(decl, call, &.{})) {
