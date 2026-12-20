@@ -4023,6 +4023,32 @@ test "for returns through the shortened buffer before restoring the slice" {
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "the last inner arm continues the outer loop without stepping its exhaustion path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn run(n: u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    outer: while (i < n) : (i += 1) {
+        \\        var j: u8 = 0;
+        \\        while (j < 2) : (j += 1) {
+        \\            if (i == 1) {
+        \\                sum += 2;
+        \\                continue;
+        \\            } else {
+        \\                sum += 3;
+        \\                continue :outer;
+        \\            }
+        \\        }
+        \\        sum += 10;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(3); }
+    , "start", 20);
+}
+
 test "nested loops seed fresh counters from each row and expand inline updates in order" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

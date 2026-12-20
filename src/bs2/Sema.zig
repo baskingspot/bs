@@ -48977,12 +48977,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const parent = enclosing.?;
         const taken = try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = 0 }, byte), byte);
         s.loop_continue = enclosing;
-        // Unlike a statement arm, this path shares the variable table
-        // with exhaustion. Keep writes from the parent's step off it.
-        var saved: [ir.max_loop_values]ir.Ref = undefined;
-        for (parent.carried, 0..) |current, j| saved[j] = current.*;
         try s.repeatFromArm(parent, if (target == parent.targets.exit) .exit else .advance, result);
-        for (parent.carried, 0..) |current, j| current.* = saved[j];
         try s.afterGuard(taken.runtime);
     }
     if (handler) |node| {
@@ -49449,7 +49444,17 @@ fn voidBreakOperand(s: *Sema, action: Inst.Index) !void {
 fn closedRepeat(s: *const Sema, header: ir.Ref) !ir.Ref {
     const last = s.blocks.items.len - 1;
     const exit = s.blocks.items[last].exit;
-    if (exit != .repeat or exit.repeat.target != header) return error.UnsupportedBody;
+    if (exit != .repeat) return error.UnsupportedBody;
+    if (exit.repeat.target != header) {
+        // The last arm can continue an enclosing loop. It still ends this
+        // loop's body, even though an earlier arm owns its back edge.
+        const current = s.loop_continue orelse return error.UnsupportedBody;
+        if (current.header != header) return error.UnsupportedBody;
+        var parent = current.parent;
+        while (parent) |loop| : (parent = loop.parent) {
+            if (loop.header == exit.repeat.target) break;
+        } else return error.UnsupportedBody;
+    }
     return @intCast(last);
 }
 
@@ -49482,7 +49487,13 @@ fn repeatFromArm(s: *Sema, loop: *const LoopHeader, action: enum { advance, exit
         },
     };
     if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
+    // An outer continue can share bindings with inner-loop exhaustion.
+    // Only the edge arguments should see writes from the step.
+    const stepped = if (edge == .advance and loop.step.len != 0) refs[0..loop.carried.len] else refs[0..0];
+    var saved: [ir.max_loop_values]ir.Ref = undefined;
+    for (stepped, 0..) |current, j| saved[j] = current.*;
     _ = try loop.repeat(s, refs[0..loop.carried.len], edge, result);
+    for (stepped, 0..) |current, j| current.* = saved[j];
 }
 
 fn loopCall(s: *Sema, inst: Inst.Index) !void {

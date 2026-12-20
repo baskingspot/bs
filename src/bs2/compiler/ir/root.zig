@@ -734,8 +734,8 @@ pub const Value = struct {
         va_arg_float: Ref,
         /// Block indices of the split and each arm's final jump, in branch order.
         merge: struct { branch: Ref, yes: Ref, no: Ref },
-        /// Entry supplies the initial values. Back is the last repeat, so
-        /// codegen can scan the whole loop for calls, including early edges. Guard
+        /// Entry supplies the initial values. Back is the body's last repeat,
+        /// even if it continues an outer loop, so codegen sees every call. Guard
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
         call: struct {
@@ -1397,7 +1397,20 @@ pub const Function = struct {
                     if (entry != .enter or i - f.start(index) >= entry.enter.len) return error.InvalidRef;
                     if (p.back <= index or p.back >= f.blocks.len) return error.InvalidRef;
                     const back = f.blocks[p.back].exit;
-                    if (back != .repeat or back.repeat.target != index or back.repeat.len != entry.enter.len) return error.InvalidRef;
+                    if (back != .repeat) return error.InvalidRef;
+                    if (back.repeat.target == index) {
+                        if (back.repeat.len != entry.enter.len) return error.InvalidRef;
+                    } else if (i == f.start(index)) {
+                        // The last arm transfers to an enclosing header. The
+                        // guard must skip exactly this body and another arm
+                        // must still supply this header's parameters.
+                        if (back.repeat.target >= index or p.guard < index or p.guard >= p.back) return error.InvalidRef;
+                        const guard = f.blocks[p.guard].exit;
+                        if (guard != .branch or guard.branch.no != p.back + 1) return error.InvalidRef;
+                        for (f.blocks[p.guard + 1 .. p.back]) |arm| {
+                            if (arm.exit == .repeat and arm.exit.repeat.target == index) break;
+                        } else return error.InvalidRef;
+                    }
                 },
                 .merge => |m| {
                     if (i < merged) continue;
