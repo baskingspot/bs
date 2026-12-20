@@ -62,6 +62,25 @@ test "a comptime record carries an imported file as a type alongside a ZON value
     try tests.checkFiles(&s, &.{ root, lib, n }, "probe", 22);
 }
 
+test "a returned type switch checks the selected void or integer result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn make(T: type) T {
+        \\    return switch (@typeInfo(T)) {
+        \\        .void =>
+    ;
+    const suffix =
+        \\        else => @compileError("unexpected type"),
+        \\    };
+        \\}
+        \\export fn start() u8 { make(void); return make(u8); }
+    ;
+    try tests.checkSource(&s, prefix ++ "{}, .int => 42," ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "42, .int => 42," ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "{}, .int => {}," ++ suffix, "start"));
+}
+
 test "anonymous factory result lays out sibling types with a computed field size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

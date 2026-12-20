@@ -69895,7 +69895,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
         if (stores.values.count() != 0) return error.UnsupportedBody;
         return s.endAggregateReturn(result);
     }
-    if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result == .plain_void or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         ref = returnOperand(p, ref);
     }
     const pending = s.early_returns.items.len;
@@ -70291,7 +70291,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (obj == .tagged_field and frozenTag(obj) == null) return s.returnTaggedSwitch(i, obj, result, node, depth);
                 }
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
+            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result.taggedPayload() != null or result == .single or result == .wide or result == .error_wide or result == .error_scalar or result == .plain_void or result == .error_void or result.slicePayload() != null or (result == .scalar and (result.scalar == .optional or hasExitProng(p.tree, node))))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     return s.returnSelection(i, sel, result, node, depth + 1);
@@ -94656,6 +94656,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const value = s.expression(cast.operand, depth + 1, to) catch |err| {
                 if (err == error.UnsupportedExpression and s.diagnostic == null) {
                     const site = d.pl_node.src_node.toAbsolute(s.baseline);
+                    if (cast.operand == .void_value) return s.typeDiagnostic(site, "expected type '{f}', found 'void'", .{diagnosticInt(to)}, &.{});
                     if (s.locals.get(cast.operand)) |local| {
                         if (local == .optional_literal) return s.typeDiagnostic(site, "expected type '{f}', found '?comptime_int'", .{diagnosticInt(to)}, &.{});
                         if (local == .integer_success) return s.typeDiagnostic(site, "expected type '{f}', found '{s}!comptime_int'", .{ diagnosticInt(to), try s.errorSetName(local.integer_success.set) }, &.{});
