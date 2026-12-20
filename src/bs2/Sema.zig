@@ -25988,6 +25988,11 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     }
     if (value != .union_value or value.union_value.ty != slot.ty) return error.TypeMismatch;
     const v = value.union_value;
+    if (v.payload.* == .record and v.payload.record.borrows_local) return error.UnsupportedUnionType;
+    try s.storeActiveUnion(slot, v);
+}
+
+fn storeActiveUnion(s: *Sema, slot: UnionSlot, v: UnionValue) anyerror!void {
     if (v.localSlice()) return error.UnsupportedBody;
     const offset = slot.storage.payload_offset;
     if (v.payload.* == .undef) {
@@ -26032,10 +26037,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
             .ptr = try s.fieldPtr(slot.ptr, offset),
             .storage = try s.unionStorage(nested.ty),
         }, v.payload.*),
-        .record => |r| {
-            if (r.borrows_local) return error.UnsupportedUnionType;
-            try s.copyRecordFields(try s.fieldPtr(slot.ptr, offset), r);
-        },
+        .record => |r| try s.copyRecordFields(try s.fieldPtr(slot.ptr, offset), r),
         .integer, .float, .boolean => {
             const scalar, const input = try s.localWord(v.payload.*);
             if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = input } } });
@@ -80206,6 +80208,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     const first_binding = s.bindings.items.len;
     try args.prepare(s, call, sig, false, null, depth);
     var frame: CallArguments = .{};
+    var local_union = false;
     for (0..sig.count) |index| {
         const span = try sig.place(&frame.layout, index);
         var op = args.operand(call, index, 0);
@@ -80217,6 +80220,22 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         }
         if (params.unions[index]) |u| {
             if (op.value != null) return error.UnsupportedSignature;
+            // An expanded parameter can lend a record snapshot to a callback
+            // only if every possible target leaves the borrow in this frame.
+            if (s.locals.get(op.ref)) |arg| if (arg == .union_value and arg.union_value.local_snapshot != null and arg.union_value.payload.* == .record) {
+                const v = arg.union_value;
+                if (v.ty != u.fields) return error.TypeMismatch;
+                if (sig.c_abi or sig.variadic or sig.passing[index] != .value or u.optional or v.address != null or
+                    s.query_depth != 0 or s.evaluation.depth != 0) return error.UnsupportedBody;
+                const result = sig.result.taggedPayload() orelse return error.UnsupportedUnionType;
+                if (result.has_slice or result.mayBorrowPointer()) return error.UnsupportedBody;
+                const slot = try s.unionSlot(u.fields, null);
+                try s.storeActiveUnion(slot, v);
+                frame.inputs[span.start] = slot.ptr;
+                frame.local.data = true;
+                local_union = true;
+                continue;
+            };
             const slot = try s.unionInput(call, op.ref, u, depth + 1);
             if (slot.borrows_local) return error.UnsupportedBody;
             frame.inputs[span.start] = slot.ptr;
@@ -80258,6 +80277,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
             } else return error.UnsupportedBody;
         }
     }
+    if (local_union) output.borrow.check = s.debugSite().?;
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) {
         try s.retention.calls_indirect.append(s.symbols, .{

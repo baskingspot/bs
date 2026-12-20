@@ -10376,6 +10376,45 @@ test "indirect calls return imported tagged unions through the success slot" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an indirect operation can read a local slice but cannot publish it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Request = struct { data: []u8, id: usize };
+        \\pub const Operation = union(enum) { read: Request, cancel };
+        \\pub const Result = union(enum) { count: usize, done };
+        \\pub const Cancelable = error{Canceled};
+        \\pub const Table = struct { operate: *const fn (?*anyopaque, Operation) Cancelable!Result };
+        \\pub fn dispatch(t: *const Table, op: Operation) Cancelable!Result {
+        \\    return t.operate(null, op);
+        \\}
+    ;
+    const head =
+        \\const api = @import("operation.zig");
+        \\fn operate(_: ?*anyopaque, op: api.Operation) api.Cancelable!api.Result {
+        \\    if (op == .cancel) return error.Canceled;
+    ;
+    const tail =
+        \\    return .{ .count = op.read.data.len + op.read.id };
+        \\}
+        \\export fn start() u8 {
+        \\    const t: api.Table = .{ .operate = operate };
+        \\    var data = [_]u8{ 2, 3, 4 };
+        \\    const r = api.dispatch(&t, .{ .read = .{ .data = &data, .id = 39 } }) catch return 1;
+        \\    if (r.count != 42) return 2;
+        \\    _ = api.dispatch(&t, .cancel) catch return 42;
+        \\    return 3;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "operation.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "var saved: []u8 = undefined;" ++ head ++ "saved = op.read.data;" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "a reified callback result distinguishes inner errors from outer cancellation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
