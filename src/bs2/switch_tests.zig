@@ -61,6 +61,26 @@ test "returned switch checks nested conditional addresses against the optional p
     try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
 }
 
+test "comptime enum switch selects runtime minima" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Unit = enum { small, large };
+        \\fn scale(n: u64, comptime unit: Unit) u8 {
+        \\    const labels = " abcdefgh";
+        \\    const value = switch (unit) {
+        \\        .small => @min(n / comptime divisor(), labels.len - 1),
+        \\        .large => @min(n / 10, labels.len - 1),
+        \\    };
+        \\    return @intCast(value);
+        \\}
+        \\fn divisor() comptime_int { return 9; }
+        \\export fn start() u8 {
+        \\    return 10 * scale(45, .small) + scale(45, .large);
+        \\}
+    , "start", 54);
+}
+
 test "a switch expression lends the surviving enum payload after an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

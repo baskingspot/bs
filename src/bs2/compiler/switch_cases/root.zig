@@ -1183,7 +1183,7 @@ const Reader = struct {
         return cast.tag == .as_node and r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand == i.toRef();
     }
 
-    fn selectResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, value: Inst.Ref) bool {
+    fn feedsResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, value: Inst.Ref) bool {
         var ref = initial;
         for (users) |user| {
             if (ref == value) return true;
@@ -1200,7 +1200,30 @@ const Reader = struct {
                 .bit_not => if (inst.data.un_node.operand == ref) {
                     ref = user.toRef();
                 },
-                .bit_and, .bit_or, .xor, .splat => {
+                .bit_and,
+                .bit_or,
+                .xor,
+                .splat,
+                .min,
+                .max,
+                .add,
+                .sub,
+                .mul,
+                .addwrap,
+                .subwrap,
+                .mulwrap,
+                .add_sat,
+                .sub_sat,
+                .mul_sat,
+                .div,
+                .div_exact,
+                .div_ceil,
+                .div_floor,
+                .div_trunc,
+                .mod_rem,
+                .mod,
+                .rem,
+                => {
                     const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
                     if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
                 },
@@ -1432,7 +1455,7 @@ const Reader = struct {
             .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call, .field_call => if (r.statementCall(i)) return error.UnsupportedExpression,
             .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
-                if (tag == .splat and r.selectResult(i.toRef(), body[next..], value)) continue;
+                if (tag == .splat and r.feedsResult(i.toRef(), body[next..], value)) continue;
                 if (tag == .vector_type) {
                     const bin = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
                     try r.vectorOperand(bin.lhs);
@@ -1579,7 +1602,7 @@ const Reader = struct {
                     .restore_err_ret_index, .int_from_error, .float_op_result_ty, .round_op_ty => {},
                     .round_op => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
-                    .select => if (!r.suppliesResult(i, body[next], value) and !r.selectResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
+                    .select => if (!r.suppliesResult(i, body[next], value) and !r.feedsResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
                     .closure_get => if (!r.suppliesResult(i, body[next], value)) {
                         if (union_init) |init| if (init.union_type == i.toRef()) continue;
                         const call = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
@@ -1594,7 +1617,7 @@ const Reader = struct {
             .block_comptime => {
                 if (value == i.toRef()) continue;
                 if (union_init) |init| if (init.union_type == i.toRef() or init.field_name == i.toRef()) continue;
-                if (r.selectResult(i.toRef(), body[next..], value)) continue;
+                if (r.feedsResult(i.toRef(), body[next..], value)) continue;
                 // The result must consume the block as a value or type operand.
                 var consumer = next;
                 while (consumer < body.len - 1) : (consumer += 1) {
