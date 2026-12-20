@@ -3732,6 +3732,24 @@ test "field type follows a factory's captured type through a type argument" {
     try tests.checkSource(&s, "const Value = union(enum) { none, n: u64 };" ++ head ++ "Value))); }", "start", 16);
 }
 
+test "field type resolves an alias in the declaring parent factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Child(comptime T: type) type { return @FieldType(T, "hash"); }
+        \\fn Table(comptime enabled: bool) type {
+        \\    return struct {
+        \\        const Hash = if (enabled) u32 else void;
+        \\        const Data = struct { hash: Hash };
+        \\        fn width() usize { return @sizeOf(Child(Data)); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(
+    ;
+    try tests.checkSource(&s, head ++ "true).width(); }", "start", 4);
+    try tests.checkSource(&s, head ++ "false).width(); }", "start", 0);
+}
+
 test "a computed mutable slice checks the identity of a tagged union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -9829,6 +9829,12 @@ const LayoutQuery = struct {
                 const body = member.payload.body orelse return error.UnsupportedExpression;
                 const ref_type = try program.scalarBody(body);
                 const slot = Program.generic.captureSlot(program.zir, ref_type.toIndex() orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
+                const capture = namespace.captures(&program.zir, owner.factory.owner)[slot].unwrap();
+                if (capture == .decl_val) {
+                    const parent = owner.factory.parent orelse return error.UnsupportedCapture;
+                    var resolver: NamedParams = .{ .sema = s, .file = owner.file, .enclosing = null };
+                    return .{ .ty = try resolver.factoryAlias(parent, program.zir.nullTerminatedString(capture.decl_val)) };
+                }
                 return switch (try owner.factory.capture(program, slot)) {
                     .type_arg => |ty| .{ .ty = ty },
                     .inline_union => |u| blk_union: {
