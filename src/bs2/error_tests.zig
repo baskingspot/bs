@@ -2077,6 +2077,32 @@ test "an inferred mutable record takes the successful try payload by value" {
     , "start", 42);
 }
 
+test "typed try resolves the constructor of a specialized factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = enum { big };
+        \\fn F(comptime T: type, comptime alignment: ?A) type {
+        \\    if (alignment) |_| @compileError("bad");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        val: T,
+        \\        fn init(n: T) error{Empty}!Self {
+        \\            if (n == 0) return error.Empty;
+        \\            return .{ .val = n };
+        \\        }
+        \\    };
+        \\}
+        \\fn read(n: u8) error{Empty}!u8 {
+        \\    var f: F(u8, null) = try .init(n);
+        \\    f.val += 1;
+        \\    return f.val;
+        \\}
+        \\export fn start() u8 { return (read(37) catch 0) + (read(0) catch 4); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "typed mutable try follows edits to the constructor's imported field" {
     var s = Session.init(gpa);
     defer s.deinit();
