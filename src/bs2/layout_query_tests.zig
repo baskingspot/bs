@@ -3392,6 +3392,43 @@ test "array assignment copies a specialized field without reading its undefined 
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "factory field unwraps an optional many pointer to sibling packed metadata" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = struct { table: @import("lib.zig").Table(struct { id: u32 }) };
+        \\fn read(state: *const State) u16 {
+        \\    return state.table.read(1);
+        \\}
+        \\export fn start() u16 {
+        \\    const words = [_]u16{ 5, 0x8123 };
+        \\    const addr = @intFromPtr(&words);
+        \\    const empty: usize = 0;
+        \\    return read(@ptrCast(&addr)) + read(@ptrCast(&empty));
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Meta = packed struct {
+        \\            tag: u15, used: bool,
+        \\            fn active(m: Meta) bool { return m.used; }
+        \\        };
+        \\        metadata: ?[*]const Meta = null,
+        \\        pub fn read(self: *const Self, i: usize) u16 {
+        \\            if (self.metadata == null) return @sizeOf(T);
+        \\            const m = self.metadata.? + i;
+        \\            return if (m[0].active()) m[0].tag else 0;
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 295);
+}
+
 test "factory field methods keep their inline struct argument and receiver access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
