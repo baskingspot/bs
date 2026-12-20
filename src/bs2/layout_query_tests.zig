@@ -128,6 +128,41 @@ test "fieldParentPtr follows a re-exported factory argument across edits" {
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
 }
 
+test "fieldParentPtr follows a sibling factory on a captured type in a union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("line.zig");
+        \\const Format = struct { pub const columns = 5; };
+        \\fn Page(comptime T: type) type {
+        \\    return union {
+        \\        const FormatType = T;
+        \\        const Row = lib.Line(FormatType);
+        \\        const count = Row.width;
+        \\        data: Data,
+        \\        const Data = extern struct { cells: [count]u8 };
+        \\    };
+        \\}
+        \\const Choice = union(enum) { page: Page(Format), empty };
+        \\const Leaf = struct { n: u8 };
+        \\const Parent = struct { choice: Choice, child: Leaf };
+        \\fn offset(child: *Leaf) usize {
+        \\    const parent: *Parent = @alignCast(@fieldParentPtr("child", child));
+        \\    return @intFromPtr(child) - @intFromPtr(parent);
+        \\}
+        \\export fn start() usize {
+        \\    var storage: [64]u8 = undefined;
+        \\    return offset(@ptrCast(&storage[32]));
+        \\}
+        },
+        .{ .path = "line.zig", .bytes = "pub fn Line(comptime F: type) type { return struct { pub const width = F.columns; }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[1].bytes = "pub fn Line(comptime F: type) type { return struct { pub const width = F.columns + 3; }; }";
+    try tests.checkFiles(&s, &files, "start", 9);
+}
+
 test "fieldParentPtr accounts for nested union factory captures and checks the child identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -15201,6 +15201,21 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
             name = try p.declName(ref);
             continue;
         }
+        // Resolve the argument in the enclosing specialization, before crossing
+        // into the imported factory's namespace. Only its member is demanded.
+        if (ref.toIndex()) |i| if (p.tag(i) == .field_call) {
+            if ((names.setPrefix(&p.zir, body, ref) catch return null).len != 1) return null;
+            const call = try names.setCall(&p.zir, i);
+            const arg = call.argument;
+            if (arg.len != 2 or try Program.generic.operand(p.zir, i, arg[1]) != arg[0].toRef()) return null;
+            if (p.tag(arg[0]) != .decl_val) return null;
+            const member = try outer.signatureMember(p, arg[0].toRef()) orelse return null;
+            const init_ref = try Program.Factory.memberInitializer(p, member) orelse return null;
+            const captured = try outer.capture(p, Program.generic.captureSlot(p.zir, init_ref) orelse return null);
+            if (captured != .inline_struct and captured != .record_type and captured != .type_arg and captured != .inline_enum) return error.TypeMismatch;
+            const target = try PointerLayout.bindFactory(s, file, walk.container, i, &walk.reached);
+            return .{ .file = target.file, .factory = try target.specialize(s, captured) };
+        };
         break .{ Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null, decl };
     } else return error.ExpressionTooDeep;
     // Field layout already bound every argument, including mixed type and
@@ -57896,7 +57911,8 @@ const PointerLayout = struct {
 
         fn specialize(target: BoundFactory, s: *Sema, arg: Program.Argument) !Program.Factory {
             const fixed: Program.Argument = if (target.callback) |cb| .{ .function = cb } else .null_enum;
-            const args = try Program.Argument.forCall(s.evaluation.symbols, &.{ arg, fixed });
+            const values = [_]Program.Argument{ arg, fixed };
+            const args = try Program.Argument.forCall(s.evaluation.symbols, values[0..target.params.len]);
             const factory: Program.Factory = .init(.{ .file = target.index }, target.owner, target.params, args);
             if (target.callback != null) try s.checkFactoryCaptures(target.file, factory);
             return factory;
