@@ -8053,6 +8053,12 @@ pub const Signature = struct {
                     !got.elem.same(expected.elem)) return error.TypeMismatch;
                 continue;
             }
+            if (ty == .type_of and sig.instance[ty.type_of] == .inferred_single) {
+                const expected = sig.instance[ty.type_of].inferred_single.ty;
+                if (expected.is_volatile or expected.allow_zero) return error.UnsupportedSignature;
+                try resolver.checkCallbackPointer(actual, i, expected.child, expected.writable, expected.alignment);
+                continue;
+            }
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_record) {
                 const expected = sig.instance[ty.type_of].inferred_record;
                 if (!expected.passing.isSingle()) return error.UnsupportedSignature;

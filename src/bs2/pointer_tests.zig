@@ -14926,6 +14926,29 @@ test "callback packed parameters retain their declaration and carrier" {
     }
 }
 
+test "callback binding checks inferred single pointer contexts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Failed};
+        \\fn apply(ctx: anytype, comptime Err: type, comptime cb: fn (@TypeOf(ctx)) Err!void) Err!void { return cb(ctx); }
+        \\fn increment(n: *usize) E!void { n.* += 1; }
+        \\export fn start() u8 {
+        \\    var n: usize = 16;
+        \\    apply(&n, E, increment) catch return 0;
+        \\    return @intCast(n);
+        \\}
+    , "start", 17);
+    const prefix =
+        \\fn bind(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) void) void { _ = cb; }
+        \\export fn start() u8 { const n: usize = 1; bind(&n, read); return 0; }
+        \\fn read(_:
+    ;
+    inline for (.{ "*usize", "*const isize", "usize" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ ") void {}", "start"));
+    }
+}
+
 test "callback binding accepts read-only views of mutable array contexts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
