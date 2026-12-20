@@ -32357,6 +32357,11 @@ fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) anyerror!void {
     }
     const fill = switch (seq.elem) {
         .scalar => |scalar| try s.scalarValue(scalar, operand, depth + 1),
+        .wide_integer => |int| blk: {
+            if (!int.ty.isWordPair()) return error.UnsupportedBody;
+            const value = try s.wideValue(operand, depth + 1, int.ty);
+            break :blk (try s.stackWide(value)).ptr;
+        },
         .vector => |v| blk: {
             const ptr = try s.stackSpace(try v.layout());
             try s.assignVector(try s.vectorSlots(ptr, v), operand, depth + 1);
@@ -32656,7 +32661,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     // comptime evaluation, even if its result never reaches a field.
     for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
         .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
-        .validate_ref_ty, .struct_init_empty_ref_result, .int, .negate, .float, .float128 => {},
+        .validate_ref_ty, .struct_init_empty_ref_result, .int, .int_big, .negate, .float, .float128 => {},
         .splat, .splat_op_result_ty, .as_node => {},
         .decl_val => if (inst.toRef() != literal.ty) return error.UnsupportedExpression,
         .extended => switch (owner.data(inst).extended.opcode) {
@@ -70514,6 +70519,17 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMemberType(obj.nominal_type, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
+    if (obj == .record_type) {
+        const ty = obj.record_type;
+        const record = ty.record;
+        if (record.factory) |factory| return s.factoryLiteral(&s.file.program, .{
+            .source = null,
+            .prefix = ty.symbol,
+            .owner = record.inst,
+            .factory = factory,
+            .factory_file = s.files.by_path.get(record.file).?,
+        }, name, 0);
+    }
     if (obj == .factory) {
         const file = obj.factory.factory_file.?;
         const f = obj.factory.factory.?;

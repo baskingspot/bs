@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a type parameter reads a factory record literal with array fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Words(comptime T: type, comptime n: usize) type {
+        \\    return extern struct {
+        \\        const Self = @This();
+        \\        items: [n]T,
+        \\        pub const filled: Self = .{ .items = @splat(
+    ;
+    const read =
+        \\) };
+        \\    };
+        \\}
+        \\fn read(comptime W: type) u8 {
+        \\    var w = W.filled;
+        \\    _ = &w;
+        \\    return
+    ;
+    const start = "; } export fn start() u8 { return read(Words(";
+    try tests.checkSource(&s, source ++ "7" ++ read ++ " w.items[1]" ++ start ++ "u8, 2)); }", "start", 7);
+    try tests.checkSource(&s, source ++ "0x2a_00000000_00000007" ++ read ++ " @intCast(w.items[1] >> 64)" ++ start ++ "u128, 2)); }", "start", 42);
+    try tests.checkSource(&s, source ++ "0" ++ read ++ " w.items.len" ++ start ++ "u128, 0)); }", "start", 0);
+}
+
 test "method result follows a sibling factory's type member across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
