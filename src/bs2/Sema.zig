@@ -22889,6 +22889,10 @@ pub const NamedParams = struct {
     }
 
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
+        if (!optional and ty.tag.isWordPair()) {
+            params.result = ty;
+            return .{ .wide = ty.tag };
+        }
         const tag = try ty.runtimeTag();
         params.result = ty;
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = tag } } else .{ .integer = tag } };
@@ -69774,6 +69778,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.returnPacked(result, bits);
     }
     if (s.return_enum) |ty| {
+        if (result == .wide) {
+            const value = try s.enumValue(node, ty, try s.infer(ref, depth + 1, null));
+            return s.returnPair(value.wide_enum.bits);
+        }
         const payload = if (result == .error_scalar) result.error_scalar.payload else result.scalar;
         if (payload == .optional) {
             const value = try s.infer(ref, depth + 1, null);
@@ -75240,6 +75248,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .extended_float) return .{ .extended_float = result.extended_float };
     if (result == .optional_literal) return .{ .optional_literal = result.optional_literal };
     if (result == .enum_value) return .{ .enum_value = result.enum_value };
+    if (result == .wide_enum) return .{ .wide_enum = result.wide_enum };
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
     if (call.undefined_result) return .{ .undef = if (call.ty == .single) call.ty.single.typeValue() else try scalarTypeValue(call.ty.scalar) };
@@ -76914,6 +76923,7 @@ const CallResult = union(enum) {
     frozen_enums: @FieldType(Local, "frozen_enums"),
     tag_array: @FieldType(Local, "tag_array"),
     enum_value: EnumValue,
+    wide_enum: @FieldType(Local, "wide_enum"),
     optional_enum: EnumValue,
     null_value,
     undefined_value,
@@ -76954,6 +76964,10 @@ const CallResult = union(enum) {
     }
 
     fn enumResult(s: *Sema, ty: *const Enum, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
+        if (result == .wide) {
+            const pair = try s.wideResult(.{ .ty = result, .value = ref, .result_ptr = ptr });
+            return .{ .wide_enum = .{ .ty = ty, .bits = pair.wide } };
+        }
         const value: EnumValue = .{ .ty = ty, .ref = ref };
         if (result.wideOptional()) return .{ .inline_optional = .{ .indirect_optional_enum = .{
             .payload = value,

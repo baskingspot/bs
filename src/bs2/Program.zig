@@ -9514,6 +9514,7 @@ pub const Signature = struct {
         if (spec.optional_payload and spec.result == .parameter) return error.UnsupportedSignature;
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
             if (spec.optional_payload) return error.UnsupportedSignature;
+            if (spec.wrapper == .fallible and e.tag.isWordPair()) return error.UnsupportedSignature;
             const payload = try resolver.enumResult(e, spec.wrapper == .optional);
             sig.result = if (spec.wrapper == .fallible) try Result.errorScalar(payload.scalar, set) else payload;
             return;

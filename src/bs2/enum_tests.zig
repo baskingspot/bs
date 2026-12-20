@@ -2938,10 +2938,13 @@ test "enum rules: wide tags compare both words and preserve signedness" {
     , "start", 42);
 }
 
-test "generic arguments keep wide enum identity and both words" {
+test "generic arguments and results keep wide enum identity and both words" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn make(comptime T: type, tag: u128) T {
+        \\    return @fromBackingInt(tag);
+        \\}
         \\fn same(a: anytype, b: anytype) bool {
         \\    return compare(@TypeOf(a, b), a, b);
         \\}
@@ -2954,7 +2957,7 @@ test "generic arguments keep wide enum identity and both words" {
         \\}
         \\export fn start() u8 {
         \\    const E = enum(u128) { a, b, _ };
-        \\    var x: E = @fromBackingInt(0x80000000000000000000000000000001);
+        \\    var x = make(E, 0x80000000000000000000000000000001);
         \\    if (same(x, E.b)) return 1;
         \\    const y = x;
         \\    if (!same(x, y)) return 2;
