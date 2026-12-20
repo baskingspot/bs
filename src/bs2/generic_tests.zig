@@ -4523,6 +4523,22 @@ test "dependent comptime defaults distinguish false and zero from absence" {
     , "start"));
 }
 
+test "dependent comptime defaults distinguish absent from present null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn classify(comptime T: type, comptime x: ?T) u32 {
+        \\    if (x) |v| return v orelse 7;
+        \\    return 2;
+        \\}
+        \\export fn start() u32 {
+        \\    if (classify(?u32, null) != 2) return 1;
+        \\    if (classify(?u32, @as(?u32, null)) != 7) return 3;
+        \\    return classify(?u32, 42);
+        \\}
+    , "start", 42);
+}
+
 test "dependent comptime slice defaults preserve empty strings" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

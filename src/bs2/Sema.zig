@@ -69917,6 +69917,16 @@ const ArgumentBinding = struct {
                 if (s.knownInt(.typed(usize_type, seq.ptr)) != 0) _ = try s.knownStorage(seq);
                 break :blk try named.inlineLocal(index, .{ .optional_slice = seq });
             }
+            if (ty == .optional) {
+                const input = try s.bindingValue(arg, depth + 1);
+                if (input == .null_value) break :blk try named.inlineLocal(index, .null_value);
+                const inner: Local.Optional = if (ty.optional.scalar().storage() == .qword)
+                    try s.splitOptionalOperand(ty.optional, input)
+                else
+                    .{ .ty = ty.optional, .ref = try s.optionalOperand(ty.optional, input) };
+                _ = try s.optionalBits(inner);
+                break :blk try named.inlineLocal(index, try s.presentValue(.{ .optional = inner }));
+            }
             const payload = try Program.Payload.fromScalar(try ty.scalar());
             const value = try s.optionalValue(payload, arg, depth + 1);
             _ = try s.optionalBits(value);
