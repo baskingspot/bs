@@ -9231,6 +9231,10 @@ const LayoutQuery = struct {
         return .{ .layout = .{ .size = int.abiSize(&target), .alignment = int.abiAlignment(&target) }, .bits = bits };
     }
 
+    fn wideElement(q: LayoutQuery, int: Int) Program.Element {
+        return .{ .wide_integer = .{ .ty = int, .layout = q.integerShape(int.bits()).layout } };
+    }
+
     fn length(q: LayoutQuery, operand: Inst.Ref, depth: u32) !u64 {
         const p = &q.file.program;
         const ref = try p.typeOperand(operand);
@@ -9407,10 +9411,7 @@ const LayoutQuery = struct {
                     return .{ .record_row = .{ .record = elem.record, .len = row.len } };
                 }
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
-                if (ty == .layout_int and rows == null) return .{ .wide_integer = .{
-                    .ty = ty.layout_int,
-                    .layout = q.integerShape(ty.layout_int.bits()).layout,
-                } };
+                if (ty == .layout_int and rows == null) return q.wideElement(ty.layout_int);
                 if (ty == .single_pointer and (!ty.single_pointer.optional or ty.single_pointer.child == .scalar))
                     return .{ .address = try ty.single_pointer.addressElement() };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
@@ -16701,7 +16702,10 @@ const NamedParams = struct {
             if (i != null and p.tag(i.?) == .decl_val and try names.lookup(&p.zir, &p.decls, walk.container, try p.declName(array.elem_type)) == .file) {
                 if (try params.packedElement(array.elem_type)) |packed_elem| break :blk packed_elem;
             }
-            const scalar = try (try query.resolveType(array.elem_type, 0)).scalar();
+            const element_type = try query.resolveType(array.elem_type, 0);
+            if (element_type == .layout_int and element_type.layout_int.bits() == 128)
+                break :blk query.wideElement(element_type.layout_int);
+            const scalar = try element_type.scalar();
             if (scalar != .integer or scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         };

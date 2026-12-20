@@ -552,6 +552,26 @@ test "array fields follow sibling scalar aliases across edits" {
     try tests.checkSource(&s, prefix ++ " u64" ++ suffix, "start", 248);
 }
 
+test "a factory array uses the full stride of a captured wide integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Words(comptime T: type, comptime bits: usize) type {
+        \\    return extern struct {
+        \\        const Mask = T;
+        \\        const width = @bitSizeOf(Mask);
+        \\        const count = (bits + width - 1) / width;
+        \\        masks: [count]Mask,
+        \\    };
+        \\}
+        \\fn size(comptime Set: type) usize { return @sizeOf(Set); }
+        \\export fn start() usize { return size(Words(
+    ;
+    try tests.checkSource(&s, prefix ++ "u64, 129)); }", "start", 24);
+    try tests.checkSource(&s, prefix ++ "u128, 129)); }", "start", 32);
+    try tests.checkSource(&s, prefix ++ "u128, 0)); }", "start", 0);
+}
+
 test "a non-type sibling array element fails only when the layout is needed" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
