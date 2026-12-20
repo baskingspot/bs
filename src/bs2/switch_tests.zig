@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop switch captures the payload and tag of a grouped union slice element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { skip, add: u8, sub: u8 };
+        \\const View = struct { items: []Item };
+        \\fn sum(buf: []u8) u8 {
+        \\    const items: []Item = @ptrCast(buf);
+        \\    items[0] = .{ .add = 47 };
+        \\    items[1] = .{ .skip = {} };
+        \\    items[2] = .{ .sub = 5 };
+        \\    const v = View{ .items = items };
+        \\    return read(&v);
+        \\}
+        \\fn read(v: *const View) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: usize = 0;
+        \\    while (i < v.items.len) : (i += 1) {
+        \\        switch (v.items[i]) {
+        \\            .skip => continue,
+        \\            .add, .sub => |n, tag| {
+        \\                if (tag == .add) total += n else total -= n;
+        \\            },
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [6]u8 = undefined;
+        \\    return sum(&buf);
+        \\}
+    , "start", 42);
+}
+
 test "a union switch selects a static record pointer for a returned field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

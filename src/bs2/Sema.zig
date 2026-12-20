@@ -97995,6 +97995,7 @@ fn runtimeStatementSwitch(s: *Sema, i: Inst.Index, node: Ast.Node.Index, result:
         };
         if (input == .tagged_field) return s.taggedStatement(i, input, result, node, depth);
         temporary = try s.bindSwitchSnapshot(block, input);
+        if (temporary != null and tail == null) return s.dispatchUnion(i, node, input.union_slot, depth);
         break :blk try s.typedSwitch(i, depth, mode, input);
     };
     // Tagged fields join their live prongs above and reach the tail once.
