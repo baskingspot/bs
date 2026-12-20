@@ -73,6 +73,33 @@ test "const record pointers in arguments borrow a mutable local without copying 
     , "start", 42);
 }
 
+test "returning a record after a helper call rechecks which local address the helper saves" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const Choice = union(enum) { empty, value: *const Item };
+        \\const Result = struct { choice: Choice = .empty, n: u8 = 0 };
+        \\fn parse(n: u8) Result {
+        \\    var i: Item = .{ .n = n };
+        \\    var r: Result = .{};
+        \\    update(&r, &i);
+        \\    return r;
+        \\}
+        \\export fn start() u8 { return parse(42).n; }
+        \\fn update(r: *Result, i: *Item) void { r.n = i.n;
+    ;
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    const escape = head ++ "r.choice = .{ .value = i }; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try testing.expectEqual(8, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+}
+
 test "publishing a nested counter does not publish the neighboring slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
