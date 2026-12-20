@@ -14864,6 +14864,61 @@ test "a writable argument alone does not establish an initialized value" {
     try testing.expectError(error.Uninitialized, s.begin(source ++ "set(&status); status = undefined;" ++ read, "start"));
 }
 
+test "try defines a scalar output only on success and only with a definite store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn write(T: type, fail: bool, out: *T) error{Bad}!void {
+        \\    if (fail) return error.Bad;
+    ;
+    const tail =
+        \\}
+        \\fn forward(T: type, out: *T, fail: bool) error{Bad}!void {
+        \\    try write(T, fail, out);
+        \\}
+        \\fn read(T: type, fail: bool) error{Bad}!T {
+        \\    var value: T = undefined;
+        \\    try forward(T, &value, fail);
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(u8, false) catch return 1;
+        \\    const b = read(u8, true) catch 7;
+        \\    return a + b;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "out.* = 35;" ++ tail, "start", 42);
+    inline for (.{ "_ = out;", "if (fail) out.* = 35;", "out.* = undefined;", "out.* = 35; out.* = undefined;", "out.* = out.* + 1;" }) |body|
+        try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
+}
+
+test "a failed try never defines the output for a catch or an errdefer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn number(fail: bool) error{Bad}!u16 {
+        \\    if (fail) return error.Bad;
+        \\    return 513;
+        \\}
+        \\fn fill(out: *u16, fail: bool) error{Bad}!void { out.* = try number(fail); }
+        \\fn read(fail: bool) error{Bad}!u16 {
+        \\    var v: u16 = undefined;
+    ;
+    const tail =
+        \\    return v;
+        \\}
+        \\export fn start() u16 { return read(false) catch 0; }
+    ;
+    try tests.checkSource(&s, head ++ "try fill(&v, fail);" ++ tail, "start", 513);
+    inline for (.{
+        "fill(&v, fail) catch {};",
+        "errdefer if (v == 0) unreachable; try fill(&v, fail);",
+        "try fill(&v, fail); v = undefined;",
+        "if (fail) try fill(&v, fail);",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+}
+
 test "scalar reads after byte slice calls observe only bytes actually written" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

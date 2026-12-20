@@ -1547,6 +1547,27 @@ const Snapshot = struct {
         return true;
     }
 
+    fn writesOutput(s: *const Snapshot, first: TextReloc, slot: u8, width: ir.Width) bool {
+        var edge = first;
+        var input = slot;
+        for (0..s.units.count()) |_| {
+            if (edge.kind != .call) return false;
+            const callee = s.units.getPtr(edge.target) orelse return false;
+            for (callee.retention.outputs) |output| {
+                if (output.slot != input) continue;
+                switch (output.source) {
+                    .store => |size| return size == width,
+                    .forward => |forward| {
+                        edge = callee.relocations[forward.binding];
+                        input = forward.slot;
+                    },
+                }
+                break;
+            } else return false;
+        }
+        return false;
+    }
+
     fn blockingWait(s: *const Snapshot, caller: *const Unit, wait: u32, decoder: u32) bool {
         const decode = s.units.getPtr(caller.relocations[decoder].target) orelse return false;
         const wrapper = s.units.getPtr(caller.relocations[wait].target) orelse return false;
@@ -1795,6 +1816,10 @@ const Snapshot = struct {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
                 if (dep.require_managed) |site| if (s.resultStorage(r) != .managed) return s.rejectRetention(session, name, site);
+                if (dep.require_output) |proof| if (!s.writesOutput(r, proof.slot, proof.width)) {
+                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
+                    return error.Uninitialized;
+                };
                 if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;

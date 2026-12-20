@@ -2000,6 +2000,7 @@ pub const Retention = struct {
     hidden_result: ?u8,
     linux_body: linux_calls.Body,
     require_wait: ?linux_calls.Requirement,
+    outputs: []const call_borrow.Output = &.{},
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
     aligned_output: ?Location = null,
@@ -2074,6 +2075,7 @@ pub const Retention = struct {
 
     pub fn clone(r: *const Retention, arena: Allocator) !Retention {
         var out = r.*;
+        out.outputs = try arena.dupe(call_borrow.Output, r.outputs);
         out.loan_roots = try r.loan_roots.clone(arena);
         out.calls_indirect = try r.calls_indirect.clone(arena);
         out.callback_casts = try r.callback_casts.clone(arena);
@@ -2128,6 +2130,7 @@ pub const Dependency = struct {
     receiver_factory: ?u32 = null,
     require_external: ?struct { site: Location, args: call_borrow.Words } = null,
     require_managed: ?Location = null,
+    require_output: ?struct { slot: u8, width: ir.Width, site: Location } = null,
     require_reads: ?Reads = null,
     receiver_loan: ?*const call_borrow.Receiver.Loan = null,
     table_loan: ?TableLoan = null,
@@ -2171,6 +2174,7 @@ pub const Binding = struct {
     scratch: ?Table = null,
     receiver_arg: ?ir.Ref = null,
     call_ref: ?ir.Ref = null,
+    try_split: ?ir.Ref = null,
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
@@ -7368,6 +7372,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var handles: call_borrow.Inputs = .empty;
     var allocators: call_borrow.Inputs = .empty;
     var loans: call_borrow.Inputs = .empty;
+    var writable_outputs: call_borrow.Inputs = .empty;
     var context_receiver = false;
     var private_role: ?call_borrow.PrivateCopy.Role = null;
     var tables: call_borrow.Inputs = .empty;
@@ -7432,6 +7437,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             erased.set(index);
             continue;
         }
+        if (info.signature.result == .error_void and ty.passing == .writable and ty.elem == .scalar) writable_outputs.set(slot);
         if (ty.elem == .record or ty.elem == .incomplete) check_unused = true;
         if (slot == 0 and ty.passing.isSingle()) {
             context_receiver = true;
@@ -7593,6 +7599,8 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
     var input = try s.functionBody(info.body, result);
     if (deferred_abi) |slot| return s.signatureFailure(s.caller, slot, error.UnsupportedSignature);
     if (inputs == null and !info.signature.variadic and !info.signature.c_abi) {
+        if (writable_outputs.count() != 0)
+            s.retention.outputs = try call_borrow.Output.analyze(s.arena, s.symbols, input, s.bindings.items, writable_outputs);
         s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
@@ -48421,6 +48429,29 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
     return .{ .ty = ty, .ref = ref, .comptime_depth = s.runtime_depth };
 }
 
+// Only the continuation of a direct try can use the callee's success
+// contract. Demand it at the read, not when taking an address.
+fn triedOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
+    if (s.evaluation.depth != 0 or s.query_depth != 0 or s.in_loop) return null;
+    var it = std.mem.reverseIterator(s.bindings.items);
+    while (it.nextPtr()) |binding| {
+        const split = binding.try_split orelse continue;
+        if (s.blocks.items[split].exit.branch.no != s.blocks.items.len) continue;
+        if (binding.dependency.kind.call.result != .error_void) continue;
+        const ref = binding.call_ref.?;
+        const c = s.values.items[ref].kind.call;
+        const args = s.arguments.items[c.start..][0..c.len];
+        const output = std.mem.findScalar(ir.Ref, args, slot) orelse continue;
+        if (std.mem.countScalar(ir.Ref, args, slot) != 1) return null;
+        for (s.values.items[s.blocks.getLast().end..]) |v| switch (v.kind) {
+            .constant, .load, .binary, .copy, .widen, .widen_signed, .narrow => {},
+            else => return null,
+        };
+        return .{ .binding = binding, .slot = @intCast(output) };
+    }
+    return null;
+}
+
 fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     const binding = s.locals.get(ptr) orelse if (s.outer) |outer| outer.locals.get(ptr) else null;
     if (binding) |local| {
@@ -48475,6 +48506,12 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         }
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
+            if (s.triedOutput(slot)) |output| {
+                const required = &output.binding.dependency.require_output;
+                if (required.* != null and required.*.?.slot != output.slot) return error.Uninitialized;
+                required.* = .{ .slot = output.slot, .width = current.ty.storage(), .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+                return s.loadScalar(slot, current.ty);
+            }
             // Defer one possible status read until the full CFG (including
             // back edges and all address uses) is available. Never set ref.
             if (s.status_read == null and s.evaluation.depth == 0 and s.query_depth == 0 and current.ty.integer.bits() == 32 and
@@ -55634,6 +55671,9 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         }
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
+        if (s.inline_depth == 0 and s.query_depth == 0 and s.evaluation.depth == 0) {
+            if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
+        }
     }
     if (use == .statement and call.ty.hasErrorPayload()) return s.ignoredPayload(node, call);
     if (use == .payload and call.ty == .error_record and call.ty.error_record.wrapper == .optional and result != null and result.? == .error_record) {
@@ -64173,7 +64213,8 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
-            if (s.query_depth == 0 and v.ref == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger())
+            if (s.query_depth == 0 and v.ref == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
+                (v.uninitialized_slot == null or s.triedOutput(v.uninitialized_slot.?) == null))
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };

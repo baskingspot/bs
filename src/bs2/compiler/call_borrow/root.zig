@@ -1110,6 +1110,73 @@ pub fn readAddresses(f: ir.Function) Inputs {
     return scanInputs(f, .address, null);
 }
 
+// Only direct stores and a single forwarded try may touch an output.
+// Propagate missing stores down both arms, excluding error returns. A
+// forwarded store remains conditional on the current callee's proof.
+pub const Output = struct {
+    slot: u8,
+    source: union(enum) { store: ir.Width, forward: struct { binding: u32, slot: u8 } },
+
+    pub fn analyze(scratch: Allocator, arena: Allocator, f: ir.Function, bindings: anytype, writable: Inputs) ![]const Output {
+        var candidates = writable.intersectWith(scanInputs(f, .output, null));
+        if (candidates.count() == 0) return &.{};
+        var sources: [ir.max_arguments]?Output = @splat(null);
+        const missing = try scratch.alloc(Inputs, f.blocks.len);
+        @memset(missing, .empty);
+        missing[0] = candidates;
+        const tried = try scratch.alloc(?u32, f.blocks.len);
+        @memset(tried, null);
+        for (bindings, 0..) |*binding, i| if (binding.try_split) |split| {
+            tried[split] = @intCast(i);
+        };
+        var first: ir.Ref = 0;
+        for (f.blocks, 0..) |block, i| {
+            var pending = missing[i];
+            for (f.values[first..block.end], first..) |v, index| switch (v.kind) {
+                .store => |store| {
+                    const ptr = f.values[store.ptr].kind;
+                    if (ptr != .parameter or store.offset != 0) continue;
+                    const slot = ptr.parameter;
+                    if (sources[slot]) |old| if (old.source != .store or old.source.store != v.width) candidates.unset(slot);
+                    sources[slot] = .{ .slot = slot, .source = .{ .store = v.width } };
+                    pending.unset(slot);
+                },
+                .call => |c| for (f.arguments[c.start..][0..c.len], 0..) |arg, dest| {
+                    const ptr = f.values[arg].kind;
+                    if (ptr != .parameter or !candidates.isSet(ptr.parameter)) continue;
+                    const slot = ptr.parameter;
+                    const binding = tried[i];
+                    if (sources[slot] != null or binding == null or bindings[binding.?].call_ref != @as(ir.Ref, @intCast(index))) {
+                        candidates.unset(slot);
+                        continue;
+                    }
+                    sources[slot] = .{ .slot = slot, .source = .{ .forward = .{ .binding = binding.?, .slot = @intCast(dest) } } };
+                    pending.unset(slot);
+                },
+                else => {},
+            };
+            first = block.end;
+            switch (block.exit) {
+                .ret => |ref| {
+                    const status = f.values[ref].kind;
+                    if (status != .constant or status.constant == 0) candidates = candidates.differenceWith(pending);
+                },
+                .branch => |b| {
+                    missing[b.no].setUnion(pending);
+                    if (tried[i] == null) missing[b.yes].setUnion(pending);
+                },
+                .jump => |j| missing[j.target].setUnion(pending),
+                .trap => {},
+                .enter, .repeat => return &.{},
+            }
+        }
+        var outputs: std.ArrayList(Output) = .empty;
+        var slots = candidates.iterator(.{});
+        while (slots.next()) |slot| if (sources[slot]) |source| try outputs.append(arena, source);
+        return outputs.items;
+    }
+};
+
 // A borrowed address can be split and forwarded more than once. Keep the
 // binding and destination slot for every occurrence, not the old body.
 pub const Loans = struct {
@@ -1560,10 +1627,14 @@ pub const Receiver = struct {
     }
 };
 
-const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory, table, receiver, address_loan, exact_loan };
+const Scan = enum { unused, output, bytes, scalar, record, handle, context, address, forward, factory, table, receiver, address_loan, exact_loan };
 
 fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
-    const mode = if (purpose == .address_loan or purpose == .exact_loan) Scan.address else purpose;
+    const mode = switch (purpose) {
+        .address_loan, .exact_loan => Scan.address,
+        .output => Scan.unused,
+        else => purpose,
+    };
     const expanded = @TypeOf(f) == Expansion;
     var scan = if (expanded)
         ExpandedScan{ .inputs = f.inputs, .unused = f.required, .first = f.first, .values = if (mode == .address) f.values else &.{} }
@@ -1575,7 +1646,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         .constant, .alloc, .data, .merge, .loop_param => {},
         .return_address => if (mode != .handle and mode != .context and mode != .receiver and purpose != .address_loan) return .empty,
         .poison => |p| {
-            if (mode != .handle and mode != .context and mode != .receiver and mode != .address) return .empty;
+            if (mode != .handle and mode != .context and mode != .receiver and mode != .address and purpose != .output) return .empty;
             // Poison yields its destination. An expansion can defer a direct
             // input to uses of that result, just as for a single offset.
             if (!expanded or mode != .address or p.dst >= f.first) scan.use(p.dst);
@@ -1615,7 +1686,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
             if (c.target) |target| scan.use(target);
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
                 if (mode == .receiver and slot == 0 and arg == f.inputs[0]) continue;
-                if ((mode == .handle or mode == .table or (purpose == .exact_loan and !c.variadic)) and c.target == null and f.values[arg].kind == .parameter) continue;
+                if ((mode == .handle or mode == .table or ((purpose == .exact_loan or purpose == .output) and !c.variadic)) and c.target == null and f.values[arg].kind == .parameter) continue;
                 if (purpose == .address_loan and c.target == null and !c.variadic and Loans.source(scan, arg) != null) continue;
                 if (mode == .handle and slot == 0 and Handles.dispatch(f, @intCast(index)) != null) continue;
                 if (mode == .context and slot == 0 and c.target == null and Handles.contextArg(f.values, arg)) continue;
@@ -1638,7 +1709,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         .store => |s| {
             // A store yields the stored word, never its destination. Unlike
             // copy_bytes, it cannot expose the destination through its result.
-            const through = mode == .context or (!expanded and mode == .address and purpose != .exact_loan) or (bytes != null and v.width == .byte);
+            const through = purpose == .output or mode == .context or (!expanded and mode == .address and purpose != .exact_loan) or (bytes != null and v.width == .byte);
             if (!through and !(mode == .receiver and s.offset >= 8)) scan.use(s.ptr);
             scan.use(s.value);
         },
@@ -1654,7 +1725,7 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
             if (!expanded and mode == .address and (b.op == .sub_sat or b.op == .bit_or)) continue;
             if (expanded) {
                 if (mode != .address or b.op != .add or b.lhs >= f.first) scan.use(b.lhs);
-            } else if (scan.derivedInput(v) == null) scan.use(b.lhs);
+            } else if (purpose == .output or scan.derivedInput(v) == null) scan.use(b.lhs);
             scan.use(b.rhs);
         },
         // The bound can trap but only the index flows to the result.
