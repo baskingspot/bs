@@ -4915,6 +4915,29 @@ test "type queries discard their addresses before comptime reads through offset 
     , "main", 7);
 }
 
+test "comptime array arms resolve constructors from the slice parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const items =
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn make(n: u8) Item { return .{ .n = n }; }
+        \\};
+        \\fn read(xs: []const Item) u8 { return xs[1].n; }
+        \\
+    ;
+    try tests.checkSource(&s, items ++
+        \\fn pick(b: bool) u8 {
+        \\    return read(if (b) comptime &.{ .make(1), .make(13) } else comptime &.{ .make(2), .make(29) });
+        \\}
+        \\export fn start() u8 { return pick(false) - pick(true); }
+    , "start", 16);
+    try testing.expectError(error.RuntimeArgument, s.begin(items ++
+        \\fn pick(n: u8) u8 { return read(comptime &.{ .make(1), .make(n) }); }
+        \\export fn start() u8 { return pick(13); }
+    , "start"));
+}
+
 test "anonymous array references give casts their element type and retain only constant storage" {
     var s = Session.init(gpa);
     defer s.deinit();

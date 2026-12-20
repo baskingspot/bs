@@ -88708,12 +88708,16 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
             .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type => {},
             .int, .as_node, .int_cast, .truncate => {},
+            .dbg_stmt, .decl_literal_no_coerce, .call => {},
             else => break :blk i,
         };
         break :blk literal;
     } else i;
     if (try aggregate.referenceOperands(&p.zir, initializer)) |operands| {
         if (target.passing.isC()) return error.TypeMismatch;
+        const previous = s.comptime_argument;
+        defer s.comptime_argument = previous;
+        if (initializer != i) s.comptime_argument = true;
         const seq = (try s.immutableArray(.literal(target.elem, operands, target.sentinel()), depth)).sequence;
         if (initializer != i) _ = try s.knownStorage(seq);
         return arrayAddress(seq);
