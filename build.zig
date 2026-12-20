@@ -305,6 +305,22 @@ pub fn build(b: *std.Build) void {
     for (driver.import_table.keys(), driver.import_table.values()) |name, dep| {
         session_tests.addImport(name, if (dep == bs2) session_tests else dep);
     }
+    const focus = b.step("test-bs2-session", "Run named session tests matching -Dfilter (repeatable)");
+    if (b.option([]const []const u8, "filter", "Test name substring for test-bs2-session")) |filters| {
+        const root = b.createModule(.{
+            .root_source_file = b.path("src/bs2/session_focus.zig"),
+            .target = target,
+            .optimize = .debug,
+        });
+        for (session_tests.import_table.keys(), session_tests.import_table.values()) |name, dep| {
+            root.addImport(name, if (dep == session_tests) root else dep);
+        }
+        const selection = b.addOptions();
+        selection.addOption([]const []const u8, "filters", filters);
+        root.addOptions("selection", selection);
+        const run = b.addRunArtifact(b.addTest(.{ .name = "session_focus", .root_module = root, .filters = filters }));
+        focus.dependOn(&run.step);
+    } else focus.dependOn(&b.addFail("Pass -Dfilter='test name substring'").step);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
