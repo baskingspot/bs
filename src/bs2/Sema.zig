@@ -3452,9 +3452,15 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
             .block => {
-                // A discarded orelse checks the result inside each arm.
+                // A discarded catch or orelse checks the result inside each arm.
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-                if (tree.nodeTag(node) != .@"orelse" or count >= statements.len or discardRhs(tree, statements[count]) != node) continue;
+                if (count >= statements.len or discardRhs(tree, statements[count]) != node) continue;
+                if (tree.nodeTag(node) == .@"catch" and !isCapture(tree, node)) {
+                    if (try s.catchStatement(i, null, depth, .discard)) return true;
+                    count += 1;
+                    continue;
+                }
+                if (tree.nodeTag(node) != .@"orelse") continue;
                 const cond = try p.conditional(i);
                 const edge = try s.conditionBranch(i, cond.condition, depth);
                 if (edge == .runtime) return error.RuntimeArgument;

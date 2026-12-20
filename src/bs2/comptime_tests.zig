@@ -28,6 +28,22 @@ test "comptime range uses the final mutable bound" {
     , "start", 84);
 }
 
+test "discarded catch unreachable in a comptime block performs the call once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn set(n: *u8, fail: bool) error{Bad}!u8 { n.* += 3; if (fail) return error.Bad; return 1; }
+        \\inline fn value() u8 {
+        \\    comptime {
+        \\        var n: u8 = 11;
+        \\        _ = set(&n, false) catch unreachable;
+        \\        return n;
+        \\    }
+        \\}
+        \\export fn start() u8 { return value(); }
+    , "start", 14);
+}
+
 test "undefined comptime buffer initializes its sentinel beyond the logical length" {
     var s = Session.init(gpa);
     defer s.deinit();
