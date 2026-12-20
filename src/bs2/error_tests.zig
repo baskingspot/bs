@@ -1769,6 +1769,57 @@ test "joining a captured error with null remaps only the error into a wider fiel
     , "start", 42);
 }
 
+test "captured failures check local record pointers beside a borrowed handle" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Item = struct { n: u8 };
+        \\const Options = struct { item: ?*Item = null };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var owner = Item{ .n = 2 };
+        \\    return run(.{ .ctx = &owner });
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    var x = Item{ .n = 40 };
+        \\    take(h, .{ .item = &x }) catch |err| {
+        \\        if (err == error.Done) return x.n;
+        \\        return 1;
+        \\    };
+        \\    return 0;
+        \\}
+        \\fn take(h: Handle, opt: Options) !void {
+        \\    add(h, opt);
+        \\    return error.Done;
+        \\}
+        \\fn add(h: Handle, opt: Options) void {
+        \\    const p: *Item = @ptrCast(@alignCast(h.ctx));
+        \\    const item = opt.item.?;
+        \\    item.n += p.n;
+    ;
+    try tests.checkSource(&s, source ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = @intFromPtr(item); }", "start"));
+}
+
+test "empty slice and optional anyerror defaults share a parameter layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Case = struct {
+        \\    items: []const u8 = &.{},
+        \\    err: ?anyerror = null,
+        \\};
+        \\fn read(c: Case) u8 {
+        \\    if (c.err) |err| return if (err == error.Bad) 40 else 1;
+        \\    return @intCast(c.items.len);
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .items = "ab" }) + read(.{ .err = error.Bad });
+        \\}
+    , "start", 42);
+}
+
 test "array of records preserves optional anyerror defaults and values" {
     var s = Session.init(gpa);
     defer s.deinit();

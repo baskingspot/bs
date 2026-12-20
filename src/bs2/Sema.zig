@@ -53243,7 +53243,7 @@ const PointerLayout = struct {
             };
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
-                if (ty == .optional_error or ty == .optional_storage) if (f.raw.default_body) |body| {
+                if (ty == .optional_error or ty == .optional_anyerror or ty == .optional_storage) if (f.raw.default_body) |body| {
                     if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
                 };
                 if (f.factory) |factory| {
@@ -53291,7 +53291,7 @@ const PointerLayout = struct {
                             else => ty = .layout_only,
                         }
                     },
-                    .optional_error, .optional_storage, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
+                    .optional_error, .optional_anyerror, .optional_storage, .optional_single, .optional_context => if (!try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
                     .layout_only => if (body.len == 1 and try p.result(body) == .undef) {
@@ -53815,8 +53815,8 @@ const PointerLayout = struct {
             if (field) |f| f.value = .void_value;
             return .{ .size = 0, .alignment = 1 };
         }
-        if (ref == .anyerror_type) {
-            if (field) |f| f.value = .anyerror_value;
+        if (child == .anyerror_type) {
+            if (field) |f| f.value = if (child == ref) .anyerror_value else .optional_anyerror;
             return Program.ErrorSet.layout;
         }
         if (child.toIndex() == null or ty == .small) {
@@ -76505,10 +76505,15 @@ const CallArguments = struct {
         // across loop back edges without requiring unrelated locals to stay private.
         for (a.records.items) |arg| {
             const source = arg.value_slot orelse continue;
-            if (arg.local and !proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context)) {
-                if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar or pending.instance.len != 0) return .frame;
-                for (a.records.items) |r| if (r.temporary_slot != null or (r.value_slot == null and r.address_slot == null)) return .frame;
-                return .records;
+            if (arg.local and !proof.required.isSet(source) and arg.ty != null) {
+                if (arg.ty.?.hasBorrow(.context)) {
+                    if (a.local.data or a.local.table or a.local.writable_table or a.local_scalar or pending.instance.len != 0) return .frame;
+                    for (a.records.items) |r| if (r.temporary_slot != null or (r.value_slot == null and r.address_slot == null)) return .frame;
+                    return .records;
+                }
+                // A copied pointer can reach a separate local allocation.
+                // Check the whole frame, including stores through the handle.
+                if (arg.ty.?.hasBorrow(.record_address)) return .frame;
             }
             if (!arg.writable and !a.local.table and !a.local.writable_table and !a.local_scalar and
                 proof.required.isSet(source) and s.values.items[a.inputs[source]].kind == .alloc and
