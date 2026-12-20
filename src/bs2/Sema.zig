@@ -16438,7 +16438,7 @@ const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
         const def = s.files.memberType(s.arena, params.file, scope, target, &reached, &origin) catch |err| {
-            if (err != error.ExpectedNamespace or target.fields.len == 0) return err;
+            if (err != error.ExpectedNamespace) return err;
             return try PointerLayout.factoryAliasElement(s, params.file, scope, target, .sibling) orelse err;
         };
         const p = &def.file.program;
@@ -20241,6 +20241,13 @@ fn checkUnionConstant(s: *Sema, value: UnionValue) !void {
     if (!known) return error.RuntimeArgument;
 }
 
+fn forwardedFactoryRecord(s: *Sema, file: *const Files.File, call: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
+    const target = try PointerLayout.bindFactory(s, file, null, call, reached);
+    if (target.params.len != 2) return null;
+    const factory = try target.forwardedInstance(s, file, null, call, reached);
+    return try s.factoryLayout(&try s.factoryScope(target.file, factory));
+}
+
 fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (items.len != 1) return error.TypeMismatch;
@@ -20307,10 +20314,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         const call = ty.toIndex().?;
         if (owner.file.program.tag(call) != .field_call) return error.UnsupportedUnionType;
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        const target = try PointerLayout.bindFactory(s, owner.file, null, call, &reached);
-        if (target.params.len != 2) return error.UnsupportedUnionType;
-        const factory = try target.forwardedInstance(s, owner.file, null, call, &reached);
-        const record = try s.factoryLayout(&try s.factoryScope(target.file, factory));
+        const record = try s.forwardedFactoryRecord(owner.file, call, &reached) orelse return error.UnsupportedUnionType;
         try s.visit(reached.items);
         if (!std.meta.eql(record.layout, layout)) return error.UnsupportedUnionLayout;
         const value = try s.recordOperand(operand, record, depth + 1);
@@ -44934,7 +44938,13 @@ const PointerLayout = struct {
             .sibling => .{ .sibling = &alias },
             .member => |name| .{ .member = .{ .name = name, .record = &record } },
         };
-        _ = try specializedLayout(s, bound.file, enclosing, body, call, output, &reached) orelse return null;
+        _ = try specializedLayout(s, bound.file, enclosing, body, call, output, &reached) orelse {
+            if (enclosing != null or mode == .member) return null;
+            if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
+            const forwarded_record = try s.forwardedFactoryRecord(bound.file, call, &reached) orelse return null;
+            try s.visit(reached.items);
+            return .{ .record = forwarded_record };
+        };
         try s.visit(reached.items);
         return .{ .record = if (mode == .sibling) try alias.?.receiver(s, null) else record };
     }

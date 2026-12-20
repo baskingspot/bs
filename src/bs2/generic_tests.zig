@@ -518,6 +518,15 @@ test "a forwarded slice exposes its union element outside the factory" {
     try testing.expectError(error.TypeMismatch, s.begin(init ++ "B" ++ check, "start"));
 
     try tests.checkSource(&s, head ++ "A" ++ aliases ++
+        \\fn bump(a: *A, n: anytype) void { a.count += n; }
+        \\export fn start() usize {
+        \\    var a = A.init();
+        \\    bump(&a, @as(usize, 5));
+        \\    return a.count;
+        \\}
+    , "start", 47);
+
+    try tests.checkSource(&s, head ++ "A" ++ aliases ++
         \\export fn start() u8 {
         \\    var a = A.init();
         \\    a.put(Value{ .array = A.init() });
