@@ -522,6 +522,26 @@ test "explicit comptime conditions short circuit nested boolean operands" {
     , "start", 42);
 }
 
+test "comptime calls capture terminated slice fields only from known storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const get = "fn get(x: u64) u64 { return x; }\n";
+    try tests.checkSource(&s, get ++
+        \\const Field = struct { name: [:0]const u8, value: comptime_int };
+        \\export fn start() u64 {
+        \\    const f = Field{ .name = "abc", .value = 23 };
+        \\    return comptime get(f.value + f.name.len + f.name[1]);
+        \\}
+    , "start", 124);
+    try testing.expectError(error.RuntimeArgument, s.compile(get ++
+        \\fn read(name: [:0]const u8) u64 {
+        \\    const f = .{ .name = name, .value = 23 };
+        \\    return comptime get(f.name[1]);
+        \\}
+        \\export fn start() u64 { return read("abc"); }
+    , "start"));
+}
+
 test "comptime arrays store records with string and arbitrary precision fields" {
     var s = Session.init(gpa);
     defer s.deinit();

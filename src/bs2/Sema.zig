@@ -257,7 +257,11 @@ const Sequence = struct {
     }
 
     fn constStringPointer(seq: Sequence) bool {
-        return seq.array_ptr and seq.writer == .none and seq.sentinel == 0 and seq.elem.same(.{ .scalar = .{ .integer = byte } });
+        return seq.array_ptr and seq.constString();
+    }
+
+    fn constString(seq: Sequence) bool {
+        return seq.writer == .none and seq.sentinel == 0 and seq.elem.same(.{ .scalar = .{ .integer = byte } });
     }
 
     fn exactSentinel(seq: Sequence, s: *Sema) ?u64 {
@@ -4016,7 +4020,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
             field.* = try s.captureTuple(outer, field.*, remaining, depth + 1);
             continue;
         }
-        if (field.* == .sequence and field.sequence.constStringPointer()) {
+        if (field.* == .sequence and field.sequence.constString()) {
             const seq = &field.sequence;
             const bytes = try outer.knownBytes(seq.*);
             seq.ptr = try s.captureLiteral(seq.ptr, .{ .string = .{ .literal = bytes } });
