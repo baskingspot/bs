@@ -8289,12 +8289,17 @@ pub const Signature = struct {
         return .init(elem, len);
     }
 
-    fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
+    fn arrayDimension(instance: []const Argument, p: *const Program, array: generic.Array, resolver: anytype) !u64 {
         const captured = if (array.len.toIndex()) |i| generic.captureSlot(p.zir, i) != null else false;
-        const count = if (array.named_len or captured) blk: {
+        if (array.named_len or captured) {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-            break :blk try resolver.namedDimension(array.len);
-        } else try resolvedDimension(sig.instance, p, array.params, array.len, 0, resolver);
+            return resolver.namedDimension(array.len);
+        }
+        return resolvedDimension(instance, p, array.params, array.len, 0, resolver);
+    }
+
+    fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
+        const count = try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
@@ -11393,10 +11398,7 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
 }
 
 fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record, resolver: anytype) !Result.ArrayPayload {
-    const len = if (@TypeOf(resolver) != @TypeOf(null) and array.named_len)
-        try resolver.namedDimension(array.len)
-    else
-        try Signature.dimension(&.{}, p, array.params, array.len, 0);
+    const len = try Signature.arrayDimension(&.{}, p, array, resolver);
     if (record) |r| {
         _ = try r.layout.array(len);
         return .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };

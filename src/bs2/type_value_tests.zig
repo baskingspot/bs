@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested error union uses the enclosing specialization's array length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime n: usize) type {
+        \\    return struct {
+        \\        const width = n + 1;
+        \\        pub const Writer = struct {
+        \\            pub fn fill(v: u8) ![width]u8 {
+        \\                if (v == 0) return error.Empty;
+        \\                return @splat(v);
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(2);
+        \\const B = Page(4);
+        \\export fn start() usize {
+        \\    const a = A.Writer.fill(7) catch return 1;
+        \\    const b = B.Writer.fill(8) catch return 2;
+        \\    return a.len * 10 + b.len + a[2] + b[4];
+        \\}
+    , "start", 50);
+}
+
 test "factory error union carries a record from another specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
