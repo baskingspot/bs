@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional packed literals inherit the declared type and defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Flags = packed struct(u8) { enabled: bool = false, level: u7 = 2 };
+        \\const Options = struct { key: ?u8 };
+        \\export fn start() u8 {
+        \\    return read(.{ .key = 7 }) * 10 + read(.{ .key = null });
+        \\}
+        \\fn read(options: Options) u8 {
+        \\    const flags: Flags = if (options.key != null)
+    ;
+    const tail = " else .{}; return @bitCast(flags); }";
+    try tests.checkSource(&s, head ++ " .{ .enabled = true }" ++ tail, "start", 54);
+    try testing.expectError(error.MissingMember, s.begin(head ++ " .{ .unknown = true }" ++ tail, "start"));
+}
+
 test "inline for captures qualified packed array constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
