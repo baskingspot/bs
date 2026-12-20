@@ -7466,6 +7466,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (p.data(inst).ptr_type.flags.has_align) try s.checkPointerAlignment(inst);
                 continue;
             },
+            // Check the operand before an initializer's result location can
+            // hide it behind a coercion or a store. Inner tries come first.
+            .@"try", .try_ptr => {
+                try s.checkPayloadTest(inst.toRef());
+                continue;
+            },
             .@"defer" => {
                 if (s.exit_defers.len != 0) return unsupported;
                 s.exit_defers = cleanups.firstRun(p.zir, body[index..]);
@@ -8625,9 +8631,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const i = ref.toIndex() orelse return unsupported;
             if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-                const ty = try s.contextRecordType(try p.typeOperand(cast.dest_type)) orelse return error.UnsupportedBody;
                 if (try s.lowerTry(init_node, cast.operand.toIndex() orelse return unsupported, result, .payload)) return true;
-                try s.bindConst(ref, .{ .record = try s.recordOperand(cast.operand, ty, depth) });
+                try s.bindConst(ref, try s.infer(ref, depth, null));
             } else if (try s.lowerTry(init_node, i, result, .payload)) return true;
             continue;
         }
@@ -14289,19 +14294,22 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     if (call.nominalPayload()) return error.TypeMismatch;
     if (call.ty == .bare_error and call.ty.bare_error == null) return s.typeDiagnostic(node, "error set of type 'anyerror' is ignored", .{}, &.{});
     if (call.ty != .error_void and call.ty != .error_scalar) return s.ignoredResult(node, call.ty);
-    const name = try s.errorUnionSpelling(call);
+    const name = try s.errorUnionName(call);
     return s.typeDiagnostic(node, "error union of type '{s}' is ignored", .{name}, &.{"consider using 'try', 'catch', or 'if'"});
 }
 
-fn errorUnionSpelling(s: *Sema, call: Emitted) ![]const u8 {
-    if (call.nominalPayload() or (call.ty != .error_void and call.ty != .error_scalar)) return error.TypeMismatch;
-    if (call.ty.errors() != null) return error.TypeMismatch;
+fn callSetName(s: *Sema, call: Emitted) ![]const u8 {
+    if (call.ty.errors()) |set| return s.errorSetName(set.explicit());
+    if (call.binding == null) return "anyerror";
+    return try s.inferredSetName(call) orelse "anyerror";
+}
 
-    const set = try s.inferredSetName(call) orelse "anyerror";
+fn errorUnionName(s: *Sema, call: Emitted) ![]const u8 {
+    if (call.nominalPayload() or (call.ty != .error_void and call.ty != .error_scalar)) return error.TypeMismatch;
     const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
     const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
     const payload = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else error.TypeMismatch;
-    return s.arena.print("{s}!{s}", .{ set, payload });
+    return s.arena.print("{s}!{s}", .{ try s.callSetName(call), payload });
 }
 
 // Both inferred sets and anyerror use an open status at runtime.
@@ -27213,6 +27221,12 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
             return std.mem.cutSuffix(u8, @tagName(ref), "_type").?;
         },
         .small, .layout_int => |int| return s.arena.print("{c}{d}", .{ @as(u8, if (int.signedness() == .signed) 'i' else 'u'), int.bits() }),
+        .optional => |payload| return s.arena.print("?{s}", .{switch (payload) {
+            .never => "noreturn",
+            .void_value => "void",
+            .zero_enum => return error.UnsupportedExpression,
+            else => try s.typeSpelling(try scalarTypeValue(payload.scalar())),
+        }}),
         .single_pointer => |ptr| {
             if (ptr.alignment != null) return error.UnsupportedExpression;
             const child: Program.TypeValue = switch (ptr.child) {
@@ -49448,6 +49462,21 @@ fn tryCallResult(s: *Sema, operand: Inst.Index, depth: u32, result: Program.Resu
     return returned.emitted;
 }
 
+fn invalidPropagation(s: *Sema, node: Ast.Node.Index, result: Program.Result, call: Emitted) anyerror {
+    const tree = s.file.program.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, s.baseline) orelse return error.TypeMismatch;
+    const ty = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+    const expected = switch (result) {
+        .plain_void => "void",
+        .scalar => |scalar| try s.typeSpelling(try scalarTypeValue(scalar)),
+        else => return error.TypeMismatch,
+    };
+    const failure = s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ expected, try s.callSetName(call) }, &.{});
+    if (failure == error.TypeMismatch) try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(ty), "function cannot return an error");
+    return failure;
+}
+
 // A null result denotes an isolated comptime block: report the failing
 // instruction instead of propagating its status out of the surrounding fn.
 // True means the path ended, either on failure or by forwarding a return.
@@ -49516,11 +49545,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
     };
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
     if (!call.ty.fallible()) return error.TypeMismatch;
-    switch (use) {
-        .statement => if (call.ty.hasErrorPayload()) return s.ignoredPayload(node, call),
-        .payload, .nested => if (!call.ty.hasErrorPayload()) return error.TypeMismatch,
-        .discard => {},
-    }
+    if ((use == .payload or use == .nested) and !call.ty.hasErrorPayload()) return error.TypeMismatch;
     const raw = try s.errorStatus(call);
     // Only depend on the callee body when the error edge affects analysis.
     const needs_proof = result != null and (!result.?.fallible() or defers.len != 0);
@@ -49537,7 +49562,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = raw } });
             try s.endExit(word, defers, word);
         } else if (result) |r| {
-            if (!r.fallible()) return error.TypeMismatch;
+            if (!r.fallible()) return s.invalidPropagation(node, r, call);
             try s.checkPropagation(r, call, node);
             const status = if (s.error_names != null) raw else try s.translateErrors(call.ty, raw, .byte, .{ .dest = r.errors() });
             try s.endFailure(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status, if (call.identity_in_slot) call.result_ptr else null);
@@ -49550,6 +49575,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
     }
+    if (use == .statement and call.ty.hasErrorPayload()) return s.ignoredPayload(node, call);
     if (use == .payload and call.ty == .error_record and call.ty.error_record.wrapper == .optional and result != null and result.? == .error_record) {
         try checkStoredPayload(result.?, s.return_enum, call);
         try s.copyPresentPayload(s.return_ptr.?, call, .shared);
@@ -51448,7 +51474,13 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.R
     return s.optionalCompare(.neq, value);
 }
 
-fn pollErrorUnion(s: *Sema, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
+fn requireVoidPayload(s: *Sema, node: Ast.Node.Index, ty: Program.Result) !void {
+    if (ty == .error_void or ty == .error_never) return;
+    if (!ty.hasErrorPayload()) return error.TypeMismatch;
+    return s.typeDiagnostic(node, "error union payload is ignored", .{}, &.{"payload value can be explicitly ignored with '|_|'"});
+}
+
+fn pollErrorUnion(s: *Sema, node: Ast.Node.Index, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
     const zero = try s.coerce(.{ .literal = 0 }, byte);
     const guard = if (active) |flag| (try s.runtimeCompare(.neq, flag, zero, byte)).runtime else null;
     const local = s.locals.get(poll.call.toRef());
@@ -51460,7 +51492,7 @@ fn pollErrorUnion(s: *Sema, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
     else
         try s.savedWithErrorNames(poll.call);
     if (poll.payload == .none) {
-        if (call.ty != .error_void) return error.TypeMismatch;
+        try s.requireVoidPayload(node, call.ty);
     } else if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
     if (guard) |split| {
         // A break skips the call. Join with a failing status and an unused
@@ -51530,7 +51562,7 @@ const ForInputs = struct {
     fn notIndexable(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, value: ?Local) anyerror {
         const notes = [_][]const u8{ "for loop operand must be a range, array, slice, tuple, or vector", "consider using 'try', 'catch', or 'if'" };
         const fallible = value != null and value.? == .fallible;
-        const name = if (fallible) try s.errorUnionSpelling(value.?.fallible) else try s.typeSpelling(try s.projectionOperand(ref, value) orelse return error.UnsupportedExpression);
+        const name = if (fallible) try s.errorUnionName(value.?.fallible) else try s.typeSpelling(try s.projectionOperand(ref, value) orelse return error.UnsupportedExpression);
         return s.typeDiagnostic(node, "type '{s}' is not indexable and not a range", .{name}, notes[0..if (fallible) 2 else 1]);
     }
 
@@ -52276,7 +52308,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     defer s.loop_return = outer_return;
     const end = try s.enterLoop(header, carried[0..len]);
     var poll_failure: ?[2]ir.Ref = null;
-    var edge = if (updates.poll) |poll| try s.pollErrorUnion(poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
+    var edge = if (updates.poll) |poll| try s.pollErrorUnion(stmt, poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
         if (labeled) break :guard try s.compare(.eq, active, try s.coerce(.{ .literal = 1 }, byte), byte);
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
@@ -54135,7 +54167,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             return unsupported;
         var body = success.body;
         if (p.tag(body[0]) == .ensure_err_union_payload_void) {
-            if (call.ty != .error_void) return error.TypeMismatch;
+            try s.requireVoidPayload(stmt, call.ty);
             body = body[1..];
         }
         if (success.capture == .by_val) body = body[switch_cases.capturePrefix(p.zir, body, block.toRef())..];
@@ -54298,7 +54330,8 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
         if (capture) break :direct try s.callWithErrorNames(call_inst, depth);
         break :direct .{ try s.emitCall(call_inst, depth + 1), null };
     };
-    if (!call.ty.fallible() or (check_void and call.ty.hasErrorPayload())) return error.TypeMismatch;
+    if (!call.ty.fallible()) return error.TypeMismatch;
+    if (check_void) try s.requireVoidPayload(p.data(payload).un_node.src_node.toAbsolute(s.baseline), call.ty);
     const status = try s.errorStatus(call);
     if (capture) {
         if (p.tag(cond.no[0]) == .save_err_ret_index) cond.no = cond.no[1..];
@@ -56870,6 +56903,22 @@ fn directResultType(s: *const Sema, i: Inst.Index) ?Inst.Ref {
     return if (info.ret_ty_body.len == 0) info.ret_ty_ref else p.result(info.ret_ty_body) catch null;
 }
 
+fn literalTupleName(s: *Sema, i: Inst.Index) !?[]const u8 {
+    const p = &s.file.program;
+    const fields = (try aggregate.arrayInit(&p.zir, i)).operands;
+    var out: std.Io.Writer.Allocating = .init(s.arena);
+    try out.writer.writeAll("struct { ");
+    for (fields, 0..) |ref, index| {
+        const field = ref.toIndex() orelse return null;
+        if (p.tag(field) != .str) return null;
+        const bytes = p.data(field).str.get(p.zir);
+        if (index != 0) try out.writer.writeAll(", ");
+        try out.writer.print("comptime *const [{d}:0]u8 = \"{f}\"", .{ bytes.len, std.zig.fmtString(bytes) });
+    }
+    try out.writer.writeAll(" }");
+    return out.written();
+}
+
 // Only reject a known mismatch. Never emit a call to discover its type, or
 // mistake the payload representation of a folded union for its source type.
 fn checkPayloadOperand(s: *Sema, use: error_flow.PayloadTest.Use, ref: Inst.Ref, node: Ast.Node.Index) !void {
@@ -56879,6 +56928,7 @@ fn checkPayloadOperand(s: *Sema, use: error_flow.PayloadTest.Use, ref: Inst.Ref,
     const found: []const u8 = switch (ref) {
         .bool_true, .bool_false => "bool",
         .zero, .one, .negative_one => "comptime_int",
+        .empty_tuple => "@TypeOf(.{})",
         .null_value => blk: {
             mismatch = use.mismatch(.optional) orelse return;
             break :blk "@TypeOf(null)";
@@ -56891,6 +56941,24 @@ fn checkPayloadOperand(s: *Sema, use: error_flow.PayloadTest.Use, ref: Inst.Ref,
                 .error_value => break :known try s.arena.print("error{{{s}}}", .{p.data(i).str_tok.get(p.zir)}),
                 .as_node => p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.dest_type,
                 .call => s.directResultType(i) orelse return,
+                .array_init_anon => break :known try s.literalTupleName(i) orelse return,
+                .struct_init_empty => try p.typeOperand(p.data(i).un_node.operand),
+                .struct_init => blk: {
+                    const header = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index);
+                    const fields = try s.arena.alloc(aggregate.InitField, header.data.fields_len);
+                    break :blk try p.typeOperand((try aggregate.structInit(&p.zir, i, fields)).ty);
+                },
+                .@"try" => blk: {
+                    const inner = p.zir.extraData(Inst.Try, p.data(i).pl_node.payload_index).data.operand.toIndex() orelse return;
+                    const union_ty = switch (p.tag(inner)) {
+                        .as_node => p.zir.extraData(Inst.As, p.data(inner).pl_node.payload_index).data.dest_type,
+                        .call => s.directResultType(inner) orelse return,
+                        else => return,
+                    };
+                    const t = union_ty.toIndex() orelse return;
+                    if (p.tag(t) != .error_union_type) return;
+                    break :blk p.storeOperands(t).rhs;
+                },
                 else => {
                     const local = s.locals.get(ref) orelse return;
                     if (local != .boolean and local != .integer and local != .pointer) return;
@@ -56952,13 +57020,25 @@ fn conditionValue(s: *Sema, owner: Inst.Index, ref: Inst.Ref, depth: u32) !ir.Re
     return s.boolValue(ref, depth) catch |err| return s.conditionFailure(owner, ref, .last, err);
 }
 
+fn conditionMismatch(s: *Sema, ref: Inst.Ref) !?Reason {
+    if (s.scalarMismatch(.boolean, ref)) |reason| return reason;
+    const value = if (s.rejected) |r| (if (r.ref == ref) r.value else return null) else s.locals.get(ref) orelse return null;
+    const name = switch (value) {
+        .optional => |o| try s.typeSpelling(.{ .optional = o.ty }),
+        .fallible => |call| try s.errorUnionName(call),
+        .identity_union => |u| try s.errorUnionName(u.call),
+        else => return null,
+    };
+    return .{ .lowering = try s.evaluation.scratch.print("expected type 'bool', found '{s}'", .{name}) };
+}
+
 // A parameter or alias can share a ZIR ref with many uses. Locate the
 // operand through the expression that required a bool, not its definition.
 fn conditionFailure(s: *Sema, owner: Inst.Index, ref: Inst.Ref, part: enum { first, last }, err: anyerror) anyerror {
     if (s.diagnostic != null) return err;
     const reason: Reason = switch (err) {
         error.Uninitialized => if (s.failed_expr == null) .{ .lowering = "use of undefined value here causes illegal behavior" } else return err,
-        error.UnsupportedCondition, error.TypeMismatch => s.scalarMismatch(.boolean, ref) orelse return err,
+        error.UnsupportedCondition, error.TypeMismatch => (s.conditionMismatch(ref) catch |failure| return if (failure == error.OutOfMemory) failure else err) orelse return err,
         else => return err,
     };
     const p = &s.file.program;

@@ -2210,6 +2210,12 @@ test "fallible try in a plain function needs an empty set" {
     try tests.checkSource(&s, caller ++ "fn f() error{}!u32 { return 123; }", "start", 123);
     try tests.checkSource(&s, caller ++ "fn f() !u32 { return 456; }", "start", 456);
     try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn f() !u32 { return error.Bad; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { try read(); return 42; } fn read() anyerror!u16 { return 1; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type 'u8', found 'anyerror'", d.reason.lowering);
+    try testing.expectEqual(24, d.location.column);
+    try testing.expectEqualStrings("function cannot return an error", d.notes[0].message);
+    try testing.expectEqual(19, d.notes[0].location.column);
 }
 
 test "fallible try through a conditional propagates the selected error" {
@@ -5476,6 +5482,17 @@ test "error while cannot implicitly discard a nonvoid payload on repeat" {
         \\    return 0;
         \\}
     , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("error union payload is ignored", d.reason.lowering);
+    try testing.expectEqualStrings("payload value can be explicitly ignored with '|_|'", d.notes[0].message);
+    try testing.expectEqual(d.location, d.notes[0].location);
+    try tests.checkSource(&s,
+        \\fn next() error{Done}!u8 { return error.Done; }
+        \\export fn start() u8 {
+        \\    while (next()) |_| {} else |_| {}
+        \\    return 42;
+        \\}
+    , "start", 42);
 }
 
 test "terminal error while switch runs prong effects and forwards grouped errors by name" {
@@ -9127,7 +9144,9 @@ test "private payloads reject unsupported signatures and dropped results" {
     }
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
     try testing.expectError(error.TypeMismatch, compile(&s, "fn get() error{Bad}!u8 { return 1; } fn bad() u8 { return try get(); } test { _ = bad(); }"));
-    try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
+    const image = try compile(&s, helper ++ "test { const x: u16 = try get(); if (x + 255 != 256) return error.Bad; }");
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
 }
 
 test "try nested in an integer peer returns only from the selected inline arm" {

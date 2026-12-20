@@ -92,6 +92,37 @@ test "payload checks locate the operator, capture condition or try operand" {
     try tests.checkSource(&s, prefix ++ "if (null) |_| {} if (false) { try false; } return null orelse 42; }", "start", 42);
 }
 
+test "uncaptured conditions require bool even for a bool payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "if", "while" }) |keyword| {
+        inline for (.{ "?bool", "anyerror!bool" }) |ty| {
+            const source = "fn read() " ++ ty ++ " { return false; }\nexport fn start() u8 {\n" ++ keyword ++ " (read()) {} return 42; }";
+            try testing.expectError(error.UnsupportedCondition, s.begin(source, "start"));
+            const d = s.diagnostic.?;
+            try testing.expectEqualStrings("expected type 'bool', found '" ++ ty ++ "'", d.reason.lowering);
+            try testing.expectEqual(3, d.location.line);
+            try testing.expectEqual(keyword.len + 7, d.location.column);
+        }
+    }
+    try tests.checkSource(&s, "fn read() bool { return false; } export fn start() u8 { while (read()) {} return 42; }", "start", 42);
+}
+
+test "try checks the uncoerced operand before storing a typed initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn read() anyerror!u16 { return 42; } fn f() !u16 { const x: u16 = try ";
+    const suffix = "; return x; } export fn start() u16 { return f() catch 0; }";
+    inline for (.{ .{ "42", "comptime_int" }, .{ "try read()", "u16" } }) |case| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ case[0] ++ suffix, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("expected error union type, found '" ++ case[1] ++ "'", d.reason.lowering);
+        try testing.expectEqualStrings("consider omitting 'try'", d.notes[0].message);
+        try testing.expectEqual(prefix.len, d.span.main);
+    }
+    try tests.checkSource(&s, prefix ++ "read()" ++ suffix, "start", 42);
+}
+
 test "a comptime try diagnostic survives the callee arena" {
     var s = Session.init(gpa);
     defer s.deinit();
