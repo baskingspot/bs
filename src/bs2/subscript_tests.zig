@@ -5742,6 +5742,35 @@ test "mapping a named record through a comptime function parameter" {
     , "start"));
 }
 
+test "binary mapping selects the cell method instead of the batch method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct {
+        \\    value: u32,
+        \\    fn join(a: Cell, b: Cell) Cell { return .{ .value = a.value * 10 + b.value }; }
+        \\};
+        \\fn Batch(comptime n: u8) type {
+        \\    return struct {
+        \\        items: [n]Cell,
+        \\        const Self = @This();
+        \\        fn mapBinary(a: Self, b: Self, comptime op: fn (Cell, Cell) Cell) Self {
+        \\            var result: Self = undefined;
+        \\            inline for (0..n) |i| result.items[i] = op(a.items[i], b.items[i]);
+        \\            return result;
+        \\        }
+        \\        fn join(a: Self, b: Self) Self { return mapBinary(a, b, Cell.join); }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const a = Batch(2){ .items = .{ .{ .value = 1 }, .{ .value = 4 } } };
+        \\    const b = Batch(2){ .items = .{ .{ .value = 3 }, .{ .value = 5 } } };
+        \\    const result = a.join(b);
+        \\    return result.items[1].value - result.items[0].value;
+        \\}
+    , "start", 32);
+}
+
 test "slice callbacks read captured words after their slots change" {
     var s = Session.init(gpa);
     defer s.deinit();

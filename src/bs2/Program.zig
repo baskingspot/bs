@@ -9249,10 +9249,8 @@ pub const Signature = struct {
                     return sig.setElement(index, .{ .record = tuple });
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
                     if (!param.optional and try sig.siblingArrayParameter(index, p, param.ty.ref, .value, resolver)) return;
-                    if (index == 0) if (try resolver.selfType(param.ty.ref, true)) |record| {
-                        sig.aggregate_info[index] = .{ .record = record };
-                        return;
-                    };
+                    if (!param.optional) if (try resolver.selfType(param.ty.ref, index == 0)) |record|
+                        return sig.setElement(index, .{ .record = record });
                     if (try resolver.capturedOptionalPointer(i)) |ptr| {
                         sig.optional_pointers.set(index);
                         sig.passing[index] = ptr.passing;
