@@ -44921,7 +44921,7 @@ fn typeView(s: *Sema, operand: Inst.Ref, passing: pointer.Passing, depth: u32) !
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !struct { local: bool, literal: ?[]const aggregate.InitField } {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_unsafe) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(s.recordSource(operand)) or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .switch_block_err_union or p.tag(i) == .optional_payload_unsafe) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return .{ .local = value.borrows_local, .literal = null };
@@ -68281,6 +68281,13 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     var ref = try p.result(body);
     if (ref == .void_value and body.len >= 2) if (result.taggedPayload()) |tagged| {
         const validation = body[body.len - 2];
+        if (p.tag(validation) == .store_node) {
+            const store = p.storeOperands(validation);
+            if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) != .ret_ptr) return error.UnsupportedBody;
+            const tag = p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody);
+            if (tag != .decl_literal and tag != .enum_literal) return error.UnsupportedBody;
+            return s.returnExpr(store.rhs, result, node, depth);
+        }
         if (p.tag(validation) == .block) return s.returnExpr(validation.toRef(), result, node, depth);
         if (p.tag(validation) != .validate_ptr_struct_init) return error.UnsupportedBody;
         const dest = aggregate.Stores.destination(&p.zir, validation);

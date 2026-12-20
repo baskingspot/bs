@@ -1383,6 +1383,11 @@ const Reader = struct {
             if (end.tag == .@"break") return r.statementArm(body, index);
             return error.UnsupportedBody;
         } else try reader.result(body, .@"break");
+        // A nested switch can initialize the enclosing return pointer in
+        // each prong. Sema checks the destination and consumes the stores.
+        if (value == .void_value and r.mode == .return_expression and body.len >= 2 and
+            r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .validate_ptr_struct_init)
+            return .init(body, value, index);
         if (value == .void_value) return error.UnsupportedExpression;
         // An array reference can supply the result through a slice and a
         // destination coercion. Neither may hide an unrelated initializer.

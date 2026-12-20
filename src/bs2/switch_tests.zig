@@ -7178,6 +7178,29 @@ test "an imported tag comparison can return before the peer payload read" {
     try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "compare.zig", .bytes = lib } }, "start", 42);
 }
 
+test "a conditional tagged return checks only the selected switch payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { n: u8 };
+        \\const Input = union(enum) { a: Item, b: Item };
+        \\const Output = union(enum) { none, left: Item, right: Item };
+        \\fn choose(x: Input, skip: bool, right: bool) Output {
+        \\    return if (skip) .none else switch (right) {
+        \\        false => .{ .left = x.a },
+        \\        true => .{ .right = x.b },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Input{ .a = .{ .n = 13 } };
+        \\    const b = Input{ .b = .{ .n = 29 } };
+        \\    if (choose(a, true, true) != .none) return 1;
+        \\    return choose(a, false, false).left.n + choose(
+    ;
+    try tests.checkSource(&s, prefix ++ "b, false, true).right.n; }", "start", 42);
+    try tests.checkSource(&s, prefix ++ "b, false, false).left.n; }", "start", error.ReachedUnreachable);
+}
+
 test "a guarded inactive parameter read traps only when reached" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
