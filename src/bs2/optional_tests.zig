@@ -60,6 +60,23 @@ test "tuple arguments distinguish static slice storage from a local loan" {
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var bytes = [_]u8{42}; return publish(.{ \"abc\", &bytes }); }", "start"));
 }
 
+test "orelse with a final conditional exit has no void peer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { x: usize, y: usize };
+        \\fn read(item: ?Item, flag: bool) usize {
+        \\    const entry = item orelse {
+        \\        if (flag) { return 7; } else { return 5; }
+        \\    };
+        \\    return entry.y;
+        \\}
+        \\export fn start() usize {
+        \\    return read(.{ .x = 2, .y = 30 }, false) + read(null, true) + read(null, false);
+        \\}
+    , "start", 42);
+}
+
 test "indexed writes preserve presence in an array of optional qualified scalars" {
     var s = Session.init(gpa);
     defer s.deinit();

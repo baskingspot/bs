@@ -85713,7 +85713,12 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const value_branch = try s.valueBranch(i, cond, depth);
     const edge = value_branch.edge;
-    const flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
+    var flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
+    // AstGen appends a void break even if the fallback's final statement
+    // exits on every path. Require statement lowering to prove no fallthrough.
+    if (flow.result() == .join and p.tree.nodeTag(node) == .@"orelse" and cond.no.len >= 2 and
+        p.tag(cond.no[cond.no.len - 2]) == .ensure_result_used and try p.result(cond.no) == .void_value)
+        flow.no = .exit;
     switch (flow.result()) {
         .none => {
             if (edge != .known) return error.UnsupportedExpression;
