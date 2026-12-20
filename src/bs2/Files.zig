@@ -822,10 +822,14 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         const i = ref.toIndex() orelse return body;
         switch (p.tag(i)) {
             .block => {
-                // A labeled initializer has statements and a value exit,
-                // not a selector. Leave the whole block for evaluation.
                 const inner = p.blockBody(i);
-                if (inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break") return body;
+                if (inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break") {
+                    // Only a direct import exit is transparent. Leave blocks
+                    // with statements intact for evaluation.
+                    if (body.len == 2 and body[0] == i and inner.len == 2 and p.tag(inner[0]) == .import and
+                        try p.result(inner) == inner[0].toRef() and try p.breakTarget(inner[1]) == i) return inner;
+                    return body;
+                }
                 // An undefined condition cannot select a namespace. Leave
                 // the expression intact for Sema to diagnose at its use.
                 const cond = try p.conditional(i);

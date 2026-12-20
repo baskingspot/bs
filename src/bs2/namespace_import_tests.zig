@@ -1092,6 +1092,66 @@ test "static calls rebind factory captures without demanding layout or unused me
     }
 }
 
+test "labeled namespace arms select only the live import across edits" {
+    const head = "const builtin = @import(\"builtin\"); const enabled = builtin.cpu.has(.x86, .";
+    const tail =
+        \\);
+        \\const api = if (builtin.cpu.arch == .x86_64 and enabled) pick: {
+        \\    break :pick @import("first.zig");
+        \\} else if (builtin.cpu.arch == .aarch64 and builtin.cpu.has(.aarch64, .neon)) pick: {
+        \\    break :pick @import("missing.zig");
+        \\} else pick: {
+        \\    break :pick @import("last.zig");
+        \\};
+        \\pub const run = api.run;
+    ;
+    const first = head ++ "sse2" ++ tail;
+    const last = head ++ "avx" ++ tail;
+    const original = "pub fn run() u8 { return 17; }";
+    const edited = "pub fn run() u8 { return 31; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, [:0]const u8, u8 }{
+        .{ last, original, 42 },
+        .{ last, edited, 42 },
+        .{ first, edited, 31 },
+        .{ first, original, 17 },
+        .{ last, original, 42 },
+    }, 0..) |edit, n| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = "export fn answer() u8 { return @import(\"std\").run(); }" },
+            .{ .path = "std:std.zig", .bytes = edit[0] },
+            .{ .path = "std:first.zig", .bytes = edit[1] },
+            .{ .path = "std:last.zig", .bytes = "pub fn run() u8 { return 42; }" },
+        };
+        const image = try s.compileFiles(&files, "answer");
+        defer s.gpa.free(image);
+        if (n == 1) try testing.expectEqual(2, s.committed.?.reused);
+        try testing.expectEqual(3, s.committed.?.files.by_path.count());
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "answer");
+        try tests.checkScalarRevision(&fresh, image, edit[2], if (edit[2] == 42) "std:last.zig:run" else "std:first.zig:run");
+    }
+}
+
+test "labeled namespace arms cannot discard a statement before the import" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = if (true) pick: {
+        \\    check();
+        \\    break :pick @import("lib.zig");
+        \\} else struct {};
+        \\fn check() void { @compileError("must not be ignored"); }
+        \\export fn answer() u8 { return api.run(); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub fn run() u8 { return 17; }" },
+    };
+    try testing.expectError(error.ExpectedNamespace, s.beginFiles(&files, "answer"));
+}
+
 test "target namespace replay follows the selected import across edits and ABI changes" {
     const router =
         \\const b = @import("builtin");
