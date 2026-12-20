@@ -11864,7 +11864,12 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
         return err;
     };
     const value: ScalarValue = blk: {
-        if (init_value.operand.toIndex()) |root| {
+        var operand = init_value.operand;
+        if (operand.toIndex()) |i| {
+            if (p.tag(i) == .block and walk.factory(bound.file) != null and p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null)
+                operand = try s.selectedScalar(bound.file, i, walk, depth, bound.decl.src_node);
+        }
+        if (operand.toIndex()) |root| {
             var buf: [2]Ast.Node.Index = undefined;
             const target_query = p.tag(root) == .field_call and
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
@@ -11878,7 +11883,10 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 p.targetArm(s.files.platform(), root) catch &.{}
             else
                 &.{};
-            const needs_evaluation = if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
+            const needs_evaluation = if (p.tag(root) == .as_node) cast: {
+                const as = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
+                break :cast error_flow.isCall(p.tag(as.operand.toIndex() orelse break :cast false));
+            } else if (operands.len == 0) error_flow.isCall(p.tag(root)) and !target_query else for (operands) |inst| {
                 if (error_flow.isCall(p.tag(inst))) break true;
                 // The scalar walk only resolves @backingInt of sibling enum tags.
                 if (p.tag(inst) == .backing_int and walk.tag_owner == null) break true;
@@ -11890,8 +11898,8 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 };
             } else false;
             const call_query = p.tag(root) == .typeof_builtin and
-                if ((try p.result(p.blockBody(root))).toIndex()) |operand| error_flow.isCall(p.tag(operand)) else false;
-            if (((local or p.tag(root) == .reify_int) and p.lengthCall(init_value.operand, root, &bound.decl) != null) or
+                if ((try p.result(p.blockBody(root))).toIndex()) |arg| error_flow.isCall(p.tag(arg)) else false;
+            if (((local or p.tag(root) == .reify_int) and p.lengthCall(operand, root, &bound.decl) != null) or
                 call_query or
                 (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
                 needs_evaluation or
@@ -11928,7 +11936,7 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 break :blk scalar;
             }
         }
-        break :blk try s.scalarExpr(bound.file, init_value.operand, walk, depth, bound.decl.src_node);
+        break :blk try s.scalarExpr(bound.file, operand, walk, depth, bound.decl.src_node);
     };
     return s.coerceScalarType(value, init_value.ty orelse return value);
 }
@@ -17540,10 +17548,15 @@ const NamedParams = struct {
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
         const ty = try params.sema.selectedTypeOperand(params.file, try p.scalarBody(field.type_body), &walk, 0, query.scalar.?.baseline);
-        if (ty.toIndex() == null) {
+        const selected_inst = ty.toIndex();
+        if (selected_inst == null or p.tag(selected_inst.?) == .field_ptr_load) {
             if (null_splat) return error.TypeMismatch;
             try params.sema.visit(walk.reached.items);
-            return if (ty == .void_type) .void_value else .{ .scalar = try Program.Scalar.fromElementRef(ty) };
+            if (ty == .void_type) return .void_value;
+            if (selected_inst == null) return .{ .scalar = try Program.Scalar.fromElementRef(ty) };
+            var selected = field;
+            selected.ty = ty;
+            return params.namedField(params.sema.symbols, selected);
         }
         const array = try p.arrayType(ty);
         if (array.sentinel != .none) return error.UnsupportedSignature;

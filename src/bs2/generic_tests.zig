@@ -80,6 +80,22 @@ test "factory nested fields select scalar or void storage" {
     , "start", 161);
 }
 
+test "factory conditional field retains a qualified enum layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { pub const Mode = enum(u32) { a, b }; };
+        \\fn Record(comptime enabled: bool) type {
+        \\    return struct { mode: if (enabled) Types.Mode else void, tag: u8 };
+        \\}
+        \\export fn start() usize {
+        \\    const a: Record(true) = undefined;
+        \\    const b: Record(false) = undefined;
+        \\    return @sizeOf(@TypeOf(a)) * 10 + @sizeOf(@TypeOf(b));
+        \\}
+    , "start", 81);
+}
+
 test "factory method returns a sibling factory call alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1679,11 +1695,12 @@ test "factory @TypeOf fields follow sibling defaults across specializations" {
     defer s.deinit();
     const body =
         \\const Options = struct { track: bool = false };
+        \\fn seed(comptime T: type) comptime_int { return @sizeOf(T) + 29; }
         \\fn Counter(comptime options: Options) type {
         \\    return struct {
         \\        total: @TypeOf(initial) = initial,
         \\        marker: u8 = 5,
-        \\        const initial = if (options.track) @as(usize, 37) else {};
+        \\        const initial = if (options.track) @as(usize, seed(usize)) else {};
         \\    };
         \\}
     ;
