@@ -2608,6 +2608,29 @@ test "a forwarded layout factory borrows the enum through a conditional return" 
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
+test "a captured enum gives factory fields their declared tag width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const lib = @import(\"lib.zig\"); const Key = enum(";
+    const tail = ") { a, b }; const State = struct { entry: lib.Entry(Key, u8) }; export fn start() usize { return @sizeOf(State); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "u8" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Entry(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        key: K,
+        \\        value: V,
+        \\        const Pair = struct { key: K, value: V };
+        \\        comptime { _ = @as(Pair, undefined); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[0].bytes = head ++ "u32" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a void factory argument contributes no storage to a nested record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

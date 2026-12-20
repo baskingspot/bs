@@ -5741,8 +5741,9 @@ pub const Factory = struct {
                     if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
                         return .{ .single = try arg.type_arg.single_pointer.address() };
                 }
-                if (arg == .inline_enum and arg.inline_enum.tag == zero_bit and field.ty == body[0].toRef()) {
+                if (arg == .inline_enum and field.ty == body[0].toRef()) {
                     const e = arg.inline_enum;
+                    if (e.tag != zero_bit) _ = try e.runtimeTag();
                     return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
                 }
                 // A pointer to an unfinished container needs no pointee layout.
