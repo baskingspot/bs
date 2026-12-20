@@ -4956,6 +4956,10 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             return err;
         },
         error.UnsupportedExpression, error.ExpectedNamespace => {
+            if (!s.replaying and target.fields.len == 0 and target.start == .decl and !target.explicit_container) {
+                const binding = try s.caller.lookup(target.start.decl);
+                if (binding == .file) if (try s.projectedFactoryMethod(binding.file, reached)) |method| return method;
+            }
             if (target.fields.len == 0 or s.replaying) return err;
             // A sibling constant may hold a constructed receiver, not a namespace.
             if (receiver) |out| if (target.start == .decl and !target.explicit_container and target.fields.len == 1) {
@@ -18360,6 +18364,13 @@ const NamedParams = struct {
         const p = &params.file.program;
         if (try params.nestedRecord(ref)) |record| return .{ .record = record };
         const sibling = try packedOrMember(p, e, ref);
+        if (sibling == null) if (e.factory_parent) |parent| {
+            if (parent.source == null and parent.factory == null) {
+                var outer = params.*;
+                outer.enclosing = parent.*;
+                return outer.siblingResult(ref);
+            }
+        };
         if (e.source != null and sibling != null and isPacked(p, e.owner.toRef())) {
             const alias = try p.nestedAlias(.local, p.zir.typeDecls(e.owner), p.zir.getDeclaration(sibling.?), params.sema.files.platform());
             if (try integerAlias(p, alias)) |ty| return .{ .integer = try ty.integer() };
@@ -69113,6 +69124,37 @@ fn borrowedMethod(s: *Sema, file: *const Files.File, factory: *Program.Factory, 
     return .{ .factory = scope };
 }
 
+fn projectedFactoryMethod(s: *Sema, index: usize, reached: *std.ArrayList(Files.Namespace)) !?Files.Decl {
+    const p = &s.file.program;
+    const alias = s.file.declaration(index);
+    if (alias.decl.type_body != null or alias.decl.kind != .@"const" or alias.decl.linkage != .normal) return null;
+    const body = alias.decl.value_body orelse return null;
+    if (body.len < 6) return null;
+    const call = body[body.len - 4];
+    const ptr = body[body.len - 3];
+    const load = body[body.len - 2];
+    if (p.tag(load) != .field_ptr_load or p.tag(ptr) != .ref or (p.tag(call) != .field_call and p.tag(call) != .call)) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
+    if (field.lhs != ptr.toRef() or p.data(ptr).un_tok.operand != call.toRef() or try p.scalarBody(body) != load.toRef()) return null;
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    try p.checkDecl(alias.decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    var child = init(s.arena, s.symbols, s.files, alias, s.evaluation);
+    child.baseline = alias.decl.src_node;
+    child.inline_depth = s.inline_depth + 1;
+    child.resumeOutput(s);
+    const value = blk: {
+        defer s.resumeOutput(&child);
+        break :blk child.lowerCall(call, 0) catch |err| {
+            s.diagnostic = child.diagnostic;
+            return err;
+        };
+    };
+    if (value != .factory) return error.ExpectedNamespace;
+    var origin: Files.Origin = .empty;
+    return try s.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
+}
+
 fn nestedMethod(s: *Sema, path: names.Path, i: Inst.Index) !?CallScope {
     if (path.explicit_container or path.start != .decl or path.fields.len != 1) return null;
     const enclosing = s.caller.enclosing orelse return null;
@@ -72138,7 +72180,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         instance = try s.symbols.dupe(Program.Argument, instance);
         sig.instance = instance;
     }
-    if (kind == .type_value and decl.enclosing == null and slots == 0) factory_call: {
+    if (kind == .type_value and slots == 0) factory_call: {
         // A union type borrows the caller's declaration just like an enum.
         // Keep it in the checked namespace, out of persistent factory keys.
         if (inline_only and !call_context.name_only and !borrowsEnum(instance)) {
@@ -72146,8 +72188,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (arg == .inline_local and named.inline_locals[n].* == .union_type) break;
             } else break :factory_call;
         }
-        const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
-        var returned = try callee.returnedStruct(index, instance) orelse break :factory_call;
+        var returned = if (decl.enclosing) |parent| nested: {
+            if (!inline_only or !borrowsEnum(instance) or parent.source != null or parent.factory != null) break :factory_call;
+            const info = callee.zir.getFnInfo((try callee.result(decl.decl.value_body.?)).toIndex().?);
+            const owner = callee.returnedOwner(info) orelse break :factory_call;
+            break :nested Program.Factory.init(.{ .local = .{ .prefix = decl.symbol, .source = decl.source() } }, owner, info.param_body[0..instance.len], instance);
+        } else file: {
+            const index = callee.decls.getIndex(callee.zir.nullTerminatedString(decl.decl.name)) orelse break :factory_call;
+            break :file try callee.returnedStruct(index, instance) orelse break :factory_call;
+        };
         // A runtime extern wrapper needs the nominal capture frozen by expand.
         if (inline_only and !call_context.name_only and callee.zir.getStructDecl(returned.owner).layout == .@"extern") break :factory_call;
         if (s.query_depth == 0) try s.chargeBranch(i);
@@ -72169,6 +72218,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             f.scope = .checked;
             const prefix = try s.arena.print(":name:{s}:{d}", .{ s.caller.symbol, @backingInt(i) });
             e.* = .{ .source = decl.source(), .prefix = prefix, .owner = f.owner, .factory = f, .factory_file = decl.file };
+            if (decl.enclosing) |parent| {
+                const outer = try s.arena.create(Program.Enclosing);
+                outer.* = parent;
+                e.factory_parent = outer;
+            }
             try s.checkNamespace(decl.file, e.*);
         } else {
             try checkFactoryArgs(instance);

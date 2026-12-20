@@ -14697,6 +14697,38 @@ test "ordinary CPU arguments in root calls follow aliases and CPU changes" {
     try tests.checkSource(&s, source ++ "\nexport fn run() u16 { const alias = selected; return line(alias, 9); }", "run", 39);
 }
 
+test "generic method alias checks the namespace and retains its enclosing result type" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const Cpu = struct {
+        \\    const Feature = struct {
+        \\        const Set = struct { n: u8 };
+        \\        pub fn Methods(comptime F: type) type {
+        \\            return struct {
+    ;
+    const body =
+        \\                pub fn build(features: []const F) Set {
+        \\                    return .{ .n = @backingInt(features[0]) };
+        \\                }
+        \\            };
+        \\        }
+        \\    };
+        \\};
+        \\const Owner = Cpu.Feature;
+        \\const Flag = enum(u8) { fast = 42 };
+        \\const Wrong = enum(u8) { fast = 42 };
+        \\const make = Owner.Methods(Flag).build;
+        \\export fn start() u8 { return make(&.{
+    ;
+    const valid = body ++ ".fast}).n; }";
+    try tests.checkSource(&s, head ++ valid, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ body ++ "Wrong.fast}).n; }", "start"));
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "comptime { @compileError(\"invalid specialization\"); }" ++ valid, "start"));
+}
+
 test "generic enum parameters keep the declaration selected by a comptime tag" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
