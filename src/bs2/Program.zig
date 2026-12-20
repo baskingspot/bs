@@ -5272,16 +5272,16 @@ pub fn signatureMember(p: *const Program, scope: names.Container, ref: Inst.Ref)
     return member;
 }
 
-pub fn optionalPrototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?generic.Prototype {
+pub fn prototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing, comptime form: enum { bare, optional }) !?generic.Prototype {
     const scope = (enclosing orelse return null).container();
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const index = try p.signatureMember(scope, ref) orelse return null;
     const decl = p.zir.getDeclaration(index);
     if (decl.kind != .@"const" or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
-    if (body.len != 3 or p.tag(body[1]) != .optional_type or try p.result(body) != body[1].toRef()) return null;
-    const child = p.data(body[1]).un_node.operand;
-    if (child != body[0].toRef() or !p.isPrototype(child)) return null;
+    if (body.len != (if (form == .optional) 3 else 2) or !p.isPrototype(body[0].toRef())) return null;
+    if (form == .optional and (p.tag(body[1]) != .optional_type or p.data(body[1]).un_node.operand != body[0].toRef())) return null;
+    if (try p.result(body) != body[body.len - 2].toRef()) return null;
     try p.checkDecl(decl);
     return .{ .func = (try p.result(p.blockBody(body[0]))).toIndex().?, .outer = &.{} };
 }
@@ -5296,11 +5296,13 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
     const result_ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
     const comptime_result = generic.comptimeOnly(p.zir, result_ref);
     const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
-    const folded = comptime_result or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref, enclosing));
+    const alias = if (!info.inferred_error_set and info.ret_ty_body.len == 2) try p.prototypeAlias(result_ref, enclosing, .bare) else null;
+    const folded = comptime_result or alias != null or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref, enclosing));
     const captures = if (context != null and context.?.factory.parent != null) namespace.captures(&p.zir, context.?.factory.owner) else &.{};
     if (folded or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
-        const signature = try generic.decodeAt(p.zir, func, buf, site, captures);
+        var signature = try generic.decodeAt(p.zir, func, buf, site, captures);
+        if (alias) |proto| signature.result = .{ .prototype = proto };
         if (folded and !(comptime_result and generic.isInline(p.zir, func))) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
             if (p.tag(inst) == .param) param.is_comptime = true;
         };
@@ -7196,7 +7198,7 @@ pub const Signature = struct {
         }
         if (arg == .function) {
             if (param.is_comptime and param.ty == .callback) return;
-            if (@TypeOf(resolver) != @TypeOf(null) and param.is_comptime and param.ty == .ref and try p.optionalPrototypeAlias(param.ty.ref, resolver.enclosing) != null) return;
+            if (@TypeOf(resolver) != @TypeOf(null) and param.is_comptime and param.ty == .ref and try p.prototypeAlias(param.ty.ref, resolver.enclosing, .optional) != null) return;
             if (param.ty != .any_type and param.ty != .prototype) return error.UnsupportedSignature;
             return;
         }

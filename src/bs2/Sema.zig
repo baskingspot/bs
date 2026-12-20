@@ -6729,7 +6729,7 @@ fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
     const local: Local = .{ .function = value };
     if (p.tag(param) != .param_comptime) return local;
     const ty = (try p.parameterType(param)).toIndex() orelse return local;
-    if (p.tag(ty) != .optional_type and try p.optionalPrototypeAlias(ty.toRef(), s.caller.enclosing) == null) return local;
+    if (p.tag(ty) != .optional_type and try p.prototypeAlias(ty.toRef(), s.caller.enclosing, .optional) == null) return local;
     return s.presentValue(local);
 }
 
@@ -65449,7 +65449,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 continue;
             }
             if (param.is_comptime and !param.optional and param.ty == .ref) {
-                if (try callee.optionalPrototypeAlias(param.ty.ref, decl.enclosing)) |proto| {
+                if (try callee.prototypeAlias(param.ty.ref, decl.enclosing, .optional)) |proto| {
                     param.ty = .{ .prototype = proto };
                     param.optional = true;
                 }
@@ -66173,9 +66173,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
-        if (kind == .function and spec.?.result == .prototype and !returns_type_function) {
+        if (kind == .function and spec.?.result == .prototype and !returns_type_function and decl.enclosing == null) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
-            if (decl.enclosing != null) return error.UnsupportedSignature;
             if (instance.len != 0) {
                 if (instance[0] != .type_arg) return error.UnsupportedSignature;
                 for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
@@ -67078,17 +67077,17 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     }
     if (kind == .function) {
         if (payload.?.result == .prototype) {
-            const method = namespace.projection(&p.zir, operand) orelse return error.ExpectedFunction;
-            const ordinal = child.localOrdinal(method.owner) catch blk: {
-                const ns = p.zir.getStructDecl(method.owner);
-                try child.registerLocal(.{ .name = "", .owner = method.owner, .decls = ns.decls, .captures = ns.captures });
-                break :blk child.namespaces.items.len - 1;
-            };
-            const value = try child.localFunction(ordinal, try child.localMember(ordinal, method.name));
+            const value = if (namespace.projection(&p.zir, operand)) |method| projected: {
+                const ordinal = child.localOrdinal(method.owner) catch blk: {
+                    const ns = p.zir.getStructDecl(method.owner);
+                    try child.registerLocal(.{ .name = "", .owner = method.owner, .decls = ns.decls, .captures = ns.captures });
+                    break :blk child.namespaces.items.len - 1;
+                };
+                break :projected try child.localFunction(ordinal, try child.localMember(ordinal, method.name));
+            } else try child.infer(returnOperand(p, operand), 0, null);
+            if (value != .function) return error.ExpectedFunction;
             const expected = try child.prototype(payload.?.result.prototype.func);
-            const actual = try child.functionType(value.function);
-            if (!try expected.same(actual.*, child, last)) return error.TypeMismatch;
-            return .{ .function = try child.callbackKey(value.function) };
+            return .{ .function = try child.coerceFunction(try child.callbackKey(value.function), expected, last) };
         }
         const arg = decl.instance[payload.?.result.pointer.child.type_of].function;
         const value = try child.functionAddress(operand) orelse return error.TypeMismatch;

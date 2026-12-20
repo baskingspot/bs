@@ -33,6 +33,27 @@ test "a type parameter reads a factory record literal with array fields" {
     try tests.checkSource(&s, source ++ "0" ++ read ++ " w.items.len" ++ start ++ "u128, 0)); }", "start", 0);
 }
 
+test "comptime method returns a named bare function across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum {
+        \\    a, b,
+        \\    const Op = fn (u8) u8;
+        \\    fn get(comptime mode: Mode) Op {
+        \\        return switch (mode) { .a => inc, .b => dec };
+        \\    }
+        \\};
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn dec(n: u8) u8 { return n - 1; }
+        \\fn apply(f: *const Mode.Op, n: u8) u8 { return f(n); }
+        \\export fn start() u8 { const choice = Mode.
+    ;
+    const tail = "; return apply(choice.get(), 10); }";
+    try tests.checkSource(&s, source ++ "a" ++ tail, "start", 11);
+    try tests.checkSource(&s, source ++ "b" ++ tail, "start", 9);
+}
+
 test "method result follows a sibling factory's type member across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
