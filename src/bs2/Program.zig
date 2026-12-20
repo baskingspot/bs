@@ -1476,9 +1476,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (item == .instruction and p.tag(item.instruction) == .array_init and container.field_default_body_lens != null) continue;
         // A body-local @TypeOf can use the type of a mutable capture.
         if (query_fields and item == .instruction_load) continue;
-        // A method may close over a projected constant without the layout
+        // A method may close over a typed or projected constant without the layout
         // needing its value. The field resolver checks actual uses below.
-        if (query_fields and item == .instruction and p.tag(item.instruction) == .field_ptr_load) continue;
+        if (query_fields and item == .instruction) switch (p.tag(item.instruction)) {
+            .field_ptr_load, .as_node, .int => continue,
+            else => {},
+        };
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .vector_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;
@@ -1659,7 +1662,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             else
                 Signature.fixedArrayLen(&.{}, p, leaf, len, null) catch return null;
             break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = .{ .leaf = fixed, .rows = null } } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
-        } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
+        } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null or query_fields) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
             .{ .record = try resolver.factoryRecord(arena, value, f) }
         else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             if (context) |c| if (f.type_body.len == 3 and f.type_body[1] == f.ty.toIndex().?) {

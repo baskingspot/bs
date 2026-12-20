@@ -20412,7 +20412,9 @@ const NamedParams = struct {
                 return params.generatedRecord(decl, field.ty.toIndex().?, null, null);
             }
         };
-        const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, field, params.call orelse return error.UnsupportedSignature);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, field, params.call orelse &reached);
+        if (params.call == null) try params.sema.visit(reached.items);
         if (record.factory.?.params.len == 2) return record;
         if (record.factory.?.nominal == null and record.factory.?.args[0].type_arg != .single_pointer) {
             const call = try names.setCall(&params.file.program.zir, field.ty.toIndex().?);
@@ -44493,10 +44495,11 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
     if (record.factory != null or record.reified != null) return error.UnsupportedBody;
     const field = try PointerLayout.recordMember(s, record, index);
     const child = field.factory orelse return error.UnsupportedBody;
+    const factory = child.factory orelse return error.UnsupportedBody;
+    if (factory.nominal == null) return .{ .record = child };
     // A captured type keeps its nominal identity in the factory. Only the
     // frozen bytes use the same integer carrier as storeFactoryWord.
-    const factory = child.factory orelse return error.UnsupportedBody;
-    if (factory.nominal == null or child.fields.len != 1 or child.fields[0].ty != .layout_only) return error.UnsupportedBody;
+    if (child.fields.len != 1 or child.fields[0].ty != .layout_only) return error.UnsupportedBody;
     return .{ .scalar = try factoryWordScalar(child) };
 }
 
@@ -52046,7 +52049,11 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         if (field.fixed) continue;
         if (declared.ty == .record_storage) field.ty = .{ .record = declared.ty.record_storage };
         if (field.ty == .layout_only) {
-            if (record.ty.factory != null) return error.UnsupportedSignature;
+            if (record.ty.factory) |factory| {
+                // Copy the carrier whether the wrapper is embedded or read by value.
+                if (factory.nominal == null or record.ty.kind != .@"extern") return error.UnsupportedSignature;
+                return s.snapshotStorage(dest, src, (try factoryWordScalar(record.ty)).layout());
+            }
             if (field.factory_pointer_writable != null) {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
                 continue;
@@ -52075,12 +52082,6 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                     try ty.checkCopyLeaf(s, ref);
                 }
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), u.storage.layout);
-                continue;
-            };
-            // A nominal extern wrapper hides the carrier's operations, but
-            // copying its storage does not need to interpret the tag.
-            if (member.factory) |child| if (!member.underaligned and child.kind == .@"extern" and child.factory.?.nominal != null) {
-                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), child.layout);
                 continue;
             };
             const view = member.array_view orelse if (!member.underaligned) member.default_factory orelse member.factory else null;
@@ -87244,9 +87245,17 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             break :blk .{ .fallible = .{ .ty = .{ .error_void = set }, .value = try s.convertCodes(status, status.ref, set, null, .implicit) } };
         },
         .layout_only => blk: {
+            if (try s.nominalCell(record, f, base)) |cell| {
+                const value = try s.loadScalar(cell.ptr.ptr, .{ .integer = cell.ptr.ty });
+                break :blk cell.result(value.integer.value.ref);
+            }
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);
             const member = try PointerLayout.recordMember(s, record.ty, index);
+            if (!member.underaligned) if (member.factory) |child| {
+                f.ty = .{ .record = child };
+                return s.recordCopy((try s.recordField(record, f, base, owner)).record);
+            };
             if (try s.constArrayField(s.files.by_path.get(record.ty.file).?, member.raw.ty)) |array| return s.loadArrayField(array, record.ptr, f.offset, record.borrows_local);
             if (member.array_view) |view| {
                 f.ty = .{ .record = view };

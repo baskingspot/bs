@@ -2405,6 +2405,59 @@ test "a generic result reflects each callback return type directly" {
     , "start", 42);
 }
 
+test "a frozen record preserves a scalar factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Cell = @import("lib.zig").Cell;
+        \\const Inner = struct { epoch: Cell(u32), const init: Inner = .{ .epoch = .init(42) }; };
+        \\const Outer = struct { inner: Inner };
+        \\const initial: Outer = .{ .inner = .init };
+        \\fn read(o: Outer) u8 { return @intCast(@field(o.inner, "epoch").raw); }
+        \\export fn start() u8 { return read(initial); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type { return extern struct { raw: T, pub fn init(x: T) @This() { return .{ .raw = x }; } }; }
+        },
+    }, "start", 42);
+}
+
+test "a local record layout ignores method-only integer captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const limit: usize = 1000;
+        \\    const Item = struct {
+        \\        n: u8,
+        \\        fn check(i: usize) bool { return i < limit; }
+        \\    };
+        \\    var item: Item = .{ .n = 39 };
+        \\    item.n += 3;
+        \\    return item.n;
+        \\}
+    , "start", 42);
+}
+
+test "a local record initializes an imported factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u32 {
+        \\    const Item = struct { count: lib.Cell(u32) };
+        \\    const item: Item = .{ .count = .init(42) };
+        \\    return item.count.raw;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type { return extern struct { raw: T, pub fn init(x: T) @This() { return .{ .raw = x }; } }; }
+        },
+    }, "start", 42);
+}
+
 test "a nested extern factory copy preserves a nominal tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2417,7 +2470,7 @@ test "a nested extern factory copy preserves a nominal tag" {
         \\export fn start() u8 {
         \\    const o = wrap(.{ .state = .init(.busy) });
         \\    const bytes: [*]const u8 = @ptrCast(&o);
-        \\    return bytes[0];
+        \\    return if (bytes[0] == 42) @intCast(@intFromEnum(@field(o.inner, "state").raw)) else 0;
         \\}
         },
         .{ .path = "lib.zig", .bytes =
