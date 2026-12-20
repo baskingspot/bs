@@ -7381,14 +7381,16 @@ test "a const pointer argument borrows a tagged union returned through try" {
     ;
     const tail =
         \\ { return .{ .n = n }; }
-        \\fn check(n: u8) !bool {
-        \\    const expected = try make(n);
+        \\fn check(n: u8, m: u8) !bool {
+        \\    const first = try make(n);
+        \\    const second = try make(m);
         \\    const item = Item{ .n = 42 };
-        \\    return item.eql(&expected);
+        \\    return item.eql(&first) or item.eql(&second);
         \\}
         \\export fn start() u8 {
-        \\    if (!(check(42) catch return 1)) return 2;
-        \\    if (check(41) catch return 3) return 4;
+        \\    if (!(check(42, 41) catch return 1)) return 2;
+        \\    if (!(check(41, 42) catch return 3)) return 4;
+        \\    if (check(41, 43) catch return 5) return 6;
         \\    return 42;
         \\}
     ;
