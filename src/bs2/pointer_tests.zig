@@ -250,7 +250,7 @@ test "local handle and external slice backing have distinct lifetimes" {
     try testing.expectEqual(10, s.diagnostic.?.location.line);
 }
 
-const local_handle =
+const handle_types =
     \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
     \\const Ops = struct { read: *const fn (*anyopaque) u8 };
     \\const Owner = struct {
@@ -259,6 +259,42 @@ const local_handle =
     \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
     \\};
     \\const Section = struct { bytes: []const u8 };
+    \\
+;
+
+test "test roots check earlier handle calls before borrowing a callback context" {
+    const source = handle_types ++
+        \\test {
+        \\    var n: u8 = 1;
+        \\    var owner = Owner{ .child = .{ .ptr = &n, .ops = &.{ .read = read } }, .ready = 21 };
+        \\    const h = owner.handle();
+        \\    try before(h);
+        \\    const section = try load(h);
+        \\    if (section.bytes[0] != 42) return error.Bad;
+        \\}
+        \\fn load(h: Handle) error{Bad}!Section {
+        \\    if (h.ops.read(h.ptr) != 42) return error.Bad;
+        \\    return .{ .bytes = "*" };
+        \\}
+        \\fn read(p: *anyopaque) u8 {
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return check(owner.ready << 1) catch 0;
+        \\}
+        \\fn check(n: u8) error{Bad}!u8 { if (n == 0) return error.Bad; return n; }
+        \\var saved: []const u8 = "";
+        \\fn before(h: Handle) error{Bad}!void {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(source ++ "if (h.ops.read(h.ptr) == 0) return error.Bad; }"));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.UnsupportedBody, s.supply(source ++ "const p: [*]const u8 = @ptrCast(h.ptr); saved = p[0..1]; }"));
+}
+
+const local_handle = handle_types ++
     \\fn load(child: Handle, bytes: []const u8) Section {
     \\    var owner = Owner{ .child = child, .ready = 1 };
     \\    const s = inner(owner.handle(), bytes) catch unreachable;

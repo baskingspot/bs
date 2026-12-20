@@ -6448,11 +6448,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
         if (result == .record and s.return_ptr != null and handles.count() != 0)
             s.retention.storage = call_borrow.Storage.record(input, s.bindings.items, s.return_ptr.?, handles);
-        for (s.bindings.items) |*binding| if (binding.dependency.require_reads) |*proof| {
-            if (proof.handles.count() != 1) continue;
-            const ref = binding.call_ref orelse continue;
-            proof.factory = call_borrow.Handles.factory(input, s.bindings.items, ref, proof.handles.findFirstSet().?);
-        };
+        s.resolveHandleFactories(input);
         if (handles.count() != 0 or context_receiver)
             s.retention.handles = try call_borrow.Handles.analyze(s.symbols, input, s.bindings.items, handles, context_receiver);
         if (handles.isSet(0)) {
@@ -50730,7 +50726,17 @@ pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped, name: []const u8)
     if (p.tag(func) != .func) return error.UnsupportedTest;
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(decl.src_node).opt_token_and_node[1]) orelse return error.UnsupportedTest;
-    return s.lowerBody(statements, p.zir.getFnInfo(func).body, .{ .error_void = null });
+    const input = try s.lowerBody(statements, p.zir.getFnInfo(func).body, .{ .error_void = null });
+    s.resolveHandleFactories(input);
+    return input;
+}
+
+fn resolveHandleFactories(s: *Sema, input: ir.Function) void {
+    for (s.bindings.items) |*binding| if (binding.dependency.require_reads) |*proof| {
+        if (proof.handles.count() != 1) continue;
+        const ref = binding.call_ref orelse continue;
+        proof.factory = call_borrow.Handles.factory(input, s.bindings.items, ref, proof.handles.findFirstSet().?);
+    };
 }
 
 fn lowerBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Index, result: Program.Result) !ir.Function {

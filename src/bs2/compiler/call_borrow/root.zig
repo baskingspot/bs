@@ -1514,15 +1514,15 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward and mode != .handle and mode != .address and mode != .factory and mode != .receiver and mode != .unused) return .empty;
+            if (mode != .forward and mode != .handle and mode != .context and mode != .address and mode != .factory and mode != .receiver and mode != .unused) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
         .unary => |u| if (mode == .address or mode == .factory or mode == .receiver or mode == .handle) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .nonnegative => |ref| if (!expanded and mode == .address) scan.use(ref) else return .empty,
-        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .table or mode == .unused) scan.use(ref) else return .empty,
-        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle and mode != .table and mode != .unused) return .empty,
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .context or mode == .table or mode == .unused) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle and mode != .context and mode != .table and mode != .unused) return .empty,
         .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
         else => return .empty,
     };
