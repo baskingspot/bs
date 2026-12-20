@@ -151,3 +151,35 @@ test "incremental queries retain every independent writer in a long block" {
     }
     for (args, 0..) |arg, i| try std.testing.expectEqual(i, w.writer(arg, 0, &bindings));
 }
+
+test "rewriting a call suffix forgets alias uses and early reads" {
+    var w: WordOutputs = .{};
+    defer w.slots.deinit(std.testing.allocator);
+    const bindings = [_]TestBinding{ .{ .call_ref = 5 }, .{ .call_ref = 6 } };
+    var args = [_]ir.Ref{ 0, 1 };
+    var values = [_]ir.Value{
+        word,
+        word,
+        .{ .width = .qword, .kind = .{ .constant = 8 } },
+        .{ .width = .qword, .kind = .{ .poison = .{ .dst = 0, .bytes = 2 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 1 } } },
+    };
+    try w.advance(std.testing.allocator, &values, &args, &bindings);
+    try std.testing.expectEqual(null, w.writer(0, 0, &bindings));
+    try std.testing.expectEqual(1, w.writer(1, 0, &bindings));
+
+    w.rewind(4);
+    values[4] = values[2];
+    // Only the independent destination leaves both calls as unique writers.
+    for ([_]ir.Ref{ 3, 0, 1 }) |dest| {
+        args[1] = dest;
+        try w.advance(std.testing.allocator, &values, &args, &bindings);
+        for ([_]ir.Ref{ 0, 1 }) |slot| {
+            const expected: ?usize = if (dest == 1) slot else null;
+            try std.testing.expectEqual(expected, w.writer(slot, 0, &bindings));
+        }
+        w.rewind(6);
+    }
+}
