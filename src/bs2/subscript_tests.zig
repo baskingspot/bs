@@ -3467,7 +3467,12 @@ test "a zero stride slice needs no backing storage" {
         \\    const p: [*]u0 = if (@sizeOf(u0) == 0) undefined else unreachable;
         \\    return p[0..n];
         \\}
-        \\export fn start() usize { return view(13).len; }
+        \\fn count(xs: anytype) usize {
+        \\    const bytes: []u8 = @ptrCast(xs);
+        \\    if (bytes.len != 0) return 1;
+        \\    return xs.len;
+        \\}
+        \\export fn start() usize { return count(view(13)); }
     , "start", 13);
 }
 

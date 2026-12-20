@@ -202,7 +202,7 @@ pub const Info = struct {
     pub fn init(child: Int, size: Size, attrs: Attributes, sentinel: ?u64) !Info {
         if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
         if (sentinel != null and (size == .c or (size == .slice and attrs.allow_zero))) return error.UnsupportedSignature;
-        if (child.bits() == 0 or child.bits() > 64) return error.UnsupportedSignature;
+        if (child.bits() > 64 or (child.bits() == 0 and size == .c)) return error.UnsupportedSignature;
         var resolved = attrs;
         resolved.allow_zero = attrs.allow_zero or size == .c;
         return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };
@@ -222,6 +222,7 @@ pub const Info = struct {
 
     pub fn alignment(info: Info) usize {
         if (info.attrs.alignment) |a| return a.toByteUnits();
+        if (info.child.bits() == 0) return 1;
         return std.math.ceilPowerOfTwoAssert(usize, (info.child.bits() + 7) / 8);
     }
 };
@@ -398,6 +399,7 @@ test "integer pointer passing preserves Zig type information and word count" {
     const MutableC = @Pointer(.c, .{}, u32, null);
     const ConstC = @Pointer(.c, .{ .@"const" = true }, u32, null);
     inline for (.{
+        .{ []u0, .mutable_slice },                     .{ [*]const u0, .many },
         .{ []u32, .mutable_slice },                    .{ []const u32, .slice },
         .{ [:0]u32, .mutable_slice_z },                .{ [:0]const u32, .slice_z },
         .{ [*]u32, .mutable_many },                    .{ [*]const u32, .many },
@@ -410,7 +412,7 @@ test "integer pointer passing preserves Zig type information and word count" {
         inline for (.{ null, 1, 4, 16 }) |explicit| {
             const P = @Pointer(base.size, .{ .@"const" = base.attrs.@"const", .@"align" = explicit, .@"allowzero" = base.attrs.@"allowzero" }, base.child, base.sentinel());
             const ptr = @typeInfo(P).pointer;
-            const child = try Int.init(.unsigned, 32);
+            const child = try Int.init(.unsigned, @bitSizeOf(ptr.child));
             const align_attr: ?std.mem.Alignment = if (ptr.attrs.@"align") |a| .fromByteUnits(a) else null;
             const info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .is_volatile = ptr.attrs.@"volatile", .allow_zero = ptr.attrs.@"allowzero", .alignment = align_attr }, if (ptr.sentinel()) |bits| bits else null);
             const mode = info.passing();
@@ -436,7 +438,8 @@ test "ordinary pointers exclude other passing modes, sizes and non-scalar intege
         try testing.expectError(error.UnsupportedSignature, Info.fromPassing(child, mode, null));
     }
     try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
-    for ([_]u16{ 0, 65 }) |bits| try testing.expectError(error.UnsupportedSignature, Info.fromPassing(try Int.init(.unsigned, bits), .mutable_slice, null));
+    try testing.expectError(error.UnsupportedSignature, Info.fromPassing(try Int.init(.unsigned, 0), .c, null));
+    try testing.expectError(error.UnsupportedSignature, Info.fromPassing(try Int.init(.unsigned, 65), .mutable_slice, null));
 }
 
 test "integer pointers use the padded storage alignment without widening their child" {
