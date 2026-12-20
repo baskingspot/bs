@@ -28018,6 +28018,10 @@ fn erasedFunction(s: *Sema, ref: Inst.Ref, alignment: ?std.mem.Alignment) !?ir.R
 fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (ty.child.incomplete == null) switch (p.tag(i)) {
+        .ref, .struct_init_ref, .array_init_ref => try s.checkCastResult(ref, .opaque_pointer, 0),
+        else => {},
+    };
     if (ty.child.incomplete == null and !ty.writable()) if (try s.erasedFunction(ref, ty.alignment)) |ptr|
         return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = null, .writable = false, .local = false, .alignment = ty.alignment } };
     if (p.tag(i) == .ptr_from_int) {
@@ -63109,6 +63113,89 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     return null;
 }
 
+const UnknownResult = union(enum) {
+    anytype_call: Inst.Index,
+    opaque_pointer,
+};
+
+// Only casts whose destination traces back to the missing result type
+// need a diagnostic. An explicit @as or typed literal breaks that chain.
+fn checkCastResult(s: *Sema, ref: Inst.Ref, cause: UnknownResult, depth: u32) !void {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return;
+    if (s.locals.contains(ref)) return;
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const data = p.data(i);
+    var name: ?[]const u8 = null;
+    const cast: Inst.BinNode = switch (p.tag(i)) {
+        .ref => return s.checkCastResult(referenceBase(p, ref), cause, depth + 1),
+        .struct_init, .struct_init_ref => {
+            const header = p.zir.extraData(Inst.StructInit, data.pl_node.payload_index);
+            var cursor = header.end;
+            for (0..header.data.fields_len) |_| {
+                const item = p.zir.extraData(Inst.StructInit.Item, cursor);
+                try s.checkCastResult(item.data.init, cause, depth + 1);
+                cursor = item.end;
+            }
+            return;
+        },
+        .array_init, .array_init_ref => {
+            for ((try aggregate.arrayInit(&p.zir, i)).operands) |operand| try s.checkCastResult(operand, cause, depth + 1);
+            return;
+        },
+        .ptr_from_int, .ptr_cast, .int_cast, .int_from_float, .enum_from_int, .float_cast, .float_from_int, .truncate, .bitcast, .from_backing_int, .splat => blk: {
+            const bin = p.storeOperands(i);
+            break :blk .{ .node = data.pl_node.src_node, .lhs = bin.lhs, .rhs = bin.rhs };
+        },
+        .extended => blk: {
+            const ext = data.extended;
+            switch (ext.opcode) {
+                .ptr_cast_full => {
+                    const flags: Inst.FullPtrCastFlags = @bitCast(@as(u5, @intCast(ext.small)));
+                    name = flags.needResultTypeBuiltinName();
+                },
+                .error_cast => {},
+                else => return,
+            }
+            break :blk p.zir.extraData(Inst.BinNode, ext.operand).data;
+        },
+        else => return,
+    };
+    var dest = cast.lhs.toIndex() orelse return;
+    while (true) switch (p.tag(dest)) {
+        .struct_init_field_type => dest = p.zir.extraData(Inst.FieldType, p.data(dest).pl_node.payload_index).data.container_type.toIndex() orelse return,
+        .array_init_elem_type => dest = p.data(dest).bin.lhs.toIndex() orelse return,
+        .elem_type => if (cause == .anytype_call) {
+            dest = p.data(dest).un_node.operand.toIndex() orelse return;
+        } else break,
+        .validate_array_init_ref_ty => if (cause == .anytype_call) {
+            dest = p.zir.extraData(Inst.ArrayInitRefTy, p.data(dest).pl_node.payload_index).data.ptr_ty.toIndex() orelse return;
+        } else break,
+        else => break,
+    };
+    const origin: ?Ast.Node.Offset = switch (cause) {
+        .anytype_call => |call| if (dest == call) p.data(call).pl_node.src_node else return,
+        .opaque_pointer => switch (p.tag(dest)) {
+            .elem_type => p.data(dest).un_node.src_node,
+            .validate_array_init_ref_ty => null,
+            else => return,
+        },
+    };
+    const tree = p.tree;
+    const node = cast.node.toAbsolute(s.baseline);
+    const span = tree.nodeToSpan(node);
+    const builtin_name = name orelse tree.tokenSlice(tree.nodeMainToken(node));
+    const msg = try s.evaluation.scratch.print("{s} must have a known result type", .{builtin_name});
+    var d = sourceDiagnostic(s.file, span, .{ .lowering = msg });
+    if (origin) |site| try s.addNote(&d, s.file, tree.nodeToSpan(site.toAbsolute(s.baseline)), switch (cause) {
+        .anytype_call => "result type is unknown due to anytype parameter",
+        .opaque_pointer => "result type is unknown due to opaque pointer type",
+    });
+    try s.addNote(&d, s.file, span, "use @as to provide explicit result type");
+    s.diagnostic = d;
+    return error.TypeMismatch;
+}
+
 // Borrow the caller's signature and argument storage. A nested inference
 // needs only the scratch for the kind of parameter being bound.
 const ArgumentBinding = struct {
@@ -63488,6 +63575,7 @@ const ArgumentBinding = struct {
             return .{ .inferred = try ty.scalar() };
         };
         if (op.value == null and arg == .undef) return .{ .singleton = .undefined };
+        if (op.value == null and param.ty == .any_type) try s.checkCastResult(arg, .{ .anytype_call = i }, 0);
         // A later @TypeOf parameter needs the type, not a read of the argument.
         if (op.value == null and param.ty == .any_type and (param.is_comptime or s.evaluation.depth != 0)) {
             if (try s.undefinedType(arg, depth + 1)) |ty| return .{ .value_arg = .{ .ty = try ty.scalar(), .value = .undef } };

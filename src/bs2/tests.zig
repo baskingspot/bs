@@ -2799,6 +2799,44 @@ test "mixed frontend errors keep their notes and publish atomically" {
     try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{});
 }
 
+test "cast diagnostics keep separate result locations and stop at explicit types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.Lowering, s.supply(
+        \\export fn f(n: u8) void { _ = @intCast(n); }
+        \\export fn g() void { const x: u8, const y: u8 = @intCast(4); _ = x + y; }
+    ));
+    try testing.expectEqual(1, s.diagnosticAt(0).?.notes.len);
+    const destructure = s.diagnosticAt(1).?;
+    try testing.expectEqual(2, destructure.notes.len);
+    try testing.expectEqual(47, destructure.notes[0].location.column);
+    try testing.expectEqual(49, destructure.notes[1].location.column);
+
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\fn accept(_: anytype) void {}
+        \\export fn f(n: u8) void { accept(.{ .v = .{ .field = @intCast(n) } }); }
+        \\export fn g(n: u8) void { const p: *const anyopaque = &.{ .v = @floatFromInt(n) }; _ = p; }
+    ));
+    const generic = s.diagnosticAt(0).?;
+    try testing.expectEqualStrings("@intCast must have a known result type", generic.reason.lowering);
+    try testing.expectEqual(33, generic.notes[0].location.column);
+    const pointer = s.diagnosticAt(1).?;
+    try testing.expectEqualStrings("result type is unknown due to opaque pointer type", pointer.notes[0].message);
+    try testing.expectEqual(57, pointer.notes[0].location.column);
+    try testing.expectEqual(64, pointer.notes[1].location.column);
+
+    _ = try s.request("obj.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\fn accept(_: anytype) void {}
+        \\export fn f(n: u8) void { accept(@as(u32, @intCast(n))); }
+        \\export fn g(n: u8) void { const p: *const anyopaque = &@as(u32, @intCast(n)); _ = p; }
+    ));
+    try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+}
+
 test "failed object checks skip unavailable files without losing later diagnostics" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
