@@ -1761,6 +1761,32 @@ test "an extern array default splats only the payload and stores a distinct sent
     , "start", 1);
 }
 
+test "comptime division distinguishes a zero divisor from an inexact operation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn id(y: u8) u8 { return y; }\nfn calc(x: u8) u8 { return ";
+    const call = "; }\ncomptime { _ = calc(";
+    inline for (.{
+        .{ "10 / x", "0", error.DivisionByZero, "10 / " },
+        .{ "10 % x", "0", error.DivisionByZero, "10 % " },
+        .{ "@divExact(10, x)", "0", error.DivisionByZero, "@divExact(10, " },
+        .{ "@divExact(10, x)", "3", error.UnexpectedRemainder, "" },
+        .{ "10 / id(x)", "0", error.DivisionByZero, "10 / id" },
+        .{ "@divExact(10, id(x))", "3", error.UnexpectedRemainder, "" },
+    }) |case| {
+        const expr, const arg, const err, const before = case;
+        _ = try s.requestLibrary("root.zig");
+        try testing.expectError(err, s.supply(head ++ expr ++ call ++ arg ++ "); }"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(head.len + before.len, d.span.main);
+        try testing.expectEqual(if (err == error.DivisionByZero) .division_by_zero else .unexpected_remainder, d.reason);
+        try testing.expectEqual(1, d.notes.len);
+        try testing.expectEqualStrings("called at comptime here", d.notes[0].message);
+        try testing.expectEqual(3, d.notes[0].location.line);
+        try testing.expectEqual(20, d.notes[0].location.column);
+    }
+}
+
 test "comptime overflow after a nested call reports the logical operands' result at the operator" {
     var s = Session.init(gpa);
     defer s.deinit();

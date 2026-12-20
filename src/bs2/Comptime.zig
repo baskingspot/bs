@@ -577,9 +577,14 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
         const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];
-        if (err == error.Overflow and frame.overflow_site != 0) {
+        if (frame.overflow_site != 0) {
             const site = ctx.overflow_sites.items[frame.overflow_site - 1];
-            try site.report(parent, slots[site.lhs], slots[site.rhs]);
+            if (err == error.Overflow)
+                try site.report(parent, slots[site.lhs], slots[site.rhs])
+            else
+                parent.reportDivision(site.file, site.node, err);
+            try graph.callNotes(parent, machine.frames[0 .. machine.depth - 1], null);
+            return err;
         }
         if (frame.failed_load) |load| {
             const exit = frame.body.blocks[frame.block].exit;
@@ -642,8 +647,18 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = call.arguments }) catch |err| {
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
-                    if (err == error.ReachedUnreachable or err == error.ComptimeExtern or err == error.InactiveUnionField or err == error.MissingMember or err == error.ArrayLengthMismatch)
-                        try graph.callNotes(parent, machine.frames[0..machine.depth], null);
+                    switch (err) {
+                        error.ReachedUnreachable,
+                        error.ComptimeExtern,
+                        error.InactiveUnionField,
+                        error.MissingMember,
+                        error.ArrayLengthMismatch,
+                        error.Overflow,
+                        error.DivisionByZero,
+                        error.UnexpectedRemainder,
+                        => try graph.callNotes(parent, machine.frames[0..machine.depth], null),
+                        else => {},
+                    }
                     return err;
                 };
             }

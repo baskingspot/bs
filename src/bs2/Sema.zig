@@ -11274,12 +11274,6 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 const node = expression_site.Scalar.initializer.node(p.tree, bound.decl.src_node) orelse bound.decl.src_node;
                 const evaluated = s.evaluate(owner, root, node) catch |err| switch (err) {
                     error.UnsupportedBody => return error.UnsupportedExpression,
-                    error.Overflow => {
-                        if (error_flow.isCall(p.tag(root))) if (s.diagnostic) |*d| {
-                            if (d.reason == .overflow) try s.addNote(d, bound.file, p.tree.nodeToSpan(node), "called at comptime here");
-                        };
-                        return err;
-                    },
                     else => return err,
                 };
                 break :blk try evaluatedScalar(evaluated);
@@ -11913,8 +11907,8 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     const op = try booleanOp(tag);
                     return .{ .boolean = try op.eval(.byte, @intFromBool(lhs.boolean), @intFromBool(rhs.boolean)) != 0 };
                 }
-                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag, s);
-                break :binop try s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
+                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag, s) catch |err| return s.divisionFailure(file, baseline, i, err);
+                break :binop s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs)) catch |err| return s.divisionFailure(file, baseline, i, err);
             };
             return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
         },
@@ -22029,7 +22023,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (bin.lhs == .undef or bin.rhs == .undef) return s.undefinedArithmetic(i, bin, depth);
             const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 0, err);
             const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
-            return s.binaryValue(i, tag, lhs, rhs) catch |err| return s.floatPeerFailure(i, lhs, err);
+            return s.binaryValue(i, tag, lhs, rhs) catch |err| switch (err) {
+                error.TypeMismatch => return s.floatPeerFailure(i, lhs, err),
+                else => return s.divisionFailure(s.file, s.baseline, i, err),
+            };
         },
         else => {},
     };
@@ -22040,13 +22037,32 @@ fn arithmeticOperands(tree: Ast, node: Ast.Node.Index) ?[2]Ast.Node.Index {
     var buf: [2]Ast.Node.Index = undefined;
     if (tree.builtinCallParams(&buf, node)) |args| return if (args.len == 2) args[0..2].* else null;
     return switch (tree.nodeTag(node)) {
-        .add, .sub, .mul, .div, .mod => tree.nodeData(node).node_and_node,
+        .add, .sub, .mul, .div, .mod, .assign_div, .assign_mod => tree.nodeData(node).node_and_node,
         else => null,
     };
 }
 
+fn divisionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, err: anyerror) anyerror {
+    if (err == error.DivisionByZero or err == error.UnexpectedRemainder)
+        s.reportDivision(file, file.program.data(i).pl_node.src_node.toAbsolute(baseline), err);
+    return err;
+}
+
+// A zero divisor belongs to the right operand, but exactness is a property of the operation.
+pub fn reportDivision(s: *Sema, file: *const Files.File, node: Ast.Node.Index, err: anyerror) void {
+    const tree = file.program.tree;
+    switch (err) {
+        error.DivisionByZero => {
+            const divisor = if (arithmeticOperands(tree, node)) |operands| operands[1] else node;
+            s.report(file, tree.nodeToSpan(divisor), .division_by_zero);
+        },
+        error.UnexpectedRemainder => s.report(file, tree.nodeToSpan(node), .unexpected_remainder),
+        else => unreachable,
+    }
+}
+
 fn floatPeerFailure(s: *Sema, i: Inst.Index, lhs: Local, err: anyerror) anyerror {
-    if (err != error.TypeMismatch or s.diagnostic != null or s.reason == null or s.reason.? != .integer_to_float) return err;
+    if (s.diagnostic != null or s.reason == null or s.reason.? != .integer_to_float) return err;
     const mismatch = s.reason.?.integer_to_float;
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -71593,7 +71609,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const lhs = try s.expression(bin.lhs, depth + 1, null);
             const rhs = try s.expression(bin.rhs, depth + 1, null);
-            return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs);
+            return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs) catch |err| return s.divisionFailure(s.file, s.baseline, i, err);
         },
         .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
@@ -72024,7 +72040,7 @@ fn arithmetic(s: *Sema, source: ?OverflowSite.Source, tag: Inst.Tag, lhs: Operan
         };
         return .{ .literal = n };
     };
-    const site = if (s.evaluation.depth != 0 and (op == .add or op == .sub or op == .mul or op.signedDivision())) source else null;
+    const site = if (s.evaluation.depth != 0 and (op == .add or op == .sub or op == .mul or op.signedDivision() or op.unsignedDivision())) source else null;
     const result = try s.binaryRefs(op, ty, try s.coerce(lhs, ty), try s.coerce(rhs, ty), null, site);
     if (s.runtime_safety and source != null and (op == .add or op == .sub or op == .mul) and s.values.items[result.value.ref].kind != .constant)
         s.panic_use.safety = true;
