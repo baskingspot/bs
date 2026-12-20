@@ -58147,7 +58147,8 @@ const PointerLayout = struct {
         }
         // Resolve a file alias in its own scope, outside the containing record.
         if (sibling == null and path.start == .decl and path.fields.len <= 1) alias: {
-            const decl = p.decls.get(path.start.decl) orelse break :alias;
+            const alias_index = p.decls.getIndex(path.start.decl) orelse break :alias;
+            const decl = p.decls.values()[alias_index];
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :alias;
             const body = decl.value_body orelse break :alias;
             const call = (try p.result(body)).toIndex() orelse break :alias;
@@ -58171,13 +58172,13 @@ const PointerLayout = struct {
             }
             const qualified = p.tag(call) == .field_call;
             if (!qualified and p.tag(call) != .call) break :alias;
-            try p.checkDecl(decl);
             const argc = if (qualified) p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len else 0;
             if (!qualified or argc == 2) {
-                const record = try directFactoryRecord(s, file, body, call, reached);
+                const record = try s.factoryRecordAt(file, alias_index, reached) orelse return error.UnsupportedSignature;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
+            try p.checkDecl(decl);
             if (argc > 2) return try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);

@@ -2725,6 +2725,41 @@ test "reflected nested record and union addresses write through to their parent"
     , "start", 0x3412);
 }
 
+test "captured namespace result lays out a field specialized with type options" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = struct { pub const inner = @import("inner.zig"); };
+        \\fn Reader(comptime Outer: type) type {
+        \\    return struct {
+        \\        fn read() Outer.inner.Row { return undefined; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const row = Reader(Table).read();
+        \\    return @sizeOf(@TypeOf(row));
+        \\}
+        },
+        .{ .path = "inner.zig", .bytes =
+        \\const Options = struct { module: type };
+        \\fn Box(comptime opts: Options) type {
+        \\    const data = opts.module;
+        \\    const Items = data.Items;
+        \\    return struct { items: Items };
+        \\}
+        \\const Storage = Box(.{ .module = @import("data.zig") });
+        \\pub const Row = struct { storage: Storage };
+        },
+        .{ .path = "data.zig", .bytes = "pub const Items = [3]u32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[2].bytes = "pub const Items = [5]u64;";
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[2].bytes = "const Items = [5]u64;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "factory method signature follows chained captured namespaces across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
