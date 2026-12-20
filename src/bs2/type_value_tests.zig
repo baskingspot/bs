@@ -144,6 +144,40 @@ test "reflected field declarations retain their type in a generic call" {
     , "start", 54);
 }
 
+test "opaque returns point to the result type and retain distinct specializations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\const FooType = opaque {};
+        \\export fn bar() FooType { return error.InvalidValue; }
+        \\fn generic(comptime T: type) T { return undefined; }
+        \\const MyOpaque = opaque {};
+        \\export fn named() void { _ = generic(MyOpaque); }
+        \\export fn builtin() void { _ = generic(anyopaque); }
+    ));
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    var i: usize = 0;
+    while (s.diagnosticAt(i)) |d| : (i += 1) try d.write(&w);
+    try testing.expectEqualStrings(
+        \\tmp.zig:2:17: error: opaque return type 'tmp.FooType' not allowed
+        \\tmp.zig:1:17: note: opaque declared here
+        \\tmp.zig:3:30: error: opaque return type 'tmp.MyOpaque' not allowed
+        \\tmp.zig:4:18: note: opaque declared here
+        \\tmp.zig:3:30: error: opaque return type 'anyopaque' not allowed
+        \\
+    , w.buffered());
+
+    _ = try s.request("tmp.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const O = opaque {};
+        \\export fn identity(p: *O) *O { return p; }
+    ));
+    try testing.expect(s.diagnosticAt(0) == null);
+}
+
 test "a discarded function value still requires a non-opaque return type" {
     var s = Session.init(gpa);
     defer s.deinit();

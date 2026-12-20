@@ -6566,7 +6566,7 @@ pub const Signature = struct {
             .plain_void, .never => {},
             .scalar => |ty| try checkCSlot(ty),
             .slice => |ty| if (!ty.passing.isMany()) return error.UnsupportedSignature,
-            .single => |ptr| if (ptr.child != .incomplete or ptr.child.incomplete != null) return error.UnsupportedSignature,
+            .single => |ptr| if (!ptr.child.isOpaque()) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
     }
@@ -9038,8 +9038,14 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (decl.linkage != .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const ref = if (body.len == 0) info.ret_ty_ref else try p.result(body);
         if (try pointer.decode(&p.zir, ref)) |ptr| {
-            if (body.len == 2 and ref == body[0].toRef() and ptr.elem == .anyopaque_type and (ptr.passing == .read_only or ptr.passing == .writable))
-                return .{ .single = .init(.{ .incomplete = null }, ptr.passing) };
+            if (ptr.passing == .read_only or ptr.passing == .writable) {
+                if (body.len == 2 and ref == body[0].toRef() and ptr.elem == .anyopaque_type)
+                    return .{ .single = .init(.{ .incomplete = null }, ptr.passing) };
+                if (@TypeOf(resolver) != @TypeOf(null) and body.len == 3 and ref == body[1].toRef() and ptr.elem == body[0].toRef() and p.tag(body[0]) == .decl_val) {
+                    const child = try resolver.pointerIdentity(ptr.elem);
+                    if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };
+                }
+            }
             if (!ptr.passing.isMany()) return error.UnsupportedSignature;
             if (body.len == 0 or (body.len == 2 or (body.len == 3 and ptr.elem == body[0].toRef())) and ref == body[body.len - 2].toRef())
                 return .{ .slice = .{ .elem = try p.externType(ptr.elem, ptr.passing), .passing = ptr.passing } };
@@ -9655,6 +9661,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     const params = info.param_body[0..info.total_params_len];
     const result_type = p.functionResult(decl, info, resolver, context, c_abi) catch |err| result: {
         site.* = .result;
+        if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature) try resolver.checkOpaqueResult(decl, info);
         if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature and decl.linkage == .@"export" and info.ret_ty_body.len != 0) {
             if (try p.vectorField(try p.result(info.ret_ty_body))) |field| {
                 if (!resolver.deferVectorAbi(.result)) return err;
@@ -10001,9 +10008,14 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .@"export" and (passing == .read_only or passing == .writable) and
-            @TypeOf(resolver) != @TypeOf(null) and ref.toIndex() != null and try resolver.packedPointee(ref, false))
-            try resolver.resolve(&sig, index, ref, &passing)
-        else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            @TypeOf(resolver) != @TypeOf(null) and ref.toIndex() != null)
+        blk: {
+            if (try resolver.packedPointee(ref, false)) break :blk try resolver.resolve(&sig, index, ref, &passing);
+            if (p.tag(ref.toIndex().?) != .decl_val) return error.UnsupportedSignature;
+            const child = try resolver.pointerIdentity(ref);
+            if (!child.isOpaque()) return error.UnsupportedSignature;
+            break :blk child;
+        } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
                     var elem = try Element.sliceType(ptr);

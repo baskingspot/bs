@@ -15745,6 +15745,37 @@ const NamedParams = struct {
         return true;
     }
 
+    pub fn checkOpaqueResult(params: *const NamedParams, decl: Program.Decl, info: frontend.Zir.FnInfo) !void {
+        if (info.ret_ty_is_generic or info.inferred_error_set) return;
+        const s = params.sema;
+        const p = &params.file.program;
+        const ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+        var def: Files.MemberType = .direct(params.file, ref);
+        if (ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = names.readLexical(&p.zir, ref, null, &fields) catch return;
+            const scope = if (params.enclosing) |e| e.container() else null;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var origin: Files.Origin = .empty;
+            def = s.files.memberType(s.arena, params.file, scope, path, &reached, &origin) catch |err| switch (err) {
+                error.OutOfMemory, error.MissingFile => return err,
+                else => return,
+            };
+        };
+        if (def.ref == .anyopaque_type) return params.rejectOpaqueResult(decl, .{ .type_value = .{ .ref = def.ref } });
+        const owner = namespace.containerIndex(&def.file.program.zir, def.ref) orelse return;
+        const t: NominalType = .{ .file = def.file, .index = owner };
+        if (t.isOpaque()) return params.rejectOpaqueResult(decl, .{ .nominal_type = t });
+    }
+
+    fn rejectOpaqueResult(params: *const NamedParams, decl: Program.Decl, ty: Local) !void {
+        const tree = &params.file.program.tree;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buf, decl.src_node) orelse return error.TypeMismatch;
+        const node = proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+        return params.sema.rejectSlotType(params.file, tree.nodeToSpan(node), ty, .result);
+    }
+
     // Check source types before lowering erases the distinction between a
     // C-incompatible type and a valid type without a bs2 argument codec.
     pub fn checkCSignature(params: *const NamedParams, decl: Program.Decl, info: frontend.Zir.FnInfo) !void {
@@ -57824,7 +57855,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     if (ty == .indirect_type and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
         if (s.forwardedRecord(ty.indirect_type.elem)) |r| return .{ .record_pointer_type = .{ .ty = r, .passing = .read_only, .optional = ty.indirect_type.layer == .optional } };
     }
-    if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) {
+    if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null and !ty.nominal_type.isOpaque()) {
         const t = ty.nominal_type;
         return switch (t.file.program.data(t.index).extended.opcode) {
             .enum_decl => .{ .inline_enum = try s.fileEnum(t.file, t.index, null) },
@@ -65085,6 +65116,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 named.inline_locals[index] = local;
                 break :blk .inline_local;
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
+            if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index) switch (instance[index]) {
+                .type_arg => |ty| if (ty.is(.anyopaque_type)) try named.rejectOpaqueResult(decl.decl, .{ .type_value = ty }),
+                .inline_local => if (named.inline_locals[index].* == .nominal_type and named.inline_locals[index].nominal_type.isOpaque())
+                    try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*),
+                else => {},
+            };
             if (instance[index] == .inline_enum) {
                 const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
                 if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
@@ -68741,7 +68778,9 @@ fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
     return f;
 }
 
-fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: enum { parameter, result, error_payload }) !void {
+const SlotUse = enum { parameter, result, error_payload };
+
+fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: SlotUse) !void {
     switch (ty) {
         .type_value => |v| if (!v.is(.anyopaque_type) and !(use == .parameter and v.is(.noreturn_type))) return,
         .nominal_type => |t| if (!t.isOpaque()) return,
@@ -68756,6 +68795,10 @@ fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: enum { parameter, r
         const proto = p.tree.fullFnProto(&buf, node) orelse return error.TypeMismatch;
         break :blk p.tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return error.TypeMismatch);
     };
+    return s.rejectSlotType(s.file, span, ty, use);
+}
+
+fn rejectSlotType(s: *Sema, file: *const Files.File, span: Ast.Span, ty: Local, use: SlotUse) !void {
     const message = if (ty == .error_set or ty == .inferred_set)
         if (ty == .error_set and ty.error_set.members == null) "error union with payload of error set type 'anyerror' not allowed" else "error union with error set payload not allowed"
     else if (ty == .type_value and ty.type_value.is(.noreturn_type))
@@ -68772,7 +68815,7 @@ fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: enum { parameter, r
         };
         break :blk try s.evaluation.scratch.print("{s} '{s}' not allowed", .{ prefix, name });
     };
-    s.report(s.file, span, .{ .lowering = message });
+    s.report(file, span, .{ .lowering = message });
     if (ty == .nominal_type) {
         const t = ty.nominal_type;
         const owner = &t.file.program;
