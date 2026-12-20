@@ -122,6 +122,34 @@ test "a nested record method calls its factory's helper returning an optional se
     , "start", 42);
 }
 
+test "a factory method assigns an optional link to its own record type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime Key: type) type {
+        \\    return struct {
+        \\        const Node = struct { key: Key, next: ?*Node, children: [2]?*Node };
+        \\        fn link(node: *Node, next: ?*Node) void {
+        \\            node.next = next;
+        \\            node.children = [_]?*Node{ null, null };
+        \\        }
+        \\    };
+        \\}
+        \\const L = List(u8);
+        \\const Item = L.Node;
+        \\export fn start() u8 {
+        \\    var items: [2]Item = undefined;
+        \\    items[1].key = 42;
+        \\    L.link(&items[0], &items[1]);
+        \\    const key = items[0].next.?.key;
+        \\    if (items[0].children[0] != null or items[0].children[1] != null) return 2;
+        \\    L.link(&items[0], null);
+        \\    if (items[0].next != null) return 1;
+        \\    return key;
+        \\}
+    , "start", 42);
+}
+
 test "factory method writes an optional record pointer through a reference" {
     var s = Session.init(gpa);
     defer s.deinit();

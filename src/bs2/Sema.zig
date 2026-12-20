@@ -11345,7 +11345,7 @@ const LayoutQuery = struct {
     const ArraySpec = struct { elem: Program.Element, len: u64, sentinel: ?u64 };
 
     // Both ?*T and *?*T need T's identity without resolving its layout.
-    fn optionalAddress(q: LayoutQuery, elem: Inst.Ref) !?Program.Element.OptionalAddress {
+    fn optionalAddress(q: LayoutQuery, elem: Inst.Ref) !?Program.Element {
         const p = &q.file.program;
         const outer = try pointer.decode(&p.zir, elem);
         const ref = if (outer) |ptr| try p.typeOperand(ptr.elem) else elem;
@@ -11354,9 +11354,17 @@ const LayoutQuery = struct {
         const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
         if ((ptr.passing != .writable and ptr.passing != .read_only) or ptr.elem.toIndex() == null) return null;
         var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = q.sema.caller.enclosing };
-        const child = try params.pointerIdentity(try p.typeOperand(ptr.elem));
+        const target = try p.typeOperand(ptr.elem);
+        // Match the specialized element of a factory's array field.
+        if (outer == null and ptr.passing == .writable) if (params.enclosing) |scope| if (scope.factory) |f| {
+            if (target.toIndex()) |t| if (p.tag(t) == .decl_val) {
+                if (try f.memberRecord(q.sema.symbols, p, try p.declName(target), &params)) |record|
+                    return .{ .optional_record_address = record };
+            };
+        };
+        const child = try params.pointerIdentity(target);
         if (child != .incomplete) return error.UnsupportedSignature;
-        return .{ .identity = child.incomplete.?, .passing = ptr.passing, .slot = outer != null };
+        return .{ .optional_address = .{ .identity = child.incomplete.?, .passing = ptr.passing, .slot = outer != null } };
     }
 
     fn arraySpec(q: LayoutQuery, operand: Inst.Ref) !ArraySpec {
@@ -11395,7 +11403,7 @@ const LayoutQuery = struct {
             return .{ .elem = .type_value, .len = len, .sentinel = null };
         }
         if (q.scalar == null and q.file == q.sema.file and ty.sentinel == .none) {
-            if (try q.optionalAddress(ty.elem_type)) |a| return .{ .elem = .{ .optional_address = a }, .len = len, .sentinel = null };
+            if (try q.optionalAddress(ty.elem_type)) |a| return .{ .elem = a, .len = len, .sentinel = null };
         }
         const elem = q.element(ty.elem_type) catch |err| blk: {
             // An empty constant still needs the imported record's identity
@@ -42735,7 +42743,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     const storage = try array.layout();
     const ptr = try s.stackSpace(storage);
     const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
-    var nonlocal_children = elem == .slice or elem == .optional_address or elem == .union_storage;
+    var nonlocal_children = elem == .slice or elem == .optional_address or elem == .optional_record_address or elem == .union_storage;
     const operands = array.storage.operands;
     for (operands, 0..) |operand, index| {
         const offset: u32 = @intCast(layout.size * index);
@@ -42746,9 +42754,14 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
                 if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
             },
-            .record_address, .named_address, .optional_record_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
-            .optional_address => |a| {
-                const value = if (a.slot) try s.optionalFieldSlot(a.single(), operand, depth) else try s.optionalSingleValue(a.single(), operand, depth);
+            .record_address, .named_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
+            .optional_address, .optional_record_address => {
+                const value = if (elem == .optional_record_address)
+                    try s.optionalSingleValue(.recordPointer(elem.optional_record_address, true), operand, depth)
+                else if (elem.optional_address.slot)
+                    try s.optionalFieldSlot(elem.optional_address.single(), operand, depth)
+                else
+                    try s.optionalSingleValue(elem.optional_address.single(), operand, depth);
                 try s.storeOptionalSingle(try s.fieldPtr(ptr, offset), value);
                 if (value.local_storage) nonlocal_children = false;
             },
@@ -50531,6 +50544,13 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel:
         if (elem.record.hasBorrow(.any)) return error.UnsupportedBody;
     }
     const count = try Program.Array.storageCount(len, sentinel);
+    if (elem == .optional_record_address) {
+        // Only a fresh literal still has its initializer's borrow facts.
+        const i = operand.toIndex() orelse return error.UnsupportedBody;
+        if (s.file.program.tag(i) != .array_init or !src.nonlocal_children) return error.UnsupportedBody;
+        s.retention.stores_descriptor = true;
+        return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
+    }
     // Returning a partially initialized array must not read its holes.
     if (dst == s.return_ptr and elem == .scalar) return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
     try s.snapshotElements(dst, src.ptr, elem, count);
@@ -54225,6 +54245,9 @@ fn recordLink(s: *Sema, dest: Local, field: @FieldType(Program.Record.FieldType,
         .field_ptr_load => {},
         else => return null,
     }
+    if (dest == .record) if (try s.factoryRecordLink(dest.record.ty, field)) |ty| {
+        return try s.optionalSingleValue(ty, rhs, 0);
+    };
     const ns = if (dest == .incomplete_pointer)
         s.incomplete_types.get(dest.incomplete_pointer.identity.?).?
     else
