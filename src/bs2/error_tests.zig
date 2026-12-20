@@ -118,6 +118,54 @@ test "fallible optional anonymous records return fixed array views" {
     , "start", 522);
 }
 
+test "a plain optional record call forwards presence into an error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u32 };
+        \\const Other = struct { n: u32 };
+        \\fn make(n: u32) ?Item {
+        \\    if (n == 0) return null;
+        \\    return .{ .n = n + 3 };
+        \\}
+        \\fn forward(n: u32) error{Bad}!
+    ;
+    const tail =
+        \\ { if (n == 1) return error.Bad; return make(n); }
+        \\export fn start() u32 {
+        \\    if ((forward(0) catch unreachable) != null) return 1;
+        \\    if (forward(1) != error.Bad) return 2;
+        \\    return (forward(39) catch unreachable).?.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "?Item" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?Other" ++ tail, "start"));
+}
+
+test "forwarding an optional record checks whether a local receiver escapes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { id: u8 };
+        \\const global = Node{ .id = 42 };
+        \\const Result = struct { node: *const Node };
+        \\fn choose(node: *const Node) ?Result {
+        \\    if (node.id == 0) return null;
+        \\    return .{ .node =
+    ;
+    const tail =
+        \\ };
+        \\}
+        \\fn run(n: u8) !?Result {
+        \\    const node = Node{ .id = n };
+        \\    return choose(&node);
+        \\}
+        \\export fn start() u8 { return (run(7) catch unreachable).?.node.id; }
+    ;
+    try tests.checkSource(&s, head ++ "&global" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "node" ++ tail, "start"));
+}
+
 test "forwarded fallible optional records run the presence branch" {
     var s = Session.init(gpa);
     defer s.deinit();

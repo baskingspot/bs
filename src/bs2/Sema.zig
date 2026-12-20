@@ -31628,7 +31628,8 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const root = ref.toIndex() orelse return null;
     const slice = arrayViewBody(p, body, root);
     if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.sequenceBlock(found.file, root, depth);
-    if (found == .sibling and !slice) return null;
+    const tuple = p.tag(root) == .array_init_anon and decl.type_body == null;
+    if (found == .sibling and !slice and !tuple) return null;
     if (slice and decl.type_body != null) return null;
     if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(found.file, depth);
     const dest = if (decl.type_body) |ty| blk: {
@@ -31657,10 +31658,9 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
         else => return null,
     };
     const concat = p.tag(root) == .array_cat and dest == null;
-    const tuple = p.tag(root) == .array_init_anon and dest == null;
     if (tuple) {
         for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
-            .str, .int, .array_init_anon => {},
+            .str, .int, .array_init_anon, .decl_ref, .field_ptr => {},
             else => return null,
         };
     } else if (concat) {
@@ -40638,7 +40638,8 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         if (Program.generic.captureSlot(p.zir, owner)) |slot| {
             var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             if (try c.factory.siblingRecord(c.arena, p, slot, &named)) |record| return record;
-            if (namespace.captures(&p.zir, c.factory.owner)[slot].unwrap() == .decl_val) {
+            const capture = namespace.captures(&p.zir, c.factory.owner)[slot].unwrap();
+            if (capture == .decl_val or (capture == .instruction and std.mem.findScalar(Inst.Index, c.factory.params, capture.instruction) != null)) {
                 const local = try s.findLocal(owner.toRef()) orelse return null;
                 if (local == .struct_type and local.struct_type == .declared) {
                     const record = try named.declaredRecord(local.struct_type.declared);
@@ -44548,7 +44549,7 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
         return value.record.ptr;
     }
     if (p.tag(i) == .field_ptr and s.evaluation.depth != 0) return s.importedTable(operand, child);
-    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load or p.tag(i) == .block) {
+    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block) {
         const value = try s.infer(operand, depth + 1, null);
         if (value != .record or value.record.borrow != .immutable_data or !value.record.ty.sameType(child)) return error.TypeMismatch;
         try checkAlignment(.{ .record = child }, value.record.field_alignment, null);
@@ -66345,15 +66346,21 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     return s.endAggregateReturn(result);
                 }
                 if (result == .error_record) {
-                    if (call.ty != .record) return error.TypeMismatch;
+                    const optional = call.ty == .optional_record and result.error_record.wrapper == .optional;
+                    if (call.ty != .record and !optional) return error.TypeMismatch;
                     // A plain constructor can fill the success slot directly.
                     // Do not read back undefined fields just to copy them to themselves.
                     if (call.result_ptr != null and call.result_ptr == s.return_ptr) {
-                        if (!result.error_record.payload.sameType(call.ty.record)) return error.TypeMismatch;
-                        if (call.recordValue().borrows_local) return error.UnsupportedBody;
+                        const record = call.recordValue();
+                        if (!result.error_record.payload.sameType(record.ty)) return error.TypeMismatch;
+                        if (record.borrows_local) return error.UnsupportedBody;
+                        if (optional) {
+                            const absent = try s.optionalCompare(.eq, .{ .optional_record = record });
+                            return s.endReturn(try s.packPayload(try s.edgeValue(absent)));
+                        }
                         return s.endAggregateReturn(result);
                     }
-                    try s.bindConst(ref, .{ .record = call.recordValue() });
+                    try s.bindConst(ref, if (optional) .{ .optional_record = call.recordValue() } else .{ .record = call.recordValue() });
                 } else if (result == .error_single or result == .error_optional_single) {
                     switch (call.ty) {
                         .single => {},
@@ -81312,6 +81319,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
         result_borrow.recovered_inputs.count() == 0 and output.result_ptr != null and output.result_ptr == s.return_ptr and
         ((sig.result == .error_record and sig.result.error_record.payload.hasBorrow(.record_address)) or
+            (sig.result == .optional_record and sig.result.optional_record.hasBorrow(.record_address)) or
             (sig.result == .record and frame.recordSnapshots(s) == .values)))
     {
         if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };

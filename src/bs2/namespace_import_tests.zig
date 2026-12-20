@@ -24,6 +24,63 @@ test "a nested factory alias passed to anytype captures its sibling type" {
     try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 8);
 }
 
+test "factory methods initialize and mutate a captured record with defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Make(comptime Impl: anytype) type {
+        \\    return struct {
+        \\        fn run(n: u8) u8 {
+        \\            var obj: Impl = .{};
+        \\            obj.add(n);
+        \\            return obj.x;
+        \\        }
+        \\    };
+        \\}
+        \\fn read(ns: anytype, n: u8) u8 { return ns.run(n); }
+        \\const Outer = struct {
+        \\    fn run() u8 { return read(Inner.Box, 5); }
+        \\    const Inner = struct {
+        \\        const Box = Make(Item);
+        \\        const Item = struct {
+        \\            fn add(self: *Item, n: u8) void { self.x += n; }
+        \\            x: u8 =
+    ;
+    const tail = " }; }; }; export fn start() u8 { return Outer.run(); }";
+    try tests.checkSource(&s, head ++ "12" ++ tail, "start", 17);
+    try tests.checkSource(&s, head ++ "24" ++ tail, "start", 29);
+}
+
+test "inline iteration reads nested tuple pairs with qualified constant addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Model = struct { id: u8 };
+        \\const Catalog = struct {
+        \\    const first: Model = .{ .id = 17 };
+        \\    const second: Model = .{ .id = 42 };
+        \\};
+        \\const Lookup = struct {
+        \\    model: ?*const Model = null,
+        \\    const pairs = .{ .{ "a", &Catalog.first }, .{ "bb", &Catalog.second } };
+        \\    fn set(self: *Lookup, n: usize) void {
+        \\        inline for (pairs) |pair| {
+        \\            if (pair[0].len == n) self.model = pair[1];
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var lookup: Lookup = .{};
+        \\    lookup.set(3);
+        \\    if (lookup.model != null) return 1;
+        \\    lookup.set(1);
+        \\    if (lookup.model != &Catalog.first) return 2;
+        \\    lookup.set(2);
+        \\    return lookup.model.?.id;
+        \\}
+    , "start", 42);
+}
+
 test "nested record array length follows enclosing constant edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
