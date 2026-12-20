@@ -273,6 +273,28 @@ test "anytype keeps a pointer payload with its error status" {
     , "start", 42);
 }
 
+test "an immediate tuple lends a fallible record pointer to its consumer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const S = extern struct { a: u8, b: u16 };
+        \\fn read(comptime T: type, p: *[4]u8, ok: bool) error{Empty}!*align(1) T {
+        \\    if (!ok) return error.Empty;
+        \\    return @ptrCast(p);
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |p| return consume(.{p}) else |err| return if (err == error.Empty) 2 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var n = [4]u8{ 9, 0, 40, 0 };
+        \\    return check(read(S, &n, true)) + check(read(S, &n, false));
+        \\}
+        \\fn consume(args: anytype) u8 {
+    ;
+    try tests.checkSource(&s, head ++ "return @intCast(args[0].b); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]); return 0; } var saved: usize = 0;", "start"));
+}
+
 test "anytype keeps an indirect integer payload with its error status" {
     var s = Session.init(gpa);
     defer s.deinit();

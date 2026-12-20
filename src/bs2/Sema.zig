@@ -59756,8 +59756,14 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                     try s.lendTuple(r.ptr);
                     continue;
                 }
-                // Expansion shares the IR address and nominal type, never the
-                // caller's ZIR binding. Local projections still need that binding.
+                // A direct call can track the address itself when no writer
+                // binding or nested borrow must cross the expansion.
+                if (use == .argument and r.borrow != .none and r.local_projection and r.writer == null and
+                    r.context_owner == null and r.ty.scalarFields())
+                {
+                    try s.lendTuple(r.ptr);
+                    continue;
+                }
                 if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
                 if (r.borrow == .none) {
                     if (!try s.tupleSliceRecord(r.ty)) return error.UnsupportedExpression;
@@ -59830,7 +59836,13 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 if (r.borrows_local) frame.local.data = true;
                 continue;
             }
-            try frame.rememberRecord(s.arena, .{ .base = null, .ty = r.ty, .writable = r.borrow == .writable, .local = false });
+            try frame.rememberRecord(s.arena, .{
+                .base = null,
+                .ty = r.ty,
+                .writable = r.borrow == .writable,
+                .local = r.borrows_local,
+                .local_address = r.local_projection,
+            });
         },
         inline .captured_error, .enum_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
