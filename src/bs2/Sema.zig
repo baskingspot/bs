@@ -40327,7 +40327,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true, .sentinel = array.sentinel, .local_storage = storage.size != 0, .nonlocal_children = nonlocal_children, .owns_pointer_slots = elem == .address } };
 }
 
-fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {
+fn fieldEnum(s: *Sema, record: ?*const Program.Record, ty: Program.Record.FieldType) !*const Enum {
     if (ty.tag.captured) |e| return e;
     const file = s.files.by_path.get(ty.tag.file).?;
     if (file.program.data(ty.tag.inst).extended.opcode == .union_decl) {
@@ -40335,7 +40335,7 @@ fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldTy
         return (try s.namedUnion(file, ty.tag.inst)).tag.?;
     }
     if (ty.tag.name.len == 0) {
-        _ = try s.observeRecord(record);
+        _ = try s.observeRecord(record orelse return error.UnsupportedSignature);
         return s.fileEnum(file, ty.tag.inst, null);
     }
     return s.observedEnum(file, ty.tag.inst, ty.tag.name);
@@ -40523,7 +40523,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             try s.storeOptional(ptr, offset, try s.optionalValue(payload, operand, depth + 1));
         },
         .optional_tag => |tag| {
-            const e = try s.fieldEnum(record.?, .{ .tag = tag });
+            const e = try s.fieldEnum(record, .{ .tag = tag });
             const value: ?Local = if (operand == .null_value) null else if (literalName(&s.file.program, operand)) |name|
                 .{ .enum_literal = name }
             else |_|
@@ -51594,6 +51594,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .pointer_owner = f.owner };
         }
         if (obj == .cursor and f.value != .scalar and f.value != .record_pointer) return error.UnsupportedBody;
+        if (!intermediate and f.value == .optional_tag) {
+            if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
+        }
         if (f.enumeration) |e| {
             if (ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
             _ = try e.runtimeTag();

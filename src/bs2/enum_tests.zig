@@ -133,6 +133,25 @@ test "direct enum array record defaults and overrides follow edits" {
     try tests.checkFiles(&s, &files, "start", 9);
 }
 
+test "optional enum stores through pointers check the declaring type after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Tag = enum { a, b };
+        \\const Other = enum { a, b };
+        \\const Item = struct { tag: ?Tag = null };
+        \\export fn start() u8 {
+        \\    var item: Item = .{};
+        \\    set(&item);
+        \\    return if (item.tag == .b) 42 else 0;
+        \\}
+        \\fn set(item: *Item) void { item.tag =
+    ;
+    try tests.checkSource(&s, source ++ " Tag.b; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other.b; }", "start"));
+    try tests.checkSource(&s, source ++ " null; }", "start", 0);
+}
+
 test "reflected sibling enum fields select qualified type labels by declaration" {
     var s = Session.init(gpa);
     defer s.deinit();
