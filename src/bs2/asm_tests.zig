@@ -237,12 +237,76 @@ test "naked functions reject Zig calls, returns and register constraints" {
     const prefix = "export fn leaf() callconv(.naked) void { ";
     _ = try s.request("root.zig", null);
     try testing.expectError(error.UnsupportedBody, s.supply(prefix ++ "return; }"));
+    try testing.expectEqualStrings("cannot return from naked function", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("can only return using assembly", s.diagnostic.?.notes[0].message);
     _ = try s.request("root.zig", null);
     try testing.expectError(error.UnsupportedAssembly, s.supply(prefix ++ "asm volatile (\"movl %[n], %%eax\" : : [n] \"r\" (42)); }"));
     inline for (.{ "movq %%eax, %%r11", "movq (%%rax), (%%rdx)", "movq 8(%%rsp,%%rcx), %%rax", "movq %%r16, %%rax", "andq $2147483648, %%r8", "subq $-, %%r9", "jz 2f; 3:", "jz 1b", "callq %%rax", "retq\\x00ud2", "movl %%rax, %%edi", ".cfi_undefined %%rsp", ".cfi_undefined %%rip, %%rax" }) |bad| {
         _ = try s.request("root.zig", null);
         try testing.expectError(error.UnsupportedAssembly, s.supply(prefix ++ "asm volatile (\"" ++ bad ++ "\"); }"));
     }
+}
+
+test "naked function restrictions follow the selected path and inline frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedCallConv, s.supply(
+        \\export fn entry() callconv(.naked) void { helper(); }
+        \\inline fn helper() void { var x: u8 = 7; _ = &x; }
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("local variable in naked function", d.reason.lowering);
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(27, d.location.column);
+    try testing.expectEqualStrings("called inline here", d.notes[0].message);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(49, d.notes[0].location.column);
+
+    const prefix = "fn f() void {}\nexport fn entry() callconv(.naked) void { if (false) return; ";
+    inline for (.{
+        .{ "var n = @as(u16, 1); _ = &n;", "local variable in naked function" },
+        .{ "@setRuntimeSafety(false); f();", "runtime call not allowed in naked function" },
+        .{ "@call(.auto, f, .{});", "runtime @call not allowed in naked function" },
+        .{ "@panic(\"bad\");", "runtime @panic not allowed in naked function" },
+        .{ "if (true) unreachable;", "runtime safety check not allowed in naked function" },
+    }) |case| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedCallConv, s.supply(prefix ++ case[0] ++ " }"));
+        try testing.expectEqualStrings(case[1], s.diagnostic.?.reason.lowering);
+    }
+    try testing.expectEqualStrings("use @setRuntimeSafety to disable runtime safety", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("the end of a naked function is implicitly unreachable", s.diagnostic.?.notes[1].message);
+}
+
+test "naked comptime calls and unchecked unreachable leave only inline assembly and the implicit trap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\fn check() void { return; }
+        \\inline fn done() void { asm volatile ("retq"); return; }
+        \\export fn entry() callconv(.naked) void {
+        \\    comptime check();
+        \\    @call(.compile_time, check, .{});
+        \\    @call(.always_inline, check, .{});
+        \\    var empty: [0]u8 = .{};
+        \\    _ = &empty;
+        \\    var zero = @as(u0, 0);
+        \\    _ = &zero;
+        \\    done();
+        \\    @setRuntimeSafety(false);
+        \\    unreachable;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    try job.input.validate();
+    const result = try job.run();
+    try testing.expectEqualSlices(u8, "\xc3\x0f\x0b", result.code.bytes);
+    try testing.expect(try s.accept(result));
+    testing.allocator.free(try s.finish());
 }
 
 test "register outputs preserve packed fields, union views and snapshots" {

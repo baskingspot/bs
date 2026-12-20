@@ -2289,6 +2289,7 @@ location: Location,
 observed_position: bool,
 panic_use: PanicUse,
 runtime_safety: bool,
+naked_ops: ?*std.ArrayList(ir.Naked) = null,
 test_name: ?[]const u8,
 reason: ?Reason,
 baseline: Ast.Node.Index,
@@ -6674,39 +6675,45 @@ fn nakedBody(s: *Sema, body: []const Inst.Index) !ir.Function {
     var buf: [2]Ast.Node.Index = undefined;
     const statements = tree.blockStatements(&buf, tree.nodeData(s.caller.decl.src_node).node_and_node[1]) orelse return error.UnsupportedBody;
     var ops: std.ArrayList(ir.Naked) = .empty;
-    var remaining = body;
-    for (statements) |statement| {
-        errdefer s.statementFailure(statement);
-        var stmt = statement;
-        var arm: ?[]const Inst.Index = null;
-        if (tree.fullIf(statement)) |guard| {
-            if (guard.payload_token != null or guard.error_token != null) return error.UnsupportedBody;
-            const block = for (remaining, 0..) |i, index| {
-                if (p.tag(i) != .block or p.data(i).pl_node.src_node.toAbsolute(s.baseline) != statement) continue;
-                remaining = remaining[index + 1 ..];
-                break i;
-            } else return error.UnsupportedBody;
-            const cond = try p.conditional(block);
-            const edge = try s.conditionBranch(block, cond.condition, 0);
-            if (edge != .known) return error.UnsupportedBody;
-            stmt = if (edge.known) guard.ast.then_expr else guard.ast.else_expr.unwrap() orelse continue;
-            arm = if (edge.known) cond.yes else cond.no;
-        }
-        const node = tree.fullAsm(stmt) orelse return error.UnsupportedBody;
-        if (node.volatile_token == null or node.outputs.len != 0 or node.inputs.len > 1 or node.ast.clobbers != .none) return error.UnsupportedAssembly;
-        s.location = p.lines.location(tree.tokenStart(tree.firstToken(stmt))).?;
-        const extra = for (arm orelse remaining, 0..) |i, index| {
-            if (p.tag(i) != .extended or p.data(i).extended.opcode != .@"asm") continue;
-            if (arm == null) remaining = remaining[index + 1 ..];
-            break p.zir.extraData(Inst.Asm, p.data(i).extended.operand);
-        } else return error.UnsupportedAssembly;
-        if (extra.data.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedAssembly;
-        const template = try assemblyTemplate(s.arena, p, node, extra.data);
-        const immediate = if (node.inputs.len == 1) try s.nakedImmediate(p.zir.extraData(Inst.Asm.Input, extra.end).data.operand) else null;
-        try syscall_asm.naked(s.arena, &ops, tree, node, template, immediate, s.debugLine().?);
-    }
+    s.naked_ops = &ops;
+    defer s.naked_ops = null;
+    // Use ordinary statement analysis, but fall through to the backend's
+    // implicit trap. Only explicit assembly may survive constant folding.
+    s.body_result = .plain_void;
+    _ = try s.lowerStatements(statements, body, .plain_void, 0);
+    if (s.blocks.items.len != 0) return error.UnsupportedAssembly;
     for (s.values.items) |v| if (v.kind != .constant) return error.UnsupportedAssembly;
     return .{ .naked = ops.items, .values = &.{}, .arguments = &.{}, .blocks = &.{}, .result = .qword };
+}
+
+fn checkNakedLocal(s: *Sema, stmt: Ast.Node.Index, ptr: Inst.Index, store: ?Inst.Bin) !void {
+    const p = &s.file.program;
+    const target: ?Inst.Ref = switch (p.tag(ptr)) {
+        .alloc_mut => p.data(ptr).un_node.operand,
+        .resolve_inferred_alloc => blk: {
+            const rhs = (store orelse break :blk null).rhs.toIndex() orelse break :blk null;
+            if (p.tag(rhs) != .as_node) break :blk null;
+            break :blk p.zir.extraData(Inst.As, p.data(rhs).pl_node.payload_index).data.dest_type;
+        },
+        else => if (extendedAlloc(p, ptr)) (try s.alignedLocal(ptr, false)).ty else null,
+    };
+    if (target) |ref| {
+        const ty = try p.typeOperand(ref);
+        if (Program.generic.comptimeOnly(p.zir, ty)) return;
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        var shapes: LayoutQuery.Shapes = .empty;
+        if ((try query.shape(ty, 0, &shapes)).layout.size == 0) return;
+    }
+    s.report(s.file, p.tree.nodeToSpan(stmt), .{ .lowering = "local variable in naked function" });
+    return error.UnsupportedCallConv;
+}
+
+fn rejectNakedCall(s: *Sema, i: Inst.Index) error{UnsupportedCallConv} {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    const message = if (p.tag(i) == .builtin_call) "runtime @call not allowed in naked function" else "runtime call not allowed in naked function";
+    s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
+    return error.UnsupportedCallConv;
 }
 
 fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.Function {
@@ -8257,7 +8264,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                 }
             }
-            if (s.deferred.items.len != 0 or result == .record or result.taggedPayload() != null or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
+            if (s.naked_ops != null or s.deferred.items.len != 0 or result == .record or result.taggedPayload() != null or result == .array or !iteration.simpleIf(p.tree, stmt, false)) {
                 if (try s.statementIf(block, stmt, result, depth)) return true;
                 continue;
             }
@@ -8281,8 +8288,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         errdefer s.scalarDiagnostic(init_node);
         const ref = p.data(inst).str_op.operand;
         if (p.tag(inst) == .dbg_var_ptr) {
-            _ = try s.registerNamespaces(inst);
             const ptr = ref.toIndex() orelse return unsupported;
+            if (s.naked_ops != null and local.comptime_token == null and p.tree.tokenTag(local.ast.mut_token) == .keyword_var)
+                try s.checkNakedLocal(stmt, ptr, store);
+            _ = try s.registerNamespaces(inst);
             const addressed_comptime = local.comptime_token != null and p.addresses.contains(ref);
             if (addressed_comptime and p.tag(ptr) != .alloc_comptime_mut and p.tag(ptr) != .resolve_inferred_alloc) return unsupported;
             const mutable = p.tag(ptr) == .alloc_mut or extendedAlloc(p, ptr);
@@ -52305,6 +52314,12 @@ fn endPanic(s: *Sema, last: ?Inst.Index) !void {
     if (last != null and s.file.program.tag(last.?) == .panic) {
         if (s.evaluation.depth != 0) return s.blockFailure(last.?);
         _ = try s.panicMessage(last.?);
+        if (s.naked_ops != null) {
+            const p = &s.file.program;
+            const node = p.data(last.?).un_node.src_node.toAbsolute(s.baseline);
+            s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "runtime @panic not allowed in naked function" });
+            return error.UnsupportedCallConv;
+        }
         s.panic_use.call = true;
     } else if (s.runtime_safety) s.panic_use.safety = true;
     try s.endTrap();
@@ -53685,9 +53700,22 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
             try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
+            if (s.naked_ops != null) {
+                if (!s.runtime_safety) return true;
+                const span = p.tree.nodeToSpan(tail.?);
+                s.report(s.file, span, .{ .lowering = "runtime safety check not allowed in naked function" });
+                try s.addNote(&s.diagnostic.?, s.file, span, "use @setRuntimeSafety to disable runtime safety");
+                try s.addNote(&s.diagnostic.?, s.file, span, "the end of a naked function is implicitly unreachable");
+                return error.UnsupportedCallConv;
+            }
             if (s.evaluation.depth != 0) try s.blockFailure(last) else try s.endPanic(last);
         } else if (p.tag(last) == .panic) {
             try s.endPanic(last);
+        } else if (s.naked_ops != null and s.inline_depth == 0) {
+            const span = p.tree.nodeToSpan(tail.?);
+            s.report(s.file, span, .{ .lowering = "cannot return from naked function" });
+            try s.addNote(&s.diagnostic.?, s.file, span, "can only return using assembly");
+            return error.UnsupportedBody;
         } else try s.lowerReturn(last, result);
     }
     if (!explicit and depth != 0) {
@@ -63708,6 +63736,7 @@ fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call
 
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
     if (callee.signature.naked) return error.UnsupportedCallConv;
+    if (s.naked_ops != null and s.query_depth == 0) return s.rejectNakedCall(call);
     const params = try s.callbackParams(callee.signature);
     const sig = params.signature;
     // A generic argument can retain the identity directly. Other uses
@@ -63965,6 +63994,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     s.retention.stores_descriptor = false;
     defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
     var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
+        if (s.naked_ops != null and s.diagnostic != null) {
+            const p = &s.file.program;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
+        }
         if ((err == error.MissingMember or err == error.ArrayLengthMismatch) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -66558,6 +66592,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
     }
     const runtime_result = kind == .emitted and computed == null;
+    if (s.naked_ops != null and runtime_result and !declared_inline and !forced and s.query_depth == 0) return s.rejectNakedCall(i);
     const forward = runtime_result and (sig.result.fallible() or sig.result == .tagged or (sig.result.recordPayload() != null and call_context.record != null));
     const slice_sources = if (runtime_result and expansion == null and !sig.variadic and !sig.c_abi and s.query_depth == 0 and s.evaluation.depth == 0) frame.sliceSources(s, sig.result) else null;
     if (slice_sources) |proof| for (frame.records.items) |*arg| {
@@ -67418,6 +67453,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     }
     if (sig.result.indirectLayout() != null) child.return_ptr = inputs[try layout.hiddenReturn()];
     assert(layout.count == inputs.len);
+    child.naked_ops = s.naked_ops;
     if (sig.result == .record and sig.result.record.fields.len == 0) child.return_ptr = try child.stackSpace(sig.result.record.layout);
     child.return_enum = named.result;
     if (named.packed_result) |*ty| child.return_packed = ty;
@@ -72314,6 +72350,13 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.
     const extra = p.zir.extraData(Inst.Asm, ext.operand);
     if (extra.data.src_node.toAbsolute(s.baseline) != stmt or extra.data.output_type_bits != 0) return error.UnsupportedAssembly;
     var node = syntax;
+    if (s.naked_ops) |ops| {
+        if (ext.opcode != .@"asm" or node.volatile_token == null or node.outputs.len != 0 or node.inputs.len > 1 or node.ast.clobbers != .none) return error.UnsupportedAssembly;
+        s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+        const template = try assemblyTemplate(s.arena, p, node, extra.data);
+        const immediate = if (node.inputs.len == 1) try s.nakedImmediate(p.zir.extraData(Inst.Asm.Input, extra.end).data.operand) else null;
+        return syscall_asm.naked(s.arena, ops, p.tree, node, template, immediate, s.debugLine().?);
+    }
     if (ext.opcode == .asm_expr) {
         // Keep the original constraint tokens, but decode only the literal
         // selected by the target. AstGen wraps the switch in block_comptime.
