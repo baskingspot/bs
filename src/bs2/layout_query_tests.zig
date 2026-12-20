@@ -72,9 +72,17 @@ test "a factory result method divides a sibling constant for its array parameter
         \\        return Tile(Grid).init(line);
         \\    }
         \\};
+        \\const Strip = struct {
+        \\    const width: usize = 32;
+        \\    const rows = width / 8;
+        \\    fn make(line: [width / 8]u8) Tile(Strip) {
+        \\        return .{ .cells = line };
+        \\    }
+        \\};
         \\export fn start() u8 {
-        \\    const tile = Grid.make(.{ 1, 2, 3, 4, 5, 6, 7, 42 });
-        \\    return tile.cells[4];
+        \\    const tile = Grid.make(.{ 1, 2, 3, 4, 5, 6, 7, 13 });
+        \\    const strip = Strip.make(.{ 8, 9, 10, 29 });
+        \\    return tile.cells[4] + strip.cells[3];
         \\}
     ;
     try tests.checkSource(&s, root, "start", 42);
