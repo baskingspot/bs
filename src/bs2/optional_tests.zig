@@ -1854,6 +1854,33 @@ test "optional file records snapshot borrowed slices" {
     }, "start", 43);
 }
 
+test "a loop-local optional record resets presence on every iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = struct { ctx: *anyopaque };
+        \\var total: u32 = 0;
+        \\const R = struct {
+        \\    id: u32,
+        \\    fn add(self: R, h: Handle) void {
+        \\        const n: *u32 = @ptrCast(@alignCast(h.ctx));
+        \\        n.* += self.id;
+        \\    }
+        \\};
+        \\export fn start() u32 { return run(.{ .ctx = &total }); }
+        \\fn run(h: Handle) u32 {
+        \\    var i: u32 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        var saved: ?R = null;
+        \\        defer if (saved) |*v| v.add(h);
+        \\        const r = R{ .id = i + 10 };
+        \\        if (i != 1) saved = r;
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 22);
+}
+
 test "optional file records keep distinct descriptors across loop iterations" {
     var s = Session.init(gpa);
     defer s.deinit();

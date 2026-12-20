@@ -30314,8 +30314,8 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             const tag = try s.stackInteger(.{ .ty = byte, .ref = a.present }, true);
             value = .{ .optional_array_slot = .{ .ty = a.ty, .payload = (try s.arrayCopy(a.payload)).sequence, .tag = tag.ptr } };
         },
-        .optional_record => |r| if (r.ty.hasBorrow(.slice)) {
-            // Own the descriptors: a loop can reuse the initializer's stack slot.
+        .optional_record => |r| if (s.in_loop or r.ty.hasBorrow(.slice)) {
+            // Own the payload: a loop can reuse the initializer's stack slot.
             // Even the first read may observe a local borrow on a back edge.
             for (r.ty.fields) |field| switch (field.ty) {
                 .scalar => {},
@@ -30324,7 +30324,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             };
             const ptr = try s.stackSpace(try r.ty.layout.withPresence(true));
             try s.storeOptionalRecord(ptr, r, try s.optionalCompare(.neq, value));
-            value = .{ .optional_record_storage = .{ .ptr = ptr, .ty = r.ty, .borrow = .writable, .local_projection = true, .borrows_local = true } };
+            value = .{ .optional_record_storage = .{ .ptr = ptr, .ty = r.ty, .borrow = .writable, .local_projection = true, .borrows_local = r.ty.hasBorrow(.slice) } };
         } else {
             const slot: OptionalRecordSlot = .{ .ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 }), .ty = r.ty };
             try slot.store(s, r);
@@ -30591,7 +30591,10 @@ fn bodyRecord(s: *Sema, owner: Inst.Index) anyerror!?*const Program.Record {
     const decl = p.zir.getStructDecl(owner);
     if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) {
         // A named local can still need the body's resolver for file aliases.
-        _ = s.localOrdinal(owner) catch return null;
+        // A method replays its signature without the outer body's bindings.
+        const scope = s.caller.enclosing;
+        if (scope == null or scope.?.owner != owner or scope.?.source == null)
+            _ = s.localOrdinal(owner) catch return null;
     }
     if (s.observedRecord(owner)) |record| return record;
     if (s.laying_out.items.len >= 64 or std.mem.findScalar(Inst.Index, s.laying_out.items, owner) != null) return error.UnsupportedSignature;
@@ -31760,7 +31763,7 @@ fn optionalLocalBorrow(s: *Sema, storage: RecordValue) !bool {
 }
 
 fn assignOptionalLocal(s: *Sema, storage: RecordValue, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
-    if (!storage.local_projection or storage.borrow != .writable or !storage.borrows_local) return error.UnsupportedBody;
+    if (!storage.local_projection or storage.borrow != .writable) return error.UnsupportedBody;
     const value = try s.optionalRecordValue(storage.ty, rhs, stores);
     const present = try s.optionalCompare(.neq, .{ .optional_record = value });
     if (s.evaluation.depth == 0 and !value.borrows_local and value.ty.fields.len == 1 and
@@ -49688,6 +49691,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     const action = tree.nodeData(stmt).node;
     if (tree.nodeTag(action) == .@"comptime" or error_flow.callSyntax(tree, action)) return true;
+    if (tree.nodeTag(action) == .if_simple) return error_flow.callSyntax(tree, tree.ifSimple(action).ast.then_expr);
     // Ending a SysV cursor has no SSA effect to publish across a scope exit.
     const token = tree.nodeMainToken(action);
     if (tree.tokenTag(token) == .builtin and std.mem.eql(u8, tree.tokenSlice(token), "@cVaEnd")) return true;
@@ -66446,6 +66450,14 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     if (try s.selectedCapture(ref)) |capture| return s.reflectionBinding(capture);
     if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try s.bindLocal(ref);
     // Reflection needs the source schema, not a constructible runtime record.
+    if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+        if (s.caller.enclosing) |scope| if (scope.factory) |factory| {
+            if (factory.owner == scope.owner and factory.nominal == null and scope.factory_parent == null) {
+                const arg = try factory.capture(p, slot);
+                if (arg == .inline_struct) return .{ .struct_type = arg.inline_struct };
+            }
+        };
+    };
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) qualified: {
         const path = try s.importPath(ref) orelse break :qualified;
         var reached: std.ArrayList(Files.Namespace) = .empty;

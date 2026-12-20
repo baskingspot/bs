@@ -3308,9 +3308,16 @@ test "local record arrays resolve fields of the enclosing file type" {
         \\    return items[1].parent.id + items[1].tag;
         \\}
         \\export fn main() u32 {
-        \\    const Item = struct { parent: Parent, tag: u8 };
+        \\    const Item = struct {
+        \\        parent: Parent,
+        \\        tag: u8,
+        \\        fn update(n: u32, items: []@This()) void {
+        \\            for (items) |*item| item.parent.id += n;
+        \\        }
+        \\    };
         \\    var items: [2]Item = undefined;
-        \\    items[1] = .{ .parent = .{ .id = 39 }, .tag = 3 };
+        \\    items[1] = .{ .parent = .{ .id = 34 }, .tag = 3 };
+        \\    Item.update(5, items[1..]);
         \\    return read(Item, &items);
         \\}
     , "main", 42);

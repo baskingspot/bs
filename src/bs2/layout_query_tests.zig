@@ -223,7 +223,8 @@ test "a record field uses the nested layout of an imported factory alias across 
         .{ .path = "lib.zig", .bytes =
         \\pub fn Table(comptime T: type) type {
         \\    return struct {
-        \\        const names = @typeInfo(T).@"struct".field_names;
+        \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("wrong") };
+        \\        const names = @typeInfo(Elem).@"struct".field_names;
         \\        pub const Slice = struct { ptrs: [names.len][*]u8, len: usize };
         \\    };
         \\}
@@ -232,6 +233,8 @@ test "a record field uses the nested layout of an imported factory alias across 
     try tests.checkFiles(&s, &files, "start", 32);
     files[1].bytes = state ++ "const Row = struct { a: u8, b: u16, c: u32, comptime { if (@sizeOf(u8) != 1) unreachable; } };";
     try tests.checkFiles(&s, &files, "start", 33);
+    files[1].bytes = state ++ "const Row = struct { data: Data, const Index = enum(u32) { _ }; const Data = union { i: Index, pair: struct { Index, Index } }; };";
+    try tests.checkFiles(&s, &files, "start", 31);
     files[1].bytes = state ++ "const Row = struct { a: u8, b: u16, c: u32, comptime { unreachable; } };";
     try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
 }
