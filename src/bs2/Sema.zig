@@ -1385,6 +1385,7 @@ const UnionSlot = struct {
         const offset = slot.storage.payload_offset;
         if (ty == .bare_error) return .{ .captured_error = try s.loadFieldError(slot.ptr, offset, ty.bare_error) };
         if (ty == .packed_record) return s.loadPackedField(slot.ptr, offset, ty.packed_record);
+        if (ty == .optional_record) return s.loadOptionalRecord(try s.fieldPtr(slot.ptr, offset), ty.optional_record);
         if (ty == .record) return s.recordCopy(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
             .ty = ty.record,
@@ -90481,6 +90482,12 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     if (try owner.aggregatePayload(s, ty)) |member| return member;
     if (try owner.slicePayload(ty)) |slice| return .{ .slice = slice };
     const p = &owner.file.program;
+    if (ty.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        const child = try p.typeOperand(p.data(i).un_node.operand);
+        if (try owner.qualifiedPayload(s, child)) |member| {
+            if (member == .record) return .{ .optional_record = member.record };
+        }
+    };
     if (owner.arrayPayload(ty)) {
         const query: LayoutQuery = .{ .sema = s, .file = owner.file };
         var walk: ScalarWalk = .{};

@@ -5,6 +5,32 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch captures optional imported records in a union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const data = @import("data.zig");
+        \\const Choice = union(enum) { first: ?data.Small, second: ?data.Large };
+        \\const Options = struct { choice: Choice };
+        \\fn read(options: Options) u8 {
+        \\    switch (options.choice) {
+        \\        .first => |opt| if (opt) |v| { return v.x; },
+        \\        .second => |opt| if (opt) |v| { return v.y; },
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.{ .choice = .{ .first = null } }) != 3) return 1;
+        \\    if (read(.{ .choice = .{ .first = .{ .x = 9 } } }) != 9) return 2;
+        \\    return read(.{ .choice = .{ .second = .{ .x = 17, .y = 42 } } });
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "data.zig", .bytes = "pub const Small = struct { x: u8 }; pub const Large = struct { x: u64, y: u8 };" },
+    }, "start", 42);
+}
+
 test "a union field method distinguishes tags with null imported record payloads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
