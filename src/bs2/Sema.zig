@@ -67843,6 +67843,29 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
+        if (local == .optional_single and local.optional_single.ty.child == .record or
+            local == .record and local.record.borrow != .none and (args.len > 1 or local.record.ty.factory != null))
+        {
+            if (index != singletons) return error.TypeMismatch;
+            var peer = try IndirectType.recordPointer(local);
+            if (nulls != 0) peer.layer = .optional;
+            for (args[index + 1 ..]) |other| {
+                const value = try s.queryOperand(other);
+                if (value == .undefined_value) continue;
+                if (value == .null_value) {
+                    peer.layer = .optional;
+                    continue;
+                }
+                const next = try IndirectType.recordPointer(value);
+                if (!peer.elem.record.sameType(next.elem.record)) return error.TypeMismatch;
+                if (next.layer == .optional) peer.layer = .optional;
+                peer.writable = peer.writable and next.writable;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            if (peer.layer == .optional) return .{ .indirect_type = peer };
+            const ty = try s.recordTypeArgument(peer.elem.record) orelse return error.UnsupportedSignature;
+            return .{ .record_pointer_type = .{ .ty = ty, .passing = .forSingle(peer.writable, false), .optional = false } };
+        }
         if (IndirectType.of(s, local)) |ty| {
             if (index != singletons or (ty.layer != .optional and nulls != 0)) return error.TypeMismatch;
             for (args[index + 1 ..]) |other| {
@@ -67885,19 +67908,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return try s.localShape(local) orelse error.UnsupportedSignature;
-        }
-        if (index == 0 and local == .record and local.record.borrow != .none and (args.len > 1 or local.record.ty.factory != null)) {
-            var peer = try FieldAddress.fromLocal(local);
-            for (args[1..]) |other| {
-                const next = try FieldAddress.fromLocal(try s.queryOperand(other));
-                if (!peer.matches(next.elem)) return error.TypeMismatch;
-                peer.writable = peer.writable and next.writable;
-                if (peer.alignment != next.alignment) return error.UnsupportedSignature;
-            }
-            if (peer.alignment != null) return error.UnsupportedSignature;
-            const ty = try s.recordTypeArgument(peer.elem.record) orelse return error.UnsupportedSignature;
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .record_pointer_type = .{ .ty = ty, .passing = .forSingle(peer.writable, false), .optional = false } };
         }
         const array_pointer = local == .undef and local.undef == .array_pointer;
         if (((local == .pointer or local == .optional_single or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
@@ -68320,6 +68330,13 @@ const IndirectType = struct {
     layer: enum { slot, optional, payload },
     writable: bool = false,
 
+    fn recordPointer(value: Local) !IndirectType {
+        const ty = (try OptionalSingle.fromLocal(value)).ty;
+        if (ty.child != .record) return error.TypeMismatch;
+        if (ty.nested or ty.alignment != null or (ty.passing != .read_only and ty.passing != .writable)) return error.UnsupportedSignature;
+        return .{ .elem = ty.child, .layer = if (value == .optional_single) .optional else .payload, .writable = ty.writable() };
+    }
+
     fn of(s: *Sema, value: Local) ?IndirectType {
         if (value == .record) {
             const r = value.record;
@@ -68523,21 +68540,27 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
     if (s.forwardedRecord(.{ .record = record })) |ty| return ty;
     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
     const symbol = if (record.factory) |f| identity: {
-        if (f.parent != null) {
+        if (f.parent) |parent| {
             for (s.locals.values()) |*local| {
                 if (local.* == .record_type and local.record_type.record == record) return local.record_type;
             }
-            // Outside the parent there is no member symbol. A by-value
-            // argument can still carry the exact record into an expansion.
-            const scope = s.caller.enclosing orelse return null;
-            if (scope.factory == f.parent) {
-                const ty = try scope.factoryMember(s.symbols, record);
-                return ty;
+            if (s.caller.enclosing) |scope| if (scope.factory == parent) {
+                const bound = try scope.factoryMember(s.symbols, record);
+                return bound;
+            };
+            // A pointer can reach a generic call outside its declaring
+            // factory, without a local alias for the nested record.
+            if (parent.parent == null and !borrowsScope(parent) and record.name.len != 0 and
+                try parent.memberStruct(&file.program, record.name) == record.inst)
+            {
+                const owner = try s.factoryScope(file, parent.*);
+                break :identity try owner.memberSymbol(s.symbols, record.name);
             }
             // A method may have rebound the enclosing factory. Recover the
             // member only if its declaration and all captures still match.
+            const scope = s.caller.enclosing orelse return null;
             const factory = scope.factory orelse return null;
-            if (scope.factory_file != file or factory.owner != f.parent.?.owner) return null;
+            if (scope.factory_file != file or factory.owner != parent.owner) return null;
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = scope };
             const member = try factory.memberRecord(s.symbols, &file.program, record.name, &params) orelse return null;
             if (!member.sameType(record)) return null;
@@ -68811,7 +68834,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         }
     }
     const ty = try s.typeBinding(arg);
-    if (ty == .indirect_type and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
+    if (ty == .indirect_type and !ty.indirect_type.writable and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
         if (s.forwardedRecord(ty.indirect_type.elem)) |r| return .{ .record_pointer_type = .{ .ty = r, .passing = .read_only, .optional = ty.indirect_type.layer == .optional } };
     }
     if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null and !ty.nominal_type.isOpaque()) {
@@ -77965,6 +77988,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
                 if (binding == .indirect_type) {
                     const ty = binding.indirect_type;
+                    if (ty.layer == .optional and ty.elem == .record) {
+                        const ptr = try s.optionalSingleValue(.recordPointer(ty.elem.record, ty.writable), arg, depth + 1);
+                        if (ptr.local_storage) frame.local.data = true;
+                        instance[index] = try named.inlineLocal(index, .{ .optional_single = ptr });
+                        continue;
+                    }
                     var value = try s.inferArgument(i, arg, depth + 1);
                     if (ty.layer == .optional and value == .null_value) value = .{ .optional_single = try s.nullSingle(.{ .child = ty.elem, .passing = .read_only, .nested = false }) };
                     if (!ty.matches(s, value)) return error.TypeMismatch;
@@ -83657,7 +83686,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const ty = info.indirect_type;
             if (std.mem.eql(u8, name, "child")) {
                 if (ty.layer == .slot) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .optional } };
-                if (ty.layer == .optional) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .payload } };
+                if (ty.layer == .optional) return .{ .indirect_type = .{ .elem = ty.elem, .layer = .payload, .writable = ty.writable } };
                 if (ty.elem == .record) return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(ty.elem.record.file).?, .ty = ty.elem.record } } };
                 return .{ .type_value = .{ .pointer = try ty.elem.slice.info() } };
             }

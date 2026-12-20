@@ -9,6 +9,57 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic peers forward optional factory pointers, pointers and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime Key: type) type {
+        \\    return struct {
+        \\        const Item = struct { key: Key };
+        \\        fn pick(item: *Item, present: bool) ?*Item {
+        \\            if (present) return item;
+        \\            return null;
+        \\        }
+        \\        fn view(item: *Item) ?*const Item { return item; }
+        \\    };
+        \\}
+        \\const B = Box(u8);
+        \\const ItemType = B.Item;
+        \\inline fn equal(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a, b);
+        \\    return same(T, a, b);
+        \\}
+        \\fn same(comptime T: type, a: T, b: T) bool { return a == b; }
+        \\inline fn readOnly(a: anytype, b: anytype) bool {
+        \\    const Child = @typeInfo(@TypeOf(a, b)).optional.child;
+        \\    return @typeInfo(Child).pointer.attrs.@"const";
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    var items: [2]ItemType = undefined;
+        \\    const a = B.pick(&items[0], true);
+        \\    const b = B.pick(&items[1], false);
+        \\    if (!equal(null, b) or equal(a, null)) return 1;
+        \\    if (!equal(a, &items[0]) or equal(&items[1], a)) return 2;
+        \\    if (equal(a, b) or !equal(a, a)) return 3;
+        \\    const c = B.view(&items[0]);
+        \\    if (readOnly(a, null) or !readOnly(c, a) or !readOnly(a, c)) return 4;
+        \\    if (!equal(a, c)) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        \\const Other = Box(i8);
+        \\const OtherItem = Other.Item;
+        \\export fn start() u8 {
+        \\    var left: [1]ItemType = undefined;
+        \\    var right: [1]OtherItem = undefined;
+        \\    return @intFromBool(equal(B.pick(&left[0], true), Other.pick(&right[0], true)));
+        \\}
+    , "start"));
+}
+
 test "a nested record method calls its factory's helper returning an optional self pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
