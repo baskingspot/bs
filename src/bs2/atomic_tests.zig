@@ -8,6 +8,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "atomic loads follow pointer fields in nested records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = union { a: u32, b: u32 };
+        \\const Queue = struct { head: *u32, flags: *u32, entries: []Entry };
+        \\const Ring = struct { sq: Queue };
+        \\fn read(self: *Ring) u32 {
+        \\    const head = @atomicLoad(u32, self.sq.head, .acquire);
+        \\    return head * 10 + @atomicLoad(u32, self.sq.flags, .unordered);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: u32 = 4;
+        \\    var b: u32 = 2;
+        \\    var ring: Ring = undefined;
+        \\    ring.sq.head = &a;
+        \\    ring.sq.flags = &b;
+        \\    return @intCast(read(&ring));
+        \\}
+    , "start", 42);
+}
+
 test "nested packed keys follow a computed index width through atomic array access" {
     var s = Session.init(gpa);
     defer s.deinit();

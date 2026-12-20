@@ -45602,8 +45602,11 @@ const PointerField = struct {
         }
         if (ty.passing != .writable and ty.passing != .read_only) return null;
         const query: LayoutQuery = .{ .sema = s, .file = f.file };
-        const elem = try query.globalPointee(ty.elem, f.owner.container);
-        if (elem != .incomplete) return error.UnsupportedSignature;
+        const elem: Program.Element = if (ty.elem.toIndex() == null)
+            .{ .scalar = try .fromElementRef(ty.elem) }
+        else
+            try query.globalPointee(ty.elem, f.owner.container);
+        if (elem != .incomplete and elem != .scalar) return error.UnsupportedSignature;
         const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
         return recordBorrow(elem, addr, ty.passing == .writable, ptr.local);
     }
