@@ -35432,6 +35432,9 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 }
 
 fn initCursor(s: *Sema, cursor: *Cursor, store: Inst.Bin) !void {
+    // The initializer can query its destination type, e.g. @fieldParentPtr.
+    try s.locals.put(s.arena, store.lhs, .{ .cursor = cursor });
+    errdefer _ = s.locals.orderedRemove(store.lhs);
     s.storePointer(cursor, store.rhs, 0) catch |err| {
         const mode = cursor.passing;
         const p = &s.file.program;
@@ -35439,7 +35442,6 @@ fn initCursor(s: *Sema, cursor: *Cursor, store: Inst.Bin) !void {
         const node = expression_site.Scalar.initializer.node(p.tree, decl) orelse return err;
         return s.viewFailureAt(node, store.rhs, cursor.sequenceType(), if (mode.isArray()) cursor.array_len else null, err);
     };
-    try s.locals.put(s.arena, store.lhs, .{ .cursor = cursor });
 }
 
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
@@ -57124,7 +57126,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (field.ty == .packed_record) return s.storePackedField(field.ptr, field.offset, field.ty.packed_record, store.rhs, null, 0);
         if (element != null and field.ty != .scalar and field.ty != .tag and field.ty != .many and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .optional_anyerror and field.ty != .slice) return error.UnsupportedBody;
-        if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
+        if (field.enumeration != null or field.ty == .tag) {
+            const e = field.enumeration orelse try s.fieldEnum(field.record.?, field.ty);
+            const previous = s.contextual_enum;
+            defer s.contextual_enum = previous;
+            s.contextual_enum = .{ .target = store.lhs, .ty = e };
+            return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
+        }
         if (field.ty == .layout_only) {
             const index = field.direct_index orelse return error.UnsupportedBody;
             const addr = try s.factoryFieldAddress(field.record.?, index, store.rhs);

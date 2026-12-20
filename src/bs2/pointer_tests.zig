@@ -17508,6 +17508,26 @@ test "field parent pointers update the original record and follow layout edits" 
     try tests.checkSource(&s, prefix ++ "child: Child, pad: u8, " ++ body, "start", 47);
 }
 
+test "a mutable pointer supplies the parent type to its initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Child = struct { n: u32 };
+        \\const Parent = struct { pad: u32, child: Child };
+        \\fn add(c: *Child, next: *Parent) u32 {
+        \\    var p: *Parent = @fieldParentPtr("child", c);
+        \\    const first = p.pad;
+        \\    p = next;
+        \\    return first + p.pad;
+        \\}
+        \\export fn start() u32 {
+        \\    var a = Parent{ .pad = 23, .child = .{ .n = 5 } };
+        \\    var b = Parent{ .pad = 19, .child = .{ .n = 2 } };
+        \\    return add(&a.child, &b);
+        \\}
+    , "start", 42);
+}
+
 test "a callback can publish a projected slice through its parent's erased destination" {
     const head =
         \\const View = struct { bytes: []u8 };

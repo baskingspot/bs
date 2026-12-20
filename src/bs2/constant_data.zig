@@ -596,6 +596,12 @@ const GlobalWriter = struct {
             writer.offset += offset;
             return writer.evaluateRecord(scratch, bytes, child, expr, receiver);
         };
+        // A factory method can compute the default from its captured arguments
+        // before returning a literal. Evaluate it in the field's declaring file.
+        if (initial.operand.toIndex()) |i| if (child.factory != null and w.sema != null and source.tag(i) == .call) {
+            writer.offset += offset;
+            return writer.evaluateRecord(scratch, bytes, child, i, null);
+        };
         try writer.nested(scratch, bytes, child, initial.operand, record.inst, offset);
     }
 

@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assignment through a mutable pointer supplies the enum to both branches" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { state: enum { idle, more, done } };
+        \\fn set(dest: *S, final: bool) void {
+        \\    var p: *S = dest;
+        \\    p.state = if (!final) .more else .done;
+        \\}
+        \\export fn start() u8 {
+        \\    var s = S{ .state = .idle };
+        \\    set(&s, false);
+        \\    if (s.state != .more) return 1;
+        \\    set(&s, true);
+        \\    return if (s.state == .done) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "enum methods use sibling namespace constants as switch bounds" {
     var s = Session.init(gpa);
     defer s.deinit();

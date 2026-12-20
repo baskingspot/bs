@@ -2235,6 +2235,46 @@ test "returned slice switch joins byte arrays and an empty literal" {
     , "start", 42);
 }
 
+test "returned union switch initializes defaulted payloads and a void tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { none, pair, single };
+        \\fn Make(comptime seed: u32) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: u32,
+        \\        pub fn init() Self {
+        \\            const initial = seed + 2;
+        \\            return .{ .value = initial };
+        \\        }
+        \\    };
+        \\}
+        \\const Word = Make(5);
+        \\const U = union(Kind) {
+        \\    none: void,
+        \\    pair: struct { first: Word = .init(), second: u32 = 28 },
+        \\    single: struct { value: u32 = 7 },
+        \\    fn init(kind: Kind) U {
+        \\        return switch (kind) {
+        \\            .pair => .{ .pair = .{} },
+        \\            .single => .{ .single = .{} },
+        \\            .none => .none,
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var a = U.init(.pair);
+        \\    const b = U.init(.single);
+        \\    if (U.init(.none) != .none) return 1;
+        \\    switch (a) {
+        \\        .pair => |*p| { p.second += b.single.value; return p.first.value + p.second; },
+        \\        else => return 2,
+        \\    }
+        \\}
+    , "start", 42);
+}
+
 test "a ring buffer switch checks only the selected range and preserves its borrow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
