@@ -153,6 +153,30 @@ test "nested factory constants forward captured integers across imports" {
     try tests.checkFiles(&s, &.{ root, rows }, "start", 64);
 }
 
+test "comptime block loops update enclosing typed integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    value: u8,
+        \\    fn make(comptime count: u8, x: u8, data: *const [4]u8) Row {
+        \\        comptime var index: usize = undefined;
+        \\        comptime var extra: u8 = 1;
+        \\        comptime {
+        \\            index = count;
+        \\            while (index > 2) : (index -= 1) {}
+        \\            for (0..count) |_| extra += 2;
+        \\        }
+        \\        return .{ .value = data[index] + x + extra };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const data: [4]u8 = .{ 1, 2, 30, 4 };
+        \\    return Row.make(3, 5, &data).value;
+        \\}
+    , "start", 42);
+}
+
 test "a dependent return type follows a field type parameter across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

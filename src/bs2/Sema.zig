@@ -3689,7 +3689,26 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
                 if (exit.ended) return s.finish(.qword);
                 return s.wrapBlock(&.{}, &.{});
             }
-            return s.wrapBlock(statements, body);
+            // The wrapper has its own IR graph. Import enclosing comptime
+            // integers by value so assignments and unrolled loops share them.
+            const outer = s.outer orelse return s.wrapBlock(statements, body);
+            if (outer.query_depth != 0) return s.wrapBlock(statements, body);
+            for (outer.variables.keys(), outer.variables.values()) |key, v| {
+                if (!v.plainInteger() or v.comptime_depth != outer.runtime_depth) continue;
+                const ref = if (v.ref) |r| try s.add(outer.values.items[r]) else null;
+                try s.variables.put(s.arena, key, .{ .ty = v.ty, .ref = ref, .comptime_depth = 0 });
+            }
+            const function = try s.wrapBlock(statements, body);
+            for (outer.variables.keys(), outer.variables.values()) |key, *v| {
+                const updated = s.variables.get(key) orelse continue;
+                v.ref = if (updated.ref) |r| blk: {
+                    const value = function.values[r];
+                    if (value.kind != .constant) return error.RuntimeArgument;
+                    if (v.ref) |old| if (outer.values.items[old].kind.constant == value.kind.constant) continue;
+                    break :blk try outer.add(value);
+                } else null;
+            }
+            return function;
         },
         .field_call, .block => |tag| receiver: {
             if (in_decl) break :receiver;
@@ -66559,7 +66578,9 @@ fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
     for (body) |i| {
         const action = if (p.tag(i) == .ensure_result_used) (p.ifStatement(i) catch continue).action else i;
         if (p.tag(action) != .store_node) continue;
-        const local = s.locals.get(p.storeOperands(action).lhs) orelse continue;
+        const lhs = p.storeOperands(action).lhs;
+        if (s.variables.get(lhs)) |v| if (v.comptime_depth != null) return true;
+        const local = s.locals.get(lhs) orelse continue;
         if (local == .comptime_integer or local == .comptime_function or local == .comptime_float_cell or local == .comptime_strings or local == .comptime_slice) return true;
     }
     return false;
