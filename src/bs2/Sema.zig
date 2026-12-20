@@ -47704,8 +47704,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             if (field.writable and obj.record.borrow != .writable) return error.TypeMismatch;
             try checkAlignment(.{ .record = child }, obj.record.field_alignment, field.alignment);
             // CallArguments.finish transfers the argument's lifetime to the
-            // returned record. Other destinations can outlive the caller.
-            local = !runtime_param or ptr != s.return_ptr or obj.record.local_projection or obj.record.borrows_local;
+            // returned record, including a slice address loaded from a typed
+            // input and cast to a record pointer.
+            const address = s.values.items[obj.record.ptr].kind;
+            const incoming = runtime_param or (s.evaluation.depth == 0 and address == .load and s.inputStorage(address.load.ptr));
+            local = !incoming or ptr != s.return_ptr or obj.record.local_projection or obj.record.borrows_local;
             break :blk obj.record.ptr;
         }
         break :blk try s.staticRecordAddress(child, field.writable, operand, depth);

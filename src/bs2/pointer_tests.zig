@@ -13636,6 +13636,39 @@ test "an expanded call lends a named reader beside a copied handle" {
     try tests.checkSource(&s, head ++ "io.send(io.ctx, \"!\");" ++ tail, "start", 40);
 }
 
+test "returned aligned header borrows incoming bytes but cannot escape local bytes" {
+    const head =
+        \\const Header = extern struct { n: u32 };
+        \\const Message = struct { header: *align(4) Header };
+        \\const Reader = struct {
+        \\    bytes: []align(4) u8,
+        \\    fn get(r: *Reader) ?Message {
+        \\        if (r.bytes.len < 4) return null;
+    ;
+    const tail =
+        \\        return .{ .header = h };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var bytes: [4]u8 align(4) = .{ 13, 0, 0, 0 };
+        \\    var r = Reader{ .bytes = &bytes };
+        \\    const msg = r.get() orelse return 1;
+        \\    return msg.header.n;
+        \\}
+    ;
+    const safe = head ++ "const h: *align(4) Header = @ptrCast(r.bytes.ptr);" ++ tail;
+    const escape = head ++
+        \\        var local: [4]u8 align(4) = undefined;
+        \\        const reader = Reader{ .bytes = &local };
+        \\        const h: *align(4) Header = @ptrCast(reader.bytes.ptr);
+    ++ tail;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe, "start", 13);
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try tests.checkSource(&s, safe, "start", 13);
+}
+
 test "returned method fields distinguish incoming bytes from a local sibling" {
     const head =
         \\const View = struct { bytes: []const u8 };
