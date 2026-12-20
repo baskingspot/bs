@@ -4786,6 +4786,38 @@ test "slice arguments evaluate a catch switch once and preserve access" {
     }
 }
 
+test "loop bindings can return from a captured catch block or use the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Bad, End};
+        \\fn read(done: bool) E!u8 {
+        \\    if (done) return error.End;
+        \\    return 41;
+        \\}
+        \\fn check(done: bool, expected: ?E) E!u8 {
+        \\    while (true) {
+        \\        const n = read(done) catch |err| {
+        \\            if (expected) |e| {
+        \\                if (err == e) return 1;
+        \\            }
+        \\            return err;
+        \\        };
+        \\        if (n != 0) return n;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const a = check(false, null) catch return 2;
+        \\    const b = check(true, error.End) catch return 3;
+        \\    _ = check(true, error.Bad) catch |err| {
+        \\        if (err == error.End) return a + b;
+        \\        return 4;
+        \\    };
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "loop catch bindings transfer through nested handlers before using the payload" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -56215,8 +56215,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 defer s.trace_scope.initializer = .none;
                 const initializer = p.tree.simpleVarDecl(statements[count - 1]).ast.init_node.unwrap().?;
                 if (isCapture(p.tree, initializer)) {
-                    const block_ref = ref.toIndex() orelse return error.UnsupportedBody;
-                    if (p.tag(block_ref) != .switch_block_err_union) return error.UnsupportedBody;
                     if (try s.capturedCatch(initializer, ref, result, 0, .{ .binding = null })) return error.UnsupportedBody;
                 } else if (s.returnGuard(ref)) |guard| {
                     if (try s.guardPayload(guard, result, 0)) return error.UnsupportedBody;
