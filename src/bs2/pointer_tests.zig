@@ -19783,6 +19783,39 @@ test "diagnostic attachment cannot leave a helper local in the caller" {
     , "start"));
 }
 
+test "diagnostic attachment ends with a private receiver's last use" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Info = struct { source: ?*Source, n: u8 };
+        \\const Source = struct { info: ?*Info, count: usize };
+        \\fn attach(src: *Source, info: *Info) void { info.source = src; src.info = info; }
+        \\fn run(src: *Source) u8 { var info = Info{ .source = null, .n = 42 }; attach(src, &info); return src.info.?.n; }
+        \\export fn start() usize { var src = Source{ .info = null, .count = 1 }; const n = run(&src); return n + finish(&src); }
+        \\fn finish(src: *Source) usize {
+    ;
+    try tests.checkSource(&s, head ++ "_ = src; return 0; }", "start", 42);
+    const sibling = head ++ "return src.count; }";
+    try s.begin(sibling, "start");
+    try testing.expect(s.state.building.units.get("start").?.state == .done);
+    s.cancel();
+    try tests.checkSource(&s, sibling, "start", 43);
+    inline for (.{
+        "return src.info.?.n; }",
+        "return read(src); } fn read(src: *Source) usize { return @intFromPtr(src.info); }",
+        "_ = src; var other = Source{ .info = null, .count = 0 }; _ = run(&other); return other.info.?.n; }",
+    }) |edit| {
+        const bad = head ++ edit;
+        try testing.expectError(error.UnsupportedBody, s.begin(bad, "start"));
+        try testing.expectEqual(4, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(bad, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, sibling, "start", 43);
+}
+
 test "captured links check nominal identity, const and publication through a neighbour" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

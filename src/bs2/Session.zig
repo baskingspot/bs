@@ -1861,6 +1861,8 @@ const Snapshot = struct {
         for (units, nodes, s.units.keys()) |*u, *node, key| {
             node.* = .{
                 .body = u.frame,
+                .hidden_result = u.retention.hidden_result,
+                .unused_inputs = u.retention.unused_inputs,
                 // Only expanded borrows consult the erased callback proof.
                 .root = indirect == .resolved or for (u.bindings()) |*dep| {
                     if (dep.expanded_borrow != null) break true;
@@ -1906,7 +1908,21 @@ const Snapshot = struct {
             if (u.retention.future) |*future| try s.scopeFuture(scratch, nodes, node, u, future[0..1]);
             if (u.retention.group.len != 0) try s.scopeFuture(scratch, nodes, node, u, u.retention.group);
         };
-        return Frame.solve(scratch, s.arena.child_allocator, nodes);
+        const frames = try Frame.solve(scratch, s.arena.child_allocator, nodes);
+        if (indirect == .resolved) for (frames, s.units.keys()) |*frame, name| {
+            const field = frame.privateField() orelse continue;
+            if (!s.privateSymbol(name)) continue;
+            var found = false;
+            frame.scoped = for (units, 0..) |*u, caller| {
+                for (u.relocations, 0..) |r, binding| {
+                    if (!std.mem.eql(u8, r.target, name)) continue;
+                    if (r.kind != .call or !field.contained(nodes, frames, caller, binding)) break;
+                    found = true;
+                } else continue;
+                break false;
+            } else found;
+        };
+        return frames;
     }
 
     fn scopeFuture(s: *const Snapshot, scratch: Allocator, nodes: []const call_borrow.Frame.Node, node: *call_borrow.Frame.Node, u: *const Unit, futures: []const call_borrow.Frame.Future) !void {
@@ -1995,14 +2011,19 @@ const Snapshot = struct {
         node.targets = edges;
     }
 
-    // Recheck all call sites, including reused ones. A private function
-    // can publish static storage even when its signature accepts stack data.
-    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
+    fn privateSymbol(s: *const Snapshot, name: []const u8) bool {
         if (std.mem.findScalar(u8, name, ':') == null or s.units.getPtr(name).?.aliases.items.len != 0) return false;
         if (s.entry) |entry| if (std.mem.eql(u8, entry, name)) return false;
         for (s.data.values()) |data| for (data.pointers) |ptr| {
             if (std.mem.eql(u8, ptr.target, name)) return false;
         };
+        return true;
+    }
+
+    // Recheck all call sites, including reused ones. A private function
+    // can publish static storage even when its signature accepts stack data.
+    fn staticCallers(s: *const Snapshot, name: []const u8, slots: call_borrow.Inputs, words: call_borrow.Inputs, frames: []const call_borrow.Frame.Summary) bool {
+        if (!s.privateSymbol(name)) return false;
         var found = false;
         for (s.units.values(), frames) |*u, summary| for (u.bindings(), u.relocations, 0..) |*dep, r, binding| {
             if (!std.mem.eql(u8, r.target, name)) continue;
@@ -2283,6 +2304,10 @@ const Snapshot = struct {
             if (frames == null) frames = try s.frameProofs(scratch, .resolved);
             const frame = frames.?[i];
             if (frame.consumes(u.retention.check_expanded != null)) continue;
+            if (frame.scoped and u.retention.check_expanded == null) {
+                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, candidate);
+                continue;
+            }
             // The first unresolved loan can be a cleanup on an early return.
             // Prefer the call that actually published a stack address.
             const site = origin: {

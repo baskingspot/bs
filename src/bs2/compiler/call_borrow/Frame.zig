@@ -23,6 +23,7 @@ args: []const Ref,
 calls: []const Call,
 interiors: []const Interior = &.{},
 rounding: Rounding = .none,
+complete_uses: bool = false,
 
 const Call = struct {
     binding: ?u32,
@@ -253,6 +254,7 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
         .calls = try a.dupe(Call, f.calls),
         .interiors = try a.dupe(Interior, f.interiors),
         .rounding = f.rounding,
+        .complete_uses = f.complete_uses,
     };
     return body;
 }
@@ -947,6 +949,18 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         kept += 1;
     }
     if (!observable) return &empty;
+    // Transfer analysis can omit narrow reads and trap-only paths. A dead
+    // field proof needs every read and must not revisit a call in a loop.
+    const complete = for (f.blocks) |block| switch (block.exit) {
+        .ret, .branch => {},
+        else => break false,
+    } else for (f.values) |v| switch (v.kind) {
+        .parameter, .constant, .alloc, .data, .store, .poison, .trace_push, .widen => {},
+        .call => |c| if (c.target != null) break false,
+        .load => if (v.width != .qword) break false,
+        .binary => |b| if (b.op != .add or (b.pointer_check == .offset and f.values[b.rhs].kind != .constant)) break false,
+        else => break false,
+    } else true;
     const body: Frame = .{
         .count = @intCast(f.values.len),
         .steps = steps.items[0..kept],
@@ -954,6 +968,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         .calls = calls.items,
         .interiors = interiors.items,
         .rounding = .detect(f, calls.items),
+        .complete_uses = complete,
     };
     const owned = try body.clone(a);
     return owned;
@@ -1268,6 +1283,8 @@ pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: R
 
 pub const Node = struct {
     body: ?*const Frame,
+    hidden_result: ?u8 = null,
+    unused_inputs: borrow.Inputs = .empty,
     // Solve roots and their transitive callees. Other summaries stay unknown.
     root: bool = true,
     allocator_wrapper: ?u8 = null,
@@ -1281,6 +1298,120 @@ pub const Node = struct {
 
     pub fn init(body: ?*const Frame, targets: []const []const usize) Node {
         return .{ .body = body, .library = false, .targets = targets };
+    }
+};
+
+// A helper may leave a stack pointer in one dead field of its caller's
+// private record. The receiver itself and the installed pointer must not
+// reach a second destination, including through a reload in the helper.
+pub const Attachment = struct {
+    slot: Ref,
+    offset: Offset,
+
+    const invalid: Attachment = .{ .slot = outside, .offset = .any };
+
+    fn isolated(field: Attachment, summary: Summary) bool {
+        if (field.slot == outside or summary.unknown or summary.expanded_copy_end != 0) return false;
+        for (summary.effects.items) |e| {
+            if (e.from.base != field.slot) continue;
+            if (e.from.via == .direct) return false;
+            const first = if (e.from.first == .direct) e.from.via else e.from.first;
+            if (!first.overlaps(field.offset)) continue;
+            // Updating counters inside the attached record is local to it.
+            if (e.from.first != field.offset or !e.advancesInPlace()) return false;
+        }
+        return true;
+    }
+
+    // Follow only direct calls and constant field projections. Every
+    // alternative use of the address must be accounted for, even on error.
+    fn cleanup(field: Attachment, nodes: []const Node, index: usize, slot: usize, budget: *usize) bool {
+        if (budget.* == 0) return false;
+        budget.* -= 1;
+        const node = nodes[index];
+        if (node.unused_inputs.isSet(slot)) return true;
+        const body = node.body orelse return false;
+        if (!body.complete_uses) return false;
+        for (body.steps) |step| if (step.op == .argument and step.src == slot) {
+            return field.readsDisjoint(nodes, node, step.dst, .zero, budget);
+        };
+        return false;
+    }
+
+    fn readsDisjoint(field: Attachment, nodes: []const Node, node: Node, ref: Ref, offset: Offset, budget: *usize) bool {
+        const body = node.body.?;
+        for (body.steps) |step| switch (step.op) {
+            .argument, .stack, .external => {},
+            .load => if (step.src == ref and offset.plus(step.offset).overlaps(field.offset)) return false,
+            .move => if (step.src == ref) {
+                if (budget.* == 0 or @backingInt(step.offset) > std.math.maxInt(i16)) return false;
+                budget.* -= 1;
+                if (!field.readsDisjoint(nodes, node, step.dst, offset.plus(step.offset), budget)) return false;
+            },
+            .call => {
+                const call = body.calls[step.src];
+                for (body.args[call.start..][0..call.len], 0..) |arg, slot| if (arg == ref) {
+                    const targets = node.targets[step.src];
+                    if (offset != .zero or targets.len != 1 or !field.cleanup(nodes, targets[0], slot, budget)) return false;
+                };
+            },
+            else => if (step.src == ref) return false,
+        };
+        return true;
+    }
+
+    pub fn contained(field: Attachment, nodes: []const Node, summaries: []const Summary, caller: usize, binding: usize) bool {
+        const node = nodes[caller];
+        const body = node.body orelse return false;
+        if (!body.complete_uses or !summaries[caller].closed()) return false;
+        const use = for (body.calls, 0..) |call, i| {
+            if ((call.binding orelse continue) == binding) break i;
+        } else return false;
+        const call = body.calls[use];
+        if (field.slot >= call.len) return false;
+        const ref = body.args[call.start + field.slot];
+        // A record constructor returns its hidden destination. No other
+        // argument or result can alias this fresh stack allocation.
+        var storage = ref;
+        var init_call: ?Ref = null;
+        for (body.steps) |step| if (step.op == .call and step.dst == ref) {
+            const targets = node.targets[step.src];
+            if (targets.len != 1 or !summaries[targets[0]].closed()) return false;
+            const slot = nodes[targets[0]].hidden_result orelse return false;
+            const init = body.calls[step.src];
+            if (slot >= init.len) return false;
+            storage = body.args[init.start + slot];
+            init_call = step.src;
+            var returned = false;
+            for (summaries[targets[0]].effects.items) |e| {
+                if (e.from.base == slot and e.to.base != result) return false;
+                if (e.to.base != result) continue;
+                if (e.from.base != slot or e.from.via != .direct or e.from.offset != .zero) return false;
+                returned = true;
+            }
+            if (!returned) return false;
+        };
+        var fresh = false;
+        var budget: usize = 32;
+        for (body.steps) |step| switch (step.op) {
+            .stack => if (step.dst == storage) {
+                fresh = step.bytes >= @backingInt(field.offset) + 8;
+            },
+            .argument, .external => {},
+            .call => {
+                const c = body.calls[step.src];
+                for (body.args[c.start..][0..c.len], 0..) |arg, slot| {
+                    if (arg != ref and arg != storage) continue;
+                    if (step.src == use and slot == field.slot) continue;
+                    const targets = node.targets[step.src];
+                    if (targets.len != 1) return false;
+                    if (step.src == init_call and slot == nodes[targets[0]].hidden_result.?) continue;
+                    if (!field.cleanup(nodes, targets[0], slot, &budget)) return false;
+                }
+            },
+            else => if (step.src == ref or step.src == storage) return false,
+        };
+        return fresh;
     }
 };
 
@@ -1299,6 +1430,8 @@ pub const Summary = struct {
     // The only escaped allocation, when it contains no further stack links.
     sole_escape: ?Ref = null,
     expanded_copy_end: Ref = 0,
+    attachment: ?Attachment = null,
+    scoped: bool = false,
 
     const empty: Summary = .{
         .effects = .empty,
@@ -1311,6 +1444,11 @@ pub const Summary = struct {
 
     pub fn closed(s: Summary) bool {
         return !s.unknown and !s.escapes;
+    }
+
+    pub fn privateField(s: Summary) ?Attachment {
+        const field = s.attachment orelse return null;
+        return if (field.isolated(s)) field else null;
     }
 
     // A self-store still defeats a strict privacy proof, but does not
@@ -1454,6 +1592,7 @@ const Scan = struct {
         const previous = s.allocations[arena].arena_use;
         s.allocations[arena].arena_use = use;
         if (previous == null or previous == use) return;
+        s.summary.attachment = Attachment.invalid;
         s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, arena);
         s.summary.guarded_escape = true;
     }
@@ -1855,6 +1994,11 @@ const Scan = struct {
             if (self_store) {
                 s.arenaUse(from.allocation(), .stored_handle);
             } else {
+                const field: Attachment = .{ .slot = to.base, .offset = to.offset };
+                s.summary.attachment = if (s.current.op == .call and s.guarded and to.base < outside and
+                    (s.summary.guarded_call orelse s.current.src) == s.current.src and
+                    to.via == .direct and @backingInt(to.offset) <= std.math.maxInt(i16) and
+                    std.meta.eql(s.summary.attachment orelse field, field)) field else Attachment.invalid;
                 if (s.current.op != .store or to.base != outside or to.data or s.current.src != from.allocation() or
                     (s.summary.escape_destination orelse s.current.dst) != s.current.dst)
                 {
@@ -2232,10 +2376,27 @@ const Scan = struct {
                     s.summary.loan_escapes = true;
                     s.summary.sole_escape = s.soleEscape();
                 }
+                // Limit this proof to a pair of records linked by one call.
+                // In particular it cannot discharge a forwarded slice loan.
+                if (s.summary.attachment) |field| if (field.slot != outside) {
+                    if (!s.linkedPair(f, field)) s.summary.attachment = Attachment.invalid;
+                };
                 return;
             }
         }
         return error.TooComplex;
+    }
+
+    fn linkedPair(s: *const Scan, body: *const Frame, field: Attachment) bool {
+        const storage = s.soleEscape() orelse return false;
+        const call = body.calls[s.summary.guarded_call orelse return false];
+        if (call.binding == null or call.len != 2 or body.args[call.start + 1] != storage) return false;
+        const receiver = s.values[body.args[call.start]].items;
+        if (receiver.len != 1 or receiver[0].base != field.slot or receiver[0].via != .direct) return false;
+        for (s.memory[storage].items) |entry| {
+            if (entry.from.base == field.slot and entry.from.via == .direct) return true;
+        }
+        return false;
     }
 
     fn checkExpansion(s: *Scan, slot: Ref, slice: bool) !void {
@@ -2246,6 +2407,7 @@ const Scan = struct {
             // the fresh result slot belong to the enclosing frame.
             if (slice and allocation < slot) continue;
             if (slice) s.summary.loan_escapes = true;
+            s.summary.attachment = Attachment.invalid;
             s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
             s.summary.escape_destination = std.math.maxInt(Ref);
             s.summary.escapes = true;
@@ -2264,7 +2426,7 @@ const Scan = struct {
 
 /// A recursive group starts with its direct writes. Revisit callers when a
 /// transfer is discovered. Exhausting either bound loses the proof.
-pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary {
+pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]Summary {
     const summaries = try a.alloc(Summary, nodes.len);
     @memset(summaries, .empty);
     const users = try a.alloc(std.ArrayList(usize), nodes.len);
