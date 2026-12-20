@@ -403,6 +403,19 @@ test "undefined record payload selects the union arm before a field write" {
     ;
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "true" ++ suffix, "start"));
     try tests.checkSource(&s, prefix ++ "undefined" ++ suffix, "start", 1234);
+    try tests.checkSource(&s,
+        \\const Record = struct { bytes: [4]u8, port: u16 };
+        \\const Address = union(enum) { other, ip: Record };
+        \\fn set(a: *Address, port: u16) void {
+        \\    a.* = .{ .ip = undefined };
+        \\    a.ip.port = port;
+        \\}
+        \\export fn start() u16 {
+        \\    var a: Address = .other;
+        \\    set(&a, 4321);
+        \\    return a.ip.port;
+        \\}
+    , "start", 4321);
 }
 
 test "switch on a reflected error union payload type" {

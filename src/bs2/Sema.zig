@@ -60324,6 +60324,7 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     if (member == .bare_error) return s.storeField(slot.ptr, slot.storage.payload_offset, null, member, field.operand, 0);
     if (member == .scalar and member.scalar == .integer) return s.storeScalar(slot.ptr, slot.storage.payload_offset, member.scalar, field.operand, 0);
     if (member != .record) return error.UnsupportedUnionType;
+    if (field.operand == .undef) return s.poisonElement(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), .{ .record = member.record });
     const scratch = try s.arena.alloc(aggregate.InitField, member.record.fields.len);
     const stored = try s.initRecordElement(slot.ptr, slot.storage.payload_offset, member.record, field.operand, scratch, components, 0);
     if (stored.local) {
