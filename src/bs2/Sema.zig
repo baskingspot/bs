@@ -72272,7 +72272,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
     };
     var check: ?Location = null;
     const needs_proof = plan.require_unused.count() != 0;
-    if (needs_proof and (s.evaluation.depth != 0 or s.query_depth != 0)) return error.UnsupportedBody;
+    if (needs_proof and s.query_depth != 0) return error.UnsupportedBody;
     if (plan.check_context and s.evaluation.depth != 0) return error.UnsupportedBody;
     // Only emitted units participate in the session's retention graph.
     if ((needs_proof or plan.check_table or plan.check_context or local_record_pointer) and s.query_depth == 0 and s.evaluation.depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
@@ -73747,6 +73747,14 @@ const CallArguments = struct {
         const receiver_only = a.receiver_address_only and !a.local.data and !a.local.table;
         if (a.receiver_address_only) a.local.data = true;
         var borrow = try s.finishBorrows(records, a.local, record);
+        if (s.evaluation.depth != 0 and borrow.require_unused.count() != 0) {
+            // A void call cannot return a view of the local bytes. The
+            // interpreter checks every executed target for descriptor stores,
+            // including callbacks reached through an erased context.
+            if (result == null or result.? != .plain_void or a.local_bytes.count() == 0) return error.UnsupportedBody;
+            s.retention.check_expanded = s.location;
+            borrow.require_unused = .empty;
+        }
         if (receiver_only and result != null and result.?.slicePayload() != null and result.?.slicePayload().?.elem.same(.byte)) {
             for (records) |arg| {
                 if (arg.local or arg.local_address) break;

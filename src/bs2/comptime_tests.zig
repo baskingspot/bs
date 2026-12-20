@@ -971,6 +971,40 @@ test "a file receiver forwards a nested comptime record and its array snapshots"
     , "start", 42);
 }
 
+test "comptime callbacks may write local bytes but cannot retain them through an erased context" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { n: u8, saved: []u8 = undefined };
+        \\const Sink = struct {
+        \\    context: *anyopaque,
+        \\    write: *const fn (*anyopaque, []u8) void,
+        \\    fn send(self: Sink, bytes: []u8) void { self.write(self.context, bytes); }
+        \\};
+        \\fn put(context: *anyopaque, bytes: []u8) void {
+        \\    const state: *State = @ptrCast(@alignCast(context));
+        \\    bytes[1] = state.n;
+        \\    state.n += 2;
+    ;
+    const tail =
+        \\}
+        \\fn send(sink: Sink) u8 {
+        \\    var bytes: [2]u8 = undefined;
+        \\    sink.send(&bytes);
+        \\    return bytes[1];
+        \\}
+        \\fn run() u8 {
+        \\    var state = State{ .n = 20 };
+        \\    const sink = Sink{ .context = &state, .write = put };
+        \\    const written = send(sink);
+        \\    return written + state.n;
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved = bytes;" ++ tail, "start"));
+}
+
 test "a non-retaining comptime call leaves the result free to own a snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();
