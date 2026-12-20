@@ -21198,6 +21198,10 @@ const NamedParams = struct {
         return tagged;
     }
 
+    pub fn unionElement(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
+        return params.sema.unionSliceElement(try params.sema.namedUnion(file, inst));
+    }
+
     pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
         return file.program.taggedField(name, inst) catch |err| switch (err) {
             error.UnsupportedSignature => blk: {
@@ -24535,7 +24539,11 @@ fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
     }
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var field: Program.Record.FieldType = .layout_only;
-    const storage = try PointerLayout.taggedStorage(s, ty.file, ty.owner, try fileContainerName(ty.file, ty.owner), &field, 0, &reached);
+    const name = fileContainerName(ty.file, ty.owner) catch blk: {
+        if (namespace.captures(&ty.file.program.zir, ty.owner).len != 0) return error.UnsupportedSignature;
+        break :blk "";
+    };
+    const storage = try PointerLayout.taggedStorage(s, ty.file, ty.owner, name, &field, 0, &reached);
     if (field != .tagged) return error.UnsupportedSignature;
     try s.visit(reached.items);
     const u = try s.symbols.create(Program.Element.UnionStorage);
@@ -64789,7 +64797,14 @@ fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Resul
         const sel = arm.selection;
         defer s.endSelection(i, sel);
         const split = if (n + 1 < arms.len) try s.switchRange(.{ .ty = byte, .ref = tag }, .{ .first = arm.field, .last = arm.field }) else null;
-        if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
+        if (sel.capture == .by_ref) return error.UnsupportedExpression;
+        if (sel.tag_capture) {
+            const capture = block.tag_capture_placeholder.unwrap() orelse i;
+            const ty = obj.tagged_field.ty;
+            const labels: TaggedLabels = .{ .sema = s, .owner = i, .ty = ty };
+            const e = (try labels.tags()).ty.enumeration;
+            try s.locals.put(s.arena, capture.toRef(), try s.enumField(i, e, ty.variants[arm.field].name));
+        }
         if (sel.capture == .by_val) {
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
             try s.locals.put(s.arena, capture.toRef(), try s.variantPayload(obj, arm.field, capture.toRef()));
@@ -66933,7 +66948,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .type_value or right == .type_value) {
             const ty = if (left == .type_value) left.type_value else right.type_value;
             const peer = if (left == .type_value) right else left;
-            if (ty != .tuple_record and (peer == .struct_type or peer == .record_type)) return .{ .known = op == .neq };
+            if (peer == .union_type or (ty != .tuple_record and (peer == .struct_type or peer == .record_type))) return .{ .known = op == .neq };
         }
         if (left == .struct_type or right == .struct_type) {
             if (left == .union_type or right == .union_type) return .{ .known = op == .neq };
@@ -77396,7 +77411,12 @@ const ArgumentBinding = struct {
             const tag = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout);
             value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = tag });
         }
-        if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
+        if (param.ty == .type_of) {
+            const slot = param.ty.type_of;
+            if (sig.instance[slot] == .tuple) {
+                if (value != .tuple) return error.TypeMismatch;
+            } else if (value != .tagged_field or !named.inline_locals[slot].tagged_field.ty.sameType(value.tagged_field.ty)) return error.TypeMismatch;
+        }
         if (!param.is_comptime) if (UnionType.of(value)) |ty| return named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
         if (value == .tagged_field) {
             if (param.is_comptime) return error.RuntimeArgument;
@@ -78599,7 +78619,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .ordinary = ordinary,
             };
             const typed = binding_args.typed(&op, param, depth, call_context, returns_names) catch |err| return s.argumentFailure(i, decl, index, skip, err);
-            instance[index] = typed orelse if (param.ty == .any_type or (param.ty == .type_of and instance[param.ty.type_of] == .tuple))
+            const infer_arg = switch (param.ty) {
+                .any_type => true,
+                .type_of => |slot| switch (instance[slot]) {
+                    .tuple => true,
+                    .inline_local => named.inline_locals[slot].* == .tagged_field,
+                    else => false,
+                },
+                else => false,
+            };
+            instance[index] = typed orelse if (infer_arg)
                 binding_args.inferred(&op, param, depth, view, declared_inline, expansion != null) catch |err| return s.argumentFailure(i, decl, index, skip, err)
             else if (try named.functionRecordArgument(param, arg)) |local| blk: {
                 named.inline_locals[index] = local;
@@ -81229,12 +81258,12 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             const view = value.union_array;
             const slot = view.first;
             const expected = target.elem.union_storage;
-            if (!std.meta.eql(slot.storage, expected.storage)) return error.TypeMismatch;
+            if (address == view.view or !std.meta.eql(slot.storage, expected.storage)) return error.TypeMismatch;
             if (expected.ordinary_file) |file| {
-                if (address == view.view or !std.mem.eql(u8, file, slot.ty.file.path) or expected.inst != slot.ty.owner) return error.TypeMismatch;
+                if (!std.mem.eql(u8, file, slot.ty.file.path) or expected.inst != slot.ty.owner) return error.TypeMismatch;
             } else {
                 const tagged = expected.tagged orelse return error.TypeMismatch;
-                if (!view.view or !tagged.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
+                if (!tagged.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
             }
             return .{ .sequence = .{ .ptr = slot.ptr, .len = view.len, .elem = target.elem, .alignment = slot.alignment, .array = false, .local_storage = true, .writer = if (slot.writable) arg else .none } };
         }
@@ -81850,7 +81879,10 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         },
         .array_init => blk: {
             const array = try aggregate.arrayInit(&p.zir, i);
-            if (if (call) |c| argumentType(p, c, array.ty) else p.tag(array.ty.toIndex() orelse return error.TypeMismatch) == .array_init_elem_type)
+            if (if (call) |c| argumentType(p, c, array.ty) else switch (p.tag(array.ty.toIndex() orelse return error.TypeMismatch)) {
+                .array_init_elem_type, .struct_init_field_type => true,
+                else => false,
+            })
                 break :blk try s.initArray(.literal(elem, array.operands, sentinel), null, depth);
             break :blk try s.aggregateInit(i, depth, null);
         },

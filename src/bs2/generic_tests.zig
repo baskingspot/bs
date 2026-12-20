@@ -118,6 +118,40 @@ test "a sentinel array parameter takes its length from an anytype namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
 }
 
+test "generic arguments borrow tagged union array addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn diff(comptime T: type, a: []const T, b: []const T) u8 { return a[1].n - b[0].n; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { n: u8, empty };
+        \\    var arr = [_]U{ .empty, .{ .n = 49 } };
+        \\    return diff(U, &arr, &([_]U{ .{ .n = 7 }, .empty }));
+        \\}
+    , "start", 42);
+}
+
+test "generic tagged union arguments preserve the tag and array payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn diff(a: anytype, b: @TypeOf(a)) u8 {
+        \\    return switch (a) {
+        \\        inline else => |v, tag| return v[1] - @field(b, @tagName(tag))[0],
+        \\    };
+        \\}
+        \\fn read(comptime T: type, items: []const T) u8 {
+        \\    if (T == u8) return 1;
+        \\    return diff(items[0], items[1]);
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { x: [2]u8, y: [3]u8 };
+        \\    const arr = [_]U{ .{ .y = .{ 1, 50, 3 } }, .{ .y = .{ 8, 2, 5 } } };
+        \\    return read(U, &arr);
+        \\}
+    , "start", 42);
+}
+
 test "generic union pointer through a mutable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

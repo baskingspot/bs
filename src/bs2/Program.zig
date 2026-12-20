@@ -6375,6 +6375,10 @@ pub const Factory = struct {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 switch (try f.capture(p, slot)) {
                     .inline_enum, .record_type, .type_arg => {},
+                    .inline_union => |u| {
+                        if (@TypeOf(resolver) == @TypeOf(null) or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+                        return .{ .slice = .{ .elem = try resolver.unionElement(u.file, u.index), .writable = ptr.passing == .mutable_slice } };
+                    },
                     else => return error.UnsupportedSignature,
                 }
             }
@@ -8238,7 +8242,7 @@ pub const Signature = struct {
                     return sig.setElement(index, .{ .union_storage = arg_type.inline_union.storage orelse return error.UnsupportedSignature });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
                 if (arg_type.type_arg.is(.type_type) and !ptr.many and !param.optional and sig.passing[index] == .writable) return sig.setElement(index, .type_value);
-                if (arg_type.type_arg == .optional and !ptr.many)
+                if ((arg_type.type_arg == .optional or arg_type.type_arg == .small) and !ptr.many)
                     return sig.setElement(index, .{ .scalar = try arg_type.type_arg.scalar() });
                 if (arg_type.type_arg.is(.void_type) and !ptr.many) {
                     sig.scalars[index] = .void_value;
