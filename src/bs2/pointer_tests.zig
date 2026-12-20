@@ -12002,6 +12002,39 @@ test "an expanded constructor lends a local byte slice until a helper returns it
     try tests.checkSource(&s, source ++ "_ = buf; return \"AC\"; }", "start", 74);
 }
 
+test "an expanded constructor reads a record borrowing local storage" {
+    const source =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Reader = struct { bytes: []u8, prefix: [2]u8 };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\var saved: []const u8 = "";
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 7, 19 };
+        \\    var reader = makeReader(&buf);
+        \\    const r = init(.{ .ptr = null }, &reader) catch return 1;
+        \\    return r.bytes[1] + r.count;
+        \\}
+        \\fn makeReader(bytes: []u8) Reader {
+        \\    return .{ .bytes = bytes, .prefix = .{ 5, 16 } };
+        \\}
+        \\inline fn init(h: Handle, reader: *Reader) error{Busy}!Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .bytes = view(reader), .count = reader.bytes[0] + reader.prefix[1] };
+        \\}
+        \\fn view(reader: *Reader) []const u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "return reader.bytes; }", "start", 42);
+    const escape = source ++ "saved = reader.bytes; return saved; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, source ++ "return &reader.prefix; }", "start", 39);
+}
+
 test "an expanded receiver loan distinguishes the callback context from inline storage" {
     const common =
         \\var saved: usize = 0;

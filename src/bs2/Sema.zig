@@ -73943,7 +73943,8 @@ const CallArguments = struct {
         return .none;
     }
 
-    // The only short-lived inputs are whole allocations in this frame.
+    // Only whole owners can lend inline storage. Expanded calls can also
+    // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
     fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, signature: ?*const Program.Signature) bool {
@@ -73968,7 +73969,8 @@ const CallArguments = struct {
         }
         if (accounted != a.layout.count) return false;
         for (a.records.items) |arg| {
-            if (arg.local or arg.ty == null or arg.temporary_slot != null) return false;
+            if (arg.ty == null or arg.temporary_slot != null) return false;
+            if (arg.local and (signature != null or arg.value_slot != null)) return false;
             if (arg.value_slot != null) continue;
             const slot = arg.address_slot orelse return false;
             if (!arg.local_address or !arg.owned) return false;
@@ -75577,7 +75579,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if ((sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
                 result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null))
             {
-                checked_storage = true;
+                // An owned record can point outside this frame. Keep its
+                // borrow on the result and check incoming addresses too.
+                checked_storage = for (frame.records.items) |arg| {
+                    if (arg.local) break false;
+                } else true;
+                if (!checked_storage) s.retention.lent_inputs = .full;
             } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig)) {
                 s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
