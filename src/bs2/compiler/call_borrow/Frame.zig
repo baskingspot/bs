@@ -205,6 +205,12 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
             .copy, .check_exact, .nonnegative, .widen, .widen_signed => |src| .{ .op = .move, .dst = i, .src = src },
             .float_compare => continue,
             .float_cast => |src| .{ .op = .move, .dst = i, .src = src, .offset = .any },
+            inline .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen, .extended_narrow => |op, tag| {
+                // Either result word can carry bits from any input word.
+                for (op.args) |src| try steps.append(scratch, .{ .op = .move, .dst = i, .src = src, .offset = .any });
+                if (tag != .extended_narrow) try steps.append(scratch, .{ .op = .move, .dst = i + 1, .src = i });
+                continue;
+            },
             .narrow => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any, .refinement = if (op.checked and op.bits <= 8) .checked_byte else .none },
             inline .narrow_signed, .unary, .shift => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
             .bounds => |b| blk: {

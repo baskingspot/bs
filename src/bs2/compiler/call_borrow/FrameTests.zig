@@ -104,6 +104,27 @@ test "only parent recovery requires room before a callback receiver" {
     }
 }
 
+test "extended arithmetic carries borrowed bits to either result word" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ir.Ref{ 0, 1 }) |src| {
+        const values = [_]ir.Value{
+            .{ .width = .qword, .kind = .{ .constant = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .extended_binary = .{ .op = .add, .quad = true, .args = .{ 0, 0, 0, src } } } },
+            .{ .width = .qword, .kind = .pair_high },
+            .{ .width = .qword, .kind = .{ .extended_unary = .{ .op = .round, .quad = true, .args = .{ 2, 3 } } } },
+            .{ .width = .qword, .kind = .pair_high },
+        };
+        for ([_]ir.Ref{ 4, 5 }) |result| {
+            const body = try analyze(a, &values, &.{}, result);
+            const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+            try testing.expectEqual(src == 0, summaries[0].closed());
+        }
+    }
+}
+
 test "a nested receiver returns only the selected word of the borrowed record" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
