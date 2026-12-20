@@ -8280,6 +8280,32 @@ test "a record initializer borrows an imported incomplete pointee by identity" {
     }
 }
 
+test "incomplete pointer scalar addresses retain explicit field alignment" {
+    const source =
+        \\const Packet = @import("packet.zig");
+        \\fn read(p: anytype) u8 { return @truncate(p.*); }
+        \\fn check(p: *Packet) u8 { return read(&p.count); }
+        \\const Ops = struct { f: *const fn (*Packet) u8 };
+        \\export fn start() u8 { const o = Ops{ .f = check }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "packet.zig", .bytes = "pad: i96, count: u64 align(1)," },
+    }, "start");
+    defer s.cancel();
+    const Packet = struct { pad: i96, count: u64 align(1) };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:check", &mem);
+    const ptr = try mem.alloc(@sizeOf(Packet), @alignOf(Packet));
+    try mem.store(ptr + @offsetOf(Packet, "count"), 8, 298);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+}
+
 test "incomplete pointer scalar fields follow imported aliases and explicit alignment" {
     const root =
         \\const ids = @import("ids.zig");

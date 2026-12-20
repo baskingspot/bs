@@ -28480,8 +28480,12 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                         if (f.field.underaligned or ptr.alignment != null) return error.TypeMismatch;
                         return .{ .enum_slot = .{ .ty = e, .ptr = try s.fieldPtr(ptr.ptr, f.offset), .writable = ptr.writable } };
                     }
-                    if (f.value == .scalar and !f.field.underaligned)
-                        return recordBorrow(.{ .scalar = f.value.scalar }, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
+                    if (f.value == .scalar) {
+                        const order: Layout.Order = if (f.file.program.zir.getStructDecl(f.owner.container).layout == .auto) .auto else .@"extern";
+                        var single = Program.Result.Single.scalar(f.value.scalar, .forSingle(ptr.writable, false));
+                        single.alignment = f.layout.fieldPointer(order, ptr.alignment, f.offset, f.value.scalar.layout().alignment, f.field.explicit_alignment);
+                        return recordPointer(single, try s.fieldPtr(ptr.ptr, f.offset), ptr.local);
+                    }
                     return try f.embedded(s, ptr) orelse error.TypeMismatch;
                 }
                 if (obj == .union_value or obj == .union_slot) {
@@ -53371,7 +53375,7 @@ const PointerLayout = struct {
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
         array_len: u64 = 0,
-        array_alignment: ?std.mem.Alignment = null,
+        explicit_alignment: ?std.mem.Alignment = null,
 
         fn singleInteger(f: Field, p: *const Program) !?Program.Record.FieldType {
             if (f.underaligned) return null;
@@ -53846,7 +53850,7 @@ const PointerLayout = struct {
             field.* = .{
                 .name = f.raw.name,
                 .offset = layout.offsets[i],
-                .alignment = f.array_alignment,
+                .alignment = f.explicit_alignment,
                 .default_body = f.raw.default_body,
                 .empty_slice_default = empty_slice_default,
                 .factory_pointer_writable = factory_pointer_writable,
@@ -56404,7 +56408,7 @@ const PointerLayout = struct {
                 };
                 const alignment = explicit.toByteUnits();
                 field.underaligned = alignment < layout.alignment;
-                if (field.value == .array) field.array_alignment = explicit;
+                field.explicit_alignment = explicit;
                 // Variant copies use the natural payload alignment as their stride.
                 if (field.underaligned and (field.value == .tagged or field.value == .record_storage or field.value == .optional_records)) field.value = .layout_only;
                 layout.alignment = @intCast(alignment);
@@ -56626,6 +56630,7 @@ fn recordPointer(ty: Program.Result.Single, ptr: ir.Ref, local: bool) Local {
 
 const PointerField = struct {
     owner: Files.Namespace,
+    layout: Layout,
     offset: u32,
     ty: Inst.Ref,
     value: Program.Record.FieldType,
@@ -56647,7 +56652,7 @@ const PointerField = struct {
             .sentinel = a.sentinel,
             .ptr = try s.fieldPtr(ptr.ptr, f.offset),
             .len = try s.coerce(.{ .literal = a.len }, usize_type),
-            .alignment = f.field.array_alignment,
+            .alignment = f.field.explicit_alignment,
             .writer = writer,
             .local_storage = ptr.local,
         } };
@@ -56771,6 +56776,7 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
         const file = s.files.by_path.values()[ns.file];
         return .{
             .owner = ns,
+            .layout = layout.layout,
             .offset = layout.offsets[index],
             .ty = field.raw.ty,
             .value = if (field.nested) |nested| blk: {
