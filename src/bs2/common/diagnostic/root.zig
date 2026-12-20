@@ -156,6 +156,31 @@ pub const Diagnostic = struct {
         return d;
     }
 
+    fn siteOrder(a_file: []const u8, a: Location, b_file: []const u8, b: Location) std.math.Order {
+        return std.mem.order(u8, a_file, b_file).differ() orelse
+            std.math.order(a.line, b.line).differ() orelse std.math.order(a.column, b.column);
+    }
+
+    /// Specializations can fail at one site with different messages or notes.
+    /// The compilation's log is independent of the error that carries it.
+    pub fn order(a: Diagnostic, b: Diagnostic, scratch: Allocator) !std.math.Order {
+        if (siteOrder(a.file, a.location, b.file, b.location).differ()) |o| return o;
+        var text: Io.Writer.Allocating = .init(scratch);
+        defer text.deinit();
+        a.writeMessage(&text.writer) catch return error.OutOfMemory;
+        const end = text.written().len;
+        b.writeMessage(&text.writer) catch return error.OutOfMemory;
+        const bytes = text.written();
+        // writeMessage terminates each message with a newline.
+        if (std.mem.order(u8, bytes[0 .. end - 1], bytes[end .. bytes.len - 1]).differ()) |o| return o;
+        if (std.math.order(a.notes.len, b.notes.len).differ()) |o| return o;
+        for (a.notes, b.notes) |x, y| {
+            if (siteOrder(x.file orelse a.file, x.location, y.file orelse b.file, y.location).differ()) |o| return o;
+            if (std.mem.order(u8, x.message, y.message).differ()) |o| return o;
+        }
+        return .eq;
+    }
+
     pub fn write(d: Diagnostic, w: *Io.Writer) !void {
         try writePrefix(w, d.file, d.location);
         try d.writeMessage(w);
@@ -241,6 +266,23 @@ pub const Diagnostic = struct {
         }
     }
 };
+
+test "errors at one site compare by message then notes, independent of the log" {
+    const loc: Location = .{ .line = 1, .column = 2 };
+    const a: Diagnostic = .at("a", loc, .division_by_zero);
+    var b: Diagnostic = .at("b", loc, .{ .lowering = "division by zero here causes illegal behavior" });
+    try testing.expectEqual(.lt, try a.order(b, testing.failing_allocator));
+    b.file = a.file;
+    b.compile_log = "log";
+    try testing.expectEqual(.eq, try a.order(b, testing.allocator));
+    b.notes = &.{.{ .file = null, .location = loc, .span = a.span, .message = "here" }};
+    try testing.expectEqual(.lt, try a.order(b, testing.allocator));
+    var c = b;
+    c.notes = &.{.{ .file = "a", .location = loc, .span = a.span, .message = "earlier" }};
+    try testing.expectEqual(.gt, try b.order(c, testing.allocator));
+    c.reason = .{ .lowering = "division" };
+    try testing.expectEqual(.gt, try a.order(c, testing.allocator));
+}
 
 test "only type mismatches cite the declared return type" {
     const reason: Reason = .{ .narrowing = .{ .from = .{ .bits = 16 }, .to = .{ .bits = 7, .signed = true } } };

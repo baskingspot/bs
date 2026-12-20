@@ -69,7 +69,7 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
-/// Object drivers may request up to 16 distinct sites in analysis order.
+/// Object drivers may request up to 16 distinct errors in analysis order.
 collect_object_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Optional caller storage for the declaration under analysis when no
@@ -2106,10 +2106,9 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
     }
     try queue.logs.collect(queue.scratch, sema.evaluation.log);
     const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
-    // Several declarations can fail at the same site in a shared dependency.
     var i: usize = 0;
     while (s.diagnosticAt(i)) |previous| : (i += 1) {
-        if (std.meta.eql(previous.location, d.location) and std.mem.eql(u8, previous.file, d.file)) return false;
+        if (try previous.order(d, sema.arena) == .eq) return false;
     }
     try s.extra_diagnostics.ensureUnusedCapacity(s.gpa, 1);
     s.extra_diagnostics.appendAssumeCapacity(try d.clone(s.gpa));

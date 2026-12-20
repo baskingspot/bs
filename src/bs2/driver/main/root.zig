@@ -186,11 +186,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
         if (session.diagnostic != null) {
-            var i: usize = 0;
-            while (session.diagnosticAt(i)) |diag| : (i += 1) {
-                const d = try revision.resolvePaths(diag);
-                try d.write(errors);
-            }
+            for (try revision.diagnostics(&session, err)) |d| try d.write(errors);
         } else if (revision.reading) |path| {
             try errors.print("bs2: cannot read {f}: {t}\n", .{ std.zig.fmtString(path), err });
         } else if (session.failed_decl) |decl| {
@@ -285,6 +281,25 @@ const Revision = struct {
         const root, const relative = r.graph.source(r.root, name);
         const parent = Dir.path.dirname(root) orelse return r.arena.dupe(u8, relative);
         return Dir.path.join(r.arena, &.{ parent, relative });
+    }
+
+    // Keep AstGen order. Present Sema errors by source location without
+    // changing the session's demand order or moving the trailing log.
+    fn diagnostics(r: *Revision, session: *const Session, err: anyerror) ![]const Diagnostic {
+        var list: std.ArrayList(Diagnostic) = .empty;
+        while (session.diagnosticAt(list.items.len)) |diag| try list.append(r.arena, try r.resolvePaths(diag));
+        if (list.items.len < 2 or err == error.Lowering or err == error.Syntax) return list.items;
+        const last = &list.items[list.items.len - 1];
+        const log = last.compile_log;
+        last.compile_log = "";
+        for (1..list.items.len) |end| {
+            var i = end;
+            while (i != 0 and try list.items[i].order(list.items[i - 1], r.arena) == .lt) : (i -= 1) {
+                std.mem.swap(Diagnostic, &list.items[i], &list.items[i - 1]);
+            }
+        }
+        last.compile_log = log;
+        return list.items;
     }
 
     fn resolvePaths(r: *Revision, diag: Diagnostic) !Diagnostic {
@@ -460,9 +475,7 @@ const Revision = struct {
         defer wip.deinit();
         var log: []const u8 = "";
         if (session.diagnostic != null) {
-            var i: usize = 0;
-            while (session.diagnosticAt(i)) |diag| : (i += 1) {
-                const d = try r.resolvePaths(diag);
+            for (try r.diagnostics(session, err)) |d| {
                 log = d.compile_log;
                 var text: Io.Writer.Allocating = .init(r.arena);
                 try d.writeMessage(&text.writer);
@@ -701,11 +714,11 @@ test "listener retries publication after an edit, independent of earlier diagnos
     const object = try cli.parse(args.allocator(), &.{ "build-obj", "src/app.zig", "--listen=-", "--cache-dir", "cache" });
     var revision: Revision = .init(args.allocator(), object.build_obj.root);
     var host: Replay = .{ .leaf = null, .root =
-        \\const bad = @compileError("apple");
         \\export fn first() u8 { return bad; }
         \\export fn good() u8 { return 7; }
         \\export fn duplicate() u8 { return bad; }
         \\export fn second() u8 { return 256; }
+        \\const bad = @compileError("apple");
     };
     const result = try revision.update(&host, &session, object);
     try testing.expect(result.artifact == null and host.attempted == null);
@@ -713,7 +726,7 @@ test "listener retries publication after an edit, independent of earlier diagnos
     session.cancel(); // The bundle belongs to the revision.
     const errors = result.errors;
     try testing.expectEqual(2, errors.errorMessageCount());
-    for (errors.getMessages(), [_][]const u8{ "apple", "type 'u8' cannot represent integer value '256'" }, [_]u32{ 0, 4 }) |index, message, line| {
+    for (errors.getMessages(), [_][]const u8{ "type 'u8' cannot represent integer value '256'", "apple" }, [_]u32{ 3, 4 }) |index, message, line| {
         const err = errors.getErrorMessage(index);
         try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
         try testing.expectEqual(line, errors.getSourceLocation(err.src_loc).line);
