@@ -5,6 +5,25 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested factory alias passed to anytype captures its sibling type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Make(comptime T: anytype) type {
+        \\    return struct { fn width() u8 { return @sizeOf(T); } };
+        \\}
+        \\fn read(ns: anytype) u8 { return ns.width(); }
+        \\const Outer = struct {
+        \\    fn run() u8 { return read(Inner.Box); }
+        \\    const Inner = struct {
+        \\        const Box = Make(Item);
+        \\        const Item = extern struct { x:
+    ;
+    const tail = " }; }; }; export fn start() u8 { return Outer.run(); }";
+    try tests.checkSource(&s, head ++ "u16" ++ tail, "start", 2);
+    try tests.checkSource(&s, head ++ "u64" ++ tail, "start", 8);
+}
+
 test "nested record array length follows enclosing constant edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

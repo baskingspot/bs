@@ -15763,6 +15763,15 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :literal;
             const body = decl.value_body orelse break :literal;
             const root = (try p.result(body)).toIndex() orelse break :literal;
+            if (p.tag(root) == .call or p.tag(root) == .field_call) {
+                try p.checkDecl(p.zir.getDeclaration(member));
+                try p.checkDecl(decl);
+                _ = try p.scalarBody(body);
+                try s.visit(&.{});
+                const scope = try s.childMethodScope(e, child);
+                if (try s.scopedTypeCall(s.file, scope, decl, root, 0)) |ty| return ty;
+                break :literal;
+            }
             if (p.tag(root) != .array_init) break :literal;
             // Only self-contained literals can be lowered outside the declaring scope.
             for (body) |step| switch (p.tag(step)) {
