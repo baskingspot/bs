@@ -1166,6 +1166,21 @@ test "factory slice fields accept reflected array elements from another file" {
     }, "start", 42);
 }
 
+test "nested factory arrays take their length from the parent specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime n: usize) type {
+        \\    return struct {
+        \\        const width = n + 1;
+        \\        const Item = struct { words: [width]u16 };
+        \\        fn size() u8 { return @sizeOf(Item); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return List(2).size() * 10 + List(3).size(); }
+    , "start", 68);
+}
+
 test "factory pointer arrays default every slot to null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1968,6 +1983,27 @@ test "a direct table field keeps forwarded type arguments and their checks" {
     try tests.checkFiles(&s, &files, "start", 24);
     files[0].bytes = root ++ "const Entry = struct { line: u32, comptime { @compileError(\"bad entry\"); } };";
     try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+}
+
+test "a factory field alias can call an imported type factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const tables = @import("tables.zig");
+        \\fn Cache(comptime T: type) type {
+        \\    return struct {
+        \\        table: Table,
+        \\        const Table = tables.make(T);
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const c = Cache(u16){ .table = .{ .index = 513 } };
+        \\    return @intCast(c.table.index >> 3);
+        \\}
+        },
+        .{ .path = "tables.zig", .bytes = "pub fn make(comptime T: type) type { return struct { index: T }; }" },
+    }, "start", 64);
 }
 
 test "a sibling table alias follows the returned factory's field namespace" {

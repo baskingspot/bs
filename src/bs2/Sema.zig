@@ -11826,15 +11826,17 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         }
     };
     const target = try s.nestedMember(file, i.toRef(), walk, depth) orelse return null;
-    const inner = target.factory;
+    return try s.factoryScalar(target.file, &target.factory, target.decl, walk, depth);
+}
+
+fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Factory, decl: Program.Decl, walk: *ScalarWalk, depth: u32) !ScalarValue {
     const previous = walk.container;
     const captures = walk.captures;
     defer walk.container = previous;
     defer walk.captures = captures;
-    walk.container = .{ .owner = inner.owner, .scope = inner.scope };
-    walk.captures = .{ .file = target.file, .factory = &inner };
-    const scalar = try s.resolveScalar(.{ .file = target.file, .decl = target.decl, .index = null, .owner = inner.owner }, walk, depth + 1);
-    return scalar;
+    walk.container = .{ .owner = factory.owner, .scope = factory.scope };
+    walk.captures = .{ .file = file, .factory = factory };
+    return s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = factory.owner }, walk, depth + 1);
 }
 
 fn nestedMember(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32) !?struct { file: *const Files.File, factory: Program.Factory, decl: Program.Decl } {
@@ -11987,6 +11989,18 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                 } };
             };
             const f = walk.factory(file) orelse return error.UnsupportedCapture;
+            // A nested record captures a parent declaration by name. Its
+            // initializer uses the parent's slots, not the child's.
+            if (f.parent) |parent| {
+                const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
+                if (item == .decl_val) {
+                    const name = p.zir.nullTerminatedString(item.decl_val);
+                    const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
+                    const decl = p.zir.getDeclaration(index);
+                    try p.checkDecl(decl);
+                    return s.factoryScalar(file, parent, decl, walk, depth);
+                }
+            }
             return switch (try f.capture(p, slot)) {
                 .type_arg => |ty| .{ .type_value = ty },
                 .value_arg => |v| switch (v.ty) {
