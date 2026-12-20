@@ -3396,6 +3396,22 @@ test "widened lanes keep unsigned snapshots across a generic call and an aliasin
     if (tests.native) try tests.execute(image, .{ .exited = 30 });
 }
 
+test "a comptime generic call widens a byte snapshot before storing words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn hold(comptime T: type, x: T) T { return x; }
+        \\fn read(src: []const u8) u16 {
+        \\    const bytes: @Vector(8, u8) = src[0..8].*;
+        \\    const words = hold(@Vector(8, u16), bytes);
+        \\    var dst: [8]u16 = undefined;
+        \\    dst[0..8].* = words;
+        \\    return dst[1] + dst[7];
+        \\}
+        \\export fn start() u16 { return comptime read("a\xffbcdef\x80"); }
+    , "start", 383);
+}
+
 test "byte vector and preserves separate snapshots and both ends of the mask" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

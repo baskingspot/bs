@@ -65193,6 +65193,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 sig.aggregate_info[index] = .{ .error_type = ty };
             }
             if (param.ty != .any_type) named.records[index] = try named.packedOf(param.ty, instance);
+            const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
             if (record_pointer) |ptr| {
                 sig.passing[index] = ptr.passing;
                 sig.setElement(index, .{ .record = ptr.ty.record });
@@ -65219,7 +65220,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else if (sig.error_params.isSet(index)) {
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = usize_type };
-            } else if (ordinary and instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, spec.?.result)) {
+            } else if ((ordinary or folding) and instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, g.result)) {
                 const vector = instance[param.ty.parameter].type_arg.vector;
                 const value = try op.vectorValue(s, try vectorScalar(vector), vector.len, depth);
                 inline_only = true;
@@ -65244,7 +65245,6 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if ((param.ty == .type_call or param.ty == .computed_slice) and !param.is_comptime) inline_only = true;
             // Bind immutable lanes directly in expanded calls. Passing an
             // address would lose the numbers before a comptime reduction.
-            const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
             const fold_vector = folding and switch (g.result) {
                 .type_call => true,
                 .parameter => |n| n < index and instance[n] == .type_arg and instance[n].type_arg == .vector,
@@ -65489,9 +65489,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     break :result .inline_optional;
                 },
                 .vector => |v| {
+                    // The interpreter widens the snapshot at the store, just as runtime code does.
+                    if (named.widened.count() != 0) break :result .widened_bytes;
                     if (s.evaluation.depth != 0 and !v.indirect()) break :result .vector;
                     if (ordinary) inline_only = true;
-                    if (named.widened.count() != 0) break :result .widened_bytes;
                     named.vector_result = v;
                     break :result .inline_vector;
                 },
