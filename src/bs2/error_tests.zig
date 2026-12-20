@@ -11307,6 +11307,27 @@ test "nested comptime try bypasses compileError on failure and selects it on suc
     try testing.expectEqual(4, s.diagnostic.?.location.line);
 }
 
+test "comptime block can try after an untaken function return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try compile(&s,
+        \\fn check(n: u8) !void { if (n != 7 and n != 9) return error.Bad; }
+        \\test "guard" {
+        \\    comptime {
+        \\        const values = @typeInfo(enum(u8) { a = 7, b = 9 }).@"enum".field_values;
+        \\        if (values.len != 2) return error.Small;
+        \\        for (values, 0..) |n, i| {
+        \\            const other = values[1 - i];
+        \\            try check(n);
+        \\            try check(other);
+        \\        }
+        \\    }
+        \\}
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+}
+
 test "comptime payloads separate successful data, propagated errors and failed unwraps" {
     var s = Session.init(gpa);
     defer s.deinit();

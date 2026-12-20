@@ -598,6 +598,14 @@ pub fn switchConst(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index
     return ptr;
 }
 
+// In a comptime scope AstGen omits the debug binding after validate_const.
+pub fn constBinding(tree: Ast, zir: Zir, body: []const Inst.Index, pos: usize, stmt: Node, baseline: Node) bool {
+    const z: Reader = .{ .zir = zir };
+    if (pos + 1 < body.len and z.tag(body[pos + 1]) == .dbg_var_val) return false;
+    const local = tree.fullVarDecl(stmt) orelse return false;
+    return tree.tokenTag(local.ast.mut_token) == .keyword_const and local.ast.init_node.unwrap() == z.data(body[pos]).un_node.src_node.toAbsolute(baseline);
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var counter = false;
@@ -611,6 +619,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .validate_const => {
+                if (scope == .inline_body and n < statements.len and constBinding(tree, zir, body, pos, statements[n], scope.inline_body)) n += 1;
+                continue;
+            },
             .loop => {
                 if (scope != .runtime_body or !counter or n == statements.len or tree.nodeTag(statements[n]) != .assign_destructure) continue;
                 const ds = tree.assignDestructure(statements[n]);

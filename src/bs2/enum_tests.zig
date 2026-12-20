@@ -573,12 +573,25 @@ test "generic enum slice from reflected tag values" {
         \\inline fn tags(comptime E: type) []const E {
         \\    return comptime make(E, @typeInfo(E).@"enum".field_values);
         \\}
+        \\fn dense(comptime T: type) type {
+        \\    for (tags(T), 0..) |value, i| {
+        \\        if (@backingInt(value) != i) break;
+        \\    } else {
+        \\        return T;
+        \\    }
+        \\    return void;
+        \\}
         \\export fn start() u8 {
         \\    const E = enum(i16) { a = -511, b = 42 };
         \\    const items = tags(E);
         \\    const One = enum { only };
         \\    const singleton = tags(One);
         \\    if (singleton.len != 1 or singleton[0] != One.only) return 2;
+        \\    const U = union(enum) { x: u8, y: void, z: bool };
+        \\    const Tag = @typeInfo(U).@"union".tag_type.?;
+        \\    const generated = tags(Tag);
+        \\    if (generated.len != 3 or generated[2] != Tag.z) return 3;
+        \\    if (dense(Tag) != Tag) return 4;
         \\    return if (items.len == 2 and items[0] == E.a and items[1] == E.b) 42 else 1;
         \\}
     , "start", 42);

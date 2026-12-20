@@ -9589,6 +9589,68 @@ test "comptime tuple arrays store reflected names and nominal enum values" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "rows[1] = .{ \"large\", 37 };" ++ tail, "start"));
 }
 
+test "type function selects a for else return only on exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Dense(comptime E: type) type {
+        \\    for (@typeInfo(E).@"enum".field_values, 0..) |v, i| {
+        \\        if (v != i) break;
+        \\    } else {
+        \\        return E;
+        \\    }
+        \\    return u8;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { a, b };
+        \\    if (Dense(E) != E) return 1;
+        \\    if (Dense(enum(u8) { a, b = 3 }) != u8) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "reflected array sentinel survives optional pointer cast and slice reification" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime P: type) type {
+        \\    const p = @typeInfo(P).pointer;
+        \\    const a = @typeInfo(p.child).array;
+        \\    const end: ?*const a.child = @ptrCast(@alignCast(a.sentinel_ptr));
+        \\    return @Pointer(.slice, p.attrs, a.child, if (end) |v| v.* else null);
+        \\}
+        \\export fn start() u8 {
+        \\    if (View(*[7]i32) != []i32) return 1;
+        \\    if (View(*const [2:37]u16) != [:37]const u16) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "reflected enum slices retain their interned pointers through generic calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn same(a: anytype, b: anytype) bool {
+        \\    return equal(@TypeOf(a, b), a, b);
+        \\}
+        \\fn equal(comptime T: type, a: T, b: T) bool {
+        \\    return @typeInfo(@TypeOf(a)).pointer.size == .slice and a.ptr == b.ptr and a.len == b.len;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = @typeInfo(enum(u8) { a, b = 7 }).@"enum";
+        \\    const y = @typeInfo(enum(u8) { a, c = 7 }).@"enum";
+        \\    const z = @typeInfo(enum(u8) { a, b = 9 }).@"enum";
+        \\    if (!same(x.field_names, z.field_names)) return 1;
+        \\    if (same(x.field_names, y.field_names)) return 2;
+        \\    if (!same(x.field_values, y.field_values)) return 3;
+        \\    if (comptime same(x.field_values, z.field_values)) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "an undefined by-value record can be passed but not read at comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

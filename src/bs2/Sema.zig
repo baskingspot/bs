@@ -1661,6 +1661,7 @@ const Local = union(enum) {
     enum_info: *const Enum,
     opaque_info: NominalType,
     enum_values: *const Enum,
+    reflected_ptr: *const ReflectedList,
     enum_mode: std.lang.Type.Enum.Mode,
     field_names: Program.StructFields,
     name_rows: []const Program.StructFields,
@@ -9371,6 +9372,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 return true;
             },
             .call, .field_call, .builtin_call => if (!p.callStatement(inst)) continue,
+            .validate_const => {
+                if (s.evaluation.depth != 0 and count < statements.len and iteration.constBinding(p.tree, p.zir, body, index, statements[count], s.baseline)) {
+                    if (try s.wrapStatements(statements[count..][0..1], body[index..][0..1], depth)) return true;
+                    count += 1;
+                }
+                continue;
+            },
             .@"export", .dbg_var_val, .dbg_var_ptr, .ensure_result_used, .ensure_result_non_error => {},
             else => continue,
         }
@@ -17991,7 +17999,10 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = ptr, .result_ptr = ptr } };
     }
     if (value.result == .array) return .{ .emitted = try s.materializeArray(value.result.array) };
-    if (value.result == .enum_slice) return .{ .frozen_slice = try s.enumTable(value.result.enum_slice) };
+    if (value.result == .enum_slice) return if (s.type_result)
+        .{ .frozen_enums = value.result.enum_slice }
+    else
+        .{ .frozen_slice = try s.enumTable(value.result.enum_slice) };
     if (value.result == .table_slice) {
         const a = value.result.table_slice;
         const ptr = if (a.table.slots.len == 0) try s.frozenArrayAddress(a.elem, &.{}) else try s.dataAddress(s.inlineData(.{ .literal_aggregate = a.table }));
@@ -23043,7 +23054,14 @@ fn resolvedEnum(s: *const Sema, key: Enum.Key) ?*const Enum {
 // Resolve the declaration in the parent so its identity survives the
 // temporary graph. The interpreter carries only the bits.
 pub fn resultEnum(parent: *Sema, ty: *const Enum) !*const Enum {
-    if (ty.key.file.program.data(ty.key.index).extended.opcode == .reify_enum) return ty;
+    switch (ty.key.file.program.data(ty.key.index).extended.opcode) {
+        .reify_enum => return ty,
+        .union_decl => {
+            if (ty.key.file.program.zir.getUnionDecl(ty.key.index).captures.len != 0) return error.UnsupportedUnionCapture;
+            return (try parent.namedUnion(ty.key.file, ty.key.index)).tag orelse error.UnsupportedEnum;
+        },
+        else => {},
+    }
     const name = if (ty.name) |name| try parent.arena.dupe(u8, name) else null;
     return parent.fileEnum(ty.key.file, ty.key.index, name);
 }
@@ -28786,6 +28804,21 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
                 if (ptr.flags.addrspace_cast and source != .optional_single) return error.UnsupportedExpression;
+                if ((source == .sentinel_ptr or source == .default_ptr) and ptr.dest.toIndex() != null and p.tag(ptr.dest.toIndex().?) == .optional_type) {
+                    const target = try types.pointerOrOptionalType(ptr.dest, depth) orelse return error.TypeMismatch;
+                    if (target == .single_pointer and target.single_pointer.optional) {
+                        const one = target.single_pointer;
+                        if (one.writable or one.is_volatile or one.allow_zero or one.alignment != null or one.child != .scalar) return error.UnsupportedExpression;
+                        if (!ptr.flags.align_cast and one.child.scalar.layout().alignment > 1) return error.TypeMismatch;
+                        const ty: Program.Result.OptionalSingle = .{ .child = .{ .scalar = one.child.scalar }, .passing = .read_only, .nested = false };
+                        if (source == .sentinel_ptr) {
+                            if (source.sentinel_ptr) return error.UnsupportedExpression;
+                            return .{ .optional_single = try s.nullSingle(ty) };
+                        }
+                        if (!std.meta.eql(try source.default_ptr.ty.scalar(), one.child.scalar)) return error.TypeMismatch;
+                        return .{ .optional_single = .{ .ty = ty, .ptr = try s.defaultAddress(source.default_ptr) } };
+                    }
+                }
                 if (source == .comptime_array and source.comptime_array.slice and source.comptime_array.slots == .numbers) {
                     const dest = try pointer.decode(&p.zir, ptr.dest) orelse return error.UnsupportedExpression;
                     if (dest.passing != .slice) return error.UnsupportedExpression;
@@ -36380,7 +36413,7 @@ fn pointerSentinel(s: *Sema, ref: Inst.Ref, child: Program.TypeValue, depth: u32
         if (edge != .known) return error.RuntimeArgument;
         const arm = if (edge.known) cond.yes else cond.no;
         for (arm[0 .. arm.len - 1]) |inst| switch (p.tag(inst)) {
-            .dbg_stmt, .as_node, .int => {},
+            .dbg_stmt, .as_node, .int, .optional_payload_unsafe, .deref => {},
             else => return error.UnsupportedSignature,
         };
         sentinel = try p.result(arm);
@@ -46241,6 +46274,16 @@ fn readScalar(s: *Sema, scalar: Program.Scalar, access: ir.Load) !Local {
         return s.loadWide(try s.fieldPtr(access.ptr, access.offset), scalar.integer);
     }
     if (scalar.zeroBit()) return Local.typed(scalar, try s.add(try s.constant(0, Program.zero_bit)));
+    if (s.type_result and !access.is_volatile and access.offset == 0 and scalar == .integer) {
+        const address = s.values.items[access.ptr].kind;
+        if (address == .data) {
+            const data = s.bindings.items[address.data].dependency.kind;
+            if (data == .literal_aggregate and data.literal_aggregate.slots.len == 0 and data.literal_aggregate.bytes.len == scalar.layout().size) {
+                const bits = std.mem.readVarInt(u64, data.literal_aggregate.bytes, .little);
+                return Local.typed(scalar, try s.add(try s.constant(decode(scalar.integer, bits), scalar.integer)));
+            }
+        }
+    }
     const load = try s.add(.{ .width = scalar.storage(), .kind = .{ .load = access } });
     return Local.typed(scalar, if (scalar == .integer) try s.restorePadding(scalar.integer, load, .low) else load);
 }
@@ -60801,7 +60844,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     else
         p.tree.fullWhile(stmt).?.ast.else_expr.unwrap();
     if (handler) |node| {
-        if (s.folded_return != null or outer_block != null) return error.UnsupportedBody;
+        if (outer_block != null) return error.UnsupportedBody;
+        if (s.folded_return != null) {
+            if (each == null or value != null) return error.UnsupportedBody;
+            captures.unroll = true;
+        }
         if (value != null and !iteration.continuesOuter(p.tree, node) and (s.body_result == null or p.tree.nodeTag(ungroup(p.tree, node)) != .@"return")) return error.UnsupportedExpression;
     }
     var flow: iteration.Flow = .{
@@ -61952,7 +61999,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
         // Only the fallthrough path reaches the else block. Join earlier
         // runtime breaks after its stores and cleanups have run.
         const p = &s.file.program;
-        if (try p.exitTarget(last, .break_inline) != updates.block or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+        if (!exitsFunction(p.tag(last)) and (try p.exitTarget(last, .break_inline) != updates.block or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
         s.inline_loop = loop.parent;
         s.trace_targets.on_transfer = outer_trace;
         var buf: [2]Ast.Node.Index = undefined;
@@ -67500,6 +67547,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const code = capture.names.lookup(literal.error_literal.name) orelse 0;
             return s.compare(op, capture.ref, try s.coerce(.{ .literal = code }, byte), byte);
         }
+        if (left == .reflected_ptr and right == .reflected_ptr) return .{ .known = (try left.reflected_ptr.sameStorage(s, right.reflected_ptr.*)) == (op == .eq) };
         if (left == .enum_mode and right == .enum_mode) return .{ .known = (left.enum_mode == right.enum_mode) == (op == .eq) };
         if (left == .container_layout and right == .container_layout) return .{ .known = (left.container_layout == right.container_layout) == (op == .eq) };
         inline for (.{ .type_info, .signedness, .pointer_size, .enum_mode, .container_layout }) |kind| if (left == kind or right == kind) {
@@ -67622,6 +67670,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         return .{ .known = (ptr == .address and ptr.address == 0) == (op == .eq) };
     }
     if (local.isC() and s.isDataAddress(local.slice_ptr.ptr)) return .{ .known = op == .neq };
+    if (local == .optional_single and local.optional_single.present == null and s.isDataAddress(local.optional_single.ptr)) return .{ .known = op == .neq };
     if (local == .default_ptr or local == .optional_present) return .{ .known = op == .neq };
     if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
     if (local == .reflected_type) return .{ .known = (local.reflected_type == null) == (op == .eq) };
@@ -69072,15 +69121,18 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .info_type;
         }
-        if (local == .enum_info) {
+        if (local == .enum_info or local == .enum_values or local == .field_names) {
             if (index != singletons or nulls != 0) return error.TypeMismatch;
             for (args[index + 1 ..]) |other| {
                 const peer = try s.queryOperand(other);
-                if (peer != .enum_info and peer != .undefined_value) return error.TypeMismatch;
+                if (std.meta.activeTag(peer) != std.meta.activeTag(local) and peer != .undefined_value) return error.TypeMismatch;
             }
-            const ty = try s.infoPayloadType("enum");
+            const ty: Local = if (reflectedSlice(local)) |slice|
+                .{ .reflected_pointer = slice }
+            else
+                .{ .nominal_type = try s.infoPayloadType("enum") };
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .nominal_type = ty };
+            return ty;
         }
         if (args.len == 1 and local == .numeric_info) {
             const ty = try s.infoPayloadType(if (local.numeric_info.signedness == null) "float" else "int");
@@ -77393,6 +77445,15 @@ const ArgumentBinding = struct {
         const index = op.index;
         const arg = op.ref;
         const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
+        if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_local) {
+            const ty = named.inline_locals[param.ty.parameter].*;
+            if (ty == .reflected_pointer) {
+                const value = if (op.value) |v| v.* else s.locals.get(try Program.generic.castTarget(p.zir, arg)) orelse return null;
+                const slice = reflectedSlice(value) orelse return null;
+                if (!std.meta.eql(slice, ty.reflected_pointer)) return error.TypeMismatch;
+                return try named.inlineLocal(index, value);
+            }
+        }
         return if (param.ty == .anyerror_payload) blk: {
             const source = instance[param.ty.anyerror_payload];
             if (source != .type_arg or op.value != null) return error.UnsupportedSignature;
@@ -77947,7 +78008,7 @@ const ArgumentBinding = struct {
             if (ordinary) value.tagged_field.frozen = null;
             return named.inlineLocal(index, value);
         }
-        if (value == .enum_literal or value == .type_info or value == .enum_info) return named.inlineLocal(index, value);
+        if (value == .enum_literal or value == .type_info or value == .enum_info or reflectedSlice(value) != null) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
         if (value == .anonymous) {
             if (param.is_comptime and value.anonymous.types_only) return named.inlineLocal(index, value);
@@ -84107,6 +84168,19 @@ const ReflectedList = union(enum) {
         };
     }
 
+    // Equal reflected arrays share their backing constant, independently of
+    // the nominal types whose metadata produced them.
+    fn sameStorage(a: ReflectedList, s: *Sema, b: ReflectedList) !bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return error.TypeMismatch;
+        if (a.len() != b.len()) return false;
+        for (0..a.len()) |i| switch (a) {
+            .field_names => |fields| if (!std.mem.eql(u8, try s.fieldName(fields, i), try s.fieldName(b.field_names, i))) return false,
+            .enum_values => |e| if (e.number(i).order(b.enum_values.number(i)) != .eq) return false,
+            else => unreachable,
+        };
+        return true;
+    }
+
     fn len(list: ReflectedList) usize {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
@@ -84235,6 +84309,15 @@ fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {
     const attrs = std.mem.eql(u8, name, "field_attrs");
     if (attrs or std.mem.eql(u8, name, "field_types")) return .{ .union_fields = .{ .info = ty, .attrs = attrs } };
     return error.UnsupportedExpression;
+}
+
+fn reflectedSlice(value: Local) ?pointer.Reflection {
+    const attrs: pointer.Attributes = .{ .is_const = true, .is_volatile = false, .allow_zero = false };
+    return .{ .size = .slice, .attrs = attrs, .child = switch (value) {
+        .field_names => .{ .pointer = .{ .size = .slice, .attrs = attrs, .child = byte, .sentinel = 0 } },
+        .enum_values => .{ .ref = .comptime_int_type },
+        else => return null,
+    } };
 }
 
 fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
@@ -85074,7 +85157,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (info == .array_info) {
             const a = info.array_info;
             if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.ty.len } };
-            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = a.sentinel != null };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) {
+                const bits = a.sentinel orelse return .{ .sentinel_ptr = false };
+                return .{ .default_ptr = .{ .ty = try scalarTypeValue(a.ty.elem), .fixed = .{ .bits = bits } } };
+            }
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = try scalarTypeValue(a.ty.elem) };
         }
@@ -85187,6 +85273,11 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(obj.nominal_type, name);
     if (obj == .enum_info) return s.enumInfoField(obj.enum_info, name);
+    if (reflectedSlice(obj) != null and std.mem.eql(u8, name, "ptr")) {
+        const storage_list = try s.arena.create(ReflectedList);
+        storage_list.* = ReflectedList.from(obj).?;
+        return .{ .reflected_ptr = storage_list };
+    }
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
     if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null)) {
         const scope: Program.Enclosing = if (obj == .factory) obj.factory.* else blk: {
@@ -88081,7 +88172,13 @@ fn comptimeExit(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Inde
     var ret: ?Inst.Ref = null;
     s.folded_return = &ret;
     defer s.folded_return = outer;
+    const first = s.blocks.items.len;
     const ended = try s.wrapStatements(nodes, body, 0);
+    // A selected function return and an emitted try failure cannot share
+    // the wrapper's result word. An untaken return needs no result slot.
+    if (ret != null) for (s.blocks.items[first..]) |block| {
+        if (block.exit == .ret) return error.UnsupportedBody;
+    };
     return .{ .ended = ended, .ret = ret };
 }
 

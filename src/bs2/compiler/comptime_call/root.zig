@@ -365,8 +365,7 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
     } else if (end.tag != .break_inline or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     // Only a statement wrapper with a return destination may select a
-    // function exit. Its result cannot also encode a try failure site.
-    var has_try = false;
+    // function exit. Sema checks which exits survive comptime branches.
     var nested_break = false;
     var continues: usize = 0;
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
@@ -376,7 +375,7 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
             if (tree.tokenTag(colon) != .colon) return error.UnsupportedBody;
             if (!std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) nested_break = true;
         },
-        .keyword_try => has_try = true,
+        .keyword_try => if (label != null) return error.UnsupportedBody,
         .keyword_continue => continues += 1,
         .keyword_return, .keyword_defer, .keyword_errdefer => {
             // A local method has its own control flow, outside the wrapper.
@@ -392,7 +391,6 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         },
         else => {},
     };
-    if (has_try and (label != null or (returns != null and returns.?.*))) return error.UnsupportedBody;
     // AstGen reserves the wrapper before its contents. A nested break can
     // target the wrapper or a block inside it, never an enclosing label.
     if (nested_break or continues != 0) {
