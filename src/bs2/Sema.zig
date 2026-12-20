@@ -8244,7 +8244,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         // A terminal switch can break directly to the value block.
                         // Keep the whole prong so its statements and cleanups run
                         // before joining only the edges that reach the label.
-                        var value: LoopValue = .{ .depth = depth, .arg_type = null };
+                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = owner };
                         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = owner, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
                         var plan = if (operand == .tagged_field) try s.taggedDispatch(block, &operand, stmt, depth) else plan: {
                             const key, const sw = try s.typedSwitch(block, depth, .known_statement, operand);

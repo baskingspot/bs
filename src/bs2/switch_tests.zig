@@ -7,6 +7,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "terminal switch breaks snapshot records before block cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = extern struct { x: u32, y: u32 };
+        \\const Other = extern struct { x: u32, y: u32 };
+        \\fn read(n: u8) u32 {
+        \\    const result = out: {
+        \\        var a = Pair{ .x = 5, .y = 7 };
+        \\        defer a.y = 99;
+        \\        switch (n) {
+        \\            0 => break :out a,
+        \\            else => break :out
+    ;
+    const tail =
+        \\{ .x = 11, .y = 17 },
+        \\        }
+        \\    };
+        \\    return result.y;
+        \\}
+        \\export fn start() u32 { return read(0) * 10 + read(1); }
+    ;
+    try tests.checkSource(&s, head ++ " Pair" ++ tail, "start", 87);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
+}
+
 test "enum switch returns null, empty and nonempty string literals as optional slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
