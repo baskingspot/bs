@@ -55,6 +55,46 @@ test "generic fallible identity preserves pointer slice elements" {
     , "start", 42);
 }
 
+test "a return type captures a method selected by an enum literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type, comptime op: fn (T) u8) type {
+        \\    return struct {
+        \\        data: T,
+        \\        pub fn get(self: @This()) u8 { return op(self.data); }
+        \\    };
+        \\}
+        \\fn bind(x: anytype, comptime name: @EnumLiteral()) Box(@TypeOf(x), @field(@TypeOf(x), @tagName(name))) {
+        \\    return .{ .data = x };
+        \\}
+    ;
+    const local =
+        \\export fn start() u8 {
+        \\    const Item = struct {
+        \\        n: u8,
+        \\        pub fn first(x: @This()) u8 { return x.n; }
+        \\        pub fn second(x: @This()) u8 { return x.n + 2; }
+        \\    };
+        \\    const x = Item{ .n = 40 };
+        \\    const b = bind(x, .
+    ;
+    const tail = "); return b.get(); }";
+    try tests.checkSource(&s, source ++ local ++ "first" ++ tail, "start", 40);
+    try tests.checkSource(&s, source ++ local ++ "second" ++ tail, "start", 42);
+
+    const caller = source ++
+        \\export fn start() u8 {
+        \\    const b = bind(Item{ .n = 40 }, .read);
+        \\    return b.get();
+        \\}
+        \\const Item = struct { n: u8, pub fn read(x: @This())
+    ;
+    try tests.checkSource(&s, caller ++ " u8 { return x.n; } };", "start", 40);
+    try tests.checkSource(&s, caller ++ " u8 { return x.n + 3; } };", "start", 43);
+    try testing.expectError(error.TypeMismatch, s.compile(caller ++ " u16 { return x.n; } };", "start"));
+}
+
 test "generic pointer receivers resolve the nested declaration before the file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -21461,23 +21461,24 @@ const NamedParams = struct {
             const body = call.argument(p.zir, i);
             if (body.len < 2) continue;
             const last = body[body.len - 2];
-            if (isTypeQuery(p, last) and (p.tag(last) == .extended or p.blockBody(last).len > 1)) {
-                const ty = try child.typeQuery(last, .{ .indices = call.params, .instance = instance });
-                try child.locals.put(child.arena, last.toRef(), ty);
+            // A computed member can query a runtime parameter's type just
+            // like a direct type argument, without binding its value.
+            const query = if (p.tag(last) == .field_ptr_named_load)
+                referenceBase(p, (try p.namedField(last)).object).toIndex() orelse continue
+            else
+                last;
+            if (isTypeQuery(p, query)) {
+                const ty = if (p.tag(query) == .typeof_builtin and p.blockBody(query).len == 1)
+                    try params.inferredType(child, instance, try Program.generic.typeOfParameter(p.zir, query, call.params))
+                else
+                    try child.typeQuery(query, .{ .indices = call.params, .instance = instance });
+                try child.locals.put(child.arena, query.toRef(), ty);
                 continue;
             }
-            switch (p.tag(last)) {
-                .call => {
-                    const inner = (try call.typeArgument(p.zir, i)).type_call;
-                    try params.bindTypeArguments(child, inner, instance, depth + 1);
-                    try child.bindLocal(inner.inst.toRef());
-                },
-                .typeof_builtin => {
-                    const ty = try call.typeArgument(p.zir, i);
-                    if (ty != .type_of) return error.UnsupportedSignature;
-                    try child.locals.put(child.arena, last.toRef(), try params.inferredType(child, instance, ty.type_of));
-                },
-                else => {},
+            if (p.tag(last) == .call) {
+                const inner = (try call.typeArgument(p.zir, i)).type_call;
+                try params.bindTypeArguments(child, inner, instance, depth + 1);
+                try child.bindLocal(inner.inst.toRef());
             }
         }
     }
@@ -45882,7 +45883,13 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (p.tag(i) == .field_ptr_named_load) if (s.nominalIdentity(obj)) |ty| {
         const zir = &ty.file.program.zir;
         if (ty.pointer_mutable == null) if (try names.findMember(zir, .file, zir.typeDecls(ty.index), name)) |member| {
-            if (namespace.method(zir, member) != null) return s.nominalMethod(ty, name);
+            if (namespace.method(zir, member) != null) {
+                const scope = if (obj == .record_type and std.mem.startsWith(u8, obj.record_type.symbol, ":local:") and namespace.captures(zir, ty.index).len == 0)
+                    try s.argumentMethodScope(ty.file, obj.record_type)
+                else
+                    try s.containerMethodScope(ty.file.path, ty.index);
+                return s.nominalMethod(scope, name);
+            }
             const decl = zir.getDeclaration(member);
             if (decl.kind == .@"const" and decl.linkage == .normal and decl.type_body != null) {
                 if (ty.file != s.file and !decl.is_pub) return error.PrivateFunction;
@@ -71494,7 +71501,9 @@ fn externFunction(s: *Sema, bound: Files.Decl) !FunctionPointer {
 
 fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argument.Callback {
     const p = &s.file.program;
-    if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) or (p.tag(i) == .field_ptr_load and s.namespaceOwner(p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs) != null)) {
+    if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) or p.tag(i) == .field_ptr_named_load or
+        (p.tag(i) == .field_ptr_load and s.namespaceOwner(p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs) != null))
+    {
         const result = try s.infer(arg, depth, null);
         return if (result == .function) s.callbackKey(result.function) else error.TypeMismatch;
     };
@@ -79863,6 +79872,12 @@ fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
 }
 
 fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
+    // A bound enum literal already carries the bytes. Materializing its
+    // address would emit runtime IR in a computed signature.
+    const p = &s.file.program;
+    if (arg.toIndex()) |i| if (p.tag(i) == .tag_name) {
+        if (s.locals.get(p.data(i).un_node.operand)) |value| if (value == .enum_literal) return value.enum_literal;
+    };
     return (try s.stringView(arg, depth)).view();
 }
 
@@ -83088,10 +83103,9 @@ fn sourceField(s: *Sema, loc: *const Program.SourceLocation, name: []const u8) !
     return value;
 }
 
-fn nominalMethod(s: *Sema, ty: NominalType, name: []const u8) !Local {
+fn nominalMethod(s: *Sema, scope: CallScope, name: []const u8) !Local {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
-    const scope = try s.containerMethodScope(ty.file.path, ty.index);
     const method = try s.resolve(.decl(name), scope, &reached, &origin, null);
     try s.visit(reached.items);
     return .{ .function = .{ .returned = try s.fileCallback(method) } };
@@ -83102,7 +83116,7 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(t.index), name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
     if (t.file != s.file and !decl.is_pub) return error.PrivateFunction;
-    if (namespace.method(&p.zir, index) != null) return s.nominalMethod(t, name);
+    if (namespace.method(&p.zir, index) != null) return s.nominalMethod(try s.containerMethodScope(t.file.path, t.index), name);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
     if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return error.TypeMismatch;
