@@ -1331,6 +1331,36 @@ test "anytype retains the reflected type of each argument" {
     , "start", 14);
 }
 
+test "a callback captures the record pointer type without capturing its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "*anyopaque", "*const anyopaque" }, 0..) |context, index| {
+        const source =
+            \\const Cell = struct { x: u32 };
+        ++ "const Action = struct { ctx: " ++ context ++ ", call: *const fn(" ++ context ++ ", []u8) void };" ++
+            \\fn make(pointer: anytype, comptime op: fn(@TypeOf(pointer), []u8) void) Action {
+            \\    const Ptr = @TypeOf(pointer);
+            \\    const Gen = struct {
+        ++ "fn invoke(raw: " ++ context ++ ", buf: []u8) void {" ++
+            \\            const ptr: Ptr = @ptrCast(@alignCast(raw));
+            \\            op(ptr, buf);
+            \\        }
+            \\    };
+            \\    return .{ .ctx = pointer, .call = Gen.invoke };
+            \\}
+            \\fn add(ptr: *Cell, buf: []u8) void { ptr.x += buf[0]; }
+            \\export fn start() u32 {
+            \\    var c: Cell = .{ .x = 5 };
+            \\    const a = make(&c, add);
+            \\    var buf = [_]u8{14};
+            \\    a.call(a.ctx, &buf);
+            \\    return c.x;
+            \\}
+        ;
+        if (index == 0) try tests.checkSource(&s, source, "start", 19) else try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    }
+}
+
 test "a sibling factory result carries the address of the caller's field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -3654,6 +3654,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                 break :blk .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.ty.len }, usize_type), .array = true } };
             },
             .record_type => |ty| .{ .record_type = ty },
+            .record_pointer_type => |ty| .{ .record_pointer_type = ty },
             .inline_struct => |fields| blk: {
                 if (fields != .declared or fields.declared.schema().layout == .@"packed") break :blk .{ .struct_type = fields };
                 const t = fields.declared;
@@ -58867,7 +58868,13 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
     const p = &s.file.program;
     const ctx = obj.incomplete_pointer;
     if (ctx.optional) return error.TypeMismatch;
-    const ptr = try pointer.decode(&p.zir, dest) orelse return error.TypeMismatch;
+    const ptr = try pointer.decode(&p.zir, dest) orelse {
+        const ty = try s.findLocal(try p.typeOperand(dest)) orelse return error.TypeMismatch;
+        if (ty != .record_pointer_type or ty.record_pointer_type.optional) return error.TypeMismatch;
+        const target = ty.record_pointer_type;
+        if (target.passing != .read_only and !(target.passing == .writable and ctx.writable)) return error.TypeMismatch;
+        return s.contextRecord(i, obj, target.passing, .{ .record = target.ty.record });
+    };
     if (ptr.passing == .many or ptr.passing == .mutable_many) {
         if (ctx.identity != null or ctx.base != null or (ptr.passing == .mutable_many and !ctx.writable)) return error.TypeMismatch;
         const elem = try s.recordElement(ptr.elem);
@@ -58906,9 +58913,14 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         try s.requireAlignment(ctx.ptr, try s.pointeeAlignment(elem));
         return (FieldAddress{ .elem = elem, .ptr = ctx.ptr, .writable = ptr.passing == .writable, .local = ctx.local }).value();
     }
+    return s.contextRecord(i, obj, ptr.passing, elem);
+}
+
+fn contextRecord(s: *Sema, i: Inst.Index, obj: Local, passing: pointer.Passing, elem: Program.Element) !Local {
+    const ctx = obj.incomplete_pointer;
     try s.observeElement(elem);
     try s.requireAlignment(ctx.ptr, elem.record.layout.alignment);
-    var result: Local = .borrowed(.{ .elem = elem, .passing = ptr.passing, .array_len = 0, .tagged_optional = false }, i, ctx.ptr);
+    var result: Local = .borrowed(.{ .elem = elem, .passing = passing, .array_len = 0, .tagged_optional = false }, i, ctx.ptr);
     // The address can be local even when every field points into the caller.
     // Later arguments can still change those fields through the original name.
     result.record.local_projection = ctx.local;
@@ -64487,7 +64499,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         keys[count] = item.instruction;
         if (p.tag(item.instruction) == .array_type or p.tag(item.instruction) == .ptr_type or p.tag(item.instruction) == .vector_type) try s.bindLocal(item.instruction.toRef());
-        args[count] = try s.frozenCapture(item.instruction);
+        args[count] = try s.frozenCapture(factory, item.instruction);
         count += 1;
     }
     factory.params = keys[0..count];
@@ -64502,9 +64514,18 @@ fn vectorArrayCapture(s: *Sema, i: Inst.Index) ?*Sema {
 }
 
 // Keep runtime slots opaque until demanded, just like runtime parameters.
-fn frozenCapture(s: *Sema, i: Inst.Index) !Program.Argument {
+fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Program.Argument {
     const p = &s.file.program;
     if (p.tag(i) == .str) return .{ .string = .whole(p.data(i).str.get(p.zir)) };
+    // @TypeOf(param) needs the specialization's pointer type, never the caller's address.
+    if (p.tag(i) == .typeof_builtin) {
+        const source = try p.result(p.blockBody(i));
+        for (factory.params, factory.args) |param, arg| {
+            if (param.toRef() != source or arg != .inferred_record) continue;
+            const ptr = arg.inferred_record;
+            if (ptr.passing.isSingle() and !ptr.optional and ptr.ty.record.fileOwned()) return .{ .record_pointer_type = ptr };
+        }
+    }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .struct_type and value.struct_type == .record) {
         const r = value.struct_type.record;
