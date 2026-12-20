@@ -73,6 +73,20 @@ test "const record pointers in arguments borrow a mutable local without copying 
     , "start", 42);
 }
 
+test "forwarded slices of const pointers preserve the qualified pointee even when empty" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Cpu = struct { const Model = struct { n: u8 }; };
+        \\const Other = struct { n: u8 };
+        \\fn items() []const *const Cpu.Model { return &.{}; }
+        \\fn forward() []const *const
+    ;
+    const tail = " { return items(); } export fn answer() usize { return forward().len + 42; }";
+    try tests.checkSource(&s, head ++ " Cpu.Model" ++ tail, "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "answer"));
+}
+
 test "returning a record after a helper call rechecks which local address the helper saves" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

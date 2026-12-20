@@ -9665,12 +9665,23 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return resolver.resolveResult(ref, .plain);
             }
             if (p.tag(last) == .ptr_type) if (try pointer.decode(&p.zir, last.toRef())) |ptr| {
-                if (!c_abi and body.len == 4 and p.tag(body[1]) == .ptr_type and
-                    ptr.elem == body[1].toRef() and (ptr.passing == .slice or ptr.passing == .mutable_slice) and
-                    try pointer.plainChild(&p.zir, p.data(body[1]).ptr_type) == body[0].toRef())
+                if (!c_abi and (ptr.passing == .slice or ptr.passing == .mutable_slice) and body.len >= 4 and
+                    ptr.elem == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .ptr_type)
                 {
-                    if (try p.recordAddressElement(ptr.elem, resolver, context)) |elem|
-                        return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
+                    const inner = (try pointer.decode(&p.zir, ptr.elem)).?;
+                    const child = body[body.len - 4];
+                    if (inner.elem == child.toRef() and body.len == 4 and inner.passing == .writable) {
+                        if (try p.recordAddressElement(ptr.elem, resolver, context)) |elem|
+                            return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
+                    }
+                    if (@TypeOf(resolver) != @TypeOf(null) and ptr.passing == .slice and inner.passing == .read_only and
+                        inner.elem == child.toRef() and (p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load))
+                    {
+                        _ = try names.setPrefix(&p.zir, body, inner.elem);
+                        const elem = try resolver.nestedSelfPointer(inner.elem) orelse try resolver.pointerIdentity(inner.elem);
+                        if (elem == .incomplete) if (elem.incomplete) |id|
+                            return .{ .slice = .{ .elem = .{ .named_address = .{ .identity = id, .writable = false } }, .passing = .slice } };
+                    }
                 }
                 const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
                 const qualified = body.len >= 4 and ptr.elem == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .field_ptr_load;
