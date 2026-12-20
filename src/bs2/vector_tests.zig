@@ -11,6 +11,62 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector diagnostics identify the offending type or operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "comptime { _ = @mulAdd(@Vector(2, i16), .{1,2}, .{3,4}, .{5,6}); }", 16, "expected vector of floats or float type, found '@Vector(2, i16)'" },
+        .{ "export fn f() void { _ = @Vector(3, @Vector(2, i16)); }", 37, "expected integer, float, bool, or pointer for the vector element type; found '@Vector(2, i16)'" },
+        .{ "export fn f() void { _ = @as(i16, @splat(1)); }", 35, "expected array or vector type, found 'i16'" },
+        .{ "export fn f() void { _ = @as(i16, @intCast(@Vector(2, u8){1,2})); }", 58, "expected type 'i16', found '@Vector(2, u8)'" },
+    }) |case| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply(case[0]));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(case[1], d.location.column);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+    }
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply("export fn f(n:u8) void { _ = @as(i16, @intCast(@Vector(2, u8){1,n})); }"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("mixed scalar and vector operands: 'i16' and '@Vector(2, u8)'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqual(39, d.notes[0].location.column);
+    try testing.expectEqual(62, d.notes[1].location.column);
+}
+
+test "vector diagnostics suggest the second input only for a reachable shuffle index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "1", "2", "-3" }, 0..) |index, n| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(error.IndexOutOfBounds, s.supply("export fn f() void { _ = @shuffle(u8, [1]u8{1}, [2]u8{2,3}, [2]i32{0," ++ index ++ "}); }"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(67, d.location.column);
+        try testing.expectEqualStrings("mask element at index '1' selects out-of-bounds index", d.reason.lowering);
+        try testing.expectEqual(if (n == 0) 2 else 1, d.notes.len);
+        try testing.expectEqual(if (n == 2) 54 else 44, d.notes[0].location.column);
+        if (n == 0) try testing.expectEqualStrings("use '~@as(u32, 1)' to index into second vector given here", d.notes[1].message);
+        if (n == 2) try testing.expectEqualStrings("index '2' exceeds bounds of '@Vector(2, u8)' given here", d.notes[0].message);
+    }
+}
+
+test "vector diagnostics allow float mulAdd, vector casts and both shuffle boundaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn f() void {
+        \\    const V = @Vector(2, f32);
+        \\    const a: V = @splat(1);
+        \\    _ = @mulAdd(V,a,a,a);
+        \\    const b: @Vector(2, u8) = @splat(1);
+        \\    _ = @as(@Vector(2, i16), @intCast(b));
+        \\    _ = @shuffle(u8, [1]u8{1}, [2]u8{2,3}, [2]i32{0,-2});
+        \\}
+    ));
+}
+
 test "a vector store through an array pointer preserves adjacent elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

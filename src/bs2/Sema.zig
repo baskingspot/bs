@@ -10389,6 +10389,16 @@ const LayoutQuery = struct {
         const bin = p.storeOperands(i);
         const len = std.math.cast(u32, try q.length(bin.lhs, depth + 1)) orelse return error.Overflow;
         const child = try q.pointerOrOptionalType(bin.rhs, depth + 1) orelse try q.resolveType(bin.rhs, depth + 1);
+        if (child == .vector) {
+            const s = q.sema;
+            const baseline = if (q.scalar) |ctx| ctx.baseline else s.baseline;
+            const node = p.data(i).pl_node.src_node.toAbsolute(baseline);
+            var buf: [2]Ast.Node.Index = undefined;
+            const args = p.tree.builtinCallParams(&buf, node) orelse return error.UnsupportedSignature;
+            const message = try s.evaluation.scratch.print("expected integer, float, bool, or pointer for the vector element type; found '{s}'", .{try s.typeSpelling(child)});
+            s.report(q.file, p.tree.nodeToSpan(args[1]), .{ .lowering = message });
+            return error.TypeMismatch;
+        }
         return .{ .vector = .{ .len = len, .lane = try child.vectorLane() } };
     }
 
@@ -22711,6 +22721,10 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
         const a = try s.infer(args.mulend1, depth + 1, null);
         const b = try s.infer(args.mulend2, depth + 1, null);
         const c = try s.infer(args.addend, depth + 1, null);
+        if (c.integerVector() or c == .bool_lanes) {
+            const ty = try vectorTypeValue(vectorLen(c), s.vectorElement(c).scalar);
+            return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "expected vector of floats or float type, found '{s}'", .{try s.typeSpelling(ty)}, &.{});
+        }
         if (c.extendedType()) |target| {
             const value = try s.extendedMulAdd(target, a, b, c);
             return value;
@@ -24021,6 +24035,8 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const args = p.storeOperands(i);
             const target = try s.boundType(args.lhs);
             if (target == .ref or target == .array) if (try s.arraySplat(args.lhs, i, depth)) |value| return value;
+            if (target == .ref or target == .small or target == .layout_int)
+                return s.typeDiagnostic(p.data(i).pl_node.src_node.toAbsolute(s.baseline), "expected array or vector type, found '{s}'", .{try s.typeSpelling(target)}, &.{});
             if (target != .vector) return error.UnsupportedVectorValue;
             return s.vectorSplat(target.vector, args.rhs, depth);
         },
@@ -25353,15 +25369,28 @@ fn shuffleVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const root = if (p.tag(m) == .block_comptime) try comptime_call.scalarExpression(p.tree, p.zir, p.data(m).pl_node.src_node.toAbsolute(s.baseline), m) orelse return error.UnsupportedBody else m;
     const mask = try s.shuffleMask(root, depth + 1);
     const refs = try s.arena.alloc(ir.Ref, mask.len);
-    for (refs, mask) |*r, index| {
+    const a_len = if (a) |v| vectorLen(v) else 0;
+    const b_len = if (b) |v| vectorLen(v) else 0;
+    for (refs, mask, 0..) |*r, index, pos| {
         const n = index orelse {
             r.* = try s.undefinedLane(lane);
             continue;
         };
-        const source = (if (n >= 0) a else b) orelse return error.IndexOutOfBounds;
         const offset: u32 = @intCast(if (n >= 0) n else ~n);
-        if (offset >= vectorLen(source)) return error.IndexOutOfBounds;
-        r.* = try s.vectorLane(source, offset);
+        const len = if (n >= 0) a_len else b_len;
+        if (offset >= len) {
+            var buf: [2]Ast.Node.Index = undefined;
+            const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            const params = p.tree.builtinCallParams(&buf, node) orelse return error.IndexOutOfBounds;
+            const scratch = s.evaluation.scratch;
+            const ty = try s.typeSpelling(try vectorTypeValue(len, lane));
+            s.report(s.file, p.tree.nodeToSpan(params[3]), .{ .lowering = try scratch.print("mask element at index '{d}' selects out-of-bounds index", .{pos}) });
+            try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(params[if (n >= 0) 1 else 2]), try scratch.print("index '{d}' exceeds bounds of '{s}' given here", .{ offset, ty }));
+            if (n >= 0 and offset < b_len)
+                try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(params[2]), try scratch.print("use '~@as(u32, {d})' to index into second vector given here", .{offset}));
+            return error.IndexOutOfBounds;
+        }
+        r.* = try s.vectorLane(if (n >= 0) a.? else b.?, offset);
     }
     return .lanes(lane, refs);
 }
@@ -26550,6 +26579,7 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 
 pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
+        .vector => |v| return s.arena.print("@Vector({d}, {s})", .{ v.len, try s.typeSpelling(v.lane.child()) }),
         .ref => |ref| {
             if (ref == .undefined_type) return "@TypeOf(undefined)";
             if (@backingInt(ref) > @backingInt(Inst.Ref.noreturn_type)) return error.UnsupportedExpression;
@@ -73210,7 +73240,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     if (ref == .zero_usize or ref == .one_usize) return Operand.typed(usize_type, try s.add(.{ .width = .qword, .kind = .{ .constant = @intFromBool(ref == .one_usize) } }));
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (FloatBuiltin.read(p, i) != null or p.tag(i) == .mul_add or p.tag(i) == .int_from_float or (arg_type != null and (p.tag(i) == .float or p.tag(i) == .float128))) {
+    if (FloatBuiltin.read(p, i) != null or p.tag(i) == .mul_add or p.tag(i) == .splat or p.tag(i) == .int_from_float or (arg_type != null and (p.tag(i) == .float or p.tag(i) == .float128))) {
         const value = try s.infer(ref, depth, if (arg_type) |ty| .{ .integer = ty } else null);
         return if (arg_type != null) s.coerceIntegerOperand(value, arg_type) else s.integerOperand(ref, value);
     }
@@ -73390,6 +73420,22 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const to = try s.castType(target, arg_type);
             if (tag == .bitcast) return s.integerBitCast(i, to, depth + 1);
             const value = try s.infer(cast.rhs, depth + 1, null);
+            if (tag == .int_cast and value.integerVector()) {
+                const node = d.pl_node.src_node.toAbsolute(s.baseline);
+                var buf: [2]Ast.Node.Index = undefined;
+                const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
+                const found = try s.typeSpelling(try vectorTypeValue(vectorLen(value), s.vectorElement(value).scalar));
+                // Zig coerces known values before checking runtime vector shapes.
+                s.requireConstantLanes(value) catch |err| {
+                    if (err != error.RuntimeArgument) return err;
+                    const message = try s.evaluation.scratch.print("mixed scalar and vector operands: '{f}' and '{s}'", .{ diagnosticInt(to), found });
+                    s.report(s.file, p.tree.nodeToSpan(args[0]), .{ .lowering = message });
+                    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "scalar here");
+                    try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(args[0]), "vector here");
+                    return error.TypeMismatch;
+                };
+                return s.typeDiagnostic(args[0], "expected type '{f}', found '{s}'", .{ diagnosticInt(to), found }, &.{});
+            }
             if (value == .spill or multiwordType(value) != null) return (try s.indirectCast(value, to, tag == .int_cast)).integer;
             if (value == .wide) {
                 const signed = value.wide.ty.signedness() == .signed;
