@@ -382,6 +382,7 @@ pub const Decl = struct {
                 try writeType(&name.writer, .{ .vector_array = a.ty });
                 try name.writer.print("={x}:", .{a.bytes});
             },
+            .enum_table => |a| try name.writer.print("e{d}:{d}:{x}:", .{ a.param, a.len, a.bytes }),
             .options => |options| {
                 try name.writer.writeByte('{');
                 for (options.fields) |field| {

@@ -1460,7 +1460,7 @@ const Local = union(enum) {
     factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
     enum_array: struct { ty: *const Enum, storage: Sequence },
-    frozen_enums: struct { ty: *const Enum, values: []const Literal },
+    frozen_enums: @FieldType(Comptime.Result, "enum_slice"),
     optional_enum_type: *const Enum,
     union_type: *const UnionType,
     union_slot: UnionSlot,
@@ -2700,6 +2700,13 @@ fn checkBlock(s: *Sema, owner: Files.Decl, block: Inst.Index, node: Ast.Node.Ind
             const dest = s.return_ptr orelse return error.UnsupportedBody;
             try s.storeFrozenRecord(dest, value.result.record);
             try s.endReturn(dest);
+        } else if (value.result == .array) {
+            const ty = result orelse return error.UnsupportedBody;
+            if (ty != .slice or ty.slice.elem != .enumeration or ty.slice.passing != .slice) return error.UnsupportedBody;
+            const array = try s.materializeArray(value.result.array);
+            const len = try s.coerce(.{ .literal = array.ty.array.len }, usize_type);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = len } } });
+            try s.endReturn(array.value);
         } else try s.endReturn((try s.materializeWord(value)).value);
         return true;
     }
@@ -3018,8 +3025,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                         const inst = ret.toIndex() orelse return error.UnsupportedBody;
                         if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
                         const seq = try s.sequenceAs(p.data(inst).un_node.operand, ty.slice, 0);
-                        if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
-                        try outputs.setArray(.{ .scalar = .{ .integer = try ty.slice.elem.enumeration.runtimeTag() } }, try seq.fixedLen(s));
+                        const len = try seq.fixedLen(s);
+                        const elem: Program.Element = .{ .scalar = .{ .integer = try ty.slice.elem.enumeration.runtimeTag() } };
+                        if (len == 0 or elem.scalar.zeroBit()) {
+                            result.* = .{ .direct = .{ .array = .{ .elem = elem, .len = @intCast(len), .bytes = &.{} } } };
+                        } else {
+                            if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
+                            try outputs.setArray(elem, len);
+                        }
                         outputs.returned = true;
                         try s.endReturn(seq.ptr);
                         return s.finish(.qword);
@@ -3242,6 +3255,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         result.* = .{ .record = record };
     } else if (emitted.ty == .array) {
         try outputs.setArray(emitted.ty.array.elem, emitted.ty.array.len);
+    } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
+        result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .wide) {
         result.* = .{ .words = emitted.ty.wide };
         if (emitted.ty.wide.isWordPair()) {
@@ -3904,6 +3919,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
                 try s.comptimeBytes(str.view())
             else
                 try s.inlineString(.{ .literal = str.view() }),
+            .enum_table => |a| .{ .sequence = try s.enumTable(.{ .ty = f.args[a.param].inline_enum, .len = a.len, .bytes = a.bytes }) },
             .vector_array_arg => |a| blk: {
                 const elem = a.ty.element();
                 const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
@@ -7270,7 +7286,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .vector_array_arg, .captured_enum, .tuple_layout, .inferred_error_void => unreachable, // Only factory captures.
+            .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -12260,7 +12276,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .reflected_pointer, .field_names, .aggregate, .array, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .reflected_pointer, .field_names, .aggregate, .array, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -14041,6 +14057,13 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
         if (p.tag(i) == .field_ptr_load) {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             if (try s.blockField(field)) |value| return value;
+            if (e.factory) |factory| {
+                var walk: ScalarWalk = .specialization(s.file, factory);
+                if (try s.factoryProjection(s.file, i, &walk, 0)) |value| {
+                    try s.visit(walk.reached.items);
+                    return try s.scalarLocal(value);
+                }
+            }
         }
         if (s.localOwner() == null) return err;
         if (p.zir.getDeclaration(member).type_body != null) {
@@ -16009,17 +16032,8 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         if (words.ty.isWordPair()) return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = try s.wordAt(ptr, 0), .result_ptr = try s.fieldPtr(ptr, 8) } };
         return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = ptr, .result_ptr = ptr } };
     }
-    if (value.result == .array) {
-        const a = value.result.array;
-        const elem = a.elem;
-        const stride = elem.layout().size;
-        const used = if (elem == .vector) elem.vector.len * (try elem.vector.storageLane()).layout().size else stride;
-        const bytes = try s.symbols.alloc(u8, a.bytes.len);
-        // A vector's trailing ABI padding need not have been written.
-        for (a.bytes, bytes, 0..) |cell, *b, j| b.* = cell orelse if (j % stride >= used) 0 else return error.Uninitialized;
-        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
-        return .{ .emitted = .{ .ty = .{ .array = .{ .elem = elem, .len = @intCast(a.bytes.len / stride) } }, .value = ptr } };
-    }
+    if (value.result == .array) return .{ .emitted = try s.materializeArray(value.result.array) };
+    if (value.result == .enum_slice) return .{ .enum_slice = try s.enumTable(value.result.enum_slice) };
     if (value.result == .record) {
         const output = value.result.record;
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
@@ -16034,6 +16048,30 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .emitted = .{ .ty = .{ .scalar = .{ .integer = to } }, .value = try s.add(try s.constant(n, to)) } };
     }
     return .{ .emitted = try s.materializeWord(value) };
+}
+
+fn materializeArray(s: *Sema, a: @FieldType(Comptime.Result, "array")) !Emitted {
+    const elem = a.elem;
+    const stride = elem.layout().size;
+    const used = if (elem == .vector) elem.vector.len * (try elem.vector.storageLane()).layout().size else stride;
+    const bytes = try s.symbols.alloc(u8, a.bytes.len);
+    // A vector's trailing ABI padding need not have been written.
+    for (a.bytes, bytes, 0..) |cell, *b, j| b.* = cell orelse if (j % stride >= used) 0 else return error.Uninitialized;
+    const ptr = try s.frozenArrayAddress(elem, bytes);
+    return .{ .ty = .{ .array = .{ .elem = elem, .len = a.len } }, .value = ptr };
+}
+
+fn enumTable(s: *Sema, a: @FieldType(Comptime.Result, "enum_slice")) !Sequence {
+    const elem: Program.Element = .{ .enumeration = a.ty };
+    const ptr = try s.frozenArrayAddress(elem, a.bytes);
+    const len = try s.coerce(.{ .literal = a.len }, usize_type);
+    return .{ .elem = elem, .ptr = ptr, .len = len, .array = false };
+}
+
+fn frozenArrayAddress(s: *Sema, elem: Program.Element, bytes: []const u8) !ir.Ref {
+    const alignment = elem.layout().alignment;
+    if (bytes.len == 0) return s.coerce(.{ .literal = zeroSizeAddress(alignment) }, usize_type);
+    return s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = alignment, .slots = &.{} } }));
 }
 
 fn materializeWord(s: *Sema, value: Comptime.Value) !Emitted {
@@ -16302,6 +16340,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
     }
     if (value == .field_names) return .{ .field_names = value.field_names };
+    if (value == .enum_slice) return .{ .sequence = value.enum_slice };
     if (value == .union_slot) return .{ .union_slot = value.union_slot };
     if (value == .packed_value) return .{ .packed_value = value.packed_value };
     if (value == .enum_value) return .{ .enum_value = value.enum_value };
@@ -19481,6 +19520,7 @@ const NamedParams = struct {
         if (result == .struct_type and !param.is_comptime and !param.optional) {
             const record = switch (result.struct_type) {
                 .record => |r| if (r.ty.kind == .tuple) r.ty else return error.TypeMismatch,
+                .reified => |r| if (r.storage == .record) r.storage.record else return error.UnsupportedSignature,
                 .tuple => |t| try params.parameterTuple(param.ty.type_call.inst, decl.src_node, t.fields orelse return error.UnsupportedSignature),
                 else => return error.TypeMismatch,
             };
@@ -21339,12 +21379,14 @@ fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
     return if (s.inlineArrayOperand(operand)) |a| blk: {
         if (a.slots != .names) return error.TypeMismatch;
         break :blk try InlineArray.freeze([]const u8, s.arena, a.slots.names);
-    } else if (try s.reflectedOperand(operand)) |list| blk: {
-        if (list != .field_names) return error.TypeMismatch;
-        const names_list = try s.arena.alloc([]const u8, list.len());
-        for (names_list, 0..) |*name, index| name.* = try s.fieldName(list.field_names, index);
-        break :blk names_list;
-    } else try s.reifiedNames(try s.enumOperands(operand, null));
+    } else if (try s.reflectedOperand(operand)) |list| try s.reflectedLabels(list) else try s.reifiedNames(try s.enumOperands(operand, null));
+}
+
+fn reflectedLabels(s: *Sema, list: ReflectedList) ![]const []const u8 {
+    if (list != .field_names) return error.TypeMismatch;
+    const labels = try s.arena.alloc([]const u8, list.len());
+    for (labels, 0..) |*label, index| label.* = try s.fieldName(list.field_names, index);
+    return labels;
 }
 
 fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
@@ -35499,7 +35541,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
         .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_ref_ty, .struct_init_empty_ref_result, .int, .int_big, .negate, .float, .float128 => {},
-        .splat, .splat_op_result_ty, .as_node, .decl_val, .bit_not => {},
+        .splat, .splat_op_result_ty, .as_node, .decl_val, .decl_literal, .bit_not => {},
         .extended => switch (owner.data(inst).extended.opcode) {
             .this, .closure_get => {},
             else => return error.UnsupportedExpression,
@@ -44850,6 +44892,9 @@ const InlineArray = struct {
 
     fn borrow(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool, record: ?Program.StructFields.Declaration) !Local {
         if ((s.evaluation.depth == 0 and !s.comptime_argument) or s.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
+        if (record == null and !writable) if (try s.reflectedOperand(arg)) |list| {
+            if (list == .enum_values) return .{ .enum_values = list.enum_values };
+        };
         const value = try s.localAt(arg, depth + 1) orelse return error.TypeMismatch;
         if (value != .comptime_array) return error.TypeMismatch;
         var view = value.comptime_array;
@@ -65234,6 +65279,7 @@ const CallResult = union(enum) {
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
+    enum_slice: Sequence,
     frozen_enums: @FieldType(Local, "frozen_enums"),
     enum_value: EnumValue,
     optional_enum: EnumValue,
@@ -72313,6 +72359,12 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         }
     }
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .frozen_enums) {
+        const a = value.frozen_enums;
+        for (factory.args, 0..) |arg, param| if (arg == .inline_enum and arg.inline_enum == a.ty)
+            return .{ .enum_table = .{ .param = param, .len = a.len, .bytes = a.bytes } };
+        return .fixed;
+    }
     if (value == .struct_type and value.struct_type == .record) {
         const r = value.struct_type.record;
         if (r.symbol) |symbol| return .{ .record_type = .{ .record = r.ty, .symbol = symbol } };
@@ -72677,15 +72729,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const output = try child.evaluate(decl, block, statements[0]);
         if (!output.returned or output.result != .array) return error.UnsupportedBody;
         const a = output.result.array;
-        const stride = a.elem.layout().size;
-        const tags = try s.arena.alloc(Literal, a.bytes.len / stride);
-        for (tags, 0..) |*tag, index| {
-            var bytes: [8]u8 = @splat(0);
-            for (a.bytes[index * stride ..][0..stride], 0..) |b, j| bytes[j] = b orelse return error.Uninitialized;
-            tag.* = decode(a.elem.scalar.integer, std.mem.readInt(u64, &bytes, .little));
-        }
+        const bytes = try InlineArray.freeze(u8, s.symbols, a.bytes);
         try child.finishFold(s, body_start);
-        return .{ .frozen_enums = .{ .ty = sig.result.slice.elem.enumeration, .values = tags } };
+        return .{ .frozen_enums = .{ .ty = sig.result.slice.elem.enumeration, .len = a.len, .bytes = bytes } };
     }
     if (named.union_result) |result_type| {
         const ty = switch (result_type) {
@@ -74865,6 +74911,7 @@ fn reifiedDefault(field: *const Reified.Field) TupleField {
 
 fn structLabels(s: *Sema, ref: Inst.Ref) ![]const []const u8 {
     const p = &s.file.program;
+    if (try s.reflectedOperand(ref)) |list| return s.reflectedLabels(list);
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.locals.get(p.data(i).un_node.operand)) |local| if (local == .comptime_strings) return local.comptime_strings.value.items;
     };
@@ -75472,7 +75519,7 @@ const ReflectedList = union(enum) {
         return switch (list) {
             .field_names => |names_list| names_list.len(),
             .enum_values => |e| e.fields.count(),
-            .frozen_enums => |e| e.values.len,
+            .frozen_enums => |e| e.len,
             .record_fields => |r| r.owner.schema().field_names.len,
             .union_fields => |u| u.info.names.len,
             .function_params => |f| f.params.len,
@@ -75484,7 +75531,12 @@ const ReflectedList = union(enum) {
         switch (list) {
             .field_names => |fields| return s.fieldNameValue(fields, index),
             .enum_values => |e| return numberLocal(e.number(index)),
-            .frozen_enums => |e| return s.enumConstantValue(e.ty, e.values[index]),
+            .frozen_enums => |e| {
+                const stride = (Program.Element{ .enumeration = e.ty }).layout().size;
+                var bytes: [8]u8 = @splat(0);
+                @memcpy(bytes[0..stride], e.bytes[index * stride ..][0..stride]);
+                return s.enumConstantValue(e.ty, decode(e.ty.tag, std.mem.readInt(u64, &bytes, .little)));
+            },
             .record_fields => |r| {
                 const attrs: RecordAttributes = .{ .owner = r.owner, .index = index };
                 return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);

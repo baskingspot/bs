@@ -9,6 +9,144 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested enum index count specializes a sibling field factory" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime E: type) type {
+        \\    const n = @typeInfo(E).@"enum".field_names.len;
+        \\    return struct { pub const count: comptime_int = n; };
+        \\}
+        \\fn Storage(comptime n: usize) type { return struct { bytes: [n]u8 }; }
+        \\fn Map(comptime E: type) type {
+        \\    return struct {
+        \\        const Indexer = Index(E);
+        \\        const Bits = Storage(Indexer.count);
+        \\        bits: Bits,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = enum { x, y };
+        \\    const B = enum { a, b, c, d };
+        \\    return @sizeOf(Map(B)) * 10 + @sizeOf(Map(A));
+        \\}
+    , "start", 42);
+}
+
+test "a factory literal resolves a nested field's declaration literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Storage(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        pub const empty: @This() = .{ .value = 42 };
+        \\    };
+        \\}
+        \\fn Map(comptime T: type) type {
+        \\    return struct {
+        \\        const Bits = Storage(T);
+        \\        bits: Bits,
+        \\        pub const empty: @This() = .{ .bits = .empty };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const map: Map(u8) = .empty;
+        \\    return map.bits.value;
+        \\}
+    , "start", 42);
+}
+
+test "a factory captures a frozen enum slice for runtime lookup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn make(comptime E: type) []const E {
+        \\    comptime {
+        \\        var a: [2]E = undefined;
+        \\        for (&a, @typeInfo(E).@"enum".field_values) |*e, n| e.* = @fromBackingInt(@intCast(n));
+        \\        const final = a;
+        \\        return &final;
+        \\    }
+        \\}
+        \\fn Index(comptime E: type) type {
+        \\    const keys = make(E);
+        \\    return struct {
+        \\        fn indexOf(e: E) usize {
+        \\            for (keys, 0..) |k, i| if (e == k) return i;
+        \\            unreachable;
+        \\        }
+        \\        fn key(i: usize) E { return keys[i]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(i16) { a = -513, b = 42 };
+        \\    const I = Index(E);
+        \\    if (I.indexOf(.b) != 1 or I.key(0) != E.a) return 1;
+        \\    return @intCast(@backingInt(I.key(1)));
+        \\}
+    , "start", 42);
+}
+
+test "generic enum slice preserves its stride through a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tail(comptime E: type, tags: []const E) []const E { return tags[1..]; }
+        \\export fn start() u8 {
+        \\    const E = enum(u16) { a = 511, b = 42 };
+        \\    const tags = tail(E, &.{ .a, .b });
+        \\    return if (tags.len == 1 and tags[0] == E.b) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "generic enum slice from reflected tag values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn make(comptime E: type, comptime nums: []const comptime_int) []const E {
+        \\    comptime {
+        \\        var a: [nums.len]E = undefined;
+        \\        for (&a, nums) |*e, n| e.* = @fromBackingInt(@intCast(n));
+        \\        const final = a;
+        \\        return &final;
+        \\    }
+        \\}
+        \\inline fn tags(comptime E: type) []const E {
+        \\    return comptime make(E, @typeInfo(E).@"enum".field_values);
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(i16) { a = -511, b = 42 };
+        \\    const items = tags(E);
+        \\    const One = enum { only };
+        \\    const singleton = tags(One);
+        \\    if (singleton.len != 1 or singleton[0] != One.only) return 2;
+        \\    return if (items.len == 2 and items[0] == E.a and items[1] == E.b) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "enum field labels define the fields of an indexed table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Fields(comptime E: type) type {
+        \\    const labels = @typeInfo(E).@"enum".field_names;
+        \\    return @Struct(.auto, null, labels, &@splat(u8), &@splat(.{}));
+        \\}
+        \\fn lookup(comptime E: type, row: Fields(E)) u8 {
+        \\    return row.first - row.second;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { first, second };
+        \\    const row: Fields(E) = .{ .second = 7, .first = 35 };
+        \\    if (lookup(E, .{ .first = 45, .second = 3 }) != 42) return 1;
+        \\    return row.first + row.second;
+        \\}
+    , "start", 42);
+}
+
 test "an index method returns its captured enum with a signed offset" {
     var s = Session.init(gpa);
     defer s.deinit();

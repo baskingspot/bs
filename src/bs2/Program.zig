@@ -5076,6 +5076,7 @@ pub const Argument = union(enum) {
     // A T or present ?T with T an optional many pointer. The outer null is .singleton.
     many_payload: union(enum) { address: u64, literal: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
+    enum_table: struct { param: usize, len: usize, bytes: []const u8 },
     captured_enum: @FieldType(Option.Value, "tag"),
     tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null, record: ?*const Record = null },
     options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
@@ -5213,6 +5214,7 @@ pub const Argument = union(enum) {
                 break :blk true;
             },
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
+            .enum_table => |x| b == .enum_table and x.param == b.enum_table.param and x.len == b.enum_table.len and std.mem.eql(u8, x.bytes, b.enum_table.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .captured_enum => |t| b == .captured_enum and std.mem.eql(u8, t.owner, b.captured_enum.owner) and std.mem.eql(u8, t.member, b.captured_enum.member),
             .inline_enum => |e| b == .inline_enum and (e == b.inline_enum or (std.meta.eql(e.key, b.inline_enum.key) and
@@ -7568,6 +7570,10 @@ pub const Signature = struct {
             }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
+                if (ty == .inline_enum and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    return sig.setElement(index, .{ .enumeration = ty.inline_enum });
+                }
                 const record = boundRecord(ty);
                 if (record != null and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -7870,6 +7876,10 @@ pub const Signature = struct {
     fn resolveSliceResult(sig: *const Signature, spec: generic.Signature) !Result.Slice {
         const slice = spec.result.slice;
         const elem = sig.instance[slice.parameter orelse return sig.resolveSlice(slice)];
+        if (slice.sentinel == null and elem == .inline_enum) return .{
+            .elem = .{ .enumeration = elem.inline_enum },
+            .passing = .forSlice(!slice.writable, false),
+        };
         if (slice.sentinel == null and elem == .inline_union) return .{
             .elem = .{ .union_storage = elem.inline_union.storage orelse return error.UnsupportedSignature },
             .passing = .forSlice(!slice.writable, false),
@@ -8294,7 +8304,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void => false,
+            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };

@@ -58,7 +58,8 @@ pub const Result = union(enum) {
     reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
     aggregate: Aggregate,
-    array: struct { elem: Program.Element, bytes: []const ?u8 },
+    array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
+    enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -439,7 +440,8 @@ pub const Outputs = struct {
         optional_bytes: ir.Ref,
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
-        array: struct { elem: Program.Element, size: usize },
+        array: struct { elem: Program.Element, len: u32, size: u32 },
+        enum_slice: struct { ty: *const Enum, len: ir.Ref },
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
@@ -453,7 +455,7 @@ pub const Outputs = struct {
         }
         const size = (try elem.layout().array(len)).size;
         if (size == 0 or size > max_values) return error.NoSpaceLeft;
-        out.result = .{ .array = .{ .elem = elem, .size = size } };
+        out.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .size = @intCast(size) } };
     }
 };
 
@@ -731,6 +733,12 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             break :blk ty;
         },
         .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
+        .enum_slice => |slice| blk: {
+            const len = try graph.mem.load(slots[slice.len], 8);
+            const stride = (Program.Element{ .enumeration = slice.ty }).layout().size;
+            if (len > max_values / @max(1, stride)) return error.NoSpaceLeft;
+            break :blk .{ .enum_slice = .{ .ty = slice.ty, .len = len, .bytes = try readBytes(parent.symbols, &graph.mem, bits, len * stride) } };
+        },
         .optional_bytes => |slot| blk: {
             if (bits == 0) break :blk .{ .optional_bytes = null };
             const len = try graph.mem.load(slots[slot], 8);
@@ -763,7 +771,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .array => |arr| blk: {
             const bytes = try parent.symbols.alloc(?u8, arr.size);
             try graph.mem.snapshot(bits, bytes);
-            break :blk .{ .array = .{ .elem = arr.elem, .bytes = bytes } };
+            break :blk .{ .array = .{ .elem = arr.elem, .len = arr.len, .bytes = bytes } };
         },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
