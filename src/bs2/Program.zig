@@ -11832,14 +11832,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         }
         if (context) |c| if (!c_abi and decl.linkage == .normal) {
             const f = c.factory;
-            // A nested struct captures its own name from the parent, not a type parameter.
-            const self = if (f.parent != null and p.data(f.owner).extended.opcode == .struct_decl and
-                param_body.len == 2 and ref == param_body[0].toRef() and generic.captureSlot(p.zir, param_body[0]) != null)
-                try f.selfType(c.arena, p, ref, resolver)
-            else
-                null;
-            if (self orelse try f.capturedOptionalRecord(p, param_body)) |record| {
-                if (self == null) sig.optional_records.set(index);
+            // A nested struct captures both its own name and sibling types from the parent.
+            const direct = if (f.parent != null and p.data(f.owner).extended.opcode == .struct_decl and
+                param_body.len == 2 and ref == param_body[0].toRef())
+            blk: {
+                const slot = generic.captureSlot(p.zir, param_body[0]) orelse break :blk null;
+                if (try f.isSelf(p, ref)) break :blk try f.selfType(c.arena, p, ref, resolver);
+                break :blk try f.siblingRecord(c.arena, p, slot, resolver);
+            } else null;
+            if (direct orelse try f.capturedOptionalRecord(p, param_body)) |record| {
+                if (direct == null) sig.optional_records.set(index);
                 sig.passing[index] = .value;
                 sig.setElement(index, .{ .record = record });
                 if (ty.data.name == .empty) sig.discarded.set(index);

@@ -4614,7 +4614,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                     if (namespace.structIndex(&p.zir, ref)) |child| return .{ .factory = try s.armScope(parent, decl, child) };
                     if (capture == .decl_val) return try s.findLocal(ref) orelse error.UnsupportedCapture;
                 }
-                if (capture == .decl_ref) if (try Program.Factory.structDecl(p, decl, .layout_only)) |child|
+                if (capture == .decl_ref or namespace.container(&p.zir, decl) != owner) if (try Program.Factory.structDecl(p, decl, .layout_only)) |child|
                     return .{ .factory = try s.armScope(parent, decl, child) };
             }
             // @field captures its type operand by reference, @typeInfo by value.

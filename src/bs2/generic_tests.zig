@@ -19891,6 +19891,38 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "nested method takes a sibling record sized by the outer factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Format = struct { columns: u8, lines: u8 };
+        \\fn Page(comptime format: Format) type {
+        \\    return struct {
+        \\        fn width() usize { return if (format.columns == 3) 5 else 7; }
+        \\        const Row = struct {
+        \\            cells: [size]u8,
+        \\            const size = width() * format.lines;
+        \\        };
+        \\        const Reader = struct {
+        \\            fn read(input: Row) u8 {
+        \\                var row: Row = undefined;
+        \\                row.cells = input.cells;
+        \\                return @intCast(row.cells[row.cells.len - 1] + row.cells.len);
+        \\            }
+        \\        };
+        \\        fn init(byte: u8) Row { return .{ .cells = @splat(byte) }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const row = P.init(8);
+        \\    return P.Reader.read(row);
+        \\}
+        \\const P = Page(.{ .lines = 4, .columns =
+    ;
+    try tests.checkSource(&s, source ++ "3 });", "start", 28);
+    try tests.checkSource(&s, source ++ "6 });", "start", 36);
+}
+
 test "nested record method returns an array sized by the outer factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
