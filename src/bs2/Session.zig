@@ -1861,7 +1861,12 @@ const Snapshot = struct {
                 .root = indirect == .resolved or for (u.bindings()) |*dep| {
                     if (dep.expanded_borrow != null) break true;
                 } else false,
-                .arena_allocator = std.mem.eql(u8, key, import_path.std_prefix ++ "heap/ArenaAllocator.zig:allocator"),
+                .allocator_factory = if (std.mem.eql(u8, key, import_path.std_prefix ++ "heap/ArenaAllocator.zig:allocator"))
+                    .arena
+                else if (std.mem.eql(u8, key, import_path.std_prefix ++ "heap/BufferFirstAllocator.zig:allocator"))
+                    .buffer_first
+                else
+                    .none,
                 .allocator_wrapper = u.retention.allocator_wrapper,
                 .allocator_input = u.retention.allocator_input,
                 .loan_roots = u.retention.loan_roots.items,

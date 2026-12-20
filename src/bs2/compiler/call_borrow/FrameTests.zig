@@ -1749,7 +1749,10 @@ test "a guarded helper can store an arena handle in the arena's own allocation" 
         .{ .width = .qword, .kind = .{ .parameter = 1 } },
         .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
         .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 4 } } },
     }, &.{}, 3);
+    const pool = try analyze(a, &.{.{ .width = .qword, .kind = .{ .parameter = 0 } }}, &.{}, 0);
     const buffer: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
     const f: ir.Function = .{
         .values = &.{
@@ -1790,13 +1793,38 @@ test "a guarded helper can store an arena handle in the arena's own allocation" 
         for ([_]Target{ .arena, .other_factory, .custom, .arena }) |target| {
             const actual = try Frame.solve(a, testing.allocator, &.{
                 .{ .body = null, .library = target != .custom, .targets = &.{} },
-                .{ .body = factory, .library = true, .targets = &.{}, .arena_allocator = target != .other_factory },
+                .{ .body = factory, .library = true, .targets = &.{}, .allocator_factory = if (target != .other_factory) .arena else .none },
                 .init(helper, &.{&.{0}}),
                 .init(caller, &.{ &.{1}, &.{2} }),
             });
             const clean = case == .return_clean and target != .custom;
             try testing.expectEqual(clean or (case == .own and target == .arena), actual[3].consumes(false));
             try testing.expectEqual(clean, actual[3].closed());
+        }
+        // A second compatible callback returns its own inline buffer. Only
+        // a known library table excludes that route back to the stack.
+        if (case != .return_clean) continue;
+        var replaced = f;
+        replaced.values = f.values[0..3] ++ &[_]ir.Value{
+            f.values[3],
+            .{ .width = .qword, .kind = .{ .data = 1 } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 4 } } },
+            f.values[4],
+        };
+        replaced.blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }};
+        try replaced.validate();
+        const changed = try Frame.analyze(a, a, replaced, @as(@TypeOf(bindings), &.{ .{ .call_ref = 3 }, .{ .call_ref = 6 } }), &.{}) orelse return error.MissingFrame;
+        for (std.enums.values(@FieldType(Frame.Node, "allocator_factory"))) |kind| {
+            const actual = try Frame.solve(a, testing.allocator, &.{
+                .{ .body = null, .library = true, .targets = &.{} },
+                .{ .body = factory, .library = kind != .none, .targets = &.{}, .allocator_factory = kind },
+                .init(helper, &.{&.{ 0, 4 }}),
+                .init(caller, &.{ &.{1}, &.{2} }),
+                .init(pool, &.{}),
+                .init(changed, &.{ &.{1}, &.{2} }),
+            });
+            try testing.expectEqual(kind != .none, actual[3].closed());
+            try testing.expect(!actual[5].closed());
         }
     }
 }

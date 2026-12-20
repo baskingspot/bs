@@ -36,11 +36,12 @@ const Call = struct {
     stderr: enum { none, clear, scoped, debug },
     expanded_end: Ref,
     allocator: ?borrow.Callbacks.AllocatorMethod,
+    allocator_param: ?u8,
 };
 
 const Step = struct {
     op: enum { argument, stack, external, move, distance, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, stderr_install, interior, union_word } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, allocator_table, stderr_install, interior, union_word } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
@@ -587,6 +588,10 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .stderr = stderr,
                     .expanded_end = expanded_end,
                     .allocator = allocator,
+                    .allocator_param = if (allocator != null) param: {
+                        const dispatch = borrow.Handles.dispatch(f, i) orelse break :param null;
+                        break :param dispatch.slot;
+                    } else null,
                 });
                 try args.appendSlice(scratch, f.arguments[c.start..][0..c.len]);
                 break :blk .{ .op = .call, .dst = i, .src = @intCast(calls.items.len - 1) };
@@ -742,6 +747,10 @@ const Address = struct {
     relative: Offset = .any,
     owner: Owner = .none,
     arena_context: bool = false,
+    // An inline buffer can alias the context only for a custom vtable.
+    // Keep that condition on paths rooted at the incoming handle.
+    library_table: bool = false,
+    inline_context: bool = false,
     // The local shadow supplies the installed buffer. All other fields
     // still refer to the external writer, including stores to the descriptor.
     scoped_writer: bool = false,
@@ -767,6 +776,7 @@ const Address = struct {
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
             p.fragment_only == q.fragment_only and p.allocator == q.allocator and
             p.snapshot == q.snapshot and p.capture == q.capture and p.union_input == q.union_input and
+            p.library_table == q.library_table and p.inline_context == q.inline_context and
             p.owner == q.owner and p.arena_context == q.arena_context and p.scoped_writer == q.scoped_writer;
     }
 
@@ -980,7 +990,7 @@ pub const Node = struct {
     root: bool = true,
     allocator_wrapper: ?u8 = null,
     allocator_input: bool = false,
-    arena_allocator: bool = false,
+    allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
     // An empty target list denotes an unresolved call, not a no-op.
@@ -1255,6 +1265,7 @@ const Scan = struct {
                 .child_prefix = p.child_prefix,
                 .grandchild_prefix = p.grandchild_prefix,
                 .numeric_field = numeric_field,
+                .inline_context = p.inline_context,
                 .capture = if (p.via == .direct) p.capture else null,
                 .allocator = if (p.first != .direct and (p.allocator == .backing or p.allocator == .contents)) .contents else .none,
             });
@@ -1383,6 +1394,7 @@ const Scan = struct {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
                 old.interior == e.interior and old.variant == e.variant and
+                old.to.inline_context == e.to.inline_context and old.from.inline_context == e.from.inline_context and
                 old.from.capture == e.from.capture and old.to.capture == e.to.capture and
                 old.to.allocator == e.to.allocator and old.from.allocator == e.from.allocator and
                 old.from.second.fieldBit() == second and old.from.third.fieldBit() == third and
@@ -1516,6 +1528,7 @@ const Scan = struct {
 
     fn store(s: *Scan, to: Address, source: Address) !void {
         var from = source;
+        from.library_table = s.current.refinement == .allocator_table;
         if (from.allocator == .handle) from.allocator = .none;
         if (to.base >= local) {
             if (s.pastReceiver(to)) return;
@@ -1569,6 +1582,18 @@ const Scan = struct {
         return value;
     }
 
+    // Every overlapping store must agree, including on a later iteration.
+    fn libraryTable(s: *Scan, p: Address) bool {
+        if (p.base < local or p.offset != .zero) return false;
+        var found = false;
+        for (s.memory[p.allocation()].items) |entry| {
+            if (!entry.overlaps(.from(8))) continue;
+            if (!entry.from.library_table) return false;
+            found = true;
+        }
+        return found;
+    }
+
     fn resolve(s: *Scan, into: *Set, p: Address, args: []const Ref) !void {
         into.clearRetainingCapacity();
         const owner: Owner = blk: {
@@ -1588,8 +1613,11 @@ const Scan = struct {
             return;
         }
         if (p.base >= args.len) return error.TooComplex;
-        for (s.values[args[p.base]].items) |arg| {
+        const actuals = s.values[args[p.base]].items;
+        const forward = p.inline_context and actuals.len == 1 and actuals[0].base < outside and actuals[0].via == .direct and actuals[0].offset == .zero;
+        for (actuals) |arg| {
             const actual = arg.requirePrefix(p.prefix, p.field_key) orelse continue;
+            if (p.inline_context and (if (p.first == .direct) p.via else p.first) == .zero and s.libraryTable(actual)) continue;
             if (p.first != .direct) {
                 s.intermediate.clearRetainingCapacity();
                 try s.read(&s.intermediate, actual.shift(p.first), false);
@@ -1642,6 +1670,7 @@ const Scan = struct {
             const receiver = actual.requirePrefix(prefix, 0) orelse continue;
             const value = if (p.allocator == .backing) backing(receiver) orelse continue else receiver;
             into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
+            if (forward) into.items[kept].inline_context = true;
             if (p.allocator == .backing) into.items[kept].relative = p.relative;
             if (p.owner != .none) into.items[kept].owner = owner;
             kept += 1;
@@ -1794,7 +1823,10 @@ const Scan = struct {
                                 };
                                 if (!private and s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
-                                if (nodes[target].arena_allocator and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
+                                if (c.allocator_param) |slot| if (e.to.base == result and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
+                                    input.inline_context = input.base == slot and input.first == .direct and input.via == .zero;
+                                };
+                                if (nodes[target].allocator_factory == .arena and e.from.base == 0 and e.from.via == .direct) for (s.inputs.items) |*input| {
                                     input.arena_context = input.base >= local and input.offset == .zero;
                                 };
                                 if (s.inputs.items.len == 0) continue;
@@ -1841,6 +1873,8 @@ const Scan = struct {
                                     if (nodes[target].allocator_wrapper) |slot| {
                                         if (e.to.via == .direct and e.to.base == slot and to.base >= local) s.current.refinement = .allocator_handle;
                                     }
+                                    if (nodes[target].allocator_factory != .none and e.to.offset == Offset.from(8) and e.from.base == outside and to.base >= local and to.offset == Offset.from(8))
+                                        s.current.refinement = .allocator_table;
                                     if (installed and e.to.base == 2 and e.to.via == .direct and e.to.offset == Effect.writer_offset and from.base == outside and to.base >= local) {
                                         var writer = from;
                                         writer.scoped_writer = true;
