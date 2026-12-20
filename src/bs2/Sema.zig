@@ -31559,7 +31559,9 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         const addr = try s.laneAddress(seq, target.lhs, index);
         return if (use == .borrow) .{ .lane = addr } else .{ .scalar = addr.slot };
     }
-    if ((seq.elem == .row or seq.elem == .record_row or seq.elem == .packed_row) and use == .borrow) return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
+    if ((seq.elem == .row and use == .store and seq.elem.row.sentinel == null) or
+        (use == .borrow and (seq.elem == .row or seq.elem == .record_row or seq.elem == .packed_row)))
+        return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
     if (seq.elem == .type_value) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .type_id = try s.elementPtr(seq, index) };
@@ -49525,6 +49527,12 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
         };
         const addr = try s.checkedElement(target, 0, .store);
+        if (addr == .row) {
+            const row = addr.row;
+            if (row.writer == .none) return error.TypeMismatch;
+            if (store.rhs == .undef) return s.poison(row.ptr, try s.sequenceBytes(row));
+            return s.copyArray(row.ptr, row.elem, try row.fixedLen(s), row.sentinel, store.rhs, 0);
+        }
         if (addr == .packed_ptr) return addr.packed_ptr.store(s, store.rhs, null);
         if (addr == .incomplete_store) {
             const slot = addr.incomplete_store;

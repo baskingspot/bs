@@ -6328,11 +6328,18 @@ test "a factory many-pointer result indexes captured rows by their stride" {
         \\fn View(comptime T: type) type {
         \\    return struct {
         \\        fn base(rows: []const T) [*]const T { return rows.ptr; }
+        \\        fn write(rows: []T) [*]T { return rows.ptr; }
         \\    };
         \\}
         \\export fn start() u8 {
-        \\    const a = [2][3]u8{ .{ 1, 2, 9 }, .{ 14, 42, 3 } };
-        \\    return View([3]u8).base(&a)[1][1];
+        \\    var a = [2][3]u8{ .{ 1, 2, 9 }, .{ 14, 42, 3 } };
+        \\    const V = View([3]u8);
+        \\    const ptr = V.write(&a);
+        \\    const result = V.base(&a)[1][1];
+        \\    ptr[1] = undefined;
+        \\    ptr[1] = a[0];
+        \\    if (a[1][2] != 9) return 0;
+        \\    return result;
         \\}
     , "start", 42);
 }
