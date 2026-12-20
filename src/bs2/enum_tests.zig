@@ -2934,7 +2934,10 @@ test "enum backing types distinguish empty exhaustive and open enums" {
     try testing.expectEqualStrings("empty exhaustive enums must be backed by 'noreturn'", s.diagnostic.?.reason.lowering);
     try testing.expectError(error.UnsupportedEnum, s.begin("const E = enum(noreturn){ a };" ++ body, "start"));
     try testing.expectEqualStrings("non-empty enums cannot be backed by 'noreturn'", s.diagnostic.?.reason.lowering);
-    try tests.checkSource(&s, "const E = enum(noreturn){};" ++ body, "start", 0);
+    const empty = "const E = enum(noreturn){};";
+    try tests.checkSource(&s, empty ++ "export fn start() u8 { return @intFromBool(@typeInfo(E).@\"enum\".tag_type == noreturn); }", "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(empty ++ body, "start"));
+    try testing.expectEqualStrings("no size available for uninstantiable type 'root.E'", s.diagnostic.?.reason.lowering);
     try tests.checkSource(&s, "const E = enum(u8){ _ };" ++ body, "start", 1);
 }
 

@@ -5855,9 +5855,11 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
     if (namespace.binding(&p.zir, i)) |ns| {
         try s.registerLocal(ns);
         if (p.data(ns.owner).extended.opcode == .opaque_decl) return false;
-        // Non-packed unions also need their fields bound for construction.
         if (p.data(ns.owner).extended.opcode == .struct_decl) return true;
-        return switch (p.zir.getUnionDecl(ns.owner).kind) {
+        // Naming an empty union, even behind a pointer, needs no storage.
+        const decl = p.zir.getUnionDecl(ns.owner);
+        if (decl.field_names.len == 0) return true;
+        return switch (decl.kind) {
             .@"packed", .packed_explicit => true,
             .auto => hasFactoryField(p, ns.owner),
             else => false,
@@ -9806,6 +9808,7 @@ const LayoutQuery = struct {
     fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes, variants: ?[]Program.Record.Tagged.Variant) anyerror!UnionShape {
         const p = &q.file.program;
         const decl = p.zir.getUnionDecl(owner);
+        try q.sema.checkUnionLayout(q.file, decl);
         try q.sema.checkFieldAlignments(q.file, decl);
         if (decl.kind == .@"extern") try q.sema.validateExternFields(q.file, owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
@@ -10546,9 +10549,9 @@ const LayoutQuery = struct {
             },
             .optional_type => {
                 const child = p.data(i).un_node.operand;
-                if (child == .noreturn_type) return .{ .layout = try Program.Payload.optionalLayout(.never), .bits = null };
-                const payload = try q.shape(child, depth + 1, shapes);
-                return payload.optional();
+                const payload = q.shape(child, depth + 1, shapes);
+                if (q.uninhabitedType(child, payload) != null) return .{ .layout = try Program.Payload.optionalLayout(.never), .bits = null };
+                return (try payload).optional();
             },
             .array_type, .array_type_sentinel => {
                 const ty = try p.arrayType(ref);
@@ -10689,6 +10692,82 @@ const LayoutQuery = struct {
         return if (name) |key| (try layout.member(key)).offset else layout.carrier.bits();
     }
 
+    // Prove absence of values from direct type declarations only. A struct
+    // needs every field; a union only needs one possible alternative. Leave
+    // computed types and cycles to normal layout resolution.
+    fn uninhabited(p: *const Program, ref: Inst.Ref, scope: ?names.Container, depth: u32, remaining: *usize) ?Inst.Ref {
+        if (ref == .noreturn_type) return ref;
+        const i = ref.toIndex() orelse return null;
+        if (depth >= 64 or remaining.* == 0) return null;
+        remaining.* -= 1;
+        if (p.tag(i) == .decl_val) {
+            const binding = names.lookup(&p.zir, &p.decls, scope, p.data(i).str_tok.get(p.zir)) catch return null;
+            const decl = switch (binding) {
+                .file => |idx| p.decls.values()[idx],
+                .sibling => |member| p.zir.getDeclaration(member),
+                .missing => return null,
+            };
+            if (decl.kind != .@"const" or decl.type_body != null) return null;
+            const body = decl.value_body orelse return null;
+            if (body.len > 2) return null;
+            const target = p.result(body) catch return null;
+            return uninhabited(p, target, if (binding == .file) null else scope, depth + 1, remaining);
+        }
+        const owner = namespace.containerIndex(&p.zir, ref) orelse return null;
+        switch (p.data(owner).extended.opcode) {
+            .enum_decl => {
+                const decl = p.zir.getEnumDecl(owner);
+                if (decl.nonexhaustive or decl.field_names.len != 0) return null;
+                if (decl.tag_type_body) |body| if ((p.result(body) catch return null) != .noreturn_type) return null;
+            },
+            inline .struct_decl, .union_decl => |kind| {
+                const record = kind == .struct_decl;
+                const decl = if (record) p.zir.getStructDecl(owner) else p.zir.getUnionDecl(owner);
+                if (if (record) decl.layout != .auto else decl.kind.layout() != .auto) return null;
+                var fields = decl.iterateFields();
+                while (fields.next()) |field| {
+                    const body = if (record) field.type_body else field.type_body orelse return null;
+                    const child = p.result(body) catch return null;
+                    const impossible = uninhabited(p, child, .{ .owner = owner, .scope = .checked }, depth + 1, remaining) != null;
+                    if (record and impossible) return owner.toRef();
+                    if (!record and !impossible) return null;
+                }
+                if (record) return null;
+            },
+            else => return null,
+        }
+        return owner.toRef();
+    }
+
+    // Resolve layout first: it records dependencies and diagnoses invalid
+    // declarations. Only a missing or zero-byte layout can mean no values.
+    fn uninhabitedType(q: LayoutQuery, ref: Inst.Ref, result: anyerror!Shape) ?Inst.Ref {
+        if (result) |info| {
+            if (info.layout.size != 0) return null;
+        } else |err| {
+            if (err == error.OutOfMemory or q.sema.diagnostic != null) return null;
+        }
+        const scope = if (q.scalar) |ctx| ctx.walk.container else if (q.sema.caller.enclosing) |e| e.container() else null;
+        var remaining: usize = 1024;
+        const p = &q.file.program;
+        return uninhabited(p, p.typeOperand(ref) catch return null, scope, 0, &remaining);
+    }
+
+    fn invalidLayout(q: LayoutQuery, i: Inst.Index, ty: Inst.Ref) !u64 {
+        const s = q.sema;
+        const p = &q.file.program;
+        const baseline = if (q.scalar) |ctx| ctx.baseline else s.baseline;
+        const node = p.data(i).un_node.src_node.toAbsolute(baseline);
+        var buf: [2]Ast.Node.Index = undefined;
+        const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
+        const name = if (ty.toIndex()) |owner| try s.containerName(q.file, owner) else "noreturn";
+        const query = if (p.tag(i) == .size_of) "size" else "align";
+        const message = try s.evaluation.scratch.print("no {s} available for uninstantiable type '{s}'", .{ query, name });
+        s.report(q.file, p.tree.nodeToSpan(args[0]), .{ .lowering = message });
+        if (ty.toIndex()) |owner| try s.containerNote(q.file, owner);
+        return error.TypeMismatch;
+    }
+
     fn valueOf(q: LayoutQuery, i: Inst.Index, depth: u32) !u64 {
         const p = &q.file.program;
         if (p.tag(i) == .offset_of or p.tag(i) == .bit_offset_of) {
@@ -10761,7 +10840,9 @@ const LayoutQuery = struct {
             if (ref.toIndex()) |idx| if (isTypeQuery(p, idx)) try q.sema.bindLocal(ref);
             if (try q.sema.findLocal(ref)) |local| if (local == .function_type) return 1;
         }
-        const info = try q.shape(ref, depth, &shapes);
+        const result = q.shape(ref, depth, &shapes);
+        if (p.tag(i) != .bit_size_of) if (q.uninhabitedType(ref, result)) |ty| return q.invalidLayout(i, ty);
+        const info = try result;
         return switch (p.tag(i)) {
             .size_of => info.layout.size,
             .align_of => info.layout.alignment,
@@ -13815,10 +13896,10 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
             if (ty.pointer_mutable == null) return s.demandMember(ty, try s.stringArgument(field.name.toRef(), 0));
         };
     };
-    if (namespace.structIndex(zir, ref)) |owner| {
-        const decl = zir.getStructDecl(owner);
-        for (decl.decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
-            return s.registerLocal(.{ .name = "", .owner = owner, .decls = decl.decls, .captures = decl.captures });
+    if (namespace.ownerIndex(zir, ref)) |owner| {
+        const decls = zir.typeDecls(owner);
+        for (decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
+            return s.registerLocal(.{ .name = "", .owner = owner, .decls = decls, .captures = namespace.captures(zir, owner) });
         };
         return;
     }
@@ -13862,16 +13943,30 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     };
     // A failed discard can blame `undefined` instead of the cast target.
     var discarded_type: ?[]const u8 = null;
-    if (ref.toIndex()) |i| if (p.tag(i) == .as_node and s.caller.decl.kind == .@"comptime") {
+    if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.operand == .undef) {
             const ty = try p.typeOperand(cast.dest_type);
-            if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+            // A discarded undefined union demands its layout, not a value
+            // with an active field.
+            const owner = if (ty.toIndex()) |idx| switch (p.tag(idx)) {
+                .decl_val => try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty),
+                else => namespace.ownerIndex(zir, ty),
+            } else null;
+            if (owner) |inst| if (p.data(inst).extended.opcode == .union_decl) {
+                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                var shapes: LayoutQuery.Shapes = .empty;
+                const result = query.shape(ty, 0, &shapes);
+                if (query.uninhabitedType(ty, result) != null) return error.TypeMismatch;
+                _ = try result;
+                return;
+            };
+            if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and s.caller.decl.kind == .@"comptime") {
                 if (s.caller.context(s.symbols)) |c| {
                     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
                     if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), &params) != null) return;
-                } else if (try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty)) |owner| {
-                    try s.validateExternFields(s.file, owner);
+                } else if (owner) |inst| {
+                    try s.validateExternFields(s.file, inst);
                     if (s.caller.enclosing == null) discarded_type = try p.declName(ty);
                 }
             };
@@ -17876,18 +17971,7 @@ const NamedParams = struct {
         const name = if (key.file) |file| try s.containerName(file, key.ref.toIndex().?) else try s.typeSpelling(s.file.program.typeValue(key.ref));
         try s.enumDiagnostic(current, "duplicate switch value '{s}'", .{name});
         try s.addNote(&s.diagnostic.?, s.file, tree.nodeToSpan(previous), "previous value here");
-        if (key.file) |file| {
-            const p = &file.program;
-            const i = key.ref.toIndex().?;
-            const decl, const message = switch (p.data(i).extended.opcode) {
-                .struct_decl => .{ p.zir.getStructDecl(i).src_node, "struct declared here" },
-                .enum_decl => .{ p.zir.getEnumDecl(i).src_node, "enum declared here" },
-                .union_decl => .{ p.zir.getUnionDecl(i).src_node, "union declared here" },
-                .opaque_decl => .{ p.zir.getOpaqueDecl(i).src_node, "opaque declared here" },
-                else => return,
-            };
-            try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(decl), message);
-        }
+        if (key.file) |file| try s.containerNote(file, key.ref.toIndex().?);
     }
 
     pub fn switchResult(params: *NamedParams, decl: Program.Decl, i: Inst.Index) !Program.Result {
@@ -19405,10 +19489,23 @@ fn bindPayloadCaptures(s: *Sema, owner: Inst.Index, call: Inst.Index, depth: u32
     }
 }
 
+fn checkUnionLayout(s: *Sema, file: *const Files.File, decl: frontend.Zir.UnwrappedUnionDecl) !void {
+    if (decl.field_names.len != 0) return;
+    const message = switch (decl.kind.layout()) {
+        .auto => return,
+        .@"extern" => "extern union has no fields",
+        .@"packed" => "packed union has no fields",
+    };
+    s.report(file, file.program.tree.nodeToSpan(decl.src_node), .{ .lowering = message });
+    return error.EmptyUnion;
+}
+
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
-    try s.checkFieldAlignments(file, p.zir.getUnionDecl(i));
-    if (p.zir.getUnionDecl(i).kind == .@"extern") try s.validateExternFields(file, i);
+    const union_decl_info = p.zir.getUnionDecl(i);
+    try s.checkUnionLayout(file, union_decl_info);
+    try s.checkFieldAlignments(file, union_decl_info);
+    if (union_decl_info.kind == .@"extern") try s.validateExternFields(file, i);
     const ty = try s.arena.create(UnionType);
     if (isPacked(p, i.toRef())) {
         var walk: ScalarWalk = .{};
@@ -19416,7 +19513,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         record.* = try s.packedType(.{ .file = file, .ref = i.toRef() }, &walk);
         ty.* = .{ .file = file, .owner = i, .kind = .ordinary, .overlay = record };
         try ty.fields.ensureTotalCapacity(s.arena, record.fields.len);
-        var fields = p.zir.getUnionDecl(i).iterateFields();
+        var fields = union_decl_info.iterateFields();
         while (fields.next()) |field| {
             try ty.addField(s, record.fields[field.idx].name, try packedTypeBody(p, field.type_body.?));
         }
@@ -19428,7 +19525,6 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         .ordinary => .ordinary,
         .@"extern" => .@"extern",
     } };
-    const union_decl_info = p.zir.getUnionDecl(i);
     const backing: ?Int = if (decl.tag == .backing) blk: {
         const value = p.typeValue(try s.unionPayloadType(file, i, decl.tag.backing));
         const int = try s.enumBacking(file, union_decl_info.src_node, value, false);
@@ -25905,6 +26001,18 @@ fn localTypeName(s: *Sema, owner: Inst.Index) ![]const u8 {
     const func = (try p.result(decl.value_body orelse return error.UnsupportedExpression)).toIndex() orelse return error.UnsupportedExpression;
     if (!Program.generic.isRegular(p.zir, func)) return error.UnsupportedExpression;
     return namespace.localName(&p.zir, s.arena, try s.lexicalTypePrefix(), decl, func, owner);
+}
+
+fn containerNote(s: *Sema, file: *const Files.File, i: Inst.Index) !void {
+    const p = &file.program;
+    const decl, const message = switch (p.data(i).extended.opcode) {
+        .struct_decl => .{ p.zir.getStructDecl(i).src_node, "struct declared here" },
+        .enum_decl => .{ p.zir.getEnumDecl(i).src_node, "enum declared here" },
+        .union_decl => .{ p.zir.getUnionDecl(i).src_node, "union declared here" },
+        .opaque_decl => .{ p.zir.getOpaqueDecl(i).src_node, "opaque declared here" },
+        else => return,
+    };
+    try s.addNote(&s.diagnostic.?, file, p.tree.nodeToSpan(decl), message);
 }
 
 pub fn containerName(s: *Sema, file: *const Files.File, owner: Inst.Index) ![]const u8 {
@@ -35452,6 +35560,7 @@ fn packedMemberIn(s: *Sema, p: *const Program, decls: []const Inst.Index, ref: I
 fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk, depth: u32) !PackedType {
     const overlay = @TypeOf(decl) == frontend.Zir.UnwrappedUnionDecl;
     const p = &def.file.program;
+    if (overlay) try s.checkUnionLayout(def.file, decl);
     if (decl.field_align_body_lens != null) return error.UnsupportedDeclaration;
     if (if (overlay) decl.field_value_body_lens != null else decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
     // Queue.reach runs file container checks, including a check querying

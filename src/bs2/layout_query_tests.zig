@@ -5,6 +5,89 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "uninstantiable layout: empty extern and packed unions fail at the declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "extern", "packed" }) |kind| {
+        const head = "export fn start() u8 {\n    const U = " ++ kind ++ " union {";
+        const tail = "};\n    _ = @as(U, undefined);\n    return 0;\n}";
+        try testing.expectError(error.EmptyUnion, s.begin(head ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(kind ++ " union has no fields", d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(22, d.location.column);
+        try tests.checkSource(&s, head ++ " a: u16, b: i16 " ++ tail, "start", 0);
+    }
+}
+
+test "uninstantiable layout: naming a union does not require storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "extern union", "packed union", "union", "union(enum)" }) |kind| {
+        const source = "export fn start() usize { const U = " ++ kind ++ " {}; ";
+        try tests.checkSource(&s, source ++ "_ = U; return 0; }", "start", 0);
+        try tests.checkSource(&s, source ++ "return @sizeOf(*U); }", "start", 8);
+    }
+    const tail = "; export fn start() usize { return @sizeOf(?U); }";
+    try tests.checkSource(&s, "const U = union {}" ++ tail, "start", 0);
+    try tests.checkSource(&s, "const U = union { n: u32 }" ++ tail, "start", 8);
+}
+
+test "uninstantiable layout: query points to the type and notes its declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "size", "align" }) |query| {
+        const head = "export fn start() usize {\n    return @" ++ query ++ "Of(";
+        const message = "no " ++ query ++ " available for uninstantiable type '";
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "noreturn);\n}", "start"));
+        try testing.expectEqualStrings(message ++ "noreturn'", s.diagnostic.?.reason.lowering);
+        try testing.expectEqual(0, s.diagnostic.?.notes.len);
+        inline for (.{
+            .{ "union {}", "union" },
+            .{ "union(enum(noreturn)) {}", "union" },
+            .{ "union(enum) { x: noreturn }", "union" },
+            .{ "enum {}", "enum" },
+            .{ "struct { a: u32, b: noreturn }", "struct" },
+        }) |case| {
+            const source = "const T = " ++ case[0] ++ ";\n" ++ head ++ "T);\n}";
+            try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+            const d = s.diagnostic.?;
+            try testing.expectEqualStrings(message ++ "root.T'", d.reason.lowering);
+            try testing.expectEqual(3, d.location.line);
+            try testing.expectEqual(16 + query.len, d.location.column);
+            try testing.expectEqualStrings(case[1] ++ " declared here", d.notes[0].message);
+            try testing.expectEqual(1, d.notes[0].location.line);
+            try testing.expectEqual(11, d.notes[0].location.column);
+        }
+    }
+}
+
+test "uninstantiable layout: aliases and nested fields retain the queried type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const E = enum {};\nconst S = struct { field: E };\nconst Alias = S;\n";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn start() usize { return @alignOf(Alias); }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("no align available for uninstantiable type 'root.S'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes[0].location.line);
+}
+
+test "uninstantiable layout: alternatives and indirection still admit values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Unused = extern union {};
+        \\const U = union(enum) { x: noreturn, y: u32 };
+        \\const E = extern union { a: u32, b: u8 };
+        \\const P = packed union { a: u16, b: i16 };
+        \\const S = struct { a: u32, b: noreturn };
+        \\export fn start() usize {
+        \\    return @sizeOf(E) + @alignOf(P) + @sizeOf(U) + @sizeOf(*S) + @sizeOf(?noreturn) + @alignOf(struct {});
+        \\}
+    , "start", 19);
+}
+
 test "layout loop diagnostics follow field edits and ignore unused declarations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
