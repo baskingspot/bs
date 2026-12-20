@@ -4146,6 +4146,21 @@ test "explicit many pointer casts can promise a zero sentinel without gaining wr
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return read(@as([*:0]u8, @ptrCast(p + n)));" ++ suffix, "start"));
 }
 
+test "a by-value record parameter lays out an anonymous tagged union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct {
+        \\    label: union(enum) { none, text: []const u8, pair: struct { x: u32, y: u32 } },
+        \\    marker: u8,
+        \\};
+        \\fn read(opts: Options) u8 { return opts.marker; }
+        \\export fn start() u8 {
+        \\    return read(.{ .label = .{ .text = "hello" }, .marker = 42 });
+        \\}
+    , "start", 42);
+}
+
 test "a tagged union field and its by-value parameter both lend their address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

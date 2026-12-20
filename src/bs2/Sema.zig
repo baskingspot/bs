@@ -57762,7 +57762,7 @@ const PointerLayout = struct {
         const shape = if (file.program.zir.getUnionDecl(owner).kind == .auto)
             try s.unionStorage(try s.namedUnion(file, owner))
         else
-            (try taggedStorage(s, file, owner, name orelse return error.UnsupportedSignature, if (field) |f| &f.value else null, depth, reached)).shape;
+            (try taggedStorage(s, file, owner, name orelse "", if (field) |f| &f.value else null, depth, reached)).shape;
         if (field) |f| try f.unionStorage(s, file, owner, shape);
         return shape.layout;
     }
