@@ -2147,7 +2147,7 @@ pub const Retention = struct {
 // Intern only shapes actually called in this revision. Unknown targets
 // overlap every shape; a call without a matching body reaches all targets.
 pub const Callbacks = struct {
-    pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8, pointers: Inputs };
+    pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8, pointers: Inputs, optional_pointers: Inputs = .empty };
     pub const AllocatorMethod = enum { alloc, resize, remap, free };
     pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool, auto: bool, allocator: ?AllocatorMethod };
     // A cast can supply any target, but only through the destination
