@@ -5778,12 +5778,12 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
         },
         else => try s.recordOperand(value.toRef(), ty, 0),
     } else blk: {
-        const result = try s.lowerCall(value, 0);
-        if (result != .record) return error.ExpectedNamespace;
+        const result = if (p.tag(value) == .block) try s.initializerOperand(value.toRef()) else try s.lowerCall(value, 0);
+        if (result != .record or result.record.borrow != .none) return error.ExpectedNamespace;
         const ty = result.record.ty;
         var rec = result.record;
         // The factory's layout belongs to this graph even for a file initializer.
-        if (ty.factory) |f| {
+        if (ty.factory) |f| layout: {
             if (f.origin != .file or f.parent != null) return error.UnsupportedSignature;
             const file = s.files.by_path.get(ty.file) orelse return error.UnsupportedSignature;
             const params = try parent.symbols.dupe(Inst.Index, f.params);
@@ -5802,7 +5802,18 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
                 const factory = try parent.symbols.create(Program.Factory);
                 factory.* = .init(f.origin, f.owner, params, args);
                 break :borrowed (try parent.borrowedMethod(file, factory, value)).factory.*;
-            } else try parent.factoryScope(file, .init(f.origin, f.owner, params, try Program.Argument.clone(parent.symbols, f.args)));
+            } else cloned: {
+                const args = Program.Argument.clone(parent.symbols, f.args) catch |err| {
+                    // Type-valued options cannot be cloned out of the graph.
+                    // Rebind the imported alias only if it names the payload.
+                    if (err != error.UnsupportedSignature or initializer.local or p.tag(value) != .block) return err;
+                    const owned = try parent.caughtFactoryRecord(s.caller, value) orelse return err;
+                    if (!ty.sameType(owned)) return err;
+                    rec.ty = owned;
+                    break :layout;
+                };
+                break :cloned try parent.factoryScope(file, .init(f.origin, f.owner, params, args));
+            };
             rec.ty = try parent.factoryLayout(&scope);
             if (!initializer.local and !ty.sameType(rec.ty)) return error.UnsupportedSignature;
         } else {
@@ -57814,6 +57825,12 @@ const PointerLayout = struct {
     }
 
     fn importedFactoryField(s: *Sema, file: *const Files.File, scope: ?names.Container, alias: Program.Decl, field: ?*Field, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+        const record = try importedFactoryRecord(s, file, scope, alias, reached) orelse return null;
+        if (field) |f| f.value = .{ .record = record };
+        return record.layout;
+    }
+
+    fn importedFactoryRecord(s: *Sema, file: *const Files.File, scope: ?names.Container, alias: Program.Decl, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
         const p = &file.program;
         const body = alias.value_body orelse return null;
         const ref = try p.result(body);
@@ -57824,8 +57841,7 @@ const PointerLayout = struct {
         const imported = try s.files.bindScoped(.scalar, s.arena, file, scope, target, reached, &origin);
         const record = try s.factoryRecordAt(imported.file, imported.index orelse return null, reached) orelse return null;
         try p.checkDecl(alias);
-        if (field) |f| f.value = .{ .record = record };
-        return record.layout;
+        return record;
     }
 
     fn fieldStorage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, factory: ?*const Program.Factory, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
@@ -60827,6 +60843,29 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     return root;
 }
 
+fn caughtFactoryRecord(s: *Sema, root: Files.Decl, value: Inst.Index) !?*const Program.Record {
+    const p = &root.file.program;
+    const scope = root.enclosing orelse return null;
+    const cond = try p.conditional(value);
+    const unwrap = try error_flow.catchOperand(p.tree, p.zir, root.decl.src_node, cond.condition, cond.yes) orelse return null;
+    if (unwrap.source != .call or p.tag(unwrap.operand) != .field_call) return null;
+    const obj = p.zir.extraData(Inst.FieldCall, p.data(unwrap.operand).pl_node.payload_index).data.obj_ptr;
+    const binding = try root.lookup(p.declName(obj) catch return null);
+    if (binding != .sibling) return null;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const record = try PointerLayout.importedFactoryRecord(s, root.file, scope.container(), p.zir.getDeclaration(binding.sibling), &reached);
+    try s.visit(reached.items);
+    return record;
+}
+
+fn caughtInitializer(p: *const Program, decl: Program.Decl) !?Inst.Index {
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
+    if (p.tree.nodeTag(p.data(body[0]).pl_node.src_node.toAbsolute(decl.src_node)) != .@"catch") return null;
+    return body[0];
+}
+
 fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record) !?Local {
     const p = &s.file.program;
     const name = p.declName(ref) catch return null;
@@ -60838,11 +60877,7 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record
     };
     // A catch selects a record at comptime, not a scalar branch. Check its
     // nominal type in the graph and freeze it using the caller's layout.
-    if (expected) |ty| caught: {
-        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :caught;
-        const body = decl.value_body orelse break :caught;
-        if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) break :caught;
-        if (p.tree.nodeTag(p.data(body[0]).pl_node.src_node.toAbsolute(decl.src_node)) != .@"catch") break :caught;
+    if (expected) |ty| if (try caughtInitializer(p, decl)) |value| {
         const root = if (found == .file) s.file.declaration(found.file) else blk: {
             const e = s.caller.enclosing.?;
             // Frozen receivers are keyed by declaration, not specialization.
@@ -60853,9 +60888,9 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Record
         };
         try p.checkDecl(decl);
         try s.visit(&.{});
-        const frozen = try s.frozenReceiver(root, body[0], ty);
+        const frozen = try s.frozenReceiver(root, value, ty);
         return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
-    }
+    };
     if (found != .file) return null;
     if (decl.type_body != null and p.tag(ref.toIndex().?) == .decl_val) return null;
     if (decl.type_body != null) if (decl.value_body) |body| {
@@ -60966,6 +61001,12 @@ fn callInitializer(s: *Sema, root: Files.Decl) !?Local {
     if (root.decl.kind != .@"const" or root.decl.linkage != .normal) return null;
     const body = root.decl.value_body orelse return null;
     const value = (try p.result(body)).toIndex() orelse return null;
+    if (try caughtInitializer(p, root.decl)) |block| {
+        try p.checkDecl(root.decl);
+        try s.visit(&.{});
+        const record = try s.constructedRecord(root, block);
+        return record;
+    }
     if (p.tag(value) != .call and p.tag(value) != .field_call) return null;
     try p.checkDecl(root.decl);
     _ = try p.scalarResult(body, value.toRef());

@@ -121,6 +121,63 @@ test "a sibling constant catches a fallible record constructor before passing th
     , "start", 42);
 }
 
+test "a caught sibling constructor supplies a method receiver across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn make(n: u8) error{Empty}!Item {
+        \\        if (n == 0) return error.Empty;
+        \\        return .{ .n = n };
+        \\    }
+        \\    fn add(self: Item, other: Item) u8 { return self.n + other.n; }
+        \\};
+        \\const Store = struct {
+        \\    const base = Item.make(
+    ;
+    const tail =
+        \\) catch unreachable;
+        \\    fn read(item: Input) u8 { return base.add(item); }
+        \\};
+        \\export fn start() u8 { return Store.read(.{ .n = 5 }); }
+        \\const Input =
+    ;
+    try tests.checkSource(&s, head ++ "37" ++ tail ++ " Item;", "start", 42);
+    try tests.checkSource(&s, head ++ "12" ++ tail ++ " Item;", "start", 17);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "12" ++ tail ++ " struct { n: u8 };", "start"));
+}
+
+test "a caught sibling constructor keeps an imported factory's type option" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Store = struct {
+        \\    const Item = @import("item.zig").Item;
+        \\    const base = Item.make(37) catch unreachable;
+        \\    fn read() u8 { return base.read(); }
+        \\};
+        \\export fn start() u8 { return Store.read(); }
+        },
+        .{ .path = "item.zig", .bytes =
+        \\const Options = struct { Schema: type };
+        \\const Row = struct { pub const offset = 5; };
+        \\pub const Item = Box(.{ .Schema = Row });
+        \\fn Box(comptime opts: Options) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub fn make(n: u8) error{Empty}!@This() {
+        \\            if (n == 0) return error.Empty;
+        \\            return .{ .n = n };
+        \\        }
+        \\        pub fn read(self: @This()) u8 { return self.n + opts.Schema.offset; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "error union result field factory takes a literal and a sibling integer bound" {
     var s = Session.init(gpa);
     defer s.deinit();
