@@ -11,6 +11,25 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic switch results carry floating builtin operand types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn transform(x: anytype) @TypeOf(x) {
+        \\    return switch (@typeInfo(@TypeOf(x))) {
+        \\        .comptime_float, .float => @log2(x),
+        \\        .int => @floor(42.75),
+        \\        else => @compileError("unexpected input"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (transform(@as(f32, 8)) != 3) return 1;
+        \\    if (transform(@as(f128, 0.25)) != -2) return 2;
+        \\    return transform(@as(u8, 0));
+        \\}
+    , "start", 42);
+}
+
 test "array assignment checks the call result length before copying" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -1439,7 +1439,8 @@ const Reader = struct {
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
-                    .restore_err_ret_index, .int_from_error => {},
+                    .restore_err_ret_index, .int_from_error, .float_op_result_ty, .round_op_ty => {},
+                    .round_op => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
                     .select => if (!r.suppliesResult(i, body[next], value) and !r.selectResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
                     .closure_get, .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
