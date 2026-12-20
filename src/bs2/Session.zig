@@ -2028,7 +2028,7 @@ pub fn cancel(s: *Session) void {
 }
 
 fn saveFailure(s: *Session, sema: *const Sema, err: anyerror) !void {
-    if (sema.failureDiagnostic(err)) |d| {
+    if (try sema.failureDiagnostic(err)) |d| {
         return s.saveDiagnostic(d);
     } else if (sema.reason) |reason| {
         try s.saveDiagnostic(.at((sema.error_file orelse sema.file).path, sema.location, reason));
@@ -2064,7 +2064,7 @@ fn collectFailure(s: *Session, sema: *const Sema, err: anyerror) !bool {
         sema.files.missing = null;
         return false;
     }
-    const d = sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
+    const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
     // Several declarations can fail at the same site in a shared dependency.
     var i: usize = 0;
     while (s.diagnosticAt(i)) |previous| : (i += 1) {

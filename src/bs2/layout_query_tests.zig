@@ -5,6 +5,20 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "layout loop diagnostics follow field edits and ignore unused declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Unused = struct { x: Unused };\nconst A = struct {\n    a: ";
+    const tail = ",\n};\nexport fn start() usize { return @sizeOf(A); }";
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "A" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("type 'root.A' depends on itself for field declared here", d.reason.lowering);
+    try testing.expectEqual(3, d.location.line);
+    try testing.expectEqual(8, d.location.column);
+    try tests.checkSource(&s, head ++ "?*A" ++ tail, "start", 8);
+    try testing.expect(s.diagnostic == null);
+}
+
 test "extern layout diagnoses the field type before computing its storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

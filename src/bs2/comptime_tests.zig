@@ -3328,7 +3328,7 @@ test "inferred integer repeats and calls spend the same quota in source order" {
         var sema = Sema.init(a, a, &files, start, &evaluation);
         if (spent > limit) {
             try testing.expectError(error.BranchQuotaExceeded, sema.analyze(null));
-            try testing.expectEqual(limit, sema.failureDiagnostic(error.BranchQuotaExceeded).?.reason.branch_quota);
+            try testing.expectEqual(limit, (try sema.failureDiagnostic(error.BranchQuotaExceeded)).?.reason.branch_quota);
         } else {
             _ = try sema.analyze(null);
             try testing.expectEqual(limit - spent, evaluation.branches_left);

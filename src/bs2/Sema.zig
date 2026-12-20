@@ -2294,10 +2294,17 @@ fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index
     s.failed_expr = .{ .file = file, .node = if (lhs) tree.nodeData(node).node_and_node[0] else node };
 }
 
-pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
+const LayoutLoop = @import("LayoutLoop.zig");
+
+pub fn failureDiagnostic(s: *const Sema, err: anyerror) !?Diagnostic {
     if (s.diagnostic) |d| return d;
     if (err == error.OutOfMemory) return null;
     if (s.failed_expr) |expr| {
+        if (s.reason == null and LayoutLoop.candidate(err)) {
+            if (LayoutLoop.root(&expr.file.program, expr.node)) |name| {
+                if (try LayoutLoop.diagnose(s.evaluation.symbols, expr.file, name)) |d| return d;
+            }
+        }
         const tree = expr.file.program.tree;
         const reason: Reason = if (err == error.Uninitialized) .{ .lowering = "use of undefined value here causes illegal behavior" } else .{ .expression_failure = err };
         const node = if (err == error.Uninitialized and tree.nodeTag(expr.node) == .negation) tree.nodeData(expr.node).node else expr.node;
@@ -13667,6 +13674,8 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
         if (try base.sequence.fixedLen(outer) == 0 and base.sequence.sentinel == null) return error.IndexOutOfBounds;
         return;
     };
+    // A failed discard can blame `undefined` instead of the cast target.
+    var discarded_type: ?[]const u8 = null;
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and s.caller.decl.kind == .@"comptime") {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.operand == .undef) {
@@ -13677,11 +13686,18 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
                     if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), &params) != null) return;
                 } else if (try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty)) |owner| {
                     try s.validateExternFields(s.file, owner);
+                    if (s.caller.enclosing == null) discarded_type = try p.declName(ty);
                 }
             };
         }
     };
-    try s.bindLocalUse(ref, .discard);
+    s.bindLocalUse(ref, .discard) catch |err| {
+        if (discarded_type) |name| {
+            if (s.diagnostic == null and s.reason == null and LayoutLoop.candidate(err))
+                s.diagnostic = try LayoutLoop.diagnose(s.evaluation.symbols, s.file, name);
+        }
+        return err;
+    };
     if (s.locals.get(ref)) |value| {
         if (value == .error_literal or value == .captured_error or value == .error_identity or value == .fallible or value == .identity_union or value == .slice_success or value == .undef_union) return error.TypeMismatch;
     }
