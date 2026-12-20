@@ -9691,10 +9691,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     break :blk null;
                 } else (try components.take(ret.operand)).toIndex() orelse return unsupported;
                 if (s.return_packed) |ty| {
-                    if (ty.* != .record or (result != .error_scalar and result.scalar != .integer)) return error.TypeMismatch;
+                    if (ty.* != .record or (result != .error_scalar and result != .wide and result.scalar != .integer)) return error.TypeMismatch;
                     const value = try s.packedInput(ty.record, if (validation) |v| v.toRef() else store.?.rhs, &components, depth + 1, null);
                     if (components.values.count() != 0) return unsupported;
-                    try s.endReturn(if (result == .error_scalar) try s.successWord(s.return_ptr, value, byte) else value);
+                    try s.returnPacked(result, value);
                     return true;
                 }
                 if (s.return_union != null or s.return_aggregate != null or s.folded_record_owner != null) {
@@ -22250,9 +22250,11 @@ pub const NamedParams = struct {
         if (value == .record) return if (optional) .{ .optional_record = value.record } else .{ .record = value.record };
         if (value == .array and !optional) return .{ .array = .fixed(value.array) };
         if (value == .vector_array and wrapper == .plain) return .{ .array = .{ .elem = value.vector_array.element(), .len = value.vector_array.len } };
-        if (value == .packed_type and (wrapper == .plain or wrapper == .fallible or optional) and value.packed_type.carrier.bits() <= 64) {
+        if (value == .packed_type and (wrapper == .plain or wrapper == .fallible or optional)) {
             const ty = value.packed_type;
+            if (ty.carrier.bits() > 64 and (wrapper != .plain or !ty.carrier.isWordPair())) return error.UnsupportedSignature;
             params.packed_result = .{ .record = ty };
+            if (ty.carrier.isWordPair()) return .{ .wide = ty.carrier };
             if (wrapper == .fallible) return params.falliblePackedResult(null);
             if (optional) return .{ .scalar = .{ .optional = .{ .integer = ty.carrier } } };
             return .{ .scalar = .{ .integer = ty.carrier } };
@@ -35022,7 +35024,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         const ty = try s.namedUnion(s.files.by_path.get(src.ty.file).?, src.ty.inst);
         value = try s.unionCopy(try s.taggedSlot(ty, src));
     }
-    if (value == .packed_value or value == .union_value or value == .union_slot) {
+    if (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot) {
         try s.bindMutableAggregate(dest, value);
         return null;
     }
@@ -64939,6 +64941,16 @@ fn returnWideOptional(s: *Sema, opt: Local.Optional) !void {
     return s.endReturn(opt.ref);
 }
 
+fn returnPacked(s: *Sema, result: Program.Result, bits: ir.Ref) !void {
+    if (result == .wide) return s.returnPair((try s.loadWide(bits, result.wide)).wide);
+    return s.endReturn(if (result == .error_scalar) try s.successWord(s.return_ptr, bits, byte) else bits);
+}
+
+fn returnPair(s: *Sema, value: Wide) !void {
+    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = value.hi } } });
+    return s.endReturn(value.lo);
+}
+
 fn endReturn(s: *Sema, result: ir.Ref) !void {
     // Bare errors have no success case. In particular, anyerror can be a
     // symbol address whose low byte is zero.
@@ -68320,7 +68332,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             return s.endReturn(try s.optionalOperand(payload, value));
         }
         const bits = try s.packedInput(ty.record, ref, null, depth + 1, null);
-        return s.endReturn(if (result == .error_scalar) try s.successWord(s.return_ptr, bits, byte) else bits);
+        return s.returnPacked(result, bits);
     }
     if (s.return_enum) |ty| {
         const payload = if (result == .error_scalar) result.error_scalar.payload else result.scalar;
@@ -68617,8 +68629,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             try s.storePair(s.return_ptr.?, 0, value.lo, value.hi);
             return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
         }
-        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = value.hi } } });
-        return s.endReturn(value.lo);
+        return s.returnPair(value);
     }
     if (result.arrayPayload()) |array| {
         if (result == .error_array and result.error_array.wrapper == .optional_union and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
@@ -75417,6 +75428,10 @@ const CallResult = union(enum) {
     function: *const Program.Argument.Callback,
 
     fn packedResult(s: *Sema, ty: PackedParam, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
+        if (result == .wide) {
+            const pair = try s.wideResult(.{ .ty = result, .value = ref, .result_ptr = ptr });
+            return .{ .inline_packed = ty.local((try s.stackWide(pair.wide)).ptr) };
+        }
         if (result.scalar != .optional) return .{ .inline_packed = ty.local(ref) };
         return .{ .inline_packed = .{ .optional_packed = .{
             .ty = ty.record,

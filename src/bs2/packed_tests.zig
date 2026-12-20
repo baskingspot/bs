@@ -2292,6 +2292,21 @@ test "packed methods borrow initialized storage and update a split float in plac
     try tests.checkSource(&s, prefix ++ "p.high = 3.0;" ++ call, "probe", 0x40800000);
 }
 
+test "wide packed returns keep their nominal type and both ends across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Leaf = packed struct { a: u32, b: u32, c: u32, d: u32 };
+        \\const Other = packed struct { a: u32, b: u32, c: u32, d: u32 };
+        \\fn make(x: u32, y: u32) Leaf { return .{ .a = x, .b = 2, .c = 3, .d = y }; }
+        \\export fn start() u8 {
+        \\    var leaf = make(11, 23);
+        \\    const n = leaf.a + leaf.d;
+    ;
+    try tests.checkSource(&s, head ++ "leaf = make(6, 2); return @intCast(n + leaf.a + leaf.d); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "leaf = Other{ .a=1, .b=2, .c=3, .d=4 }; return @intCast(n + leaf.a); }", "start"));
+}
+
 test "wide packed defaults and copied payloads survive neighboring writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
