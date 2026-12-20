@@ -3887,6 +3887,19 @@ test "runtime error decoders accept names from later lazy imports" {
     }
 }
 
+test "errorFromInt sees only errors introduced before the conversion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const E = error{A,B}; comptime { ";
+    const tail = "var x: u16 = 2; var y = @errorFromInt(x); _ = .{&x,&y}; } export fn start() u8 { return 42; }";
+    try tests.checkSource(&s, head ++ "_ = E; " ++ tail, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ tail, "start"));
+    try testing.expectEqualStrings("integer value '2' represents no error", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(std.mem.find(u8, head ++ tail, "(x)").? + 2, s.diagnostic.?.location.column);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "_ = @intFromError(error.A); _ = @intFromError(error.A); " ++ tail, "start"));
+    try testing.expectEqualStrings("integer value '2' represents no error", s.diagnostic.?.reason.lowering);
+}
+
 test "errorFromInt rejects zero and unassigned codes" {
     var s = Session.init(gpa);
     defer s.deinit();

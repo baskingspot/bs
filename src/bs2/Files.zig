@@ -531,6 +531,7 @@ pub const Decl = struct {
 pub const Origin = struct {
     alias: ?Alias,
     trailing: usize,
+    missing_builtin: ?[]const u8 = null,
     failed_decl: ?struct { file: *const File, index: usize } = null,
 
     pub const empty: Origin = .{ .alias = null, .trailing = 0 };
@@ -1016,6 +1017,18 @@ pub const MemberType = struct {
     }
 };
 
+/// The compiler uses the same pinned Zig release. Only the public names
+/// are shared, never host values. Test builds add a declaration; Linux
+/// never gets the WASI execution model.
+pub fn builtinDecl(files: *const Files, name: []const u8) bool {
+    if (std.mem.eql(u8, name, "test_functions")) return files.is_test;
+    if (std.mem.eql(u8, name, "wasi_exec_model")) return false;
+    for (@typeInfo(@import("builtin")).@"struct".decl_names) |decl| {
+        if (std.mem.eql(u8, name, decl)) return true;
+    }
+    return false;
+}
+
 /// Follow a reflected type without demanding its layout. An alias starts
 /// in its declaring scope. A qualified name cannot fall back to the file.
 pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !MemberType {
@@ -1034,7 +1047,9 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
         const p = &file.program;
         var baseline: Ast.Node.Index = .root;
         const ref = switch (start) {
-            .import => blk: {
+            .import => |literal| blk: {
+                // Generated builtin values have no nominal source container.
+                if (std.mem.eql(u8, literal, "builtin")) return error.ExpectedNamespace;
                 var imported: Origin = .empty;
                 const ns = (try files.bind(.alias, scratch, file, .init(start, &.{}), reached, &imported)).?;
                 file = files.by_path.values()[ns.file];
@@ -1134,6 +1149,11 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
     var type_end: ?usize = null;
     aliases: for (0..64) |_| switch (start) {
         .import => |literal| {
+            if (kind == .projection and rest < fields.len and std.mem.eql(u8, literal, "builtin") and !files.builtinDecl(fields[rest])) {
+                origin.* = origins[rest];
+                origin.missing_builtin = fields[rest];
+                return error.MissingMember;
+            }
             scope = null;
             const path = if (std.mem.eql(u8, literal, "std"))
                 import_path.std_prefix ++ "std.zig"

@@ -722,6 +722,10 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 var diagnostic = failure.diagnostic;
                 const message: ?[]const u8 = switch (failure.message) {
                     .reached, .assembly => null,
+                    .invalid_error_code => |code| blk: {
+                        diagnostic.reason = .{ .lowering = try ctx.scratch.print("integer value '{d}' represents no error", .{slots[code]}) };
+                        break :blk null;
+                    },
                     .unexpected_error => |caught| blk: {
                         const actual = try statusName(caught.errors, slots[caught.status]) orelse
                             try graph.caughtName(&fold, &frame.body.values[caught.status]) orelse break :blk null;

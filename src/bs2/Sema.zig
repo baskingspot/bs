@@ -2876,7 +2876,7 @@ pub const ErrorReturn = struct {
 const UnexpectedError = struct { status: ir.Ref, errors: ?Program.ErrorSet };
 
 pub const DeferredError = struct {
-    const Message = union(enum) { reached, unexpected_error: UnexpectedError, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
+    const Message = union(enum) { reached, unexpected_error: UnexpectedError, invalid_error_code: ir.Ref, assembly, literal, computed, invalid_type, capture: CapturedError, bytes: struct { ptr: ir.Ref, len: u32 }, union_access: UnionAccess, sentinel: SentinelAccess };
 
     block: usize,
     diagnostic: Diagnostic,
@@ -10267,6 +10267,10 @@ fn invalidMemberType(s: *Sema, node: Ast.Node.Index, kind: aggregate.Query.Kind,
 
 fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: aggregate.Query, walk: *ScalarWalk, params: ?*const [2]Ast.Node.Index, depth: u32) !FieldResult {
     const expr = if (params) |nodes| nodes[0] else null;
+    if (path) |target| if (target.fields.len == 0 and file.program.builtinNamespace(target.start)) {
+        if (query.kind == .declaration) return .{ .present = s.files.builtinDecl(query.name) };
+        if (query.kind == .field) return .{ .present = false };
+    };
     var origin: Files.Origin = .empty;
     const def: Files.MemberType = if (path) |target| s.files.memberType(s.arena, file, walk.container, target, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
@@ -12666,7 +12670,8 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
     }
     var origin: Files.Origin = .empty;
     return s.files.bindScoped(.projection, s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
-        error.PrivateFunction, error.MissingMember, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
+        error.MissingMember => return if (origin.missing_builtin != null) s.missingBuiltin(file, expr, origin) else s.pathFailure(error.MissingMember, file, expr, origin),
+        error.PrivateFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     };
 }
@@ -24206,6 +24211,7 @@ fn bindRootContainer(s: *Sema, index: usize, ref: Inst.Ref, ty: Local) !void {
 fn namedErrorSet(s: *Sema, path: names.Path) !error_sets.Set {
     const set = try s.importSet(s.file, path, null, s.next_order, null);
     s.next_order += 1;
+    try s.registerErrors(set);
     return set;
 }
 
@@ -24276,6 +24282,8 @@ fn errorMember(s: *Sema, set: error_sets.Set, name: []const u8) !Local {
         s.reason = .{ .lowering = try s.evaluation.scratch.print("no error named '{s}' in '{s}'", .{ name, try s.errorSetName(set) }) };
         return err;
     };
+    try s.registerErrors(set);
+    if (set.members == null and s.caller.decl.kind == .@"comptime") try s.files.codes.add(s.evaluation.symbols, name);
     return .{ .error_literal = value };
 }
 
@@ -26780,8 +26788,16 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             return .{ .type_info = ty };
         },
         .enum_literal => return .{ .enum_literal = p.data(i).str_tok.get(p.zir) },
-        .error_value => return .{ .error_literal = .{ .name = p.data(i).str_tok.get(p.zir) } },
-        .error_set_decl => return .{ .error_set = (try Program.ErrorSet.literal(p, i)).explicit() },
+        .error_value => {
+            const name = p.data(i).str_tok.get(p.zir);
+            if (s.caller.decl.kind == .@"comptime") try s.files.codes.add(s.evaluation.symbols, name);
+            return .{ .error_literal = .{ .name = name } };
+        },
+        .error_set_decl => {
+            const set = (try Program.ErrorSet.literal(p, i)).explicit();
+            try s.registerErrors(set);
+            return .{ .error_set = set };
+        },
         .error_union_type => {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const set: Local = blk: {
@@ -27766,8 +27782,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             }
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
             if (opcode == .error_from_int) {
-                const operand = p.zir.extraData(Inst.UnNode, p.data(i).extended.operand).data.operand;
-                return s.errorFromInt(try s.expression(operand, depth + 1, null));
+                const arg = p.zir.extraData(Inst.UnNode, p.data(i).extended.operand).data;
+                return s.errorFromInt(try s.expression(arg.operand, depth + 1, null), arg.node);
             }
             if (opcode == .error_cast) {
                 const cast = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
@@ -30784,6 +30800,19 @@ fn errorCodes(s: *Sema) !*const error_flow.Codes {
     return s.files.errorCodes(s.evaluation.symbols);
 }
 
+fn registerErrors(s: *Sema, set: error_sets.Set) !void {
+    if (s.caller.decl.kind != .@"comptime") return;
+    for (set.members orelse return) |name| try s.files.codes.add(s.evaluation.symbols, name);
+}
+
+// File checks always run, even on replay. They can establish the prefix of
+// the global table in analysis order. Reusable runtime bodies must instead
+// see the same mapping whether their predecessors were lowered or replayed.
+fn availableErrors(s: *Sema) !*const error_flow.Codes {
+    if (s.caller.decl.kind == .@"comptime") return &s.files.codes;
+    return s.errorCodes();
+}
+
 fn intFromError(s: *Sema, value: Local) !Operand {
     const known = switch (value) {
         .error_literal => |v| v.name,
@@ -30791,7 +30820,8 @@ fn intFromError(s: *Sema, value: Local) !Operand {
         else => null,
     };
     if (known) |name| {
-        const code = try (try s.errorCodes()).encode(name);
+        if (s.caller.decl.kind == .@"comptime") try s.files.codes.add(s.evaluation.symbols, name);
+        const code = try (try s.availableErrors()).encode(name);
         return .typed(error_int, try s.coerce(.{ .literal = code }, error_int));
     }
     return .typed(error_int, try s.intCast(try s.errorOffset(value), error_int, false));
@@ -30800,28 +30830,38 @@ fn intFromError(s: *Sema, value: Local) !Operand {
 fn errorOffset(s: *Sema, value: Local) !Operand {
     // Runtime addresses are relocated on replay. A comptime call can
     // instead embed their difference in the caller's machine code.
-    if (s.evaluation.depth != 0) _ = try s.errorCodes();
+    if (s.evaluation.depth != 0) _ = try s.availableErrors();
     const address = try s.errorIdentity(value);
     const base = try s.dataAddress(s.inlineData(.error_base));
     return s.binaryRefs(.sub_wrap, usize_type, address, base, null, null);
 }
 
-fn errorFromInt(s: *Sema, input: Operand) !Local {
+fn errorFromInt(s: *Sema, input: Operand, node: Ast.Node.Offset) !Local {
     const code = try s.coerce(input, error_int);
     if (s.knownInt(input)) |n| {
-        const name = (try s.errorCodes()).decode(@intCast(n)) orelse return error.ReachedUnreachable;
+        const name = (try s.availableErrors()).decode(@intCast(n)) orelse {
+            try s.enumDiagnostic(s.builtinArg(node, 0), "integer value '{d}' represents no error", .{n});
+            return error.ReachedUnreachable;
+        };
         return .{ .error_literal = .{ .name = name, .ty = .all } };
     }
     // A later lazy import can introduce more names. Runtime decoding must
     // use the completed table, even when this function was reused.
     const base = try s.dataAddress(s.inlineData(.error_base));
     const limit = if (s.evaluation.depth != 0)
-        try s.coerce(.{ .literal = (try s.errorCodes()).names.count() }, error_int)
+        try s.coerce(.{ .literal = (try s.availableErrors()).names.count() }, error_int)
     else
         try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = base, .offset = 0 } } });
     // Subtract in u16 so zero wraps past even the largest legal index.
     const index = try s.binary(.sub_wrap, error_int, .typed(error_int, code), .{ .literal = 1 });
     const invalid = try s.runtimeCompare(.gte, index.value.ref, limit, error_int);
+    if (s.evaluation.depth != 0 and s.query_depth == 0) {
+        try s.failures.append(s.arena, .{
+            .block = s.blocks.items.len,
+            .diagnostic = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(s.builtinArg(node, 0)), .{ .expression_failure = error.ReachedUnreachable }),
+            .message = .{ .invalid_error_code = code },
+        });
+    }
     try s.endTrap();
     try s.beginElse(invalid.runtime);
     const address = try s.binary(.add_wrap, usize_type, .typed(usize_type, base), .typed(error_int, code));
@@ -32922,6 +32962,12 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         return null;
     }
     if (value == .undef) return .{ .ty = try value.undef.scalar(), .ref = null };
+    if (value == .error_identity or (value == .error_literal and value.error_literal.ty != null and value.error_literal.ty.?.members == null)) {
+        const slot = try s.arena.create(ErrorLocal);
+        slot.* = .{ .ty = .{ .bare_error = null } };
+        try s.variables.put(s.arena, dest, .{ .ty = .{ .integer = usize_type }, .error_type = slot, .ref = try s.errorIdentity(value) });
+        return null;
+    }
     if (value == .error_literal or value == .captured_error) {
         const codes = try s.arena.create(ErrorNames);
         codes.* = .empty;
@@ -68599,20 +68645,37 @@ pub fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason)
     };
 }
 
-fn pathFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) LookupError {
-    if (origin.alias) |alias| {
-        const owner = &alias.file.program;
-        const init_node = owner.tree.fullVarDecl(alias.node).?.ast.init_node.unwrap().?;
-        return s.lookupFailure(err, alias.file, init_node, origin.trailing);
-    }
-    return s.lookupFailure(err, file, expr orelse return err, origin.trailing);
+fn missingBuiltin(s: *Sema, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) anyerror {
+    const owner, const node = pathSite(file, expr, origin) orelse return error.MissingMember;
+    const tree = owner.program.tree;
+    const name = origin.missing_builtin.?;
+    const private = std.mem.eql(u8, name, "std");
+    const message = if (private) "'std' is not marked 'pub'" else try s.evaluation.scratch.print("root source file struct 'builtin' has no member named '{s}'", .{name});
+    s.report(owner, tree.tokenToSpan(tree.nodeMainToken(node)), .{ .lowering = message });
+    const note = try s.evaluation.scratch.alloc(Diagnostic.Note, 1);
+    note[0] = .{
+        .file = "builtin.zig",
+        .location = .{ .line = 1, .column = 1 },
+        .span = .{ .start = 0, .main = 0, .end = 0 },
+        .message = if (private) "declared here" else "struct declared here",
+    };
+    s.diagnostic.?.notes = note;
+    return error.MissingMember;
 }
 
-fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.Node.Index, trailing: usize) LookupError {
-    const p = &file.program;
-    const tree = &p.tree;
-    var node = expr;
-    var skip = trailing;
+fn pathFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) LookupError {
+    const owner, const node = pathSite(file, expr, origin) orelse return err;
+    const tree = owner.program.tree;
+    const token = if (tree.nodeTag(node) == .field_access) tree.nodeData(node).node_and_token[1] else tree.nodeMainToken(node);
+    s.report(owner, tree.tokenToSpan(token), .{ .lookup = .{ .err = err, .name = tree.tokenSlice(token) } });
+    return err;
+}
+
+fn pathSite(file: *const Files.File, expr: ?Ast.Node.Index, origin: Files.Origin) ?struct { *const Files.File, Ast.Node.Index } {
+    const owner = if (origin.alias) |alias| alias.file else file;
+    const tree = owner.program.tree;
+    var node = if (origin.alias) |alias| tree.fullVarDecl(alias.node).?.ast.init_node.unwrap().? else expr orelse return null;
+    var skip = origin.trailing;
     while (true) {
         while (true) switch (tree.nodeTag(node)) {
             .grouped_expression => node = tree.nodeData(node).node_and_token[0],
@@ -68623,9 +68686,7 @@ fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.
         node = tree.nodeData(node).node_and_token[0];
         skip -= 1;
     }
-    const token = if (tree.nodeTag(node) == .field_access) tree.nodeData(node).node_and_token[1] else tree.nodeMainToken(node);
-    s.report(file, tree.tokenToSpan(token), .{ .lookup = .{ .err = err, .name = tree.tokenSlice(token) } });
-    return err;
+    return .{ owner, node };
 }
 
 const isTupleDecl = Program.isTupleDecl;

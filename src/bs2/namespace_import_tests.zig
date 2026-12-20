@@ -20,6 +20,25 @@ fn rowSource(comptime skip: u8) [:0]const u8 {
     , .{skip});
 }
 
+test "builtin membership distinguishes public declarations from fields and missing names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const b = @import(\"builtin\"); const x = b";
+    const tail =
+        \\; export fn start() usize {
+        \\    if (!@hasDecl(b, "link_libcpp") or @hasField(b, "mode")) return 2;
+        \\    if (@hasDecl(b, "std") or @hasDecl(b, "test_functions")) return 3;
+        \\    return @sizeOf(@TypeOf(x));
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".is_test" ++ tail, "start", 1);
+    try testing.expectError(error.MissingMember, s.begin(head ++ ".unknown" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(head.len + 1, d.location.column);
+    try testing.expectEqualStrings("root source file struct 'builtin' has no member named 'unknown'", d.reason.lowering);
+    try testing.expectEqualStrings("struct declared here", d.notes[0].message);
+}
+
 test "nested imported factory alias retains the method selector" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
