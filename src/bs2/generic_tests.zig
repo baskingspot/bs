@@ -2838,6 +2838,59 @@ test "factory captures the selected local struct across edits" {
     try tests.checkSource(&s, head ++ "true); const shelf: S = .{}; return @intFromEnum(shelf.state.mode); }", "start", 1);
 }
 
+test "factory method returns its captured array through an early return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slot(T: type) type {
+        \\    return struct {
+        \\        pending: ?*anyopaque,
+        \\        result: T,
+        \\        fn get(f: *@This()) T {
+        \\            const p = f.pending orelse return f.result;
+        \\            _ = p;
+        \\            return f.result;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var f: Slot([32]u8) = .{ .pending = null, .result = @splat(5) };
+        \\    f.result[31] = 37;
+        \\    const a = f.get();
+        \\    return a[0] + a[31];
+        \\}
+    , "start", 42);
+}
+
+test "local callback casts erased storage to its captured result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const callback =
+        \\fn run(function: anytype, out: *B) void {
+        \\    const Result = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+        \\    const S = struct {
+        \\        fn start(result: *anyopaque) void {
+        \\            const ptr: *Result = @ptrCast(@alignCast(result));
+        \\            ptr.* = @call(.auto, function, .{});
+        \\        }
+        \\    };
+        \\    S.start(@ptrCast(out));
+        \\}
+        \\export fn start() u8 {
+        \\    var a: B = undefined;
+        \\    run(make, &a);
+        \\    return a
+    ;
+    try tests.checkSource(&s,
+        \\const B = [32]u8;
+        \\fn make() B { return @splat(5); }
+    ++ callback ++ "[31]; }", "start", 5);
+    try tests.checkSource(&s,
+        \\const B = struct { x: [32]u8 align(32) };
+        \\fn make() B { return .{ .x = @splat(7) }; }
+    ++ callback ++ ".x[31]; }", "start", 7);
+}
+
 test "factory captured array type keeps its default across independent edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -8944,6 +8997,25 @@ test "generic many pointer casts preserve the result record and require its alig
         \\const Other = extern struct { a: usize, b: usize };
         \\fn difference(p: *Other) usize { return p.b - p.a; }
     , "start"));
+}
+
+test "comptime alignment follows a reflected result through an inline parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const B = struct { x: [64]u8 align(";
+    const tail =
+        \\) };
+        \\fn make() B { return .{ .x = @splat(5) }; }
+        \\fn bytes(n: usize) usize { return n; }
+        \\inline fn alignment(comptime T: type) usize { return comptime bytes(@alignOf(T)); }
+        \\fn run(function: anytype) usize {
+        \\    const Result = @typeInfo(@TypeOf(function)).@"fn".return_type.?;
+        \\    return alignment(Result);
+        \\}
+        \\export fn start() usize { return run(make); }
+    ;
+    try tests.checkSource(&s, head ++ "64" ++ tail, "start", 64);
+    try tests.checkSource(&s, head ++ "32" ++ tail, "start", 32);
 }
 
 test "comptime alignment takes a file or nested record's own type" {

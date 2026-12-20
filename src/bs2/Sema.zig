@@ -13405,10 +13405,10 @@ const LayoutQuery = struct {
         }
         if (q.scalar == null) if (ref.toIndex()) |i| {
             if (error_flow.isCall(p.tag(i))) try q.sema.bindLocal(ref);
-            if (q.sema.locals.get(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
+            if (try q.sema.findLocal(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
                 if (error_flow.isCall(p.tag(i))) if (try q.sema.localRecord(operand)) |record| return q.recordLayout(record);
                 const t = local.struct_type.declared;
-                if (t.schema().layout == .@"extern" and t.schema().captures.len == 0) {
+                if (t.schema().layout != .@"packed" and t.schema().captures.len == 0) {
                     const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(t.file.path).?, t.inst, null);
                     return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
                 }
@@ -22821,6 +22821,10 @@ pub const NamedParams = struct {
             const p = &params.file.program;
             if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| captured: {
                 const arg = factory.capture(p, slot) catch break :captured;
+                if (arg == .type_arg and arg.type_arg == .array) {
+                    const a = arg.type_arg.array;
+                    return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+                }
                 if (arg == .explicit_error_integer) {
                     const i = arg.explicit_error_integer;
                     return Program.Result.errorScalar(.{ .integer = i.payload }, i.errors);
@@ -30752,7 +30756,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                             return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                     };
                     if (!ptr.flags.align_cast or ptr.flags.const_cast) return error.UnsupportedExpression;
-                    return s.contextCast(i, ptr.dest, source);
+                    return s.contextCast(i, ptr, source);
                 }
                 if (try types.singlePointer(ptr.dest, depth)) |one| {
                     if (source == .literal_view) {
@@ -77806,7 +77810,8 @@ fn pointeeAlignment(s: *Sema, elem: Program.Element) !usize {
     return s.recordAlignment(elem.incomplete orelse return error.UnsupportedSignature);
 }
 
-fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
+fn contextCast(s: *Sema, i: Inst.Index, cast: PointerCast, obj: Local) !Local {
+    const dest = cast.dest;
     const p = &s.file.program;
     const ctx = obj.incomplete_pointer;
     if (ctx.optional) return error.TypeMismatch;
@@ -77838,6 +77843,14 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         const child = (try p.typeOperand(ptr.elem)).toIndex() orelse break :captured;
         const slot = Program.generic.captureSlot(p.zir, child) orelse break :captured;
         const arg = try factory.capture(p, slot);
+        if (arg == .type_arg and arg.type_arg == .array) {
+            const target = try pointer.Reflection.init(arg.type_arg, .one, .{
+                .is_const = ptr.passing == .read_only,
+                .is_volatile = false,
+                .allow_zero = false,
+            }, null);
+            return cast.single(s, i.toRef(), obj, target.runtimeType().?);
+        }
         if (arg == .type_arg and arg.type_arg.is(.void_type)) return .{ .field_address = .{
             .elem = .{ .scalar = .void_value },
             .ptr = ctx.ptr,
@@ -86191,6 +86204,8 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
         const r = value.struct_type.record;
         if (r.symbol) |symbol| return .{ .record_type = .{ .record = r.ty, .symbol = symbol } };
     }
+    if (value == .struct_type and value.struct_type == .declared and value.struct_type.declared.schema().captures.len == 0)
+        return .{ .inline_struct = value.struct_type };
     if (value == .namespace_ref) {
         const path = try s.importPath(value.namespace_ref) orelse return .fixed;
         const bound = try s.recordFromPath(path) orelse return .fixed;
