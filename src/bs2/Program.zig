@@ -8210,6 +8210,10 @@ pub const Signature = struct {
             if (!expected.same(actual.result)) return error.TypeMismatch;
             return;
         };
+        if (try p.callbackRecord(info.ret_ty_ref, resolver, null)) |record| {
+            if (actual.result != .record or !actual.result.record.sameType(record)) return error.TypeMismatch;
+            return;
+        }
         const ret = try proto.result(zir);
         const expected: Result = if (ret == .ref and ret.ref == .noreturn_type) .never else if (sig.isVoid(ret)) .plain_void else .{ .scalar = try p.resolveType(ret, sig) };
         if (!std.meta.eql(expected, actual.result)) return error.TypeMismatch;

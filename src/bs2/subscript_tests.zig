@@ -5706,6 +5706,41 @@ test "descriptor pointers cannot widen access or publish foreign storage" {
     , "main"));
 }
 
+test "mapping a named record through a comptime function parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct {
+        \\    value: u32,
+        \\    fn bump(c: Cell) Cell { return .{ .value = c.value + 3 }; }
+        \\};
+        \\fn Batch(comptime n: usize) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: [n]Cell,
+        \\        fn map(b: Self, comptime op: fn (Cell) Cell) Self {
+        \\            var result: Self = undefined;
+        \\            inline for (0..n) |i| result.items[i] = op(b.items[i]);
+        \\            return result;
+        \\        }
+        \\        fn update(b: Self) Self { return map(b, Cell.bump); }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const b = Batch(2){ .items = .{ .{ .value = 1 }, .{ .value = 6 } } };
+        \\    const result = b.update();
+        \\    return result.items[0].value * 10 + result.items[1].value;
+        \\}
+    , "start", 49);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Cell = struct { value: u32 };
+        \\const Other = struct { value: u32 };
+        \\fn wrong(c: Cell) Other { return .{ .value = c.value }; }
+        \\fn bind(comptime op: fn (Cell) Cell) u32 { _ = op; return 1; }
+        \\export fn start() u32 { return bind(wrong); }
+    , "start"));
+}
+
 test "slice callbacks read captured words after their slots change" {
     var s = Session.init(gpa);
     defer s.deinit();
