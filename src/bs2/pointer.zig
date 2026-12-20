@@ -242,13 +242,14 @@ pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst
     return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
-pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, enum { implicit, explicit, as_integer });
+const AddressUse = enum { implicit, explicit, field, as_integer };
+pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, AddressUse);
 
-// Only @intFromPtr(&p) needs the pointer binding's own address. Don't
-// spill p for ordinary field projections, even when they follow that use.
-fn markRef(result: *Addresses, arena: Allocator, ref: Inst.Ref, as_integer: bool) !void {
+// Keep the strongest use. Borrowing a slice field needs the descriptor's
+// address, but borrowing an element only needs the backing array.
+fn markRef(result: *Addresses, arena: Allocator, ref: Inst.Ref, use: AddressUse) !void {
     const entry = try result.getOrPut(arena, ref);
-    if (as_integer) entry.value_ptr.* = .as_integer else if (!entry.found_existing or entry.value_ptr.* == .implicit) entry.value_ptr.* = .explicit;
+    if (!entry.found_existing or @backingInt(entry.value_ptr.*) < @backingInt(use)) entry.value_ptr.* = use;
 }
 
 /// AstGen uses the allocation itself for `&x`. Index its uses as a value
@@ -292,7 +293,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 const lhs = if (tag == .elem_ptr_node) zir.extraData(Inst.Bin, payload).data.lhs else zir.extraData(Inst.Field, payload).data.lhs;
                 const base = lhs.toIndex() orelse continue;
                 switch (tags[@backingInt(base)]) {
-                    .ref => try markRef(&result, arena, data[@backingInt(base)].un_tok.operand, false),
+                    .ref => try markRef(&result, arena, data[@backingInt(base)].un_tok.operand, if (tag == .field_ptr) .field else .explicit),
                     .make_ptr_const => try result.put(arena, lhs, .explicit),
                     else => {},
                 }
@@ -325,7 +326,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const ref = refs[pos];
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
-                .ref => try markRef(&result, arena, data[@backingInt(alloc)].un_tok.operand, tag == .int_from_ptr),
+                .ref => try markRef(&result, arena, data[@backingInt(alloc)].un_tok.operand, if (tag == .int_from_ptr) .as_integer else .explicit),
                 .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .make_ptr_const => try result.put(arena, ref, .explicit),
                 .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, .explicit),
                 .field_ptr => {

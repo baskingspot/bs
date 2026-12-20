@@ -10,6 +10,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic byte view borrows a slice parameter length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn view(p: anytype) *const [@sizeOf(usize)]u8 { return @ptrCast(@alignCast(p)); }
+        \\fn read(bytes: []const u8) u8 { return bytes[0] + bytes[1]; }
+        \\fn size(bytes: []const u8) u8 { return read(view(&bytes.len)); }
+        \\export fn start() u8 { return size("hello") + size("ab"); }
+    , "start", 7);
+    try tests.checkSource(&s,
+        \\fn shrink(p: anytype) void { p.* -= 1; }
+        \\export fn start() usize { var x: []const u8 = "abc"; shrink(&x.len); return x.len; }
+    , "start", 2);
+    inline for (.{ "*usize", "*const u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn take(p: " ++ ty ++ ") usize { return p.*; }\n" ++
+            \\fn size(bytes: []const u8) usize { return take(&bytes.len); }
+            \\export fn start() usize { return size("hello"); }
+        , "start"));
+    }
+}
+
 test "iterate an unaligned array pointer cast from const bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

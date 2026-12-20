@@ -18476,13 +18476,13 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
         try s.const_addresses.put(s.arena, ref, .{ .scalar = .{ .ptr = ptr, .ty = ty, .writable = false } });
         return;
     }
+    if ((use == .field or use == .as_integer) and s.evaluation.depth == 0 and local.* == .sequence and !local.sequence.array and !local.sequence.array_ptr) {
+        const slot = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+        try s.storePair(slot, 0, local.sequence.ptr, local.sequence.len);
+        try s.const_addresses.put(s.arena, ref, .{ .pointer_slot = slot });
+        return;
+    }
     if (use == .as_integer and s.evaluation.depth == 0) {
-        if (local.* == .sequence and !local.sequence.array and !local.sequence.array_ptr) {
-            const slot = try s.stackSpace(.{ .size = 16, .alignment = 8 });
-            try s.storePair(slot, 0, local.sequence.ptr, local.sequence.len);
-            try s.const_addresses.put(s.arena, ref, .{ .pointer_slot = slot });
-            return;
-        }
         const address: ?ir.Ref = switch (local.*) {
             .incomplete_pointer => |ptr| ptr.ptr,
             .record => |r| if (r.borrow != .none) r.ptr else null,
@@ -36818,6 +36818,16 @@ const SliceAddress = struct {
     alignment: ?std.mem.Alignment = null,
     part: enum { whole, ptr, len } = .whole,
 
+    fn lengthPointer(a: SliceAddress, s: *Sema) !Local {
+        assert(a.part == .len);
+        const slot = if (s.cursorAt(a.base)) |cursor| cursor.slot else blk: {
+            const addr = s.const_addresses.get(a.base) orelse return error.UnsupportedBody;
+            if (addr != .pointer_slot) return error.UnsupportedBody;
+            break :blk addr.pointer_slot;
+        };
+        return .{ .pointer = .{ .ptr = try s.fieldPtr(slot, 8), .ty = usize_type, .local_storage = true, .writable = a.writable } };
+    }
+
     fn load(a: SliceAddress, s: *Sema) !Local {
         if (a.part == .ptr) if (s.locals.get(a.base)) |base| if (base == .comptime_slice)
             return .{ .slice_ptr = base.comptime_slice.value.many(s) };
@@ -37883,8 +37893,7 @@ fn pointerSource(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
     if (s.pointerAt(ref)) |ptr| return .{ .pointer = ptr };
     if (s.sliceField(ref) orelse s.sliceAliasAddress(ref)) |addr| if (addr.part == .len) {
         if (s.file.program.tag(ref.toIndex().?) == .field_ptr_load) return error.TypeMismatch;
-        const cursor = s.cursorAt(addr.base) orelse return error.UnsupportedBody;
-        return .{ .pointer = .{ .ptr = try s.fieldPtr(cursor.slot, 8), .ty = usize_type, .local_storage = true, .writable = addr.writable } };
+        return addr.lengthPointer(s);
     };
     if (s.pointerLocal(ref)) |local| if (local.isC()) return local;
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .decl_ref) {
@@ -82708,6 +82717,8 @@ const ArgumentBinding = struct {
             frame.local.data = true;
             return named.inlineLocal(index, value);
         }
+        if (!param.is_comptime and value == .slice_address and value.slice_address.part == .len)
+            value = try value.slice_address.lengthPointer(s);
         if (!param.is_comptime and value == .slice_address and value.slice_address.part == .whole) {
             const addr = value.slice_address;
             const cursor = s.cursorAt(addr.base) orelse return error.UnsupportedSignature;
