@@ -12155,6 +12155,28 @@ test "inline iteration reads nested file tuple literals" {
     , "start", 54);
 }
 
+test "file tuple blocks concatenate flattened row splats and bounded slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const cases = blk: {
+        \\    const left: *const [3]u8 = &@splat('a');
+        \\    const rows: [3][2]u8 = @splat("bc".*);
+        \\    const flat: []const u8 = @ptrCast(&rows);
+        \\    break :blk .{ .{ null, left ++ "d" }, .{ error.No, flat ++ left[0..2] } };
+        \\};
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (cases) |pair| {
+        \\        const str = pair[1];
+        \\        n += str.len;
+        \\        if (str.len == 8) n += str[1];
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 111);
+}
+
 test "file comptime loops freeze concatenated strings for runtime iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

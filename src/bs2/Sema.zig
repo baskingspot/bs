@@ -3576,6 +3576,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 const ref = p.data(i).un_node.operand;
                 const init_node = local.ast.init_node.unwrap().?;
                 if (try s.bindComptimeFailure(ref)) continue;
+                if (s.comptime_argument) if (ref.toIndex()) |value| if (p.tag(value) == .as_node) {
+                    if (try s.immutableSplat(ref, depth)) |seq| {
+                        try s.bindConst(ref, .{ .sequence = seq });
+                        continue;
+                    }
+                };
                 if (tree.nodeTag(init_node) == .@"try") {
                     if (try s.lowerTry(init_node, ref.toIndex() orelse return error.UnsupportedBody, null, .payload)) return true;
                 } else if (isPacked(p, ref)) {
@@ -28637,7 +28643,7 @@ fn arrayViewBody(p: *const Program, body: []const Inst.Index, root: Inst.Index) 
     return true;
 }
 
-fn stringBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
+fn sequenceBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
     const p = &s.file.program;
     const decl = s.file.declaration(index);
     const node = p.data(root).pl_node.src_node.toAbsolute(decl.decl.src_node);
@@ -28645,29 +28651,46 @@ fn stringBlock(s: *Sema, index: usize, root: Inst.Index, depth: u32) !?Local {
     const nodes = p.tree.blockStatements(&buf, node) orelse return null;
     if (nodes.len < 2 or p.tree.nodeTag(nodes[nodes.len - 1]) != .@"break") return null;
     const body = p.blockBody(root);
-    const load = (p.result(body) catch return null).toIndex() orelse return null;
-    if (p.tag(load) != .load) return null;
-    const addr = p.data(load).un_node.operand;
-    const slot = addr.toIndex() orelse return null;
-    if (p.tag(slot) != .alloc_comptime_mut) return null;
-    const ptr = try pointer.decode(&p.zir, p.data(slot).un_node.operand) orelse return null;
-    const query: LayoutQuery = .{ .sema = s, .file = s.file };
-    if (ptr.passing != .slice or !(query.element(ptr.elem) catch return null).same(string_element)) return null;
+    const result = (p.result(body) catch return null).toIndex() orelse return null;
+    switch (p.tag(result)) {
+        .array_init_anon => for (body) |step| switch (p.tag(step)) {
+            .int, .str, .error_value, .array_type, .ptr_type, .validate_ref_ty, .elem_type, .splat_op_result_ty, .as_node, .splat, .coerce_ptr_elem_ty, .ref, .validate_const, .deref, .ptr_cast, .array_cat, .slice_end, .array_init_anon, .@"break" => {},
+            else => return null,
+        },
+        .load => {
+            const slot = p.data(result).un_node.operand.toIndex() orelse return null;
+            if (p.tag(slot) != .alloc_comptime_mut) return null;
+            const ptr = try pointer.decode(&p.zir, p.data(slot).un_node.operand) orelse return null;
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            if (ptr.passing != .slice or !(query.element(ptr.elem) catch return null).same(string_element)) return null;
+        },
+        else => return null,
+    }
     if (depth >= 64 or s.inline_depth >= 16) return error.ExpressionTooDeep;
     try p.checkDecl(decl.decl);
     try s.reads.append(s.arena, .declSource(p, index));
-    // Fold in the declaration's scope. Only the final descriptors survive;
-    // finishFold rejects runtime work and preserves the initializer's reads.
+    // Fold in the declaration's scope. Tuple members retain their static
+    // addresses; a mutable string list needs a fresh descriptor table.
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.inline_depth = s.inline_depth + 1;
     child.baseline = decl.decl.src_node;
     child.comptime_argument = true;
     child.resumeOutput(s);
     if (try child.wrapStatements(nodes[0 .. nodes.len - 1], body[0 .. body.len - 1], depth + 1)) return error.UnsupportedBody;
+    if (p.tag(result) == .array_init_anon) {
+        const value = try child.infer(result.toRef(), depth + 1, null);
+        for (child.values.items[s.values.items.len..]) |v| switch (v.kind) {
+            .constant, .data, .binary => {},
+            else => return error.RuntimeArgument,
+        };
+        s.resumeOutput(&child);
+        try s.reads.appendSlice(s.arena, child.reads.items);
+        return value;
+    }
     try child.finishFold(s, s.values.items.len);
     s.resumeOutput(&child);
     try s.reads.appendSlice(s.arena, child.reads.items);
-    const local = child.locals.get(addr) orelse return error.UnsupportedBody;
+    const local = child.locals.get(p.data(result).un_node.operand) orelse return error.UnsupportedBody;
     if (local != .comptime_strings) return error.UnsupportedBody;
     const strings = local.comptime_strings.value.items;
     var tree: LiteralTree = .{};
@@ -28690,7 +28713,7 @@ fn declaredSequence(s: *Sema, found: names.Binding, depth: u32) anyerror!?Local 
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
     const slice = arrayViewBody(p, body, root);
-    if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.stringBlock(found.file, root, depth);
+    if (found == .file and decl.type_body == null and body.len == 2 and p.tag(root) == .block) return s.sequenceBlock(found.file, root, depth);
     if (found == .sibling and !slice) return null;
     if (slice and decl.type_body != null) return null;
     if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(found.file, depth);
@@ -74622,7 +74645,7 @@ fn immutableRowSplat(s: *Sema, cast: Inst.As) !?Local {
 
 // A reference to a constant splat can use immutable storage, just like an
 // array literal. Never promote a named local or evaluate a runtime lane twice.
-fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
+fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Sequence {
     const p = &s.file.program;
     const base = referenceBase(p, arg);
     const i = base.toIndex() orelse return null;
@@ -74646,21 +74669,36 @@ fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
     const tag = p.tag(ty.toIndex() orelse return null);
     if (tag != .array_type and tag != .array_type_sentinel) return null;
     const lane = p.splatOperand(p.storeOperands(op).rhs);
-    if (s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
+    const row = if (lane.toIndex()) |load| blk: {
+        if (p.tag(load) != .deref) break :blk null;
+        const str = p.data(load).un_node.operand.toIndex() orelse return null;
+        if (p.tag(str) != .str) return null;
+        break :blk p.data(str).str.get(p.zir);
+    } else null;
+    if (row == null and s.staticInteger(lane) == null and p.tag(lane.toIndex() orelse return null) != .block_comptime) return null;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const a = try query.arraySpec(ty);
-    if (a.elem != .scalar or a.elem.scalar != .integer or a.len == 0) return null;
+    if (a.len == 0) return null;
     const stride = a.elem.layout().size;
     const layout = try a.elem.layout().array(try Program.Array.storageCount(a.len, a.sentinel));
-    if (stride == 0 or stride > 8 or layout.size > Comptime.max_values) return null;
-    const value = try s.scalarValue(a.elem.scalar, lane, depth + 1);
-    const fill = s.values.items[value].kind;
-    if (fill != .constant) return error.RuntimeArgument;
+    if (stride == 0 or layout.size > Comptime.max_values) return null;
+    var scalar: [8]u8 = undefined;
+    const pattern = if (row) |bytes| blk: {
+        if (a.elem != .row or a.sentinel != null or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte) or stride != bytes.len) return null;
+        break :blk bytes;
+    } else blk: {
+        if (a.elem != .scalar or a.elem.scalar != .integer or stride > 8) return null;
+        const value = try s.scalarValue(a.elem.scalar, lane, depth + 1);
+        const fill = s.values.items[value].kind;
+        if (fill != .constant) return error.RuntimeArgument;
+        constant_data.writeBits(scalar[0..stride], fill.constant);
+        break :blk scalar[0..stride];
+    };
     const bytes = try s.arena.alloc(u8, layout.size);
-    for (0..a.len) |j| constant_data.writeBits(bytes[j * stride ..][0..stride], fill.constant);
+    for (0..a.len) |j| @memcpy(bytes[j * stride ..][0..stride], pattern);
     if (a.sentinel) |end| constant_data.writeBits(bytes[a.len * stride ..], end);
     const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
-    return arrayAddress(.{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true, .sentinel = a.sentinel });
+    return .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true, .sentinel = a.sentinel };
 }
 
 fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) anyerror!Local {
@@ -74670,7 +74708,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (try s.guardPayload(block, s.body_result orelse return error.UnsupportedExpression, depth)) return error.UnsupportedBody;
     }
     const address = isAddress(p, i);
-    if (p.tag(i) == .ref and !s.locals.contains(arg)) if (try s.immutableSplat(arg, depth)) |value| return value;
+    if (p.tag(i) == .ref and !s.locals.contains(arg)) if (try s.immutableSplat(arg, depth)) |seq| return arrayAddress(seq);
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
         if (local == .tuple_ref and target.passing.isSlice()) return s.tupleSlice(arg, local.tuple_ref, target.elem);
