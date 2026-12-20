@@ -192,6 +192,33 @@ test "tagged union literal resolves a qualified enum in an anonymous payload" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "Other.b } }); }", "start"));
 }
 
+test "union slice elements preserve anonymous records with errors and byte slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const Header = struct { const Kind = enum(u8) { a = 7, b = 40, _ }; };
+        \\pub const U = union(enum) {
+        \\    failed: struct { text: []const u8, code: anyerror },
+        \\    found: struct { text: []const u8, kind: Header.Kind },
+        \\};
+        \\pub const View = struct { items: []U };
+    ;
+    const root =
+        \\const View = @import("api.zig").View;
+        \\const Raw = struct { items: []u64 };
+        \\fn stride(raw: *const anyopaque) usize {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    return @intFromPtr(&v.items[1]) - @intFromPtr(&v.items[0]);
+        \\}
+        \\export fn start() usize {
+        \\    var storage: [8]u64 = undefined;
+        \\    const raw = Raw{ .items = storage[0..2] };
+        \\    return stride(&raw);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "api.zig", .bytes = api } }, "start", 32);
+}
+
 test "comptime switch selects a type info payload without reading the runtime value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

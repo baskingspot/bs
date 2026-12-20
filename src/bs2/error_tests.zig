@@ -1171,6 +1171,26 @@ test "array of records preserves optional anyerror defaults and values" {
     , "start", 42);
 }
 
+test "anyerror payload fields preserve runtime identities and reject null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { code: anyerror, text: []const u8 };
+        \\fn check(input: anyerror) u8 {
+        \\    const r = R{ .text = "ab", .code =
+    ;
+    const suffix =
+        \\    };
+        \\    if (r.code != input) return 1;
+        \\    if (r.code == error.Bad) return @intCast(r.text.len);
+        \\    return 40;
+        \\}
+        \\export fn start() u8 { return check(error.Other) + check(error.Bad); }
+    ;
+    try tests.checkSource(&s, prefix ++ "input" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "null" ++ suffix, "start"));
+}
+
 test "optional anyerror record fields round trip runtime values" {
     var s = Session.init(gpa);
     defer s.deinit();
