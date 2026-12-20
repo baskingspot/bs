@@ -6304,6 +6304,32 @@ test "switch assignment selects the previous union tag in both directions" {
     , "start", 7);
 }
 
+test "slice value capture snapshots ordinary union storage" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Token = struct { const Tag = enum { one, two }; };
+        \\const R = struct { number: u32, extra: union { none: void, offset: usize, other:
+    ;
+    const tail =
+        \\ } = .{ .none = {} } };
+        \\fn read(items: []R) usize {
+        \\    for (items) |item| {
+        \\        items[0].number = 0;
+        \\        return item.number;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() usize {
+        \\    var items: [1]R = undefined;
+        \\    items[0].number = 42;
+        \\    return read(&items);
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedSignature, session.compile(head ++ "*u8" ++ tail, "start"));
+    try tests.checkSource(&session, head ++ "Token.Tag" ++ tail, "start", 42);
+}
+
 test "inline union field keeps its tag beside a defaulted record field" {
     var session = Session.init(gpa);
     defer session.deinit();

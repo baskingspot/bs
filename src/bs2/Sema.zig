@@ -41736,6 +41736,23 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         if (field.ty == .layout_only) {
             if (record.ty.factory != null) return error.UnsupportedSignature;
             const member = try PointerLayout.recordMember(s, record.ty, index);
+            if (member.value == .layout_only and !member.underaligned) if (member.tagged_union) |u| {
+                // A layout-only field carries no borrow information. Check every
+                // possible payload before copying the safety tag and storage.
+                const ty = try s.namedUnion(u.file, u.owner);
+                if (ty.kind != .ordinary) return error.UnsupportedSignature;
+                for (ty.fields.values()) |ref| {
+                    if (ref == .void_type or ref == .noreturn_type) continue;
+                    if (try ty.payloadEnum(s, ref) != null) continue;
+                    if (try ty.qualifiedPayload(s, ref)) |payload| {
+                        if (payload != .tag) return error.UnsupportedSignature;
+                        continue;
+                    }
+                    _ = try Program.Scalar.fromElementRef(ref);
+                }
+                try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), u.storage.layout);
+                continue;
+            };
             field.ty = if (member.array_view) |view| .{ .record = view } else try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
         }
         if (field.ty == .array_storage or field.ty == .array or field.ty == .optional_records) {
