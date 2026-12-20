@@ -99,13 +99,13 @@ const Offset = enum(u32) {
         return @backingInt(a) >> 16 == 1;
     }
 
-    fn fieldBit(a: Offset) u8 {
+    inline fn fieldBit(a: Offset) u8 {
         const n = @backingInt(a);
         return if (n < 64 and n % 8 == 0) @as(u8, 1) << @intCast(n / 8) else 0xff;
     }
 
     // An unknown field covers every offset, but not a different load depth.
-    fn covers(a: Offset, b: Offset) bool {
+    inline fn covers(a: Offset, b: Offset) bool {
         return a == b or (a == .any and @backingInt(b) < @backingInt(Offset.any));
     }
 
@@ -670,7 +670,7 @@ const Address = struct {
         return p.sameSource(q) and p.via == q.via and p.offset == q.offset and p.relative == q.relative and p.first == q.first;
     }
 
-    inline fn sameSource(p: Address, q: Address) bool {
+    inline fn sameSource(p: *const Address, q: Address) bool {
         return p.base == q.base and p.second == q.second and p.third == q.third and p.links == q.links and
             p.prefix == q.prefix and p.child_prefix == q.child_prefix and p.grandchild_prefix == q.grandchild_prefix and
             p.field_key == q.field_key and p.projected == q.projected and p.data == q.data and p.numeric_field == q.numeric_field and
@@ -810,14 +810,15 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
     entry.header = header;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (old.variant != variant or old.header != header) continue;
-        if (!old.from.sameSource(from)) continue;
+        if (old.block != .any and old.block != entry.block) continue;
+        const widen = offset == .any and old.block == .any and from.base < outside and
+            (from.first == .direct) == (old.from.first == .direct) and from.via != .direct and old.from.via != .direct;
+        if (!widen and (!old.from.via.covers(from.via) or !old.from.first.covers(from.first) or old.from.offset != from.offset)) continue;
+        if (old.variant != variant or old.header != header or !old.from.sameSource(from)) continue;
         // Every load sees a write at an unknown destination. Bound the
         // resulting cross product as in insert, retaining four fields
         // before reading any field at the same depth of the same input.
-        if (offset == .any and old.block == .any and from.base < outside and
-            (from.first == .direct) == (old.from.first == .direct) and from.via != .direct and old.from.via != .direct)
-        {
+        if (widen) {
             siblings += 1;
             if ((old.from.via != from.via or old.from.first != from.first) and siblings <= 4) continue;
             const before = old.from;
@@ -827,13 +828,11 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
             if (before.relative != from.relative) old.from.relative = .any;
             return !old.from.eql(before);
         }
-        if (old.from.offset != from.offset or !old.from.first.covers(from.first) or !old.from.via.covers(from.via)) continue;
-        if (old.block == .any or (old.block == entry.block and old.words & entry.words != 0)) {
+        if (old.block == .any or old.words & entry.words != 0) {
             if (old.from.relative == .any or old.from.relative == from.relative) return false;
             old.from.relative = .any;
             return true;
         }
-        if (old.block != entry.block) continue;
         // A new destination word needs its own, possibly narrower, source.
         if (old.from.first != from.first or old.from.via != from.via or old.from.relative != from.relative) continue;
         old.words |= entry.words;
@@ -850,7 +849,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     var item = value;
     var siblings: usize = 0;
     for (list.items) |*old| {
-        if (!old.sameSource(item) or old.via != item.via or old.first != item.first) continue;
+        if (old.via != item.via or old.first != item.first or !old.sameSource(item)) continue;
         if ((old.offset == .any or old.offset == item.offset) and (old.relative == .any or old.relative == item.relative)) return false;
         siblings += 1;
         // Advancing a cursor in a loop can change its position within the
@@ -1230,14 +1229,19 @@ const Scan = struct {
         // Use the high bits of the products: field offsets are often aligned.
         const dst = e.to.base ^ @backingInt(if (e.to.via == .direct) e.to.offset else e.to.destinationPath());
         const src = e.from.base ^ @backingInt(e.from.via);
-        const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77 +% @backingInt(e.from.first) *% 0xc2b2ae3d;
+        // Recursive summaries often share the first load. The later source
+        // fields can widen only within the same fieldBit equivalence class.
+        const second: u32 = e.from.second.fieldBit();
+        const third: u32 = e.from.third.fieldBit();
+        const hash = dst *% 0x9e3779b1 +% src *% 0x85ebca77 +% @backingInt(e.from.first) *% 0xc2b2ae3d +%
+            second *% 0x27d4eb2f +% third *% 0x165667b1;
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
             if (old.to.base == e.to.base and old.from.base == e.from.base and
                 old.interior == e.interior and
                 old.to.allocator == e.to.allocator and old.from.allocator == e.from.allocator and
-                old.from.second.fieldBit() == e.from.second.fieldBit() and old.from.third.fieldBit() == e.from.third.fieldBit() and
+                old.from.second.fieldBit() == second and old.from.third.fieldBit() == third and
                 (old.to.links == 0) == (e.to.links == 0) and (old.from.links == 0) == (e.from.links == 0) and
                 old.to.owner == e.to.owner and old.from.owner == e.from.owner and
                 (e.from.owner == .none or old.to.data == e.to.data) and
@@ -1276,11 +1280,14 @@ const Scan = struct {
         if (to.via != .direct) e.to.field_key = 0;
         // Reuse an existing read of every field at this depth. The
         // destination, guard and remaining constraints still join below.
-        if (to.via != .direct and from.via != .any and Offset.any.covers(from.via)) {
+        const slot = lookup: {
+            if (to.via == .direct or !Offset.any.covers(from.via)) break :lookup s.effectSlot(e);
             e.from.via = .any;
-            if (s.effectSlot(e).* == 0) e.from.via = from.via;
-        }
-        const slot = s.effectSlot(e);
+            const any = s.effectSlot(e);
+            if (any.* != 0 or from.via == .any) break :lookup any;
+            e.from.via = from.via;
+            break :lookup s.effectSlot(e);
+        };
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
             s.widenOffset(&old.from.relative, from.relative);
