@@ -5005,6 +5005,7 @@ pub const Option = struct {
         endian: std.lang.Endian,
         tag: struct { owner: []const u8, member: []const u8 },
         optional_tag: struct { file: []const u8, owner: []const u8, bits: ?u64 },
+        bytes: []const u8,
         optional_bytes: ?[]const u8,
     };
 
@@ -5014,6 +5015,7 @@ pub const Option = struct {
             .tag => |t| b.value == .tag and std.mem.eql(u8, t.owner, b.value.tag.owner) and std.mem.eql(u8, t.member, b.value.tag.member),
             .optional_tag => |t| b.value == .optional_tag and t.bits == b.value.optional_tag.bits and
                 std.mem.eql(u8, t.file, b.value.optional_tag.file) and std.mem.eql(u8, t.owner, b.value.optional_tag.owner),
+            .bytes => |v| b.value == .bytes and std.mem.eql(u8, v, b.value.bytes),
             .optional_bytes => |v| blk: {
                 if (b.value != .optional_bytes) return false;
                 const bytes = v orelse return b.value.optional_bytes == null;
@@ -5820,6 +5822,7 @@ pub const Argument = union(enum) {
                             t.file = try arena.dupe(u8, t.file);
                             t.owner = try arena.dupe(u8, t.owner);
                         },
+                        .bytes => |v| field.value.bytes = try arena.dupe(u8, v),
                         .optional_bytes => |v| if (v) |bytes| {
                             field.value.optional_bytes = try arena.dupe(u8, bytes);
                         },
@@ -7014,18 +7017,22 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     if (spec.params.len != 1 or !spec.params[0].isTypeArgument()) return error.UnsupportedSignature;
     var config = try p.returnedStruct(index, args[source.parameter..][0..1]) orelse return error.UnsupportedSignature;
     const record = try config.layout(arena, p);
+    return caller.literalOptions(arena, p, record, call, expr);
+}
+
+fn literalOptions(caller: *const Program, arena: Allocator, callee: *const Program, record: *const Record, call: Inst.Index, expr: []const Inst.Index) !Argument {
     const init = (try caller.result(expr)).toIndex() orelse return error.TypeMismatch;
     for (expr[0 .. expr.len - 1]) |i| {
         if (i == init) continue;
         switch (caller.tag(i)) {
-            .validate_struct_init_result_ty, .struct_init_field_type, .int, .int_big, .negate => {},
+            .validate_struct_init_result_ty, .struct_init_field_type, .str, .int, .int_big, .negate => {},
             else => return error.UnsupportedExpression,
         }
     }
-    return caller.recordOptions(arena, record, record.literal, call, init);
+    return caller.recordOptions(arena, callee, record, record.literal, call, init);
 }
 
-pub fn recordOptions(caller: *const Program, arena: Allocator, record: *const Record, schema: []const u8, call: Inst.Index, init: Inst.Index) !Argument {
+pub fn recordOptions(caller: *const Program, arena: Allocator, callee: *const Program, record: *const Record, schema: []const u8, call: Inst.Index, init: Inst.Index) !Argument {
     if (caller.tag(init) == .struct_init_empty_result) return error.MissingMember;
     const literal = aggregate.structInit(&caller.zir, init, try arena.alloc(aggregate.InitField, record.fields.len)) catch |err| switch (err) {
         error.NoSpaceLeft => return error.MissingMember,
@@ -7037,8 +7044,17 @@ pub fn recordOptions(caller: *const Program, arena: Allocator, record: *const Re
     const fields = try arena.alloc(Option, record.fields.len);
     for (literal.fields, 0..) |item, i| {
         const field = try record.initField(literal.fields, i);
-        if (field.default_body != null) return error.UnsupportedSignature;
+        if (field.default_body) |body| {
+            if (field.ty != .scalar or body.len != 1) return error.UnsupportedSignature;
+            _ = try callee.scalarOption(field.ty.scalar, try callee.result(body));
+        }
         const value: Option.Value = switch (field.ty) {
+            .slice => |slice| blk: {
+                if (slice.optional or slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature;
+                const str = item.operand.toIndex() orelse return error.TypeMismatch;
+                if (caller.tag(str) != .str) return error.TypeMismatch;
+                break :blk .{ .bytes = caller.data(str).str.get(caller.zir) };
+            },
             .scalar => |ty| try caller.scalarOption(ty, item.operand),
             .wide => |ty| blk: {
                 const n = try caller.integerLiteral(arena, item.operand);
@@ -7130,7 +7146,7 @@ fn scalarArgument(p: *const Program, target: TypeValue, ref: Inst.Ref) !Argument
     const bits: u64 = switch (try p.scalarOption(ty, ref)) {
         .boolean => |b| @intFromBool(b),
         .integer => |v| @intCast(v.number & ty.storage().mask()),
-        .tag, .endian, .optional_tag, .optional_bytes => unreachable,
+        .tag, .endian, .optional_tag, .bytes, .optional_bytes => unreachable,
     };
     return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
 }
@@ -7158,7 +7174,16 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 arg.* = .null_enum;
                 continue;
             }
-            if (arm.len != 2 or try p.result(arm) != arm[0].toRef()) return null;
+            const init = (try p.result(arm)).toIndex() orelse return null;
+            if (p.tag(init) == .struct_init and !param.optional and !param.isEnumLiteralArgument() and callee.tag(param.ty.ref.toIndex().?) == .decl_val) {
+                const record = try callee.argumentRecord(try callee.declName(param.ty.ref)) orelse return null;
+                arg.* = p.literalOptions(arena, callee, record, call.inst, arm) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return null,
+                };
+                continue;
+            }
+            if (arm.len != 2 or init != arm[0]) return null;
             if (param.isEnumLiteralArgument() and p.tag(arm[0]) == .decl_val) {
                 const constant = p.decls.get(try p.declName(arm[0].toRef())) orelse return null;
                 arg.* = .{ .enum_arg = try p.constantEnumLiteral(constant) orelse return null };

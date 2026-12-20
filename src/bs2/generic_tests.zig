@@ -1620,6 +1620,30 @@ test "generic optional word pairs keep both words and a separate presence tag" {
     , "start", 42);
 }
 
+test "type factory captures a comptime record with a string slice across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { name: []const u8, width: u8, enabled: bool = false };
+        \\fn Label(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub fn read() u8 {
+        \\            const text = opts.name;
+        \\            return if (opts.enabled) text[0] + opts.width else opts.width;
+        \\        }
+        \\    };
+        \\}
+        \\const A = Label(.{ .name = "ax", .width = 3, .enabled = true });
+        \\export fn start() u8 {
+        \\    const B = Label(
+        \\
+    ;
+    const tail = "); return A.read() + B.read(); }";
+    try tests.checkSource(&s, source ++ ".{ .name = \"bx\", .width = 3, .enabled = true }" ++ tail, "start", 201);
+    try tests.checkSource(&s, source ++ ".{ .name = \"cx\", .width = 3, .enabled = true }" ++ tail, "start", 202);
+    try tests.checkSource(&s, source ++ ".{ .name = \"cx\", .width = 7 }" ++ tail, "start", 107);
+}
+
 test "type factory folds a computed label without retaining a runtime address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

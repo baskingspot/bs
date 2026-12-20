@@ -79215,6 +79215,7 @@ const PendingExpansion = struct {
     instance: []const Program.Argument,
     skip: u8,
     argument_start: usize,
+    argument_bindings: usize,
 
     fn explainFold(pending: *const PendingExpansion, s: *Sema, i: Inst.Index) !void {
         const p = &s.file.program;
@@ -79618,7 +79619,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     } else if (pending.runtime_call and expanded == .inline_vector and expanded.inline_vector.integerVector()) {
         const result = try s.inlineVector(expanded.inline_vector, true);
         expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
-    } else if (pending.branch == null and !pending.inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value and expanded != .union_slot and expanded != .comptime_record) s.values.shrinkRetainingCapacity(pending.argument_start);
+    } else if (pending.branch == null and !pending.inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value and expanded != .union_slot and expanded != .comptime_record) {
+        s.values.shrinkRetainingCapacity(pending.argument_start);
+        // Discard the temporary string relocations along with their record stores.
+        if (pending.kind == .type_value) {
+            try s.queries.appendSlice(s.arena, s.bindings.items[pending.argument_bindings..]);
+            s.bindings.shrinkRetainingCapacity(pending.argument_bindings);
+        }
+    }
     if (pending.runtime_call and expanded == .field_names) return .{ .frozen_slice = try s.fieldNameTable(expanded.field_names) };
     return expanded;
 }
@@ -80728,7 +80736,7 @@ const ArgumentBinding = struct {
             if (callee.zir.getStructDecl(param.ty.struct_decl).captures.len != 0) {
                 const record = try named.signatureRecord(decl.decl, param.ty.struct_decl, instance[0..index]);
                 const schema = callee.tree.getNodeSource(decl.decl.src_node);
-                break :blk try p.recordOptions(s.symbols, record, schema, i, arg.toIndex() orelse return error.TypeMismatch);
+                break :blk try p.recordOptions(s.symbols, callee, record, schema, i, arg.toIndex() orelse return error.TypeMismatch);
             }
             if (callee != p) return error.UnsupportedSignature;
             break :blk try s.optionArgument(i, arg, param.ty.struct_decl);
@@ -81892,6 +81900,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Infer and emit each argument once. Nested calls precede the outer
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
+    const argument_bindings = s.bindings.items.len;
     var frame: CallArguments = .{};
     var local_union_slice = false;
     var inline_tags: std.bit_set.Static(ir.max_arguments) = .empty;
@@ -83036,6 +83045,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // never writes through an alias into the caller.
             for (s.values.items[argument_start..], argument_start..) |v, pos| switch (v.kind) {
                 .constant => {},
+                .data => |slot| {
+                    const dep = s.bindings.items[slot].dependency;
+                    if (kind != .type_value or dep.target != null or dep.kind != .string or dep.kind.string != .literal) return error.RuntimeArgument;
+                },
                 .alloc => {
                     if (kind != .type_value) return error.RuntimeArgument;
                     for (instance, 0..) |arg, n| {
@@ -83044,8 +83057,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         if (local.* == .record and local.record.ptr == pos and local.record.frozen != null) break;
                     } else return error.RuntimeArgument;
                 },
-                .store => |store| if (store.ptr < argument_start or s.values.items[store.ptr].kind != .alloc or
-                    s.values.items[store.value].kind != .constant) return error.RuntimeArgument,
+                .store => |store| {
+                    if (store.ptr < argument_start or s.values.items[store.ptr].kind != .alloc) return error.RuntimeArgument;
+                    const input = s.values.items[store.value].kind;
+                    if (input != .constant and !(store.value >= argument_start and input == .data)) return error.RuntimeArgument;
+                },
                 else => return error.RuntimeArgument,
             };
         }
@@ -83273,6 +83289,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .instance = instance,
             .skip = skip,
             .argument_start = argument_start,
+            .argument_bindings = argument_bindings,
         };
         return null;
     }
@@ -83872,6 +83889,11 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
     const fields = try s.symbols.alloc(Program.Option, record.ty.fields.len);
     for (fields, record.ty.fields) |*option, field| {
         const value: Program.Option.Value = switch (field.ty) {
+            .slice => |slice| blk: {
+                if (slice.optional or slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature;
+                const bytes = output.wordAt(field.offset).bytes orelse return error.UnsupportedSignature;
+                break :blk .{ .bytes = bytes };
+            },
             .optional_tag => |tag| blk: {
                 if (tag.captured != null or tag.name.len == 0) return error.UnsupportedSignature;
                 break :blk .{ .optional_tag = .{ .file = tag.file, .owner = tag.name, .bits = optionalTagBits(output, field) } };
@@ -88858,6 +88880,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                     const ty = try s.fileNamedEnum(file, .decl(t.owner), false) orelse return error.UnsupportedSignature;
                     break :blk s.constantOptionalTag(ty, t.bits);
                 },
+                .bytes => |v| s.comptimeBytes(v),
                 .optional_bytes => |v| .{ .optional_bytes = v },
             };
         }
