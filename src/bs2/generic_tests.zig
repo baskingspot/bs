@@ -3719,6 +3719,23 @@ test "a computed slice child keeps the nominal identity of a reflected record" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "aligned byte pointers borrow a generic record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { x: u32 };
+        \\fn put(comptime T: type, bytes: [*]align(4) u8) void {
+        \\    const ptr: *align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    ptr.x = 513;
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes: [4]u8 align(4) = @splat(0);
+        \\    put(Row, &bytes);
+        \\    return bytes[0] + @as(u32, bytes[1]) * 256;
+        \\}
+    , "start", 513);
+}
+
 test "field type follows a factory's captured type through a type argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

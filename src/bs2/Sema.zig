@@ -33638,10 +33638,12 @@ const PointerCast = struct {
             .slice_ptr => |ptr| if (!ptr.is_c and ptr.record_array == null and ptr.elem.same(.byte)) ptr else null,
             else => null,
         };
-        if (data != null and q.file.program.tag(i) == .decl_val) {
+        const child = if (data != null) s.locals.get(i.toRef()) else null;
+        const generic = if (child != null and child.? == .record_type) child.?.record_type.record else null;
+        if (data != null and (generic != null or q.file.program.tag(i) == .decl_val)) {
             const seq = data.?;
             var params: NamedParams = .{ .sema = s, .file = q.file, .enclosing = s.caller.enclosing };
-            const elem: Program.Element = if (local) |owner| blk: {
+            const elem: Program.Element = if (generic) |ty| .{ .record = ty } else if (local) |owner| blk: {
                 if (namespace.structIndex(&q.file.program.zir, owner.toRef()) == null) return null;
                 break :blk try params.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
             } else if (s.caller.context(s.symbols) != null) blk: {
@@ -33649,7 +33651,8 @@ const PointerCast = struct {
                 if (sibling != .record_type) return null;
                 break :blk .{ .record = sibling.record_type.record };
             } else try params.nestedSelfPointer(i.toRef()) orelse return null;
-            if (one.allow_zero or one.is_volatile or one.alignment != null) return error.UnsupportedExpression;
+            if (one.allow_zero or one.is_volatile) return error.UnsupportedExpression;
+            if (one.alignment) |a| if (a.toByteUnits() != try s.pointeeAlignment(elem)) return error.UnsupportedExpression;
             try cast.checkRecordBytes(s, seq, elem, one.writable);
             return recordBorrow(elem, seq.ptr, one.writable, seq.local_storage);
         }
