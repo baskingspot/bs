@@ -3548,7 +3548,15 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     };
-                    const lane = try (try s.boundType(array.elem_type)).scalar();
+                    const child = try s.boundType(array.elem_type);
+                    if (child.extendedFloat()) {
+                        if (len > max_vector_lanes) return error.UnsupportedBody;
+                        const values = try s.arena.alloc(?u128, len);
+                        @memset(values, null);
+                        try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .extended = .{ .ty = child.ref, .values = values } } } });
+                        continue;
+                    }
+                    const lane = try child.scalar();
                     if (lane != .float and (lane != .integer or lane.integer.bits() > 64)) return error.UnsupportedBody;
                     // A wrapper executes stores and borrows in one frame. A
                     // folded expansion discards its IR and needs literal lanes.
@@ -26264,18 +26272,25 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (s.vectorSource(cast.operand)) |local| if (local.arrayValue()) {
                     return s.coerceVector(local, target.vector);
                 };
-                if (target.vector.lane.isPointer() or target.vector.lane == .layout_int or target.vector.lane.child().extendedFloat()) return s.coerceVector(try s.infer(cast.operand, depth + 1, null), target.vector);
-                const elem = try vectorScalar(target.vector);
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .load) {
                     if (s.locals.get(p.data(load).un_node.operand)) |local| if (local == .comptime_array) {
+                        if (local.comptime_array.slots == .extended) {
+                            const array = local.comptime_array.slots.extended;
+                            if (!target.vector.lane.child().is(array.ty) or array.values.len != target.vector.len) return error.TypeMismatch;
+                            const lanes = try s.arena.alloc(Number, array.values.len);
+                            for (array.values, lanes) |bits, *lane| lane.* = .{ .small = bits orelse return error.Uninitialized };
+                            return .{ .vector_arg = .{ .ty = target.vector, .lanes = lanes } };
+                        }
                         if (local.comptime_array.slots != .scalars) return error.TypeMismatch;
                         const array = local.comptime_array.slots.scalars;
                         if (array.values.len != target.vector.len) return error.TypeMismatch;
                         const refs = try s.arena.alloc(ir.Ref, array.values.len);
                         for (array.values, refs) |v, *r| r.* = try s.add(.{ .width = array.lane.storage(), .kind = .{ .constant = v orelse return error.Uninitialized } });
-                        return s.coerceLanes(.lanes(array.lane, refs), target.vector.len, elem);
+                        return s.coerceLanes(.lanes(array.lane, refs), target.vector.len, try vectorScalar(target.vector));
                     };
                 };
+                if (target.vector.lane.isPointer() or target.vector.lane == .layout_int or target.vector.lane.child().extendedFloat()) return s.coerceVector(try s.infer(cast.operand, depth + 1, null), target.vector);
+                const elem = try vectorScalar(target.vector);
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .deref) {
                     const ptr = try s.localAt(p.data(load).un_node.operand, depth + 1) orelse return error.UnsupportedVectorValue;
                     return s.coerceLanes(.{ .sequence = try borrowArray(ptr) }, target.vector.len, elem);
@@ -44574,6 +44589,7 @@ const InlineArray = struct {
     writable: bool = true,
     slots: union(enum) {
         scalars: struct { lane: Program.Scalar, values: []?u64 },
+        extended: struct { ty: Inst.Ref, values: []?u128 },
         names: []?[]const u8,
         types: []?Type,
         numbers: []Number,
@@ -44649,7 +44665,7 @@ const InlineArray = struct {
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
             .records => |items| items.values.len,
-            .scalars => |items| items.values.len,
+            inline .scalars, .extended => |items| items.values.len,
             .numbers => |items| items.len,
             .names => |items| items.len,
             .types => |items| items.len,
@@ -51601,6 +51617,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
                 .records => |rows| try rows.write(s, elem.index, try s.infer(store.rhs, 0, null)),
+                .extended => |items| items.values[elem.index] = try s.comptimeFloatBits(items.ty, store.rhs),
                 .scalars => |items| {
                     const ref = try s.scalarValue(items.lane, store.rhs, 0);
                     const value = s.values.items[ref].kind;
@@ -62918,6 +62935,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 };
                 const wide: ?Int = if (s.pointerLocal(ptr)) |local| switch (local) {
                     inline .integer_slot, .comptime_pair => |slot| slot.ty,
+                    .comptime_element => |elem| if (elem.array.slots == .extended) return .{ .type_value = .{ .ref = elem.array.slots.extended.ty } } else null,
                     .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
                     else => null,
                 } else if (try s.recordProjection(ptr)) |proj| switch (proj.field.ty) {

@@ -11,6 +11,31 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime array writes feed an extended float vector" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn values(comptime F: type, comptime n: usize) @Vector(n, F) {
+        \\    comptime {
+        \\        var a: [n]F = undefined;
+        \\        for (&a, 2..) |*v, i| {
+        \\            v.* = switch (@typeInfo(F)) {
+        \\                .float => @as(F, @floatFromInt(i)),
+        \\                else => unreachable,
+        \\            };
+        \\        }
+        \\        return @as(@Vector(n, F), a);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const v = values(f80, 3);
+        \\    const w = values(f128, 2);
+        \\    if (v[0] != 2 or v[2] != 4 or w[1] != 3) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "vector diagnostics identify the offending type or operand" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
