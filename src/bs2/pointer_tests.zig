@@ -2660,6 +2660,23 @@ test "widening an indexed pointer needs both alignment and remaining storage" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
 }
 
+test "widening a byte slice element checks the index and the resulting alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(bytes: []u8, offset: usize) u32 {
+        \\    return @as(*u32, @ptrCast(@alignCast(&bytes[offset]))).*;
+        \\}
+        \\export fn start() u32 {
+        \\    var buf align(4) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        \\    return read(
+    ;
+    try tests.checkSource(&s, head ++ "&buf, 4); }", "start", 0x08070605);
+    try tests.checkSource(&s, head ++ "&buf, 1); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "buf[0..7], 4); }", "start", 0x08070605);
+    try tests.checkSource(&s, head ++ "buf[0..4], 4); }", "start", error.OutOfBounds);
+}
+
 test "a packed slice after an extern header preserves the element identity and bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

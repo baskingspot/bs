@@ -214,6 +214,23 @@ pub const Info = struct {
     }
 };
 
+/// A single pointer has no length. A byte subscript checks the starting
+/// index, but only a known allocation can disprove that the wider load fits.
+pub fn canWiden(remaining: ?usize, width: usize, indexed_byte: bool) bool {
+    return if (remaining) |n| width <= n else indexed_byte;
+}
+
+test "a known allocation takes precedence over an indexed byte address" {
+    for ([_]bool{ false, true }) |indexed| {
+        for ([_]usize{ 2, 4, 8 }) |width| {
+            try testing.expectEqual(indexed, canWiden(null, width, indexed));
+            for (0..10) |offset| {
+                try testing.expectEqual(offset + width <= 9, canWiden(9 - offset, width, indexed));
+            }
+        }
+    }
+}
+
 /// Divide first for exact casts: after cancellation the denominator must
 /// divide the count, and no intermediate byte count can overflow.
 pub const Stride = struct {

@@ -28825,9 +28825,13 @@ const PointerCast = struct {
             if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
                 if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
                     ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
-                const addr = try ir.baseAddress(s.values.items, ptr.ptr) orelse return error.TypeMismatch;
-                const storage = s.values.items[addr.base].kind;
-                if (storage != .alloc or child.layout().size > storage.alloc.size -| addr.offset) return error.TypeMismatch;
+                const remaining = if (try ir.baseAddress(s.values.items, ptr.ptr)) |addr| blk: {
+                    const storage = s.values.items[addr.base].kind;
+                    if (storage != .alloc) return error.TypeMismatch;
+                    break :blk storage.alloc.size -| addr.offset;
+                } else null;
+                const indexed_byte = ptr.ty == byte and s.elementTarget(cast.source) != null;
+                if (!pointer_type.canWiden(remaining, child.layout().size, indexed_byte)) return error.TypeMismatch;
             }
             if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
         }
