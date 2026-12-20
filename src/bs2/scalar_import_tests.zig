@@ -6,6 +6,29 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "file record literal uses both comptime lengths of an imported factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Self = @This();
+        \\const api = struct { pub const lib = @import("lib.zig"); };
+        \\const Pair = api.lib.Pair(2, 5);
+        \\pair: Pair,
+        \\export fn start() usize {
+        \\    const v: Self = .{ .pair = undefined };
+        \\    return v.pair.left.len * 10 + v.pair.right.len;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Pair(comptime a: usize, comptime b: usize) type {
+        \\    return struct { left: [a]u8, right: [b]u8 };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 25);
+}
+
 test "file record literal copies a constant with an empty mutable slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

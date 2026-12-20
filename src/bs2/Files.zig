@@ -1368,7 +1368,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 continue;
             }
             if ((kind == .alias or kind == .factory) and decl.linkage != .normal) return error.ExpectedNamespace;
-            if (kind == .alias or kind == .scalar or kind == .projection or (kind == .call and rest < fields.len)) {
+            if (kind == .alias or kind == .scalar or kind == .projection or rest < fields.len) {
                 const first = rest;
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
                     // Only the final record must be a struct. Other containers
@@ -1391,6 +1391,9 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     if (kind != .alias and rest + 1 == fields.len) {
+                        // A factory may follow a re-exported import, but its
+                        // final index must belong to the defining file.
+                        if (kind == .factory) return error.ExpectedNamespace;
                         if (kind == .call) if (try fileAlias(p, i, found)) |alias| {
                             start = .{ .decl = alias };
                             rest += 1;

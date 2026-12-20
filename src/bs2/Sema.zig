@@ -52159,16 +52159,16 @@ const PointerLayout = struct {
                 try p.checkDecl(decl);
                 return (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
             }
-            if (p.tag(call) == .call) {
-                try p.checkDecl(decl);
+            const qualified = p.tag(call) == .field_call;
+            if (!qualified and p.tag(call) != .call) break :alias;
+            try p.checkDecl(decl);
+            const argc = if (qualified) p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.flags.args_len else 0;
+            if (!qualified or argc == 2) {
                 const record = try directFactoryRecord(s, file, body, call, reached);
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
-            if (p.tag(call) != .field_call) break :alias;
-            try p.checkDecl(decl);
-            const c = p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index);
-            if (c.data.flags.args_len > 2) return try specializedLayout(s, file, null, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
+            if (argc > 2) return try specializedLayout(s, file, null, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);
             if (field) |f| f.factory_alias = record;
@@ -52968,9 +52968,17 @@ const PointerLayout = struct {
     }
 
     fn directFactoryRecord(s: *Sema, file: *const Files.File, body: []const Inst.Index, call: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
-        const direct = try Program.generic.directCall(file.program.zir, body[0 .. body.len - 1], call.toRef(), &.{});
+        const p = &file.program;
+        const steps = body[0 .. body.len - 1];
+        const direct = if (p.tag(body[0]) == .import) try Program.generic.importedCall(p.zir, steps) else try Program.generic.factoryCall(p.zir, steps, call.toRef());
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path: names.Path = if (p.tag(call) == .field_call) qualified: {
+            const c = p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data;
+            if (direct.inst != call or c.flags.packed_modifier != 0 or c.flags.ensure_result_used) return error.UnsupportedSignature;
+            break :qualified try names.read(&p.zir, c.obj_ptr, direct.name, &fields);
+        } else .decl(direct.name);
         var origin: Files.Origin = .empty;
-        const target = try s.files.bind(.factory, s.arena, file, .decl(direct.name), reached, &origin);
+        const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
         var site: Program.generic.Site = .declaration;
         const spec = try callee.genericSignature(callee.decls.values()[target.index], s.arena, null, null, &site) orelse return error.UnsupportedSignature;
