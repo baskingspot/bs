@@ -7589,6 +7589,41 @@ test "defer switch evaluates its operand once in cleanup order on both exits" {
     try testing.expectError(error.MissingSwitchCase, s.begin(head ++ tail, "start"));
 }
 
+test "a deferred switch observes later cleanup writes before early returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { save, drop, invalid };
+        \\const State = struct {
+        \\    save: bool, trace: u8,
+        \\    fn mode(s: *State) Mode { return if (s.save) .save else .drop; }
+        \\    fn mark(s: *State, n: u8) void { s.trace = s.trace * 10 + n; }
+        \\};
+        \\fn run(s: *State, active: bool, fail: bool) error{Stop}!void {
+        \\    defer s.mark(4);
+        \\    if (active) {
+        \\        defer switch (s.mode()) {
+        \\            .save => s.trace = s.trace * 10 + 2,
+        \\            .drop => s.mark(3),
+        \\            .invalid => unreachable,
+        \\        };
+        \\        defer s.mark(1);
+        \\        defer s.save = fail;
+        \\        if (fail) return error.Stop;
+        \\        return;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var s = State{ .save = true, .trace = 0 };
+        \\    run(&s, true, false) catch return 1;
+        \\    if (s.trace != 134) return 2;
+        \\    s.trace = 0;
+        \\    if (run(&s, true, true)) |_| return 3 else |_| {}
+        \\    return s.trace;
+        \\}
+    , "start", 124);
+}
+
 test "a scoped defer selects a call or field stores on success and early error" {
     var s = Session.init(gpa);
     defer s.deinit();

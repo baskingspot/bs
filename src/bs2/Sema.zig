@@ -65153,6 +65153,13 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
         const other = guard.ast.else_expr.unwrap() orelse return true;
         return scopedEffect(tree, other);
     }
+    if (tree.fullSwitch(action)) |sw| {
+        for (sw.ast.cases) |case| {
+            const target = tree.fullSwitchCase(case).?.ast.target_expr;
+            if (tree.nodeTag(target) != .unreachable_literal and !scopedEffect(tree, target)) return false;
+        }
+        return true;
+    }
     if (tree.nodeTag(stmt) == .@"defer" and iteration.assignment(tree, action) and
         tree.nodeTag(tree.nodeData(action).node_and_node[0]) == .identifier) return true;
     return scopedEffect(tree, action);
