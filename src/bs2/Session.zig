@@ -1983,7 +1983,12 @@ const Snapshot = struct {
             launch.known = null;
             edges[producer] = try scratch.dupe(usize, &.{task});
         }
-        if (group) node.group_context = .{ .tuples = tuples, .slot = future.slot };
+        if (group) {
+            // Substitution removes the group argument. Completion must not
+            // publish that storage even if the task only borrows the tuple.
+            node.loan_roots = try std.mem.concat(scratch, call_borrow.Frame.Loan, &.{ node.loan_roots, &.{.{ .storage = future.slot }} });
+            node.group_context = .{ .tuples = tuples, .slot = future.slot };
+        }
         copy.calls = calls;
         copy.args = args;
         node.body = copy;

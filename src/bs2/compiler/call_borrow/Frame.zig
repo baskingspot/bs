@@ -41,7 +41,7 @@ const Call = struct {
 
 const Step = struct {
     op: enum { argument, stack, external, move, distance, load, store, copy, call, result },
-    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, allocator_table, stderr_install, interior, union_word } = .none,
+    refinement: enum { none, numeric_field, checked_byte, in_place, parent, data, allocator_handle, allocator_table, stderr_install, interior, union_word, retag } = .none,
     variant: ?u8 = null,
     field_key: u8 = 0,
     dst: Ref,
@@ -594,6 +594,34 @@ fn overwritten(values: []const ir.Value, start: Ref, i: Ref, end: Ref) bool {
     return false;
 }
 
+const TaggedWord = struct {
+    payload: Ref,
+    shift: u64,
+
+    fn samePayload(values: []const ir.Value, expected: Ref, replacement: Ref) bool {
+        const old = read(values, expected) orelse return false;
+        const new = read(values, replacement) orelse return false;
+        return old.payload == new.payload and old.shift == new.shift;
+    }
+
+    fn read(values: []const ir.Value, ref: Ref) ?TaggedWord {
+        var word = values[ref];
+        var tag: u64 = 0;
+        if (word.kind == .binary) {
+            const op = word.kind.binary;
+            if (op.op != .bit_or or op.bits != 0 or values[op.rhs].kind != .constant) return null;
+            tag = values[op.rhs].kind.constant;
+            word = values[op.lhs];
+        }
+        if (word.width != .qword or word.kind != .shift) return null;
+        const shift = word.kind.shift;
+        if (shift.op != .left or values[shift.count].kind != .constant) return null;
+        const bits = values[shift.count].kind.constant;
+        if (bits >= 64 or tag >> @intCast(bits) != 0) return null;
+        return .{ .payload = shift.operand, .shift = bits };
+    }
+};
+
 pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anytype, indirect: []const borrow.Callbacks.Call) !?*const Frame {
     if (f.naked != null or f.values.len > loan - local) return null;
     var steps: std.ArrayList(Step) = .empty;
@@ -679,9 +707,13 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant, .line = Step.storeLine(v), .refinement = if (st.allocator_handle) .allocator_handle else .none };
             },
             .atomic_store => |st| .{ .op = .store, .dst = st.ptr, .src = st.value },
-            inline .cmpxchg, .atomic_rmw => |st| blk: {
+            inline .cmpxchg, .atomic_rmw => |st, tag| blk: {
                 if (v.width != .qword) continue;
                 try steps.append(scratch, .{ .op = .load, .dst = i, .src = st.ptr });
+                // On success the cell already held the compared payload.
+                // Retag its old address, not the argument used to compare it.
+                if (tag == .cmpxchg and TaggedWord.samePayload(f.values, st.expected, st.value))
+                    break :blk .{ .op = .store, .dst = st.ptr, .src = i, .refinement = .retag };
                 break :blk .{ .op = .store, .dst = st.ptr, .src = st.value };
             },
             .and_bytes => |mask| blk: {
@@ -2002,7 +2034,7 @@ const Scan = struct {
                         if (step.refinement == .interior) {
                             try s.store(dest, to.shift(f.interiors[step.bytes].offset(node, nodes)));
                         } else for (s.values[step.src].items) |from| {
-                            var value = from;
+                            var value = if (step.refinement == .retag) from.shift(.any) else from;
                             s.current.variant = step.variant orelse value.snapshot;
                             value.snapshot = null;
                             try s.store(dest, value);

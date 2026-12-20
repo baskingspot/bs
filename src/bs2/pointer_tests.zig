@@ -14049,7 +14049,7 @@ test "a fallible group launch needs completion even when a later submission fail
         \\    pub fn cancel(g: *Group, io: Io) void { io.vtable.groupCancel(io.userdata, g); }
         \\};
     ;
-    const pool =
+    const pool_body =
         \\const Io = @import("../Io.zig");
         \\pub fn io(n: *usize) Io { var handle = Io.instance(); handle.userdata = n; return handle; }
         \\var pending: ?*Io.Group = null;
@@ -14068,13 +14068,19 @@ test "a fallible group launch needs completion even when a later submission fail
         \\}
         \\pub fn groupCancel(_: ?*anyopaque, g: *Io.Group) void {
         \\    pending = null;
+        \\    cancelId(@intFromPtr(g) >> 3);
         \\    if (g.token == 0) return;
         \\    const task: *const fn (*const anyopaque) void = @ptrFromInt(g.token);
         \\    const word = g.pad;
         \\    task(&word);
         \\    g.token = 0;
         \\}
+        \\var status: usize = 1;
+        \\fn cancelId(id: usize) void {
+        \\    _ = @cmpxchgStrong(usize, &status,
     ;
+    const replacement = ", (id << 3) | 2, .monotonic, .monotonic); }";
+    const pool = pool_body ++ "(id << 3) | 1" ++ replacement;
     const head =
         \\const Io = @import("std").Io;
         \\const Item = struct { n: u32 };
@@ -14139,6 +14145,13 @@ test "a fallible group launch needs completion even when a later submission fail
     const finish = "group.cancel(io); }";
     const add = "fn add(n: *u32) void { result += n.*; }";
     files[0].bytes = fixed ++ finish ++ add;
+    try tests.checkFiles(&s, &files, "start", 42);
+    // Changing only the comparison can turn a tag update into publication.
+    inline for (.{ "1", "(id << 4) | 1", "(id << 3) | 9", "((id +% 1) << 3) | 1" }) |expected| {
+        files[3].bytes = pool_body ++ expected ++ replacement;
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
+    }
+    files[3].bytes = pool;
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = fixed ++ "}" ++ add;
     try testing.expectError(error.UnsupportedBody, s.compileFiles(&files, "start"));
