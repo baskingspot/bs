@@ -3523,9 +3523,11 @@ test "open sentinel slice has a fixed extent only during comptime execution" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
         \\fn check() u8 {
         \\    var a = [3:0]u8{ 9, 7, 5 };
         \\    var view: [:0]u8 = &a;
+        \\    comptime assert(@TypeOf(view[0..1]) == *[1]u8);
         \\    if (@inComptime()) {
         \\        comptime if (@TypeOf(view[1..]) != *[2:0]u8) unreachable;
         \\    } else {
