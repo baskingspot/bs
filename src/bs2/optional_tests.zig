@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested record method calls its factory's helper returning an optional self pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime Key: type) type {
+        \\    return struct {
+        \\        const Item = struct {
+        \\            key: Key,
+        \\            fn pick(self: *Item) ?*Item { return select(self, 0); }
+        \\        };
+        \\        fn select(item: *Item, side: u1) ?*Item {
+        \\            if (side != 0) return null;
+        \\            return item;
+        \\        }
+        \\    };
+        \\}
+        \\const B = Box(u8);
+        \\const ItemType = B.Item;
+        \\export fn start() u8 {
+        \\    var items: [1]ItemType = undefined;
+        \\    items[0].key = 42;
+        \\    const item = &items[0];
+        \\    return item.pick().?.key;
+        \\}
+    , "start", 42);
+}
+
 test "factory method writes an optional record pointer through a reference" {
     var s = Session.init(gpa);
     defer s.deinit();

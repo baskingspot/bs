@@ -9925,6 +9925,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
         if (try pointer.decode(&p.zir, body[1].toRef())) |one| {
             if (one.elem == body[0].toRef() and (one.passing == .writable or one.passing == .read_only)) {
+                const slot = generic.captureSlot(p.zir, body[0]).?;
+                if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
+                    return .{ .optional_single = .recordPointer(record, one.passing == .writable) };
                 if (try c.factory.capturedArray(p, one.elem)) |row|
                     return .{ .optional_single = .{ .child = row, .passing = one.passing, .nested = false } };
             }
