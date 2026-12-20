@@ -31,6 +31,30 @@ test "compile logs distinguish undefined overflow lanes from the Debug fill byte
     try testing.expectEqualStrings("@as(struct { @Vector(4, u8), @Vector(4, u1) }, .{ .{ 170, undefined, 1, undefined }, .{ 0, undefined, 1, undefined } })\n", s.diagnostic.?.compile_log);
 }
 
+test "compile logs collapse fully undefined and runtime vectors inside tuples" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\export fn show(x: u8) void {
+        \\    const a: @Vector(2, u8) = .{ 170, undefined };
+        \\    const b: @Vector(2, u8) = .{ undefined, undefined };
+        \\    const c: @Vector(2, u8) = .{ 1, x };
+        \\    @compileLog(a, b, c);
+        \\    @compileLog(@addWithOverflow(a, b));
+        \\    @compileLog(@addWithOverflow(c, a));
+        \\    @compileLog(@addWithOverflow(x, 1));
+        \\}
+    ));
+    try testing.expectEqualStrings(
+        \\@as(@Vector(2, u8), .{ 170, undefined }), @as(@Vector(2, u8), undefined), @as(@Vector(2, u8), [runtime value])
+        \\@as(struct { @Vector(2, u8), @Vector(2, u1) }, undefined)
+        \\@as(struct { @Vector(2, u8), @Vector(2, u1) }, [runtime value])
+        \\@as(struct { u8, u1 }, [runtime value])
+        \\
+    , s.diagnostic.?.compile_log);
+}
+
 test "compile logs group repeated generic instantiations and preserve iterations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -69,6 +93,50 @@ test "compile logs deduplicate type calls by argument across exports" {
         \\export fn second() void { _ = log(i32); _ = log(u8); }
     ));
     try testing.expectEqualStrings("@as(*const [3:0]u8, \"i32\")\n@as(*const [2:0]u8, \"u8\")\n", s.diagnostic.?.compile_log);
+}
+
+test "compile logs distinguish folded aggregate arguments from runtime parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("sample.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\const U = union(enum(u32)) { n: i32 = 3 };
+        \\const E = enum(i8) { red, blue = -3 };
+        \\fn show(x: U) void { @compileLog(x); }
+        \\fn describe(text: []const u8, tag: E) void { @compileLog(text, tag); }
+        \\export fn go() void {
+        \\    comptime show(U{ .n = -7 });
+        \\    comptime describe("hey", .blue);
+        \\    _ = &show;
+        \\    _ = &describe;
+        \\}
+    ));
+    try testing.expectEqualStrings(
+        \\@as(sample.U, .{ .n = -7 })
+        \\@as([]const u8, "hey"[0..3]), @as(sample.E, .blue)
+        \\@as(sample.U, [runtime value])
+        \\@as([]const u8, [runtime value]), @as(sample.E, [runtime value])
+        \\
+    , s.diagnostic.?.compile_log);
+}
+
+test "compile logs resolve sparse tags and erased function addresses through bindings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("sample.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\const E = enum(u8) { red, blue = 7 };
+        \\export fn go() void {
+        \\    const ptr = @as(*const anyopaque, @ptrCast(&go));
+        \\    @compileLog(E.blue, .red, ptr);
+        \\    @compileError("broken");
+        \\}
+    ));
+    try testing.expectEqualStrings("broken", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings(
+        \\@as(sample.E, .blue), @as(@EnumLiteral(), .red), @as(*const anyopaque, @as(*const anyopaque, @ptrCast(&sample.go)))
+        \\
+    , s.diagnostic.?.compile_log);
 }
 
 test "compile logs accompany a later compile error without replacing it" {

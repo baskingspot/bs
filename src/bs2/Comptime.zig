@@ -80,6 +80,20 @@ pub const Vector = union(enum) {
 };
 pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool };
 
+// Borrowed only while lowering the suspended machine's callee. A parameter
+// can name an immutable string without making its virtual address a constant.
+pub const Inputs = struct {
+    words: []const u64,
+    strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
+
+    pub fn string(inputs: Inputs, ptr: u8, len: u8) ?Program.Argument.String {
+        const bytes = inputs.strings.get(inputs.words[ptr]) orelse return null;
+        const size = inputs.words[len];
+        if (size >= bytes.len) return null;
+        return .{ .base = bytes[0 .. bytes.len - 1], .start = 0, .len = size };
+    }
+};
+
 snapshots: std.ArrayList(Snapshot),
 log: compile_log.Unit = .{},
 gpa: Allocator,
@@ -963,7 +977,7 @@ const Graph = struct {
                 sema.wrapRecord(parent, w.root, w.request.record, &g.outputs)
             else
                 sema.wrapComptime(parent, w.root, &g.outputs),
-            .arguments => |words| sema.analyze(words),
+            .arguments => |words| sema.analyze(.{ .words = words, .strings = &g.strings }),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;
@@ -1091,7 +1105,7 @@ const Graph = struct {
                         const terminated = try str.terminated(a);
                         const bytes = terminated[0 .. terminated.len + 1];
                         const ptr = try g.mem.input(bytes, 1);
-                        if (slot) |entry| entry.value_ptr.* = ptr else if (g.outputs.returned and g.outputs.result == .record) try g.strings.put(a, ptr, bytes);
+                        if (slot) |entry| entry.value_ptr.* = ptr else try g.strings.put(a, ptr, bytes);
                         break :blk ptr;
                     },
                 };

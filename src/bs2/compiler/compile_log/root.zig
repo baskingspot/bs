@@ -6,6 +6,75 @@ const Allocator = std.mem.Allocator;
 
 const Diagnostic = @import("diagnostic").Diagnostic;
 
+// Borrowed for one log statement. Only the outer value gets a type wrapper.
+pub const Value = struct {
+    ty: []const u8,
+    payload: Payload,
+
+    pub const Payload = union(enum) {
+        runtime,
+        undef,
+        integer: i130,
+        boolean: bool,
+        type_name: []const u8,
+        string: []const u8,
+        slice: struct { base: []const u8, len: usize },
+        tag: []const u8,
+        unnamed_tag: i130,
+        variant: struct { name: []const u8, value: *const Payload },
+        elements: []const Payload,
+        erased_function: struct { owner: []const u8, name: []const u8 },
+
+        /// A runtime lane makes the entire value runtime. Mixed known and
+        /// undefined lanes still have individually printable values.
+        pub fn aggregate(items: []const Payload) Payload {
+            var all_undefined = items.len != 0;
+            for (items) |item| switch (item) {
+                .runtime => return .runtime,
+                .undef => {},
+                else => all_undefined = false,
+            };
+            return if (all_undefined) .undef else .{ .elements = items };
+        }
+
+        pub fn format(value: Payload, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            switch (value) {
+                .runtime => try w.writeAll("[runtime value]"),
+                .undef => try w.writeAll("undefined"),
+                .integer => |n| try w.print("{d}", .{n}),
+                .boolean => |b| try w.print("{}", .{b}),
+                .type_name => |name| try w.writeAll(name),
+                .string => |bytes| try w.print("\"{f}\"", .{std.zig.fmtString(bytes)}),
+                .slice => |v| try w.print("\"{f}\"[0..{d}]", .{ std.zig.fmtString(v.base), v.len }),
+                .tag => |name| try w.print(".{s}", .{name}),
+                .unnamed_tag => |n| try w.print("@fromBackingInt({d})", .{n}),
+                .variant => |v| try w.print(".{{ .{s} = {f} }}", .{ v.name, v.value.* }),
+                .elements => |items| {
+                    if (items.len == 0) return w.writeAll(".{}");
+                    try w.writeAll(".{ ");
+                    for (items, 0..) |item, i| {
+                        if (i != 0) try w.writeAll(", ");
+                        try item.format(w);
+                    }
+                    try w.writeAll(" }");
+                },
+                .erased_function => |f| try w.print("@as(*const anyopaque, @ptrCast(&{s}.{s}))", .{ f.owner, f.name }),
+            }
+        }
+    };
+
+    pub fn format(value: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("@as({s}, {f})", .{ value.ty, value.payload });
+    }
+};
+
+test "a variant uses the bare payload and a slice keeps its backing bytes" {
+    const tag: Value.Payload = .{ .tag = "green" };
+    const variant: Value = .{ .ty = "pkg.Item", .payload = .{ .variant = .{ .name = "color", .value = &tag } } };
+    const slice: Value = .{ .ty = "[]const u8", .payload = .{ .slice = .{ .base = "a\nb", .len = 2 } } };
+    try std.testing.expectFmt("@as(pkg.Item, .{ .color = .green }), @as([]const u8, \"a\\nb\"[0..2])", "{f}, {f}", .{ variant, slice });
+}
+
 pub const Unit = struct {
     first: ?Diagnostic = null,
     text: std.ArrayList(u8) = .empty,

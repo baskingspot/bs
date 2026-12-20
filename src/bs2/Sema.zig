@@ -17,6 +17,7 @@ const backend = @import("backend");
 const bit_cast = @import("bit_cast");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
+const LogValue = @import("compile_log").Value;
 const comptime_call = @import("comptime_call");
 const comptime_reference = @import("comptime_reference.zig");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
@@ -2321,6 +2322,7 @@ bindings: std.ArrayList(Binding),
 scalars: std.ArrayList(Observation),
 imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
+inputs: ?Comptime.Inputs = null,
 factory_constants: ?*FactoryConstants = null,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput),
 incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
@@ -6631,7 +6633,10 @@ pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
     return s.functionBody(main.body, main.result);
 }
 
-pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
+pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
+    s.inputs = inputs;
+    defer s.inputs = null;
+    const known = if (inputs) |args| args.words else null;
     const p = &s.file.program;
     const decl = s.caller.decl;
     s.beginFunction();
@@ -15182,19 +15187,6 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     try s.bindConst(ref, try s.bindingValue(ref, 0));
 }
 
-fn logVector(s: *Sema, w: *Io.Writer, v: Program.IntVector) !void {
-    try w.writeAll(".{ ");
-    for (v.refs, 0..) |r, n| {
-        if (n != 0) try w.writeAll(", ");
-        if (v.undefined_lanes != null and v.undefined_lanes.?.isSet(n)) {
-            try w.writeAll("undefined");
-        } else if (s.knownInt(.typed(v.lane, r))) |x| {
-            try w.print("{d}", .{x});
-        } else return error.UnsupportedExpression;
-    }
-    try w.writeAll(" }");
-}
-
 fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
@@ -15203,45 +15195,102 @@ fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
             .type_name => try s.typeNameBytes(p.data(i).un_node.operand, 1),
             else => null,
         };
-        if (bytes) |str| return w.print("@as(*const [{d}:0]u8, \"{f}\")", .{ str.len, std.zig.fmtString(str) });
+        if (bytes) |str| return (LogValue{ .ty = try s.arena.print("*const [{d}:0]u8", .{str.len}), .payload = .{ .string = str } }).format(w);
     }
-    switch (try s.bindingValue(ref, 0)) {
+    return (try s.logValue(try s.bindingValue(ref, 0), 0)).format(w);
+}
+
+fn logValue(s: *Sema, value: Local, depth: u32) anyerror!LogValue {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    switch (value) {
         .int_vector => |v| {
-            try w.print("@as(@Vector({d}, {f}), ", .{ v.refs.len, diagnosticInt(v.lane) });
-            try s.logVector(w, v);
-            try w.writeByte(')');
-        },
-        .tuple => |tuple| {
-            try w.writeAll("@as(struct { ");
-            var all_undefined = true;
-            for (tuple.values, 0..) |field, n| {
-                if (field != .int_vector) return error.UnsupportedExpression;
-                const v = field.int_vector;
-                if (n != 0) try w.writeAll(", ");
-                try w.print("@Vector({d}, {f})", .{ v.refs.len, diagnosticInt(v.lane) });
-                if (v.undefined_lanes == null or v.undefined_lanes.?.count() != v.refs.len) all_undefined = false;
+            const items = try s.arena.alloc(LogValue.Payload, v.refs.len);
+            for (v.refs, items, 0..) |r, *item, n| {
+                const x = s.knownInt(.typed(v.lane, r)) orelse {
+                    item.* = .runtime;
+                    continue;
+                };
+                item.* = if (v.undefined_lanes != null and v.undefined_lanes.?.isSet(n))
+                    .undef
+                else
+                    .{ .integer = x };
             }
-            if (all_undefined) return w.writeAll(" }, undefined)");
-            try w.writeAll(" }, .{ ");
-            for (tuple.values, 0..) |field, n| {
-                if (n != 0) try w.writeAll(", ");
-                try s.logVector(w, field.int_vector);
+            return .{ .ty = try s.arena.print("@Vector({d}, {f})", .{ v.refs.len, diagnosticInt(v.lane) }), .payload = .aggregate(items) };
+        },
+        .tuple, .overflow => {
+            const fields: []const Local = if (value == .tuple) value.tuple.values else &.{ try s.overflowField(value, 0), try s.overflowField(value, 1) };
+            const items = try s.arena.alloc(LogValue.Payload, fields.len);
+            var ty: Io.Writer.Allocating = .init(s.arena);
+            try ty.writer.writeAll("struct { ");
+            for (fields, items, 0..) |field, *item, n| {
+                const child = try s.logValue(field, depth + 1);
+                if (n != 0) try ty.writer.writeAll(", ");
+                try ty.writer.writeAll(child.ty);
+                item.* = child.payload;
             }
-            try w.writeAll(" })");
+            try ty.writer.writeAll(" }");
+            return .{ .ty = ty.written(), .payload = .aggregate(items) };
         },
-        .integer => |n| {
-            if (n == .literal) return w.print("@as(comptime_int, {d})", .{n.literal});
-            try w.print("@as({f}, ", .{diagnosticInt(n.value.ty)});
-            if (s.knownInt(n)) |v| return w.print("{d})", .{v});
-            return w.writeAll("[runtime value])");
+        .integer => |n| return .{
+            .ty = if (n == .literal) "comptime_int" else try s.arena.print("{f}", .{diagnosticInt(n.value.ty)}),
+            .payload = if (s.knownInt(n)) |v| .{ .integer = v } else .runtime,
         },
-        .boolean => |v| switch (s.values.items[v].kind) {
-            .constant => |bits| return w.print("@as(bool, {})", .{bits != 0}),
-            else => return w.writeAll("@as(bool, [runtime value])"),
+        .boolean => |v| return .{ .ty = "bool", .payload = switch (s.values.items[v].kind) {
+            .constant => |bits| .{ .boolean = bits != 0 },
+            else => .runtime,
+        } },
+        .type_value => |ty| return .{ .ty = "type", .payload = .{ .type_name = try s.typeSpelling(ty) } },
+        .undef => |ty| return .{ .ty = try s.typeSpelling(ty), .payload = .undef },
+        .undefined_value => return .{ .ty = "@TypeOf(undefined)", .payload = .undef },
+        .enum_literal => |name| return .{ .ty = "@EnumLiteral()", .payload = .{ .tag = name } },
+        .enum_value, .wide_enum, .indexed_enum => {
+            const ty = enumOfValue(value).?;
+            const name = try s.containerName(ty.key.file, ty.key.index);
+            const n = s.knownEnumTag(value) orelse input: {
+                if (value == .enum_value) if (s.inputs) |args| {
+                    const word = s.values.items[value.enum_value.ref].kind;
+                    if (word == .parameter) break :input decode(ty.tag, args.words[word.parameter]);
+                };
+                return .{ .ty = name, .payload = .runtime };
+            };
+            const index = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return .{ .ty = name, .payload = .{ .unnamed_tag = n } };
+            return .{ .ty = name, .payload = .{ .tag = ty.fields.keys()[index] } };
         },
-        .type_value => |ty| return w.print("@as(type, {s})", .{try s.typeSpelling(ty)}),
-        .undef => |ty| return w.print("@as({s}, undefined)", .{try s.typeSpelling(ty)}),
-        .undefined_value => return w.writeAll("@as(@TypeOf(undefined), undefined)"),
+        .union_slot => |slot| return .{ .ty = try s.containerName(slot.ty.file, slot.ty.owner), .payload = .runtime },
+        .union_value => |v| {
+            const name = try s.containerName(v.ty.file, v.ty.owner);
+            if (v.runtime_parameter) return .{ .ty = name, .payload = .runtime };
+            const payload = (try s.logValue(try v.read(s), depth + 1)).payload;
+            if (payload == .runtime) return .{ .ty = name, .payload = .runtime };
+            const inner = try s.arena.create(LogValue.Payload);
+            inner.* = payload;
+            return .{ .ty = name, .payload = .{ .variant = .{ .name = v.ty.fields.keys()[v.active], .value = inner } } };
+        },
+        .sequence => |seq| {
+            if (seq.array or seq.array_ptr or seq.writer != .none or seq.sentinel != null or seq.allow_zero or seq.alignment != null or !seq.elem.same(.byte)) return error.UnsupportedExpression;
+            const ptr = s.values.items[seq.ptr].kind;
+            const len = s.values.items[seq.len].kind;
+            const view = if (s.inputs != null and ptr == .parameter and len == .parameter)
+                s.inputs.?.string(ptr.parameter, len.parameter) orelse return .{ .ty = "[]const u8", .payload = .runtime }
+            else
+                s.storageView(seq) catch |err| switch (err) {
+                    error.RuntimeArgument => return .{ .ty = "[]const u8", .payload = .runtime },
+                    else => return err,
+                };
+            return .{ .ty = "[]const u8", .payload = .{ .slice = .{ .base = view.base, .len = view.len } } };
+        },
+        .incomplete_pointer => |ptr| {
+            if (ptr.identity != null or ptr.writable or ptr.optional or ptr.alignment != null) return error.UnsupportedExpression;
+            const addr = s.values.items[ptr.ptr].kind;
+            if (addr != .data) return .{ .ty = "*const anyopaque", .payload = .runtime };
+            const binding = s.bindings.items[addr.data];
+            if (!binding.dependency.function_address) return error.UnsupportedExpression;
+            const decl = binding.decl;
+            return .{ .ty = "*const anyopaque", .payload = .{ .erased_function = .{
+                .owner = try s.containerName(decl.file, if (decl.enclosing) |e| e.owner else .main_struct_inst),
+                .name = decl.file.program.zir.nullTerminatedString(decl.decl.name),
+            } } };
+        },
         else => return error.UnsupportedExpression,
     }
 }
@@ -30526,13 +30575,14 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
         .ref, .struct_init_ref, .array_init_ref => try s.checkCastResult(ref, .opaque_pointer),
         else => {},
     };
-    if (ty.child.incomplete == null and !ty.writable()) if (try s.erasedFunction(ref, ty.alignment)) |ptr|
+    const cast = PointerCast.read(p, ref);
+    const source = if (cast) |c| c.source else ref;
+    if (ty.child.incomplete == null and !ty.writable()) if (try s.erasedFunction(source, ty.alignment)) |ptr|
         return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = null, .writable = false, .local = false, .alignment = ty.alignment } };
     if (p.tag(i) == .ptr_from_int) {
         const ptr = try s.addressFromInt(i, alignmentBytes(ty.child, ty.alignment), depth, false);
         return (FieldAddress{ .elem = ty.child, .ptr = ptr, .writable = ty.writable(), .alignment = ty.alignment, .local = s.mayBorrowLocal(ptr) }).value();
     }
-    const cast = PointerCast.read(p, ref);
     const local = s.pointerLocal(ref);
     // Keep the record writer so casts back to a record still track its borrows.
     if (cast == null and ty.child.incomplete == null and ty.alignment == null and
