@@ -292,6 +292,33 @@ test "a sibling factory alias selects a specialized method across edits" {
     try tests.checkFiles(&s, &files, "start", 36);
 }
 
+test "a method returns a scalar projected through a sibling factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Make = @import("lib.zig").Make;
+        \\const Outer = struct {
+        \\    const Inner = Make(u16);
+        \\    fn count() Inner.Size { return 301; }
+        \\};
+        \\export fn start() u8 { return @truncate(Outer.count()); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Make(comptime T: type) type {
+        \\    return struct {
+        \\        const Base = Storage(u8, T);
+        \\        pub const Size = Base.Size;
+        \\    };
+        \\}
+        \\fn Storage(comptime K: type, comptime V: type) type {
+        \\    return struct { pub const Key = K; pub const Size = V; };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 45);
+}
+
 test "a factory method returns a generated iterator projected from a specialized field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

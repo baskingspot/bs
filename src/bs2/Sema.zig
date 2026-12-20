@@ -6382,6 +6382,21 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
 
 // A computed scalar alias needs its declaring scope for the call arguments.
 fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.TypeValue {
+    if (path.fields.len == 1) if (try namespace.siblingDecl(&file.program.zir, scope, path)) |index| {
+        const alias = file.program.zir.getDeclaration(index);
+        if (try s.siblingFactoryScope(file, scope.?, null, alias, reached)) |e| {
+            const owner = e.factory_file.?;
+            const zir = &owner.program.zir;
+            const member = try names.findMember(zir, e.factory.?.scope, zir.typeDecls(e.owner), path.fields[0]) orelse return error.MissingMember;
+            const decl = zir.getDeclaration(member);
+            if (owner != file and !decl.is_pub) return error.PrivateFunction;
+            try owner.program.checkDecl(decl);
+            var walk: ScalarWalk = .{ .reached = reached.* };
+            defer reached.* = walk.reached;
+            const value = try s.factoryScalar(owner, e.factory.?, decl, &walk, depth);
+            return if (value == .type_value) value.type_value else null;
+        }
+    };
     var origin: Files.Origin = .empty;
     const target: Files.ScalarDecl = if (path.fields.len == 0) blk: {
         const index = try namespace.siblingDecl(&file.program.zir, scope, path) orelse return null;
@@ -14606,7 +14621,7 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
     const outer = walk.factory(file) orelse return null;
     var name = alias;
     if (depth >= 64) return error.ExpressionTooDeep;
-    const call = for (depth..64) |_| {
+    const call, const alias_decl = for (depth..64) |_| {
         const idx = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
@@ -14617,14 +14632,17 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
             name = try p.declName(ref);
             continue;
         }
-        break Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null;
+        break .{ Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return null, decl };
     } else return error.ExpressionTooDeep;
     // Field layout already bound every argument, including mixed type and
     // value captures. Project members from that exact specialization.
     if (outer.members.get(name)) |record| if (record.factory) |factory| {
         return .{ .file = s.files.by_path.get(record.file).?, .factory = factory.* };
     };
-    if (call.count != 1) return null;
+    if (call.count != 1) {
+        const scope = try s.siblingFactoryScope(file, .{ .owner = outer.owner, .scope = outer.scope }, outer, alias_decl, &walk.reached) orelse return null;
+        return .{ .file = scope.factory_file.?, .factory = scope.factory.?.* };
+    }
     const body = call.argument(p.zir, 0);
     if (body.len != 2 or try Program.generic.operand(p.zir, call.inst, body[1]) != body[0].toRef()) return null;
     const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
