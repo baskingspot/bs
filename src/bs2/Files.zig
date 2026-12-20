@@ -785,11 +785,12 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
     if (Program.comparisonOp(p.tag(i))) |op| {
         const bin = p.storeOperands(i);
         if (bin.lhs.toIndex()) |left| if (p.tag(left) == .bit_size_of) {
-            const right = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(right) != .bit_size_of) return error.UnsupportedExpression;
             const lhs = try Program.intType(p.data(left).un_node.operand);
-            const rhs = try Program.intType(p.data(right).un_node.operand);
-            return std.math.compare(lhs.bits(), op, rhs.bits());
+            if (bin.rhs.toIndex()) |right| if (p.tag(right) == .bit_size_of) {
+                const rhs = try Program.intType(p.data(right).un_node.operand);
+                return std.math.compare(lhs.bits(), op, rhs.bits());
+            };
+            return std.math.compare(@as(i128, lhs.bits()), op, try p.integer(bin.rhs));
         };
         if (op != .eq and op != .neq) return error.UnsupportedExpression;
         const ty = if (bin.lhs == .void_type or bin.lhs == .type_type) bin.lhs else bin.rhs;

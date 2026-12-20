@@ -14920,13 +14920,30 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
     return .{ .file = target.file, .factory = try PointerLayout.typeFactory(s, target.file, target.index, &.{arg}) };
 }
 
-// Resolve the annotation in the constant's namespace, not the caller's.
-fn scalarEnumEqual(s: *Sema, file: *const Files.File, value: Inst.Index, literal: Inst.Ref, walk: *ScalarWalk, baseline: Ast.Node.Index) !bool {
-    const bound = try s.scalarName(file, value, walk, baseline);
+// Follow inferred aliases in their declaring namespaces until the field or
+// annotation supplies the enum against which to resolve the literal.
+fn scalarEnumEqual(s: *Sema, file: *const Files.File, value: Inst.Index, literal: Inst.Ref, walk: *ScalarWalk, baseline: Ast.Node.Index, depth: u32) !bool {
+    const previous = walk.container;
+    defer walk.container = previous;
+    var bound = try s.scalarName(file, value, walk, baseline);
+    var level = depth;
+    while (level < 64) : (level += 1) {
+        if (bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.linkage != .normal) return error.UnsupportedExpression;
+        if (bound.field != null) {
+            const projected = try s.bindingProjection(bound, walk, level + 1, false);
+            if (projected != .tag) return error.TypeMismatch;
+            const expected = try s.tagMember(file, projected.tag.ty, try literalName(&file.program, literal)) orelse return error.MissingMember;
+            return projected.tag.number == expected;
+        }
+        if (bound.decl.type_body != null) break;
+        const ref = try s.selectedInitializer(bound, walk, &level);
+        const i = ref.toIndex() orelse return error.UnsupportedExpression;
+        if (bound.file.program.tag(i) != .decl_val and bound.file.program.tag(i) != .field_ptr_load) return error.UnsupportedExpression;
+        bound = try s.scalarName(bound.file, i, walk, bound.decl.src_node);
+    } else return error.ExpressionTooDeep;
     const decl = bound.decl;
-    if (bound.receiver != null or bound.field != null or decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
     const p = &bound.file.program;
-    const annotation = try p.scalarBody(decl.type_body orelse return error.UnsupportedExpression);
+    const annotation = try p.scalarBody(decl.type_body.?);
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.readLexical(&p.zir, annotation, null, &fields);
     const scope: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
@@ -15200,7 +15217,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     if (p.tag(literal.toIndex() orelse continue) != .enum_literal) continue;
                     const v = value.toIndex() orelse continue;
                     if (p.tag(v) == .decl_val or p.tag(v) == .field_ptr_load)
-                        return .{ .boolean = try s.scalarEnumEqual(file, v, literal, walk, baseline) == (tag == .cmp_eq) };
+                        return .{ .boolean = try s.scalarEnumEqual(file, v, literal, walk, baseline, depth) == (tag == .cmp_eq) };
                 }
             }
             if ((tag == .cmp_eq or tag == .cmp_neq) and (bin.lhs == .void_type or bin.rhs == .void_type)) {
@@ -17329,6 +17346,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 }
                 var reached: std.ArrayList(Files.Namespace) = .empty;
                 if (s.typeDefinition(s.file, target, &reached)) |def| {
+                    if (bound.owner == null) if (namespace.structIndex(&def.file.program.zir, def.ref)) |child| {
+                        try s.visit(reached.items);
+                        return .{ .nominal_type = .{ .file = def.file, .index = child } };
+                    };
                     if (def.enum_name != null) {
                         try s.visit(reached.items);
                         return .{ .enum_type = try s.fileEnum(def.file, def.extended().?, def.enum_name) };
@@ -23415,6 +23436,7 @@ pub const NamedParams = struct {
         const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.TypeMismatch;
+        if (result.type_value == .array) return result.type_value.array.asField();
         if (result.type_value.wordPair()) |int| return .{ .wide = int };
         return .{ .scalar = try result.type_value.scalar() };
     }

@@ -4504,7 +4504,7 @@ pub const ArrayType = struct {
     ty: FixedArray,
     sentinel: ?u64,
 
-    fn asField(a: ArrayType) Record.FieldType {
+    pub fn asField(a: ArrayType) Record.FieldType {
         return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
     }
 
@@ -12529,6 +12529,17 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .is_non_null => if (result_ref != i.toRef()) return error.UnsupportedExpression,
         .block_comptime => {
+            if (result_ref.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+                const array = try p.arrayType(result_ref);
+                if (array.len != i.toRef() and array.elem_type != i.toRef()) return error.UnsupportedExpression;
+                const inner = p.comptimeBody(i.toRef()).?;
+                _ = try p.result(inner);
+                for (inner[0 .. inner.len - 1]) |step| switch (p.tag(step)) {
+                    .int, .add, .sub, .mul, .decl_val, .decl_ref, .field_ptr_load => {},
+                    else => return error.UnsupportedExpression,
+                };
+                continue;
+            };
             const ptr = try pointer.terminated(&p.zir, result_ref) orelse return error.UnsupportedExpression;
             const cast = ptr.sentinel.toIndex() orelse return error.UnsupportedExpression;
             if (p.tag(cast) != .as_node) return error.UnsupportedExpression;
@@ -13164,7 +13175,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
     for (body[0 .. body.len - 1]) |inst| {
         if (inst == selected) continue;
         switch (p.tag(inst)) {
-            .str, .has_decl, .bool_br_and, .bool_br_or => {},
+            .int, .str, .has_decl, .bool_br_and, .bool_br_or => {},
             .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
             .size_of => if (p.tag(selected) != .switch_block or p.zir.getSwitchBlock(selected).main_operand != inst.toRef()) return error.UnsupportedExpression,
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,

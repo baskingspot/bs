@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory methods compare an inferred enum field alias across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const config = @import("config.zig");
+        \\const mode = config.options.mode;
+        \\const enabled = mode != .off;
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn read() u8 { return if (enabled) T.value else 7; }
+        \\    };
+        \\}
+        \\const Table = struct {
+        \\    pub const value: u8 = 42;
+        \\    pub fn read() u8 { return View(Table).read(); }
+        \\};
+        \\export fn start() u8 { return Table.read(); }
+    ;
+    const config =
+        \\const Mode = enum(u8) { off = 5, on = 2 };
+        \\const Options = struct { mode: Mode = .on };
+        \\pub const options: Options =
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "config.zig", .bytes = config ++ ".{};" } }, "start", 42);
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "config.zig", .bytes = config ++ ".{ .mode = .off };" } }, "start", 7);
+}
+
 test "pointer parameters resolve sibling enums in their declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

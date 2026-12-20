@@ -35,6 +35,21 @@ test "fieldParentPtr accounts for nested union factory captures and checks the c
     try testing.expectError(error.TypeMismatch, s.begin("const Child = Other;" ++ body, "start"));
 }
 
+test "a factory field uses the array type selected by a helper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const enabled = true;
+        \\fn Storage(comptime n: usize) type {
+        \\    return if (enabled) [n + 1]u16 else void;
+        \\}
+        \\fn Table(comptime n: usize) type {
+        \\    return struct { data: Storage(n) };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Table(20)); }
+    , "start", 42);
+}
+
 test "an array pointer dimension reads a forwarded factory constant" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

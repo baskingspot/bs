@@ -64,6 +64,30 @@ test "nested error union uses the enclosing specialization's array length" {
     , "start", 50);
 }
 
+test "inline tuple follows reexported struct namespaces" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for (.{ lib.Small, lib.Large }) |T| sum += T.value;
+        \\    return sum;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const impl = if (@bitSizeOf(usize) >= 64) @import("impl.zig") else @compileError("narrow");
+        \\pub const Small = impl.A;
+        \\pub const Large = impl.B;
+        },
+        .{ .path = "impl.zig", .bytes =
+        \\pub const A = struct { pub const value: u8 = 11; };
+        \\pub const B = struct { pub const value: u8 = 31; };
+        },
+    }, "start", 42);
+}
+
 test "factory error union carries a record from another specialization" {
     var s = Session.init(gpa);
     defer s.deinit();
