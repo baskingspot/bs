@@ -5405,14 +5405,20 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
 
 fn constantFactoryRecord(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
     const p = &file.program;
-    const alias = p.decls.get(try p.declName(ref)) orelse return null;
+    const index = p.decls.getIndex(try p.declName(ref)) orelse return null;
+    const alias = p.decls.values()[index];
     if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
     const body = alias.value_body orelse return null;
     const call = (try p.result(body)).toIndex() orelse return null;
     if (p.tag(call) != .field_call and p.tag(call) != .call) return null;
     try p.checkDecl(alias);
-    const record = try PointerLayout.directFactoryRecord(s, file, body, call, reached);
-    return record;
+    return PointerLayout.directFactoryRecord(s, file, body, call, reached) catch |err| {
+        if (err != error.UnsupportedSignature) return err;
+        // A type argument may itself be a specialization with captures.
+        const value = try s.fileTypeCall(file.declaration(index), call) orelse return err;
+        if (value != .factory) return err;
+        return try s.factoryLayout(value.factory);
+    };
 }
 
 pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Comptime.Initializer, outputs: *Comptime.Outputs) !ir.Function {
@@ -6324,6 +6330,14 @@ fn localTypeCall(s: *Sema, ordinal: usize, decl: Program.Decl, idx: Inst.Index, 
 
 fn scopedTypeCall(s: *Sema, owner: *const Files.File, scope: Program.Enclosing, decl: Program.Decl, idx: Inst.Index, depth: u32) !?Local {
     return s.initializerTypeCall(.{ .file = owner, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, idx, depth);
+}
+
+fn fileTypeCall(s: *Sema, root: Files.Decl, call: Inst.Index) !?Local {
+    if (s.replaying) return null;
+    // Lowering the call alone must account for the whole initializer.
+    const body = root.decl.value_body.?;
+    _ = Program.generic.factoryCall(root.file.program.zir, body[0 .. body.len - 1], call.toRef()) catch return null;
+    return s.initializerTypeCall(root, call, 0);
 }
 
 fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) anyerror!?Local {
@@ -14511,21 +14525,24 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
             const arg = try outer.capture(p, slot);
             const name = p.zir.nullTerminatedString(field.field_name_start);
             if (arg == .inline_struct or arg == .record_type) {
-                const owner = s.nominalIdentity(if (arg == .inline_struct)
-                    .{ .struct_type = arg.inline_struct }
-                else
-                    .{ .record_type = arg.record_type }) orelse return error.UnsupportedCapture;
+                const fields: Program.StructFields = if (arg == .inline_struct) arg.inline_struct else .{ .record = .{
+                    .file = s.files.by_path.get(arg.record_type.record.file).?,
+                    .ty = arg.record_type.record,
+                } };
+                const owner = fields.declaration() orelse return error.UnsupportedCapture;
+                const factory = if (fields == .record) fields.record.ty.factory else null;
                 const target = &owner.file.program;
-                const member = try names.findMember(&target.zir, .file, target.zir.typeDecls(owner.index), name) orelse return error.MissingMember;
+                const member = try names.findMember(&target.zir, if (factory) |f| f.scope else .file, target.zir.typeDecls(owner.inst), name) orelse return error.MissingMember;
                 const decl = target.zir.getDeclaration(member);
                 if (owner.file != file and !decl.is_pub) return error.PrivateFunction;
                 try target.checkDecl(decl);
-                const root = owner.index == .main_struct_inst;
+                const root = owner.inst == .main_struct_inst;
                 const scalar = try s.resolveScalar(.{
                     .file = owner.file,
                     .decl = decl,
                     .index = if (root) target.decls.getIndex(name) else null,
-                    .owner = if (root) null else owner.index,
+                    .owner = if (root) null else owner.inst,
+                    .factory = factory,
                 }, walk, depth + 1);
                 return scalar;
             }
@@ -16914,6 +16931,13 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.factory == null and bound.field == null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
             switch (owner.tag(result)) {
+                .field_call => {
+                    const index = bound.index orelse break :probe;
+                    try owner.checkDecl(bound.decl);
+                    const value = try s.fileTypeCall(bound.file.declaration(index), result) orelse break :probe;
+                    try s.visit(walk.reached.items);
+                    return value;
+                },
                 .call, .block, .block_inline, .switch_block, .field_ptr_load => {},
                 else => break :probe,
             }

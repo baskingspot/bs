@@ -11,6 +11,24 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a specialized type serves as a factory namespace argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn State(comptime n: u8) type { return struct { const size = n; }; }
+        \\fn Config(comptime S: type) type { return struct { const size = S.size; }; }
+        \\fn next(x: u8) u8 { return x + 1; }
+        \\fn Make(comptime T: type, comptime f: fn (u8) u8) type {
+        \\    return struct { fn get() u8 { return f(T.size); } };
+        \\}
+        \\const api = @This();
+        \\const Six = api.State(6);
+        \\const Small = Config(Six);
+        \\const Box = Make(Small, next);
+        \\export fn start() u8 { return Box.get(); }
+    , "start", 7);
+}
+
 test "integer type width from a fallible comptime call" {
     var s = Session.init(gpa);
     defer s.deinit();
