@@ -577,6 +577,11 @@ const Cursor = struct {
     fn singleType(cursor: Cursor) Program.Result.OptionalSingle {
         return .{ .child = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .nested = false };
     }
+
+    fn addressType(cursor: Cursor) !Program.Element.Address {
+        if (cursor.elem != .scalar or cursor.elem.scalar != .integer or !cursor.passing.isSingle() or cursor.field_alignment != null) return error.UnsupportedSignature;
+        return .{ .child = cursor.elem.scalar.integer, .passing = cursor.passing, .optional = cursor.optional };
+    }
 };
 const byte = ir.Width.byte.integer();
 const usize_type = Int.usize;
@@ -1991,6 +1996,7 @@ const Local = union(enum) {
 
     fn addressBits(local: Local) ir.Ref {
         return switch (local) {
+            .address_slot => |slot| slot.cursor.slot,
             inline .pointer, .enum_slot, .slice_ptr, .sequence => |v| v.ptr,
             else => unreachable,
         };
@@ -23098,7 +23104,7 @@ pub const NamedParams = struct {
                     if (a.attrs != null or a.elem != .slice) return null;
                     return .{ .array = .{ .elem = a.elem, .len = a.len orelse return error.RuntimeArgument } };
                 },
-                .reflected_pointer => |ptr| if (ptr.size == .slice) .{ .reflected_pointer = ptr } else return null,
+                .reflected_pointer => |ptr| if (ptr.size == .slice or (ptr.size == .one and ptr.child == .single_pointer)) .{ .reflected_pointer = ptr } else return null,
                 .optional_pointer_type => |ptr| .{ .optional_pointer_type = ptr },
                 else => return null,
             },
@@ -23157,6 +23163,13 @@ pub const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
+            if (ptr.size == .one and ptr.child == .single_pointer) {
+                if (ptr.attrs.is_volatile or ptr.attrs.allow_zero or ptr.bit_range != null) return error.UnsupportedSignature;
+                const child = try ptr.child.single_pointer.addressElement();
+                var single = Program.Result.Single.init(.{ .address = child }, .forSingle(!ptr.attrs.is_const, false));
+                single.alignment = ptr.attrs.alignment;
+                return .{ .single = single };
+            }
             if (ptr.size == .slice and ptr.sentinel == null and ptr.child == .optional) {
                 _ = try Program.optionalScalarElement(ptr.child.optional);
                 return .{ .slice = try params.sema.reflectedSliceType(ptr) };
@@ -30274,6 +30287,14 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     };
                     if (try ptr.record(types, one, source)) |view| return view;
                     const dest = try types.singleReflection(one, depth);
+                    if (dest.child == .single_pointer and source == .slice_ptr) {
+                        const bytes = source.slice_ptr;
+                        const child = try dest.child.single_pointer.addressElement();
+                        if (one.is_volatile or one.allow_zero or bytes.is_c or bytes.record_array != null) return error.UnsupportedSignature;
+                        if (one.alignment) |a| if (a.toByteUnits() != 8) return error.UnsupportedSignature;
+                        try ptr.checkRecordBytes(s, bytes, .{ .address = child }, one.writable);
+                        return .{ .address_slot = .{ .cursor = .element(bytes.ptr, child, bytes.local_storage), .writable = one.writable } };
+                    }
                     if (one.is_volatile and dest.child == .array) return ptr.volatileArray(s, source, dest);
                     return ptr.single(s, ref, source, dest.runtimeType() orelse return error.UnsupportedSignature);
                 }
@@ -35671,6 +35692,10 @@ const OptionalSingle = struct {
     fn payload(v: OptionalSingle) Local {
         if (v.ty.child == .const_indirect) return indirectRecord(v.ty.child.const_indirect, v.ptr);
         const passing = v.ty.passing;
+        if (v.ty.child == .address and v.ty.child.address.passing.isSingle() and passing.isSingle()) return .{ .address_slot = .{
+            .cursor = .element(v.ptr, v.ty.child.address, v.local_storage),
+            .writable = v.ty.writable(),
+        } };
         if (v.ty.child == .slice and passing.isSingle()) return .{ .descriptor = .{
             .ptr = v.ptr,
             .child = v.ty.child.slice,
@@ -36370,6 +36395,14 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
         const local = try s.typeBinding(target);
+        if (local == .reflected_pointer and local.reflected_pointer.size == .one and local.reflected_pointer.child == .single_pointer and store.rhs == .undef) {
+            const ty = local.reflected_pointer;
+            if (ty.attrs.is_volatile or ty.attrs.allow_zero or ty.attrs.alignment != null or ty.bit_range != null) return error.UnsupportedSignature;
+            const slot = try s.newCursor(.{ .address = try ty.child.single_pointer.addressElement() }, .forSingle(!ty.attrs.is_const, false), false);
+            try s.storePointer(slot, .undef, 0);
+            try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = slot.*, .writable = true, .owns_slot = true } });
+            return null;
+        }
         if (local == .reflected_pointer and local.reflected_pointer.size == .slice) {
             const slice = try s.reflectedSliceType(local.reflected_pointer);
             const slot = try s.newCursor(slice.elem, slice.passing, false);
@@ -36477,7 +36510,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             const elem = try bound.single_pointer.addressElement();
             const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
             try s.poison(ptr, try s.coerce(.{ .literal = 8 }, usize_type));
-            try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = .element(ptr, elem, true), .writable = true, .owns_slot = true } });
+            try s.locals.put(s.arena, store.lhs, .{ .address_slot = .{ .cursor = .element(ptr, elem, false), .writable = true, .owns_slot = true } });
             return null;
         }
         if (bound == .array and store.rhs == .undef) {
@@ -36623,6 +36656,11 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
     }
     const value = try s.infer(rhs, depth, null);
+    if (cursor.elem == .address and value == .address_slot) {
+        const slot = value.address_slot;
+        if ((cursor.passing.writableSingle() and !slot.writable) or !std.meta.eql(cursor.elem.address, try slot.cursor.addressType())) return error.TypeMismatch;
+        return s.storeCursorAddress(cursor, slot.cursor.slot, slot.cursor.local_storage or slot.owns_slot);
+    }
     if (cursor.elem == .address and value.isC()) {
         const src = value.slice_ptr;
         const dst = cursor.elem.address;
@@ -59688,9 +59726,13 @@ fn storeAddressElement(s: *Sema, dest: @FieldType(Local, "address_slot"), rhs: I
     // Loads inherit possible local borrows, but only an owned
     // table may retain a new one without a storage proof.
     var slot = dest.cursor;
-    slot.local_storage = dest.owns_slot;
+    slot.local_storage = false;
     try s.storePointer(&slot, rhs, 0);
-    if (dest.owns_slot or !slot.local_storage) return;
+    if (!slot.local_storage) return;
+    if (dest.owns_slot) {
+        if (!dest.cursor.local_storage) return error.UnsupportedBody;
+        return;
+    }
     // A pointer parameter may belong to the caller's stack. Recheck the
     // transfer into the destination against every caller on each revision.
     if (s.locals.get(rhs)) |value| if (value == .pointer and s.query_depth == 0 and s.evaluation.depth == 0) {
@@ -69059,12 +69101,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result.singlePayload()) |single| {
         if (s.discard_result and ref == .undef) return s.returnUndefinedPointer(null);
         if (single.child == .address and single.array_len == null) {
+            if (single.alignment) |a| if (a.toByteUnits() != 8) return error.UnsupportedSignature;
             const value = try s.infer(ref, depth + 1, null);
             if (value != .address_slot or (single.writable and !value.address_slot.writable)) return error.TypeMismatch;
             const slot = value.address_slot.cursor;
             const inner = single.child.address;
             if (slot.passing != inner.passing or slot.optional != inner.optional or !slot.elem.same(inner.pointee())) return error.TypeMismatch;
-            if (slot.local_storage) return error.UnsupportedBody;
+            if (slot.local_storage or value.address_slot.owns_slot) return error.UnsupportedBody;
             if (result == .single) return s.endReturn(slot.slot);
             return s.returnIndirectWord(slot.slot);
         }
@@ -71765,6 +71808,13 @@ const PointerPeer = struct {
 
     fn from(s: *Sema, value: Local) !PointerPeer {
         if (value == .qualified_address) return value.qualified_address.peer;
+        if (value == .address_slot) {
+            const slot = value.address_slot;
+            return .{
+                .elem = .{ .address = try slot.cursor.addressType() },
+                .facts = .{ .kind = .single, .writable = slot.writable, .local_storage = slot.cursor.local_storage or slot.owns_slot },
+            };
+        }
         if (value == .enum_slot) {
             const p = value.enum_slot;
             return .{
@@ -71840,6 +71890,10 @@ const PointerPeer = struct {
     }
 
     fn addressValue(peer: PointerPeer, ptr: ir.Ref) Local {
+        if (peer.facts.kind == .single and peer.elem == .address) return .{ .address_slot = .{
+            .cursor = .element(ptr, peer.elem.address, peer.facts.local_storage),
+            .writable = peer.facts.writable,
+        } };
         if (peer.facts.kind == .single and peer.elem == .enumeration) return .{ .enum_slot = .{
             .ptr = ptr,
             .ty = peer.elem.enumeration,
@@ -72971,6 +73025,11 @@ fn unionShapeOf(s: *Sema, local: Local) !?*const UnionType {
 }
 
 fn localShape(s: *Sema, local: Local) !?Local {
+    if (local == .address_slot and local.address_slot.cursor.elem == .scalar) {
+        const slot = local.address_slot;
+        const child = singleAddressType(try slot.cursor.addressType());
+        return .{ .reflected_pointer = try .init(child, .one, .{ .is_const = !slot.writable, .is_volatile = false, .allow_zero = false }, null) };
+    }
     if (local == .immutable_ptr) return .{ .reflected_pointer = .{ .child = local.immutable_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
     if (IndirectType.of(s, local)) |ty| return .{ .indirect_type = ty };
     if (local == .optional_union_slot) return .{ .optional_tagged_type = local.optional_union_slot.ty };
@@ -78751,7 +78810,7 @@ const CallArguments = struct {
                 for (pending.instance, 0..) |param, index| {
                     if (param != .inline_local) continue;
                     const local = pending.named.inline_locals[index].*;
-                    if ((handle == .alloc and local == .tuple_storage) or local == .vector_out) return .frame;
+                    if ((handle == .alloc and local == .tuple_storage) or local == .vector_out or (local == .address_slot and local.address_slot.owns_slot)) return .frame;
                     if (local == .cursor and local.cursor.passing.isSlice()) return .frame;
                     if (local == .sequence and local.sequence.array_ptr and local.sequence.elem == .slice and s.values.items[local.sequence.ptr].kind == .alloc) return .frame;
                 }
@@ -80638,7 +80697,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // frame alone does not prove the callback leaves it unpublished.
             const scalar = sig.result == .scalar or sig.result == .error_scalar;
             const table_result = (sig.result == .error_array and sig.result.error_array.payload.elem == .slice) or (sig.result == .error_slice and sig.result.error_slice.payload.elem == .slice);
-            const snapshots = if ((sig.result.recordPayload() != null or table_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s) else .none;
+            const slot_result = sig.result == .error_single and sig.result.error_single.payload.child == .address;
+            const snapshots = if ((sig.result.recordPayload() != null or table_result or slot_result) and result_borrow.recovered_inputs.count() == 0) frame.recordSnapshots(s) else .none;
             if (snapshots != .none) {
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;
@@ -83410,6 +83470,21 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
                 const child = instance[ptr.child.parameter];
+                if (s.locals.get(arg)) |value| if (value == .address_slot and value.address_slot.writable and ptr.writable and !param.optional and !ptr.many and ptr.aligned == null and op.value == null) {
+                    const slot = value.address_slot.cursor;
+                    if (child == .inline_local and named.inline_locals[ptr.child.parameter].* == .reflected_pointer) {
+                        const ty = named.inline_locals[ptr.child.parameter].reflected_pointer;
+                        if (ty.attrs.is_volatile or ty.attrs.allow_zero or ty.attrs.alignment != null or ty.bit_range != null) return error.UnsupportedSignature;
+                        if (ty.size != .one or ty.child != .single_pointer or slot.elem != .address or !std.meta.eql(try ty.child.single_pointer.addressElement(), slot.elem.address) or slot.passing != pointer.Passing.forSingle(!ty.attrs.is_const, false)) return error.TypeMismatch;
+                    } else if (child == .type_arg and child.type_arg == .single_pointer) {
+                        const ty = try child.type_arg.single_pointer.addressElement();
+                        if (!ty.pointee().same(slot.elem) or ty.passing != slot.passing or ty.optional != slot.optional) return error.TypeMismatch;
+                    } else break :pointer_param;
+                    frame.local.data = true;
+                    instance[index] = try named.inlineLocal(index, value);
+                    inline_only = true;
+                    continue;
+                };
                 if (child == .inline_local and named.inline_locals[ptr.child.parameter].* == .reflected_pointer) {
                     const ty = named.inline_locals[ptr.child.parameter].reflected_pointer;
                     if (ty.size != .slice) break :pointer_param;
@@ -97104,7 +97179,8 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     defer s.runtime_depth -= 1;
     const first = if (@TypeOf(selected) == Local) selected else try s.infer(selected, depth + 1, s.breakScalar());
     var pointers: PointerPeers = .{};
-    const slice = if (first == .pointer or (first == .sequence and !first.sequence.array)) try pointers.arm(s, first) else null;
+    const single = first == .pointer or first == .address_slot;
+    const slice = if (single or (first == .sequence and !first.sequence.array)) try pointers.arm(s, first) else null;
     const word: struct { Program.Scalar, ir.Ref } = switch (first) {
         .enum_value => |e| .{ .{ .integer = try e.ty.runtimeTag() }, e.ref },
         .tagged_field => |field| .{ .{ .integer = usize_type }, try s.fieldPtr(field.ptr, field.offset) },
@@ -97185,7 +97261,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
     if (slice) |a| {
         const peer = try pointers.result();
         if (plan.len != 0 or peer.facts.optional or peer.facts.is_volatile) return error.UnsupportedBody;
-        if (first == .pointer) {
+        if (single) {
             if (peer.facts.kind != .single) return error.TypeMismatch;
             if (pending == s.early_returns.items.len) return peer.addressValue(try s.merge(split, yes, try s.endArm(right), .qword));
             const w = width orelse return error.UnsupportedBody;

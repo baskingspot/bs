@@ -5513,6 +5513,46 @@ test "a local result record captures the inline iteration's slice type" {
     , "start", 42);
 }
 
+test "fallible generic pointers retain the pointee across a second dereference" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 11;
+        \\var slots: [1]*u8 = undefined;
+        \\fn fill(T: type, out: *T) void { out.* = &slots[0]; }
+        \\fn read(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    var out: T = undefined;
+        \\    fill(T, &out);
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    slots[0] = &n;
+        \\    const q = read(**u8, false) catch return 1;
+        \\    q.*.* = 42;
+        \\    _ = read(**u8, true) catch return n;
+        \\    return 2;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\var slots: [1]*u16 = undefined;
+        \\fn read(T: type) error{Bad}!T { return &slots[0]; }
+        \\export fn start() u8 {
+        \\    const q = read(**u8) catch return 1;
+        \\    return q.*.*;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn read(T: type) error{Bad}!T {
+        \\    var local: u8 = 7;
+        \\    var out: T = undefined;
+        \\    out = &local;
+        \\    return out;
+        \\}
+        \\export fn start() u8 { return (read(*u8) catch return 1).*; }
+    , "start"));
+}
+
 test "fallible generic tables retain their slice elements" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -9266,7 +9266,10 @@ pub const Signature = struct {
                     var array = Result.arrayPointer(ty.array.ty, if (ptr.writable) .writable else .read_only);
                     array.array_sentinel = ty.array.sentinel;
                     break :blk array;
-                } else Result.Single.scalar(if (ty.is(.bool_type)) .boolean else .{ .integer = try ty.integer() }, passing),
+                } else if (ty == .single_pointer)
+                    Result.Single.init(.{ .address = try ty.single_pointer.addressElement() }, passing)
+                else
+                    Result.Single.scalar(if (ty.is(.bool_type)) .boolean else .{ .integer = try ty.integer() }, passing),
                 else => return error.UnsupportedSignature,
             };
             if (ptr.aligned) |inst| {
