@@ -8468,7 +8468,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             const edge = try s.conditionBranch(block, guard.condition, depth);
                             if (edge == .known and !edge.known) continue;
                             const selected = p.data(guard.action).@"break".operand;
-                            const value = if (edge == .known) try s.infer(selected, depth + 1, null) else try s.breakFallback(edge.runtime, selected, statements[count..], body[index + 1 ..], result, depth);
+                            const value = if (edge == .known) try s.infer(selected, depth + 1, null) else try s.breakFallback(edge.runtime, selected, null, statements[count..], body[index + 1 ..], result, depth);
                             try s.bindConst(target.toRef(), value);
                             return true;
                         }
@@ -8703,6 +8703,24 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                     if (p.tag(alloc) != .alloc_inferred_mut) return unsupported;
+                    if (s.value_block) |target| if (p.tree.nodeTag(init_node) == .@"orelse" and fallbackTag(p.tree, init_node) == .@"break" and valueTarget(p, body) == @backingInt(target)) {
+                        if (s.deferred.items.len != s.value_base) return unsupported;
+                        const block = init_store.rhs.toIndex() orelse return unsupported;
+                        if (p.tag(block) != .block) return unsupported;
+                        const cond = try p.conditional(block);
+                        if (valueTarget(p, cond.yes) != @backingInt(block) or valueTarget(p, cond.no) != @backingInt(target)) return unsupported;
+                        const payload = try p.result(cond.yes);
+                        const selected = try p.result(cond.no);
+                        const edge = try s.conditionBranch(block, cond.condition, depth);
+                        if (edge == .known and edge.known) break :blk try s.inferVariable(ref, payload) orelse continue;
+                        // Only the present edge owns the variable and the rest of the block.
+                        const value = if (edge == .known) try s.infer(selected, depth + 1, null) else val: {
+                            s.invertBranch(edge.runtime);
+                            break :val try s.breakFallback(edge.runtime, selected, .{ .lhs = ref, .rhs = payload }, statements[count..], body[index + 1 ..], result, depth);
+                        };
+                        try s.bindConst(target.toRef(), value);
+                        return true;
+                    };
                     if (try s.returningIf(init_store.rhs)) |cond| {
                         const value = try s.conditionalArms(init_store.rhs.toIndex().?, result, cond, depth, null, null) orelse return true;
                         break :blk try s.inferredValue(ref, init_store.rhs, value, .empty) orelse continue;
@@ -54622,11 +54640,20 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
             const p = &s.file.program;
             const value = if (dest.arm.value_block) |i| val: {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                const target = if (i == block) try switch_cases.statement(dest.arm.index, p.tree, node) else node;
                 var buf: [2]Ast.Node.Index = undefined;
-                const stmts = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
+                const stmts = p.tree.blockStatements(&buf, target) orelse return error.UnsupportedBody;
+                if (i == block) break :val try s.valueBody(i, stmts, body, result, depth) orelse return error.UnsupportedBody;
                 break :val try s.valueBlock(i, stmts, result, depth) orelse return error.UnsupportedBody;
             } else try s.infer(dest.arm.result, depth + 1, if (dest.slot == .word) dest.slot.word.arg_type else null);
             switch (dest.slot) {
+                .sequence => |slot| {
+                    if (value != .sequence) return error.TypeMismatch;
+                    const seq = try slot.peers.arm(s, value);
+                    if (seq.table != null) return error.UnsupportedExpression;
+                    s.variables.getPtr(block.toRef()).?.ref = seq.ptr;
+                    s.variables.getPtr(slot.length).?.ref = seq.len.?;
+                },
                 .pointer => |slot| {
                     if (value != .optional_single) return error.TypeMismatch;
                     try s.storeOptionalSingle(slot.ptr, value.optional_single);
@@ -54675,10 +54702,10 @@ fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPee
     if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
     const ptr = try s.merge(split, yes, no, .qword);
     const length = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword);
-    return joinedSequence(a, b, peer, writer, ptr, length);
+    return joinedSequence(if (a.table == b.table) a.table else null, peer, writer, ptr, length);
 }
 
-fn joinedSequence(a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref, ptr: ir.Ref, len: ir.Ref) Sequence {
+fn joinedSequence(table: ?Table, peer: PointerPeer, writer: Inst.Ref, ptr: ir.Ref, len: ir.Ref) Sequence {
     return .{
         .elem = peer.elem,
         .ptr = ptr,
@@ -54690,7 +54717,7 @@ fn joinedSequence(a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, w
         .sentinel = peer.facts.sentinel,
         .writer = if (peer.facts.writable) writer else .none,
         .local_storage = peer.facts.local_storage,
-        .table = if (a.table == b.table) a.table else null,
+        .table = table,
     };
 }
 
@@ -77952,7 +77979,13 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     return false;
 }
 
-const SwitchValue = union(enum) { pointer: *OptionalSingle, word: *LoopValue };
+const SwitchValue = union(enum) {
+    pointer: *OptionalSingle,
+    word: *LoopValue,
+    sequence: *Slice,
+
+    const Slice = struct { length: Inst.Ref, peers: PointerPeers = .{} };
+};
 
 fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Switch, depth: u32, expected: ?Program.Scalar) !?Local {
     if (sw.fallback.value_block == null) {
@@ -77978,6 +78011,24 @@ fn switchBlocks(s: *Sema, block: Inst.Index, key: Operand, sw: switch_cases.Swit
     const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
     const result = s.body_result orelse return error.UnsupportedExpression;
     var plan: StatementSwitch = .{ .node = node, .key = key, .cases = sw };
+    // A labeled slice break joins both words alongside writes to outer locals.
+    for (0..sw.cases.len + 1) |index| {
+        const arm = if (index == sw.cases.len) sw.fallback else sw.cases[index].arm;
+        const i = arm.result.toIndex() orelse continue;
+        if (arm.value_block != block or (p.tag(i) != .slice_start and p.tag(i) != .slice_end)) continue;
+        var slot: SwitchValue.Slice = .{ .length = arm.body[arm.body.len - 1].toRef() };
+        try s.variables.put(s.arena, block.toRef(), .{ .ty = .{ .integer = usize_type }, .ref = null });
+        defer _ = s.variables.orderedRemove(block.toRef());
+        try s.variables.put(s.arena, slot.length, .{ .ty = .{ .integer = usize_type }, .ref = null });
+        defer _ = s.variables.orderedRemove(slot.length);
+        plan.value = .{ .sequence = &slot };
+        if (try s.dispatchStatements(block, plan, result, depth)) return error.UnsupportedBody;
+        const peer = try slot.peers.result();
+        if (peer.facts.is_volatile) return error.UnsupportedExpression;
+        const ptr = s.variables.get(block.toRef()).?.ref.?;
+        const len = s.variables.get(slot.length).?.ref.?;
+        return .{ .sequence = joinedSequence(null, peer, block.toRef(), ptr, len) };
+    }
     if (dest) |ty| if (try s.localOptionalPointer(ty)) |opt| {
         if (opt != .optional_single) return error.UnsupportedExpression;
         var slot: OptionalSingle = .{ .ty = opt.optional_single, .ptr = try s.stackSpace(opt.optional_single.layout()) };
@@ -79545,7 +79596,7 @@ fn guardedBreaks(s: *Sema, target: Inst.Index, guards: []const Ast.Node.Index, b
     return error.UnsupportedExpression;
 }
 
-fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
+fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, payload_var: ?Inst.Bin, tail: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Local {
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const first = try s.infer(selected, depth + 1, null);
@@ -79568,6 +79619,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, tail: []const Ast.
         s.locals = try locals.clone(s.arena);
         defer s.restoreLocals(locals);
         s.variables = try incoming.clone(s.arena);
+        if (payload_var) |binding| if (try s.inferVariable(binding.lhs, binding.rhs)) |variable| try s.bindVariable(binding.lhs, variable);
         if (try s.statementsBeforeReturn(tail, body, result, depth + 1, null)) return error.UnsupportedBody;
         if (s.deferred.items.len != s.value_base) return error.UnsupportedBody;
         const fallback = try s.file.program.result(body);
@@ -79588,7 +79640,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: Inst.Ref, tail: []const Ast.
         var words = try s.joinReturnArms(pending, 4, .{ taken, undefined, unused, unused }, live, incoming);
         words = try s.mergeWords(split, yes, try s.endArm(words[0]), 4, supplied, words);
         try s.resumeGuardedReturn(words[0], words[1]);
-        return .{ .sequence = joinedSequence(a, other, peer, writer, words[2], words[3]) };
+        return .{ .sequence = joinedSequence(if (a.table == other.table) a.table else null, peer, writer, words[2], words[3]) };
     }
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     const no = try s.endArm(right);

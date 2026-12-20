@@ -33,6 +33,33 @@ test "terminal switch breaks snapshot records before block cleanup" {
     try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
 }
 
+test "break to a switch label joins both slice words and outer writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(k: u8, data: []const u8) usize {
+        \\    var mark: usize = 1;
+        \\    const chosen = out: switch (k) {
+        \\        0, 1 => {
+        \\            var n: usize = 2;
+        \\            if (k == 1) n += 1;
+        \\            mark = 7;
+        \\            break :out data[1..n];
+        \\        },
+        \\        2 => data[2..4],
+        \\        else => data,
+        \\    };
+        \\    return mark + chosen.len + chosen[0];
+        \\}
+        \\export fn start() usize {
+        \\    const a = "01234";
+        \\    if (pick(0, a) != 57 or pick(1, a) != 58) return 1;
+        \\    if (pick(2, a) != 53) return 2;
+        \\    return pick(3, a);
+        \\}
+    , "start", 54);
+}
+
 test "enum switch returns null, empty and nonempty string literals as optional slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable orelse break bypasses the payload loop on null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(input: ?usize, limit: usize) usize {
+        \\    const result = out: {
+        \\        var n = input orelse break :out limit;
+        \\        while (n < limit) n += 2;
+        \\        break :out n + 3;
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() usize {
+        \\    if (f(null, 5) != 5 or f(2, 5) != 9) return 1;
+        \\    return f(7, 5);
+        \\}
+    , "start", 10);
+}
+
 test "inline for distinguishes a null break from an empty fallback slice" {
     var s = Session.init(gpa);
     defer s.deinit();

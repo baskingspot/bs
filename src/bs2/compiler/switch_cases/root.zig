@@ -1148,9 +1148,20 @@ const Reader = struct {
         var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
         var reader = r;
         if (r.mode == .inferred) {
-            // Sema visits the entire void arm, including independent statements.
-            if (r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break" and try r.result(raw, .@"break") == .void_value)
-                return .init(raw[skip..], .void_value, index);
+            if (r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break") {
+                const ref = try r.result(raw, .@"break");
+                if (ref == .void_value) return .init(raw[skip..], ref, index);
+                // A break to the switch label has no enclosing block instruction.
+                // Sema must execute the entire prong before reading its value.
+                for (body) |step| switch (r.zir.instructions.items(.tag)[@backingInt(step)]) {
+                    .dbg_var_val, .dbg_var_ptr => {
+                        var a: Arm = .init(body, ref, index);
+                        a.value_block = r.target;
+                        return a;
+                    },
+                    else => {},
+                };
+            }
             reader.mode = .expression;
         }
         // In `return switch`, a break supplies the enclosing return's value.
