@@ -263,6 +263,25 @@ pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Ou
     try checkTargetImage(null, files, entry, expected, image);
 }
 
+// The committed files outlive fresh. Share only immutable syntax, checking
+// each independent request against the fixture, including raw embed reads.
+fn beginFresh(fresh: *Session, target: *const Session, files: []const Session.Source, entry: []const u8) !void {
+    var next: ?[]const u8 = try fresh.request("root.zig", entry);
+    while (next) |path| {
+        const bytes = for (files) |file| {
+            if (std.mem.eql(u8, path, file.path)) break file.bytes;
+        } else return error.MissingFile;
+        if (fresh.wantsBytes()) {
+            next = try fresh.supply(bytes);
+            continue;
+        }
+        const file = target.committed.?.files.by_path.get(path) orelse return error.MissingFile;
+        const program = &file.program;
+        try testing.expectEqualStrings(bytes, program.tree.source);
+        next = try fresh.supplySyntax(&.{ .tree = program.tree, .zir = program.zir });
+    }
+}
+
 // Reused units retain machine code, not IR. Execute the clean graph before
 // codegen and require the incremental build to produce that exact image.
 fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entry: []const u8, expected: Outcome, image: []const u8) !void {
@@ -274,8 +293,8 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
         fresh.abi = s.abi;
         fresh.cpu = s.cpu;
         fresh.linux_range = s.linux_range;
-    }
-    try fresh.beginFiles(files, entry);
+        try beginFresh(&fresh, s, files, entry);
+    } else try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
     var scratch: [512]u64 = undefined;
     // Replay retains every call's storage, including batched multiword operands.
@@ -5628,15 +5647,9 @@ test "two exports, shared callees and cycles under reordered completions" {
         var reached: u8 = 0;
         for (s.committed.?.units.keys()) |name| reached |= @as(u8, 1) << @intCast(name[name.len - 1] - '0');
         try testing.expectEqual(live, reached);
-        // Share only immutable syntax. Recompute demand, code and link order
-        // from scratch while the committed file still owns the tree and ZIR.
-        const program = &s.committed.?.files.by_path.get("root.zig").?.program;
-        try testing.expectEqualStrings(source, program.tree.source);
-        const syntax: Session.Syntax = .{ .tree = program.tree, .zir = program.zir };
         var fresh = Session.init(heap.allocator());
         defer fresh.deinit();
-        _ = try fresh.request("root.zig", "f0");
-        try testing.expectEqual(null, try fresh.supplySyntax(&syntax));
+        try beginFresh(&fresh, &s, &.{.{ .path = "root.zig", .bytes = source }}, "f0");
         try fresh.generate();
         const clean = try fresh.finish();
         defer heap.allocator().free(clean);
