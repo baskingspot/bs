@@ -13,6 +13,7 @@ const ir = @import("ir");
 const memory = @import("memory");
 const Int = @import("types").Int;
 const Literal = Int.Literal;
+const Layout = @import("types").Layout;
 const Number = @import("wide_literal").Number;
 
 const constant_data = @import("constant_data.zig");
@@ -26,7 +27,7 @@ const Comptime = @This();
 pub const max_values = 65536;
 
 pub const Snapshot = union(enum) {
-    integer: @import("types").Layout,
+    integer: Layout,
     array: struct { elem: Program.Element, len: u32 },
     record: *const Program.Record,
 };
