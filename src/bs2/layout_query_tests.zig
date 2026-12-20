@@ -20,6 +20,21 @@ test "generic size excludes comptime fields but retains runtime defaults" {
     , "start", 0);
 }
 
+test "file constant measures an extern record with a sibling enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const stride = @sizeOf(Packet);
+        \\const Packet = extern struct {
+        \\    data: [2:0]u8 = Codes.empty,
+        \\    kind: Kind = .one,
+        \\    const Codes = struct { const empty = [_:0]u8{ 0, 0 }; };
+        \\    const Kind = enum(u16) { one, two };
+        \\};
+        \\export fn start() usize { return stride; }
+    , "start", 6);
+}
+
 test "sizeOf resolves a computed array bound in the field's namespace across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

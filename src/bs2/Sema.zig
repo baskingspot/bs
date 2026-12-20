@@ -8729,7 +8729,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (tag != .@"defer" and tag != .@"errdefer") break;
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
-            if (depth != 0 and !scopedAction(p.tree, stmt, true)) return unsupported;
+            if (depth != 0 and !scopedAction(p.tree, stmt)) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and (p.tag(inst) == .block or p.tag(inst) == .loop)) {
@@ -12058,6 +12058,18 @@ const LayoutQuery = struct {
                 const layouts = try arena.alloc(Layout, decl.field_names.len);
                 while (fields.next()) |field| {
                     const ty = try p.scalarBody(field.type_body);
+                    // A sibling type belongs to the extern container even when
+                    // a file-level constant asks for its layout.
+                    if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and try names.findMember(&p.zir, .checked, p.zir.typeDecls(inst), try p.declName(ty)) != null) {
+                        var walk: ScalarWalk = .{};
+                        const active = if (q.scalar) |ctx| ctx.walk else &walk;
+                        const outer = active.container;
+                        defer active.container = outer;
+                        active.container = .{ .owner = inst, .scope = .file };
+                        layouts[field.idx] = try PointerLayout.externNamed(q, ty, active, null, depth + 1);
+                        if (q.scalar == null) try q.sema.visit(walk.reached.items);
+                        continue;
+                    };
                     // An imported factory's arguments see the field's siblings,
                     // not the namespace of the function asking for the size.
                     if (q.scalar == null and p.tag(i) == .decl_val and ty.toIndex() != null and p.tag(ty.toIndex().?) == .field_call) {
@@ -43431,7 +43443,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         const runtime_param = s.evaluation.depth == 0 and tag == .param;
         const local_address = field.target != null and !field.optional and
             (tag == .make_ptr_const or tag == .ref) and s.locals.contains(referenceBase(p, operand));
-        const projection = field.optional and tag == .field_ptr and s.localProjection(operand) != null;
+        const projection = tag == .field_ptr and s.localProjection(operand) != null;
         const capture = !field.optional and field.target == null and tag == .optional_payload_unsafe;
         if (field.alignment != null or runtime_param or local_address or projection or capture) {
             const obj = try s.infer(operand, depth + 1, null);
@@ -60435,7 +60447,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             // An assignment immediately before return cannot change the
             // next iteration's inputs. Other exits need a visible effect.
             const registration = statements[count];
-            if (!scopedAction(p.tree, registration, false)) {
+            if (!scopedAction(p.tree, registration)) {
                 if (!ends_return or count + 2 != statements.len) return error.UnsupportedBody;
                 if (!iteration.assignment(p.tree, p.tree.nodeData(registration).node)) return error.UnsupportedBody;
             }
@@ -60780,7 +60792,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     const v = value.?;
                     v.ref = try v.arm(s, p.data(cond.action).@"break".operand);
                 }
-                try s.emitActions(base, actions, false);
+                try s.runActions(base, actions, false);
                 if (s.trace_targets.on_transfer) |saved_trace| try s.restoreTrace(saved_trace, null);
                 _ = try current_loop.repeat(s, current_loop.carried, taken, result);
                 for (carried[0..len], 0..) |current, j| current.* = saved[j];
@@ -60818,7 +60830,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         // A taken local guard bypasses the terminal transfer. Only the
         // transfer unwinds both iterations, before either loop can step.
         const unwind = if (transfer != null and terminal == null) enclosing.?.base else base;
-        try s.emitActions(unwind, cleanup, false);
+        // The fallthrough edge carries deferred scalar writes into the step.
+        try s.runActions(unwind, cleanup, false);
         s.deferred.shrinkRetainingCapacity(base);
         if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
         break :repeat try current_loop.repeat(s, current_loop.carried, tail, result);
@@ -61543,9 +61556,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     return back;
 }
 
-// Loop exits restore the caller's SSA bindings. Calls and memory stores
-// leave effects in memory that survive that restoration.
-fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
+fn scopedAction(tree: Ast, stmt: Ast.Node.Index) bool {
     const action = tree.nodeData(stmt).node;
     if (tree.nodeTag(action) == .@"comptime" or error_flow.callSyntax(tree, action)) return true;
     if (tree.nodeTag(action) == .if_simple) return error_flow.callSyntax(tree, tree.ifSimple(action).ast.then_expr);
@@ -61568,7 +61579,7 @@ fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     }
     if (!iteration.assignment(tree, action)) return false;
     const lhs = tree.nodeTag(tree.nodeData(action).node_and_node[0]);
-    return lhs == .field_access or lhs == .array_access or (tree.nodeTag(stmt) == .@"defer" and publish_locals and lhs == .identifier);
+    return lhs == .field_access or lhs == .array_access or (tree.nodeTag(stmt) == .@"defer" and lhs == .identifier);
 }
 
 fn leaveScope(s: *Sema, base: usize) !void {

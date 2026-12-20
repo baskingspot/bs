@@ -32,6 +32,22 @@ test "a computed array field on a recursive pointer lends its records to a writa
     , "start", 42);
 }
 
+test "a required record pointer field borrows a mutable local subobject" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = extern struct { n: u32 };
+        \\const Pair = extern struct { first: u32, second: Cell };
+        \\const Ref = struct { cell: *Cell };
+        \\export fn start() u32 {
+        \\    var pair: Pair = .{ .first = 7, .second = .{ .n = 13 } };
+        \\    const ref: Ref = .{ .cell = &pair.second };
+        \\    ref.cell.n += 2;
+        \\    return pair.first * 10 + pair.second.n;
+        \\}
+    , "start", 85);
+}
+
 test "discarded addresses check child reads and writes without loading the slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

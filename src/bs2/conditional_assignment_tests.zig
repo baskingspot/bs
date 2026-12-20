@@ -7,6 +7,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a deferred scalar write reaches the loop step and the next iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(limit: u32) u32 {
+        \\    var i: u32 = 0;
+        \\    var n: u32 = 1;
+        \\    var sum: u32 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        defer n += 2;
+        \\        if (i == 1) continue;
+        \\        if (i == 3) break;
+        \\        sum += n;
+        \\    }
+        \\    return sum * 10 + n;
+        \\}
+        \\export fn start() u32 { return run(5); }
+    , "start", 69);
+}
+
 test "a loop local can be undefined and written again without touching the back edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
