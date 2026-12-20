@@ -110,6 +110,29 @@ test "a packed byte view initializes only the byte stored and cannot escape" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn escape() []u8 {" ++ body ++ "return b; } export fn start() u8 { return escape()[1]; }", "start"));
 }
 
+test "generic call mutates a packed field by name only through a writable pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Bits = packed struct(u16) { n: u16 };
+        \\const Box = extern struct { pad: u16, bits: Bits };
+        \\fn swap(comptime T: type, ptr: *T) void {
+        \\    ptr.* = @bitCast(@byteSwap(@as(u16, @bitCast(ptr.*))));
+        \\}
+    ;
+    const suffix =
+        \\    swap(Bits, &@field(p, "bits"));
+        \\}
+        \\export fn start() u8 {
+        \\    var x = Box{ .pad = 3, .bits = .{ .n = 0x2a00 } };
+        \\    update(&x);
+        \\    return @intCast(x.bits.n + x.pad);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "fn update(p: *Box) void {" ++ suffix, "start", 45);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn update(p: *const Box) void {" ++ suffix, "start"));
+}
+
 test "a noinline generic returns a local packed type across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

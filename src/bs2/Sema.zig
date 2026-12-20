@@ -48114,6 +48114,18 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 .local_storage = obj.record.borrow == .none or obj.record.local_projection or obj.record.borrows_local,
             } };
         }
+        if (!member.fixed and member.ty == .packed_record) {
+            const child = try s.packedChild(member.ty.packed_record);
+            const natural = (Program.Scalar{ .integer = child.carrier }).layout().alignment;
+            return .{ .packed_ptr = .{
+                .ptr = try s.memberPtr(obj.record.ptr, member.offset, name, ty.kind == .auto),
+                .carrier = child.carrier,
+                .slot = .{ .ty = .{ .record = child }, .offset = 0 },
+                .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, natural, member.alignment),
+                .writable = obj.record.writable(base),
+                .borrowed = obj.record.borrow != .none and !obj.record.local_projection,
+            } };
+        }
         if (member.ty == .array) return s.recordField(obj.record, member, base, i.toRef());
         if (!member.fixed and (member.ty == .record or member.ty == .tag or member.ty == .scalar)) return s.memberAddress(obj.record, member, base);
     }
@@ -82342,6 +82354,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (sig.passing[index].isSingle()) {
                 const ptr = try s.packedTarget(arg, depth) orelse blk: {
                     const ref = arg.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(ref) == .field_ptr_named) {
+                        const field = try s.indexedField(ref, depth);
+                        if (field != .packed_ptr) return error.TypeMismatch;
+                        break :blk field.packed_ptr;
+                    }
                     if (p.tag(ref) != .ref or record.* != .record or sig.passing[index] != .read_only) return error.TypeMismatch;
                     const operand = pointerInitializer(p, p.data(ref).un_tok.operand);
                     if (p.tag(operand.toIndex() orelse return error.TypeMismatch) != .struct_init) return error.TypeMismatch;
@@ -88553,7 +88570,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
             return s.typeDiagnostic(node, "type '*{s}{s}' does not support field access", .{ if (ptr.writable) "" else "const ", child }, &.{});
         }
         const f = try s.pointerField(ptr.identity, name);
-        if (s.file.program.tag(i) == .field_ptr_named) if (try f.arrayAddress(s, ptr, i.toRef())) |array| return array;
+        if (s.file.program.tag(i) == .field_ptr_named) {
+            if (f.value == .packed_record) return f.packedAddress(s, ptr);
+            if (try f.arrayAddress(s, ptr, i.toRef())) |array| return array;
+        }
         if (try f.field.loadFunction(s, f.file, ptr.ptr, f.offset, ptr.writable, i.toRef())) |value| return value;
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
