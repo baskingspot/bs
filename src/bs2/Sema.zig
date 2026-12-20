@@ -3247,7 +3247,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             for (s.caller.instance, 0..) |arg, index| switch (arg) {
                 .inline_local => if (dimensions) |params| {
                     const local = params.inline_locals[index].*;
-                    if (local == .inline_array_type) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
+                    if (local == .inline_array_type or local == .factory) try s.locals.put(s.arena, info.param_body[index].toRef(), local);
                 },
                 .tuple, .inline_tuple => {
                     const tuples = (dimensions orelse return error.UnsupportedSignature).dimension_tuples;

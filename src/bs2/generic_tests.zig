@@ -851,6 +851,36 @@ test "a sentinel array parameter takes its length from an anytype namespace" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "&[6]u8{1,2,3,4,5,6}); }", "start"));
 }
 
+test "imported dependent label takes its length from a factory type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn check(comptime T: anytype, comptime label: *const [T.width * 2:0]u8) void {
+        \\    if (label.len != 6) unreachable;
+        \\}
+    };
+    const prefix =
+        \\const lib = @import("lib.zig");
+        \\fn Box(comptime bits: usize) type {
+        \\    return struct { pub const width = bits / 8; };
+        \\}
+        \\const Wide = Box(24);
+        \\export fn start() u8 { lib.check(Wide,
+    ;
+    const suffix = "); return 7; }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = prefix ++ "\"abcdef\"" ++ suffix }, lib }, "start", 7);
+    inline for (.{
+        "\"abcd\"",
+        "&[6:0]i8{1,2,3,4,5,6}",
+        "&[6:0]u16{1,2,3,4,5,6}",
+        "&[6]u8{1,2,3,4,5,6}",
+        "&[6:1]u8{1,2,3,4,5,6}",
+    }) |arg| {
+        const root: Session.Source = .{ .path = "root.zig", .bytes = prefix ++ arg ++ suffix };
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
+    }
+}
+
 test "generic arguments borrow tagged union array addresses" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
