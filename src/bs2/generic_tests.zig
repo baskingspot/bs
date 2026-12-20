@@ -8,6 +8,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested parameter copy preserves defaulted factory fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+            \\const lib = @import("table.zig");
+            \\const Inner = struct { map: lib.Table(u32, u8) = .empty, count: u8 = 7 };
+            \\const Outer = struct { value: Inner };
+            \\fn check(arg: Inner) u8 {
+            \\    var o: Outer = .{ .value = arg };
+            \\    o.value.count += 3;
+            \\    const bytes: [*]const u8 = @ptrCast(&o);
+            \\    return o.value.count + arg.count + bytes[0] + bytes[4];
+            \\}
+            \\export fn start() u8 { return check(.{}); }
+        },
+        .{ .path = "table.zig", .bytes =
+            \\pub fn Table(comptime T: type, comptime V: type) type {
+            \\    return struct { size: T = 19, other: V = 3, pub const empty: @This() = .{}; };
+            \\}
+        },
+    }, "start", 39);
+}
+
 test "for break preserves both words of a wide element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

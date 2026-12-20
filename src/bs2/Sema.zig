@@ -44495,7 +44495,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), u.storage.layout);
                 continue;
             };
-            field.ty = if (member.array_view) |view| .{ .record = view } else try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
+            // The default's specialization lives in scratch. Use its field types
+            // for this copy without retaining them in the enclosing signature.
+            const view = member.array_view orelse if (!member.underaligned) member.default_factory else null;
+            field.ty = if (view) |child| .{ .record = child } else try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
         }
         if (field.ty == .array_storage or field.ty == .array or field.ty == .optional_records) {
             // A partially filled array can be copied without reading its tail.
