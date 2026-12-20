@@ -98,6 +98,7 @@ const Sema = @This();
 const RecordValue = struct {
     ty: *const Program.Record,
     ptr: ir.Ref,
+    init_end: ir.Ref = 0,
     frozen: ?*const Comptime.RecordOutput = null,
     // Unlike frozen, the backing allocation can omit undefined words or
     // have a different field layout. Only materialize it, never index it.
@@ -5129,6 +5130,7 @@ fn captureFrozen(s: *Sema, local: Local) !?Local {
     var captured = local;
     if (local == .record) {
         captured.record.ptr = ptr;
+        captured.record.init_end = 0;
         captured.record.producer = null;
     } else captured.tagged_field.ptr = ptr;
     return captured;
@@ -44898,7 +44900,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     if (elem != .record) return error.UnsupportedExpression;
     const ptr = try s.stackSpace(elem.layout());
     const borrows_local = try s.initRecord(ptr, 0, elem.record, fields, stores, depth);
-    var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local, .initial_borrow = borrows_local };
+    var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .init_end = @intCast(s.values.items.len), .borrows_local = borrows_local, .initial_borrow = borrows_local };
     var word_count = elem.record.fields.len;
     var arrays = false;
     var has_union = false;
@@ -54294,6 +54296,7 @@ fn recordArgument(s: *Sema, record: RecordValue) !ir.Ref {
 
 fn recordCopy(s: *Sema, record: RecordValue) !Local {
     var copy = record;
+    copy.init_end = 0;
     copy.frozen = null;
     copy.backing = null;
     copy.ptr = try s.stackSpace(record.ty.layout);
@@ -91426,6 +91429,32 @@ fn opaqueFactoryField(s: *Sema, record: *const Program.Record, name: []const u8)
     return NamedParams.opaqueOptionalPointer(factory.capture(p, slot) catch return null);
 }
 
+// A mixed record need not have a frozen layout. Only lift a complete run of
+// scalar stores from its own straight-line initializer, never a later write.
+fn constantArrayField(s: *Sema, record: RecordValue, field: Program.Record.Field) !?Sequence {
+    if (record.writer != null or record.borrow != .none or record.ptr >= record.init_end) return null;
+    const a = field.ty.array;
+    if (a.elem != .scalar or a.elem.scalar == .optional or a.elem.scalar.zeroBit() or a.len == 0 or a.sentinel != null) return null;
+    if (a.len >= record.init_end - record.ptr) return null;
+    const size = a.elem.layout().size;
+    const bytes = try s.arena.alloc(u8, size * a.len);
+    var written: usize = 0;
+    for (s.values.items[record.ptr + 1 .. record.init_end]) |v| {
+        if (v.kind == .constant) continue;
+        if (v.kind != .store or v.kind.store.ptr != record.ptr) return null;
+        const store = v.kind.store;
+        const value = s.values.items[store.value].kind;
+        if (value != .constant) return null;
+        const width = @backingInt(v.width) / 8;
+        if (store.offset + width <= field.offset or store.offset >= field.offset + bytes.len) continue;
+        if (store.offset != field.offset + written or width != size) return null;
+        constant_data.writeBits(bytes[written..][0..size], value.constant);
+        written += size;
+    }
+    if (written != bytes.len) return null;
+    return .{ .elem = a.elem, .array = true, .ptr = try s.frozenArrayAddress(a.elem, bytes), .len = try s.coerce(.{ .literal = a.len }, usize_type) };
+}
+
 fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
     if (s.evaluation.depth != 0 and record.opaqueView()) return error.UnsupportedExpression;
     var f = declared;
@@ -91455,6 +91484,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         } },
         else => error.UnsupportedBody,
     };
+    if (s.comptime_argument and f.ty == .array) if (try s.constantArrayField(record, f)) |seq| return .{ .sequence = seq };
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
         .slice => if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes),
         .optional_tag => |tag| return s.constantOptionalTag(try s.fieldEnum(record.ty, .{ .tag = tag }), optionalTagBits(output, f)),

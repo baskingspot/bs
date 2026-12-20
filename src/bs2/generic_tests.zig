@@ -4141,6 +4141,21 @@ test "comptime slice of anonymous tagged unions keeps each payload" {
     try tests.checkSource(&s, source ++
         \\export fn start() u8 { return read(&.{ .{ .n = 7 }, .{ .text = "ab" } }); }
     , "start", 105);
+    try tests.checkSource(&s, source ++
+        \\const S = struct { pad: u64 = 8, a: [3]u8 = .{ 3, 35, 9 } };
+        \\export fn start() u8 {
+        \\    const s: S = .{};
+        \\    return read(&.{ .{ .n = 7 }, .{ .text = &s.a } });
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedUnionType, s.compile(source ++
+        \\const S = struct { a: [3]u8 = .{ 3, 35, 9 } };
+        \\export fn start() u8 {
+        \\    var s: S = .{};
+        \\    s.a[1] = 5;
+        \\    return read(&.{ .{ .n = 7 }, .{ .text = &s.a } });
+        \\}
+    , "start"));
     try testing.expectError(error.RuntimeArgument, s.compile(source ++
         \\fn run(x: u8) u8 { return read(&.{ .{ .n = x }, .{ .text = "ab" } }); }
         \\export fn start() u8 { return run(7); }
