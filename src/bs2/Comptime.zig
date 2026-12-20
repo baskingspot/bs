@@ -647,6 +647,7 @@ pub const Outputs = struct {
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
         switch (elem) {
             .vector, .packed_record => {},
+            .row => |row| if (row.leaf.elem != .integer) return error.UnsupportedExpression,
             .enumeration => |ty| _ = try ty.runtimeTag(),
             .scalar => if (elem.scalar != .integer and elem.scalar != .boolean) return error.UnsupportedExpression,
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,

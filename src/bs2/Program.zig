@@ -8425,6 +8425,13 @@ pub const Signature = struct {
 
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
         const elem: Element = elem: {
+            if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
+                const row = try p.arrayType(array.elem);
+                const width = try dimension(instance, p, array.params, row.len, 0);
+                const ty = try arrayTypeValue(instance, p, array.params, row.elem_type);
+                const leaf = try FixedArray.init(try ty.integer(), width);
+                break :elem .{ .row = .{ .leaf = leaf, .rows = null } };
+            };
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingArray(array.elem)) |ty| {
                 if (ty == .array) break :elem .{ .row = .{ .leaf = ty.array.ty, .rows = null, .sentinel = ty.array.sentinel } };
             };

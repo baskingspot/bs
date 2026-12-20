@@ -11,6 +11,24 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime call preserves rectangular array result strides" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn generate(invert: bool) [3][7]u32 {
+        \\    var table: [3][7]u32 = undefined;
+        \\    for (0..7) |i| {
+        \\        table[0][i] = @intCast(if (invert) 6 - i else i);
+        \\        table[1][i] = table[0][i] + 10;
+        \\        table[2][i] = table[0][i] + 20;
+        \\    }
+        \\    return table;
+        \\}
+        \\const data = generate(true);
+        \\export fn start() u8 { return @intCast(data[2][5] + 2 * data[1][3]); }
+    , "start", 47);
+}
+
 test "an aligned array declaration retains its alignment after a comptime call" {
     var s = Session.init(gpa);
     defer s.deinit();
