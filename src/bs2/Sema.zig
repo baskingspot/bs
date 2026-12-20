@@ -20927,6 +20927,7 @@ pub const NamedParams = struct {
         for (record.fields, 0..) |field, index| switch (field.ty) {
             .scalar => |ty| if (ty == .optional_context) return false,
             .optional, .tag, .optional_tag, .slice, .record_pointer, .optional_context, .optional_error => {},
+            .record_slice => |view| if (view.writable or view.optional_element or view.target == null) return false,
             .optional_storage => |opt| {
                 const member = try PointerLayout.recordMember(s, record, index);
                 if (member.optional_child == null or (!opt.has_slice and (try member.optionalLayout(s)).publishesBorrow())) return false;

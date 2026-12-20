@@ -8009,6 +8009,33 @@ test "a sibling parameter layout resolves qualified and optional enum fields" {
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "a sibling options parameter accepts a read-only slice of qualified records" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const Wire = struct {
+        \\    const Header = struct { name: []const u8, value: []const u8 };
+        \\    const Status = enum(u10) { ok = 200, _ };
+        \\};
+        \\const Request = struct {
+        \\    const Options = struct {
+        \\        status: Wire.Status = .ok,
+        \\        headers: []const Wire.Header = &.{},
+        \\    };
+        \\    fn count(options: Options) usize {
+        \\        if (options.status != .ok) return 99;
+        \\        return options.headers.len;
+        \\    }
+        \\};
+        \\export fn start() usize {
+    ;
+    try tests.checkSource(&session, source ++ "return Request.count(.{}); }", "start", 0);
+    const tail = "{ .{ .name = \"a\", .value = \"b\" } } }); }";
+    try tests.checkSource(&session, source ++ "return Request.count(.{ .headers = &." ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, session.begin(source ++
+        "const Other = struct { name: []const u8, value: []const u8 }; return Request.count(.{ .headers = &[_]Other" ++ tail, "start"));
+}
+
 test "a sibling result copies an imported context and tagged address alongside a slice" {
     var session = Session.init(gpa);
     defer session.deinit();
