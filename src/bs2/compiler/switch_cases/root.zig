@@ -132,6 +132,7 @@ pub const Coverage = struct {
     duplicate: ?Duplicate,
     reversed: ?usize = null,
     unresolved: ?struct { item: usize, end: bool = false } = null,
+    invalid_range: ?usize = null,
     missing_default: bool = false,
 
     pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
@@ -655,7 +656,18 @@ pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, 
     var captured = false;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    if ((named or boolean or address or record) and block.anyRanges()) return error.UnsupportedExpression;
+    if (named and block.anyRanges()) {
+        if (labels.closedTags() != null or labels.openTags() != null) return error.UnsupportedExpression;
+        var ordinal: usize = 0;
+        var cases = block.iterateCases();
+        while (cases.next()) |case| {
+            ordinal += case.item_infos.len;
+            if (case.range_infos.len == 0) continue;
+            coverage.invalid_range = ordinal;
+            return error.InvalidSwitchRange;
+        }
+    }
+    if ((boolean or address or record) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement or mode == .catch_label;
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
@@ -1966,6 +1978,12 @@ test "catch switch partitions private codes before choosing a default" {
     const head = "fn get() !u8 { return 0; } fn f() !u8 { return get() catch |e| switch (e) { error.A => 7, ";
     const tail = " }; }";
     const labels: Labels = .{ .names = &.{ "C", "A", "B" } };
+    const range = try Fixture.init(a, head ++ "error.B...error.C => 8" ++ tail);
+    var coverage: Coverage = .empty;
+    try testing.expectError(error.InvalidSwitchRange, decodeChecked(a, range.zir, range.index, 3, labels, .catch_return, &coverage));
+    try testing.expectEqual(1, coverage.invalid_range.?);
+    const list = try Fixture.init(a, head ++ "error.B, error.C => 8" ++ tail);
+    _ = try decodeCases(a, list.zir, list.index, 3, labels, .catch_return);
     const retry = try Fixture.init(a,
         \\const Entry = struct { id: u32 };
         \\fn get() error{A,B,C}!Entry { return error.A; }

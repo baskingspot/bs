@@ -2278,13 +2278,22 @@ pub const ScalarRead = struct {
 const Observation = struct { read: ScalarRead, reached: Target };
 const ErrorUnionType = struct {
     const Inferred = struct {
-        file: *const Files.File,
-        owner: ?Inst.Index,
+        origin: SetOrigin,
         func: Inst.Index,
-        name: []const u8,
+        prototype: *const FunctionType,
+        node: Ast.Node.Index,
 
         fn same(a: *const Inferred, b: *const Inferred) bool {
-            return a.file == b.file and a.func == b.func;
+            return a.origin.file == b.origin.file and a.func == b.func;
+        }
+
+        fn resolve(source: *const Inferred, s: *Sema) !error_sets.Set {
+            const file = source.origin.file;
+            if (source.prototype.generic()) {
+                const name = try s.functionName(source.prototype);
+                return s.typeDiagnosticAt(file, file.program.tree.nodeToSpan(source.node), "cannot resolve inferred error set of generic function type '{s}'", .{name}, &.{});
+            }
+            return Program.ErrorSet.inferredNames(&file.program, source.func, s.arena);
         }
     };
     set: union(enum) { explicit: error_sets.Set, inferred: *const Inferred },
@@ -13369,8 +13378,6 @@ fn scalarName(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWal
     return s.bindConstant(file, path, walk, node);
 }
 
-const error_bitwise = "invalid operands to binary bitwise expression: 'error_set' and 'error_set'";
-
 // Error literals have no scalar replay representation. Resolve their names
 // only after the scalar folder has rejected the initializer.
 fn checkErrorBitwise(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void {
@@ -13391,7 +13398,8 @@ fn checkErrorBitwise(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !void
             alias.file.program.tag(body[0]) != .error_value or try alias.file.program.result(body) != body[0].toRef()) return;
     }
     const node = p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
-    s.report(bound.file, p.tree.nodeToSpan(node), .{ .lowering = error_bitwise });
+    const message = (try error_flow.binaryMismatch(s.evaluation.scratch, p.tag(root), .error_set, .error_set)).?;
+    s.report(bound.file, p.tree.nodeToSpan(node), .{ .lowering = message });
     return error.TypeMismatch;
 }
 
@@ -16009,6 +16017,7 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
 
 fn callSetName(s: *Sema, call: Emitted) ![]const u8 {
     if (call.ty.errors()) |set| return s.errorSetName(set.explicit());
+    if (call.expanded_set) |origin| return origin.spell(s);
     if (call.binding == null) return "anyerror";
     return try s.inferredSetName(call) orelse "anyerror";
 }
@@ -16039,10 +16048,23 @@ fn declSetName(s: *Sema, decl: Files.Decl) !?[]const u8 {
     if (!Program.generic.isRegular(p.zir, func) and p.tag(func) != .func_fancy) return error.TypeMismatch;
     if (!p.zir.getFnInfo(func).inferred_error_set) return null;
     if (decl.instance.len != 0) return error.TypeMismatch;
-    const prefix = if (decl.enclosing) |scope| try s.containerName(decl.file, scope.owner) else try decl.file.typePrefix(s.arena);
-    const name = try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
-    return name;
+    return try SetOrigin.init(decl).spell(s);
 }
+
+const SetOrigin = struct {
+    file: *const Files.File,
+    owner: Inst.Index,
+    name: frontend.Zir.NullTerminatedString,
+
+    fn init(decl: Files.Decl) SetOrigin {
+        return .{ .file = decl.file, .owner = if (decl.enclosing) |scope| scope.owner else .main_struct_inst, .name = decl.decl.name };
+    }
+
+    fn spell(origin: SetOrigin, s: *Sema) ![]const u8 {
+        const prefix = try s.containerName(origin.file, origin.owner);
+        return s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, origin.file.program.zir.nullTerminatedString(origin.name) });
+    }
+};
 
 fn ignoredPayload(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     if (call.nominalPayload()) return error.TypeMismatch;
@@ -18294,11 +18316,14 @@ fn literalArithmetic(s: *Sema, op: ir.FloatArithmetic, lhs: Local, rhs: Local) !
     return op.fold(a, b);
 }
 
-fn floatOperandKind(value: Local) ?[]const u8 {
+fn arithmeticKind(value: Local) ?std.lang.TypeId {
     return switch (value) {
-        .float, .extended_float, .extended_pair => "float",
-        .float_literal => "comptime_float",
-        .float_vector => "vector",
+        .float, .extended_float, .extended_pair => .float,
+        .float_literal => .comptime_float,
+        .float_vector => .vector,
+        .integer, .spill, .wide, .wide_int => if (typedInteger(value) == null) .comptime_int else .int,
+        .boolean => .bool,
+        .captured_error, .error_literal, .error_identity, .undef_error => .error_set,
         else => null,
     };
 }
@@ -24135,6 +24160,14 @@ fn bareSet(s: *Sema, value: Local) !?error_sets.Set {
     };
 }
 
+fn resolveErrorSet(s: *Sema, value: Local) !?error_sets.Set {
+    return switch (value) {
+        .error_set => |set| set,
+        .inferred_set => |source| try source.resolve(s),
+        else => null,
+    };
+}
+
 fn badErrorOperand(s: *Sema, i: Inst.Index, lhs: Local, rhs: ?Local) !Local {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -26654,7 +26687,8 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         },
         .type_info => {
             const ty = try s.arena.create(Local);
-            ty.* = try s.reflectionBinding(p.data(i).un_node.operand);
+            const binding = try s.reflectionBinding(p.data(i).un_node.operand);
+            ty.* = if (binding == .inferred_set) .{ .error_set = try binding.inferred_set.resolve(s) } else binding;
             if (ty.* == .struct_type and ty.struct_type == .declared and ty.struct_type.declared.file == s.file)
                 try s.checkFieldTypes(ty.struct_type.declared.schema());
             _ = try typeId(ty.*);
@@ -26685,8 +26719,9 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const lhs = try s.infer(try Program.generic.castTarget(p.zir, bin.lhs), depth + 1, null);
             const rhs = try s.infer(try Program.generic.castTarget(p.zir, bin.rhs), depth + 1, null);
-            if (lhs != .error_set or rhs != .error_set) return s.badErrorOperand(i, lhs, rhs);
-            return .{ .error_set = try lhs.error_set.merge(rhs.error_set, s.arena) };
+            const a = try s.resolveErrorSet(lhs) orelse return s.badErrorOperand(i, lhs, rhs);
+            const b = try s.resolveErrorSet(rhs) orelse return s.badErrorOperand(i, .{ .error_set = a }, rhs);
+            return .{ .error_set = try a.merge(b, s.arena) };
         },
         .decl_literal => {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -28595,10 +28630,6 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         if (v.lane != .layout_int and !v.lane.child().extendedFloat() and !v.lane.child().is(.bool_type) and std.meta.eql(v, rhs.vector_arg.ty))
             return s.binaryValue(i, tag, try s.argumentLanes(lhs.vector_arg), try s.argumentLanes(rhs.vector_arg));
     }
-    if ((tag == .bit_and or tag == .bit_or or tag == .xor) and try s.bareSet(lhs) != null and try s.bareSet(rhs) != null) {
-        s.reason = .{ .lowering = error_bitwise };
-        return error.TypeMismatch;
-    }
     if (lhs == .empty_vector and rhs == .empty_vector) {
         const peer = try Program.AggregatePeer.resolve(&.{ (try s.aggregatePeer(lhs)).?, (try s.aggregatePeer(rhs)).? }, s.evaluation.scratch);
         if (peer != .vector) return error.TypeMismatch;
@@ -28647,6 +28678,12 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         else => {},
     };
     if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(.{ .inst = i }, tag, lhs.integer, rhs.integer) };
+    const left = arithmeticKind(lhs);
+    const right = arithmeticKind(rhs);
+    if (try error_flow.binaryMismatch(s.evaluation.scratch, tag, left, right)) |message| {
+        s.reason = .{ .lowering = message };
+        return error.TypeMismatch;
+    }
     if (tag != .bit_and and tag != .bit_or and tag != .xor) try s.checkPointerArithmetic(i, tag, lhs, rhs);
     switch (tag) {
         .mulwrap, .mul_sat => if (try multiwordPeer(lhs, rhs)) |ty| return s.emitWordMath(.mul_overflow, ty, lhs, rhs, if (tag == .mulwrap) .wrap else .saturate),
@@ -28710,8 +28747,8 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         return .{ .int_vector = .{ .lane = lane, .refs = refs } };
     }
     if (tag == .add_sat or tag == .sub_sat or tag == .mul_sat) {
-        const a = floatOperandKind(lhs) orelse return error.UnsupportedExpression;
-        const b = floatOperandKind(rhs) orelse return error.UnsupportedExpression;
+        const a = @tagName(left orelse return error.UnsupportedExpression);
+        const b = @tagName(right orelse return error.UnsupportedExpression);
         s.reason = .{ .lowering = try s.evaluation.scratch.print("invalid operands to binary expression: '{s}' and '{s}'", .{ a, b }) };
         return error.TypeMismatch;
     }
@@ -30421,16 +30458,18 @@ fn functionName(s: *Sema, f: *const FunctionType) ![]const u8 {
 fn functionSpelling(s: *Sema, f: *const FunctionType) !names.Function {
     const params = try s.arena.alloc(names.Function.Param, f.params.len);
     for (f.params, params) |param, *slot| {
-        const ty = param.ty orelse return error.UnsupportedExpression;
-        if (ty.* != .type_value) return error.UnsupportedExpression;
-        slot.* = .{ .ty = try s.typeSpelling(ty.type_value), .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
+        const name = if (param.ty) |ty| blk: {
+            if (ty.* != .type_value) return error.UnsupportedExpression;
+            break :blk try s.typeSpelling(ty.type_value);
+        } else "anytype";
+        slot.* = .{ .ty = name, .is_comptime = param.is_comptime, .is_noalias = param.is_noalias };
     }
     var inferred_from: ?[]const u8 = null;
     var result = f.result orelse return error.UnsupportedExpression;
     if (result.* == .error_union_type and result.error_union_type.set == .inferred) {
-        const source = result.error_union_type.set.inferred;
-        const prefix = try s.containerName(source.file, source.owner orelse .main_struct_inst);
-        inferred_from = try s.arena.print("{s}.{s}", .{ prefix, source.name });
+        const origin = result.error_union_type.set.inferred.origin;
+        const prefix = try s.containerName(origin.file, origin.owner);
+        inferred_from = try s.arena.print("{s}.{s}", .{ prefix, origin.file.program.zir.nullTerminatedString(origin.name) });
         result = result.error_union_type.payload;
     }
     if (result.* != .type_value) return error.UnsupportedExpression;
@@ -56075,7 +56114,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // A discarded payload needs no value join. Its handler can resume
         // execution after the switch, just like a void statement.
         const statement = is_statement or use == .discard or (use == .returned and (result == .error_void or result == .plain_void));
-        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
+        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes }, .call = &call };
         if (use != .discard and (call.ty == .error_void) != statement) {
             // Validate the handler before rejecting the unused success value.
             if (is_statement) _ = try decodeLabels(labels, depth, .error_statement);
@@ -60590,7 +60629,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             body = body[1..];
         }
         if (success.capture == .by_val) body = body[switch_cases.capturePrefix(p.zir, body, block.toRef())..];
-        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
+        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes }, .call = &call };
         const cases = try decodeLabels(labels, depth, .error_statement);
         const key: Operand = .typed(byte, try s.errorStatus(call));
         const ty = result orelse return unsupported;
@@ -69335,6 +69374,7 @@ const Emitted = struct {
     owns_table: bool = false,
     context_owner: ?Inst.Ref = null,
     binding: ?usize = null,
+    expanded_set: ?*const SetOrigin = null,
     address_only: bool = false,
 
     fn nominalPayload(call: Emitted) bool {
@@ -73405,6 +73445,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     };
     if (expanded == .terminated) return expanded;
     if (expanded == .emitted) {
+        // An expanded call has no binding to identify the inferred set.
+        if (call_context.names != null and pending.info.inferred_error_set and pending.instance.len == 0) {
+            const origin = try s.arena.create(SetOrigin);
+            origin.* = .init(pending.decl);
+            expanded.emitted.expanded_set = origin;
+        }
         if (call_context.names == null) if (pending.codes) |codes| {
             if (codes.open) expanded.emitted.argument_codes = codes else try s.finishInferredCall(&expanded.emitted, codes);
         };
@@ -77218,7 +77264,7 @@ fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
             return .{ .explicit_error_void = .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} } };
         }
         const source = eu.set.inferred;
-        return .{ .inferred_error_void = .{ .file = source.file, .func = source.func } };
+        return .{ .inferred_error_void = .{ .file = source.origin.file, .func = source.func } };
     }
     if (local != .union_type) return error.UnsupportedSignature;
     const u = local.union_type;
@@ -79277,6 +79323,7 @@ fn functionMismatch(s: *Sema, i: Inst.Index, expected: *const FunctionType, actu
     };
     if (expected.params.len == actual.params.len) {
         for (expected.params, actual.params, 0..) |dst, src, index| {
+            if (dst.ty == null or src.ty == null) continue;
             if (try FunctionType.sameSlot(s, i, dst.ty, src.ty) or acceptsConstParameter(dst.ty.?.type_value, src.ty.?.*)) continue;
             comparison.bad_param = index;
             break;
@@ -80182,7 +80229,7 @@ fn prototypeSlots(s: *Sema, func: Inst.Index, cc: FunctionType.Convention, varar
         if (info.inferred_error_set) {
             const wrapped = try s.arena.create(Local);
             const source = try s.arena.create(ErrorUnionType.Inferred);
-            source.* = .{ .file = s.file, .owner = if (s.caller.enclosing) |e| e.owner else null, .func = func, .name = p.zir.nullTerminatedString(s.caller.decl.name) };
+            source.* = .{ .origin = .init(s.caller), .func = func, .prototype = f, .node = s.baseline };
             wrapped.* = .{ .error_union_type = .{ .payload = result, .set = .{ .inferred = source } } };
             f.result = wrapped;
         } else f.result = result;
@@ -80410,12 +80457,11 @@ fn structSchema(s: *Sema, fields: Program.StructFields) !Program.StructFields {
 }
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
-    if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&binding.inferred_set.file.program, binding.inferred_set.func, s.arena) };
+    if (try s.resolveErrorSet(binding)) |set| return .{ .error_set_info = set };
     if (binding == .pair_array_type or binding == .inline_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };
     if (binding == .function_type) return .{ .function_info = binding.function_type };
-    if (binding == .error_set) return .{ .error_set_info = binding.error_set };
     if (binding == .error_union_type) return .{ .error_union_info = binding.error_union_type };
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
     if (binding == .nominal_type and binding.nominal_type.isOpaque()) return .{ .opaque_info = binding.nominal_type };
@@ -85088,6 +85134,7 @@ const SwitchLabels = struct {
     sema: *Sema,
     ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
+    call: ?*const Emitted = null,
     // Unnamed enum values cannot designate a union field.
     union_subject: bool = false,
 
@@ -85328,6 +85375,13 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         switch (err) {
             error.InvalidSwitchUnderscore => try s.invalidSwitchUnderscore(node),
+            error.InvalidSwitchRange => if (@TypeOf(labels).named and labels.ty == .errors) {
+                const sw = p.tree.fullSwitch(node) orelse return err;
+                const range = switch_cases.itemNode(p.tree, node, coverage.invalid_range.?) orelse return err;
+                const name = if (labels.call) |call| try s.callSetName(call.*) else try s.errorSetName(if (labels.ty.errors.open) .all else .{ .members = labels.errorNames() });
+                try s.enumDiagnostic(sw.ast.condition, "ranges not allowed when switching on type '{s}'", .{name});
+                try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(range), "range here");
+            },
             error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
             error.RuntimeArgument => if (s.diagnostic == null) {
                 const unresolved = coverage.unresolved orelse return err;

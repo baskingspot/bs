@@ -254,6 +254,52 @@ test "non-type generic function retains its inferred error set" {
     , "root.zig:2:28: error: expected type 'type', found 'fn (comptime type) @typeInfo(@typeInfo(@TypeOf(root.make)).@\"fn\".return_type.?).error_union.error_set!anytype'\n");
 }
 
+test "error set typing distinguishes identity from resolution" {
+    const head =
+        \\const E = error{A};
+        \\fn read(_: anytype) !void { return error.A; }
+        \\export fn run() void {
+        \\    const R = @typeInfo(@TypeOf(read)).@"fn".return_type.?;
+        \\    const S = @typeInfo(R).error_union.error_set;
+    ;
+    inline for (.{ "S || E", "E || S", "@typeInfo(S)", "@typeInfo(S).error_set" }) |expr| {
+        try expectUnionDiagnostic(head ++ "\n    _ = " ++ expr ++ ";\n}", "root.zig:2:1: error: cannot resolve inferred error set of generic function type 'fn (anytype) @typeInfo(@typeInfo(@TypeOf(root.read)).@\"fn\".return_type.?).error_union.error_set!void'\n");
+    }
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(_: anytype) !void { return error.A; }
+        \\fn fixed(_: u8) !void { return error.B; }
+        \\export fn start() u8 {
+        \\    const S = @typeInfo(@typeInfo(@TypeOf(read)).@"fn".return_type.?).error_union.error_set;
+        \\    const T = @typeInfo(@typeInfo(@TypeOf(fixed)).@"fn".return_type.?).error_union.error_set;
+        \\    if (S == T) return 1;
+        \\    const merged = T || error{A};
+        \\    if (merged != error{A,B}) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "error set typing rejects ranges at the operand and arithmetic at the operator" {
+    try expectUnionDiagnostic(
+        \\fn read(n: u8) !void { if (n == 1) return error.Z; return error.A; }
+        \\export fn run(n: u8) void {
+        \\    read(n) catch |e| switch (e) {
+        \\        error.Z...error.A => {},
+        \\        else => {},
+        \\    };
+        \\}
+    , "root.zig:3:31: error: ranges not allowed when switching on type '@typeInfo(@typeInfo(@TypeOf(root.read)).@\"fn\".return_type.?).error_union.error_set'\nroot.zig:4:16: note: range here\n");
+    try expectUnionDiagnostic(
+        \\export fn run() void {
+        \\    var x: error{Bad}!u8 = 1;
+        \\    _ = &x;
+        \\    _ = x catch |e| switch (e + 1) { else => 2 };
+        \\}
+    , "root.zig:4:31: error: invalid operands to binary expression: 'error_set' and 'comptime_int'\n");
+}
+
 const union_head = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
 const union_note = "root.zig:1:11: note: union declared here\n";
 

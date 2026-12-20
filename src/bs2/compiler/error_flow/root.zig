@@ -421,6 +421,29 @@ test "only errors reaching a return location witness a missing member" {
     try testing.expectEqual(null, missingReturn(f.zir, f.function(0), .{ .members = &.{"Absent"} }));
 }
 
+/// Private status codes are not numeric operands. Preserve source order
+/// even when the error is on the right of a commutative operation.
+pub fn binaryMismatch(arena: Allocator, tag: Inst.Tag, lhs: ?std.lang.TypeId, rhs: ?std.lang.TypeId) !?[]const u8 {
+    if (lhs != .error_set and rhs != .error_set) return null;
+    const kind = switch (tag) {
+        .bit_and, .bit_or, .xor => "bitwise ",
+        else => "",
+    };
+    const a = @tagName(lhs orelse return error.TypeMismatch);
+    const b = @tagName(rhs orelse return error.TypeMismatch);
+    return try arena.print("invalid operands to binary {s}expression: '{s}' and '{s}'", .{ kind, a, b });
+}
+
+test "error operands do not participate in numeric peer resolution" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("invalid operands to binary expression: 'error_set' and 'comptime_int'", (try binaryMismatch(a, .add, .error_set, .comptime_int)).?);
+    try testing.expectEqualStrings("invalid operands to binary expression: 'int' and 'error_set'", (try binaryMismatch(a, .sub, .int, .error_set)).?);
+    try testing.expectEqualStrings("invalid operands to binary bitwise expression: 'error_set' and 'error_set'", (try binaryMismatch(a, .xor, .error_set, .error_set)).?);
+    try testing.expectEqual(null, try binaryMismatch(a, .add, .int, .comptime_int));
+}
+
 /// The test owns the source site even when several tests share a value.
 /// A storage address alone tells us nothing about its payload type.
 pub const PayloadTest = struct {
