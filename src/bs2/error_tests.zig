@@ -142,10 +142,17 @@ test "returned catch switch checks a scratch loan inside the expanded call" {
         \\}
         \\fn consume(state: *State, bytes: []const u8) void {
     ;
-    try tests.checkSource(&s, source ++ " state.n = bytes[0] + 39; }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " state.bytes = bytes; }", "start"));
+    const read = source ++ " state.n = bytes[0] + 39; }";
+    const save = source ++ "\n    state.bytes = bytes;\n}";
+    try tests.checkSource(&s, read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(save, "start"));
     try testing.expectEqual(11, s.diagnostic.?.location.line);
     try testing.expectEqual(12, s.diagnostic.?.location.column);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqual(24, s.diagnostic.?.notes[0].location.line);
+    try tests.checkSource(&s, read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("\n" ++ save, "start"));
+    try testing.expectEqual(25, s.diagnostic.?.notes[0].location.line);
 }
 
 test "an optional sibling union pointer forwards an error diagnostic through an options record" {

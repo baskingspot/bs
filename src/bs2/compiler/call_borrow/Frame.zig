@@ -47,6 +47,15 @@ const Step = struct {
     src: Ref,
     offset: Offset = .zero,
     bytes: u32 = 0, // Copy length, right operand of a distance, or index into interiors for a shared-base store.
+    // Fit the optional diagnostic in the step's padding. Omit the note
+    // rather than truncate a distant line in a generated function.
+    line: u16 = no_line,
+
+    const no_line = std.math.maxInt(u16);
+
+    fn storeLine(v: ir.Value) u16 {
+        return @intCast(@min(v.line orelse no_line, no_line));
+    }
 };
 
 // An indexed element moves by whole strides. Keep the residue so that a
@@ -429,7 +438,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                         .bytes = @intCast(interiors.items.len - 1),
                     };
                 }
-                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant };
+                break :blk .{ .op = .store, .dst = st.ptr, .src = st.value, .offset = .from(st.offset), .variant = st.variant, .line = Step.storeLine(v) };
             },
             .atomic_store => |st| .{ .op = .store, .dst = st.ptr, .src = st.value },
             inline .cmpxchg, .atomic_rmw => |st| blk: {
@@ -459,6 +468,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     .bytes = len,
                     .variant = if (tag == .copy_bytes) c.variant else null,
                     .refinement = if (tag == .copy_bytes and c.union_copy) .union_word else .none,
+                    .line = Step.storeLine(v),
                 });
                 break :blk .{ .op = .move, .dst = i, .src = c.dst };
             },
@@ -803,6 +813,7 @@ const Address = struct {
 const Effect = struct {
     to: Address,
     from: Address,
+    line: u16 = Step.no_line,
     variant: ?u8 = null,
     requires: ?Guard = null,
     address_store: bool,
@@ -978,6 +989,7 @@ pub const Summary = struct {
     loan_escapes: bool,
     guarded_escape: bool,
     guarded_call: ?u32 = null,
+    retaining_store: ?struct { binding: u32, line: u32 } = null,
     store_escape: bool,
     first_escaped_alloc: Ref = std.math.maxInt(Ref),
     // Only a single direct destination can be discharged by a scoped owner.
@@ -1399,6 +1411,7 @@ const Scan = struct {
         const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
         var e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
         e.stderr_install = s.current.refinement == .stderr_install;
+        e.line = s.current.line;
         e.variant = s.current.variant;
         e.interior = s.current.refinement == .interior;
         // Keep direct writes into different parents apart. Splitting every
@@ -1416,6 +1429,7 @@ const Scan = struct {
         };
         if (slot.* != 0) {
             const old = &s.summary.effects.items[slot.* - 1];
+            if (old.line != e.line) old.line = Step.no_line;
             s.widenOffset(&old.from.relative, from.relative);
             s.widenOffset(&old.to.relative, to.relative);
             if (old.stderr_install and !e.stderr_install) {
@@ -1822,7 +1836,14 @@ const Scan = struct {
                                         var writer = from;
                                         writer.scoped_writer = true;
                                         try s.store(to, writer);
-                                    } else if (to.base == result) try s.add(step.dst, from) else try s.store(to, from);
+                                    } else if (to.base == result) try s.add(step.dst, from) else {
+                                        const escaped = s.summary.guarded_escape;
+                                        try s.store(to, from);
+                                        // Keep a witness only for a direct store in this callee.
+                                        // Its line is relative to the declaration on replay.
+                                        if (!escaped and s.summary.guarded_escape and c.binding != null and e.line != Step.no_line)
+                                            s.summary.retaining_store = .{ .binding = c.binding.?, .line = e.line };
+                                    }
                                 };
                             }
                         }

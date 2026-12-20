@@ -1791,6 +1791,24 @@ const Snapshot = struct {
         return error.UnsupportedBody;
     }
 
+    fn rejectFrame(s: *const Snapshot, session: *Session, name: []const u8, site: Location, frame: call_borrow.Frame.Summary) !void {
+        const store = frame.retaining_store orelse return s.rejectRetention(session, name, site);
+        const u = s.units.getPtr(name).?;
+        const dep = &u.bindings()[store.binding];
+        const origin = dep.check_expanded orelse dep.check_retention orelse return s.rejectRetention(session, name, site);
+        if (!std.meta.eql(origin, site)) return s.rejectRetention(session, name, site);
+        const callee = s.units.getPtr(u.relocations[store.binding].target).?;
+        var d = Diagnostic.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody });
+        d.notes = &.{.{
+            .file = if (std.mem.eql(u8, u.file, callee.file)) null else callee.file,
+            .location = .{ .line = callee.line + store.line, .column = 1 },
+            .span = d.span,
+            .message = "this store may retain a pointer to local storage after the caller returns",
+        }};
+        try session.saveDiagnostic(d);
+        return error.UnsupportedBody;
+    }
+
     // External relocations can name even file-qualified Zig functions. The
     // resolver appends input atoms and extracted archive members after Zig's
     // atoms. Their references belong to this link, never to the cached build.
@@ -2050,7 +2068,10 @@ const Snapshot = struct {
                     if (frames.?[index].consumes(u.retention.check_expanded != null)) continue;
                 }
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
-                if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                if (live.?.contains(name)) {
+                    if (!dep.require_view and !dep.require_control) return s.rejectFrame(session, name, site, frames.?[index]);
+                    return s.rejectRetention(session, name, site);
+                }
                 _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
             }
         }
@@ -2161,7 +2182,7 @@ const Snapshot = struct {
                 break :origin dep.check_expanded orelse dep.check_retention orelse candidate;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
-            if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+            if (live.?.contains(name)) return s.rejectFrame(session, name, site, frames.?[i]);
             _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
         }
         // An erased destination requires a closed proof. Seeing no typed
