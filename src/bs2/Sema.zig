@@ -59839,6 +59839,26 @@ const CallArguments = struct {
         return proof.forwardsBytes(a.inputs[slot], ptr);
     }
 
+    // The only short-lived inputs are whole allocations in this frame.
+    // The session can therefore check their publication, including through
+    // the hidden return slot, against the resolved graph on every edit.
+    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema) bool {
+        if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
+        if (a.records.items.len + 1 != a.layout.count) return false;
+        var storage = false;
+        for (a.records.items) |arg| {
+            if (arg.local or arg.ty == null or arg.temporary_slot != null) return false;
+            if (arg.value_slot != null) continue;
+            const slot = arg.address_slot orelse return false;
+            if (!arg.local_address or !arg.owned) return false;
+            const base = arg.base orelse return false;
+            const owner = s.locals.getPtr(base).?.record;
+            if (owner.writer != base or owner.local_projection or owner.ptr != a.inputs[slot]) return false;
+            storage = storage or arg.ty.?.hasInlineArray();
+        }
+        return storage;
+    }
+
     fn lentByteInput(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, sig: *const Program.Signature) ?u8 {
         if (sig.result != .plain_void or (s.body_result orelse return null) != .plain_void) return null;
         // Only the byte view may carry a second borrow into the handle.
@@ -61016,7 +61036,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var expanded = try s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result);
     const dispatch: Dispatch = if (expanded == .emitted) expanded.emitted.dispatch else .none;
     if (dispatch == .checked) s.dispatch = dispatch;
-    var reads_table = false;
+    var checked_storage = false;
     var check = result_borrow.check;
     if (result_borrow.require_unused.count() != 0) guarded: {
         const proof: call_borrow.Expansion = .{
@@ -61034,7 +61054,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             frame.local.table and !frame.local.data and !frame.local.writable_table and
             frame.inputRecord(s) and s.values.items[frame.inputs[1]].kind == .alloc and proof.readsAddress(1))
         {
-            reads_table = true;
+            checked_storage = true;
             check = null;
             break :guarded;
         }
@@ -61049,9 +61069,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result) and !frame.forwardsBytes(s, proof, sig.result)) {
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
-            const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
+            if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s)) {
+                checked_storage = true;
+            } else {
+                const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
+                s.retention.lent_inputs.set(input);
+            }
             if (s.retention.check_frame == null) s.retention.check_frame = check.?;
-            s.retention.lent_inputs.set(input);
         }
         // A helper can start forwarding to an unknown callback on replay.
         for (s.bindings.items[binding_start..]) |*binding| {
@@ -61119,7 +61143,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // Only a declared inline function shares its caller's frame. A
         // forwarded result slot can outlive that frame, unlike a fresh one.
         if (expanded.emitted.borrows_local and (!pending.declared_inline or call_context.payload != null or s.in_loop)) return error.UnsupportedBody;
-        expanded.emitted.borrows_local = expanded.emitted.borrows_local or (result_borrow.local and !reads_table);
+        expanded.emitted.borrows_local = expanded.emitted.borrows_local or (result_borrow.local and !checked_storage);
         if (result_borrow.check != null and pending.has_receiver and sig.result == .optional_single and
             sig.result.optional_single.nested and frame.returnsExternalOld(s.values.items, body_start, expanded.emitted.value))
             expanded.emitted.borrows_local = false;
@@ -63454,8 +63478,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 },
                 else => return error.UnsupportedSignature,
             };
-            const f = try s.arena.create(Program.Factory);
+            // A method on an uncaptured union specialization can be queued
+            // after this unit. Its record points back to this exact factory.
+            const borrowed = borrowsScope(&returned);
+            const f = try (if (borrowed) s.arena else s.symbols).create(Program.Factory);
             f.* = returned;
+            if (!borrowed) f.args = try s.symbols.dupe(Program.Argument, instance);
             f.scope = .checked;
             const prefix = try s.arena.print(":name:{s}:{d}", .{ s.caller.symbol, @backingInt(i) });
             e.* = .{ .source = decl.source(), .prefix = prefix, .owner = f.owner, .factory = f, .factory_file = decl.file };

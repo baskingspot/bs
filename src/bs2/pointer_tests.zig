@@ -3997,6 +3997,32 @@ test "a many pointer into an inline array follows the record's storage through c
     }
 }
 
+test "expanded record result lends inline bytes without publishing the frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Owner = struct { ptr: *anyopaque };
+        \\const Entry = struct { data: [2]u8 };
+        \\const Result = struct { n: usize };
+        \\fn outer(o: Owner) error{Bad}!Result {
+        \\    var entry = Entry{ .data = .{ 4, 38 } };
+        \\    return read(o, &entry);
+        \\}
+        \\export fn run() usize {
+        \\    var out: usize = 0;
+        \\    const result = outer(.{ .ptr = &out }) catch return 0;
+        \\    return result.n + out;
+        \\}
+        \\inline fn read(o: Owner, entry: *Entry) error{Bad}!Result {
+        \\    const dst: *usize = @ptrCast(@alignCast(o.ptr));
+    ;
+    const reader = head ++ "dst.* = entry.data[0]; return .{ .n = entry.data[1] }; }";
+    try tests.checkSource(&s, reader, "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dst.* = @intFromPtr(entry); return .{ .n = 0 }; }", "run"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "dst.* = 0; return .{ .n = @intFromPtr(entry) }; }", "run"));
+    try tests.checkSource(&s, reader, "run", 42);
+}
+
 test "a loop lends a record with inline bytes until the callee exposes its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -6645,7 +6645,12 @@ test "fallible factory results carry a union argument and a file-level pointer" 
         \\    }
         \\};
         \\fn Box(comptime T: type) type { return struct { value: T }; }
-        \\fn Owned(comptime T: type) type { return struct { owner: *Owner, value: T }; }
+        \\fn Owned(comptime T: type) type {
+        \\    return struct {
+        \\        owner: *Owner, value: T,
+        \\        pub fn read(self: @This()) u8 { return self.owner.n; }
+        \\    };
+        \\}
         \\fn missing(comptime T: type) error{Bad}!Owned(T) { return error.Bad; }
         \\fn item(comptime T: type, fail: bool) error{Bad}!T {
         \\    return T.init(fail);
@@ -6658,6 +6663,7 @@ test "fallible factory results carry a union argument and a file-level pointer" 
         \\    var owner = Owner{ .n = 7 };
         \\    const owned = Owned(Item){ .owner = &owner, .value = .{ .code = 6 } };
         \\    if (owned.owner.n != 7) return 6;
+        \\    if (owned.read() != 7) return 7;
         \\    const b = make(Item, false) catch return 1;
         \\    if (make(Item, true)) |_| return 2 else |err| if (err != error.Bad) return 3;
         \\    return b.value.code;
