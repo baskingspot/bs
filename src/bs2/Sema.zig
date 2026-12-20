@@ -21689,8 +21689,14 @@ const NamedParams = struct {
         return ty.pointer;
     }
 
-    pub fn boundPayload(params: *NamedParams, baseline: Ast.Node.Index, spec: Program.generic.Signature, arg: Program.Argument) !?Program.Result {
+    pub fn boundPayload(params: *NamedParams, baseline: Ast.Node.Index, spec: Program.generic.Signature, instance: []const Program.Argument) !?Program.Result {
+        if (spec.result == .type_of) {
+            const slice = params.record_slices[spec.result.type_of] orelse return null;
+            return .{ .slice = slice.* };
+        }
+        if (spec.wrapper != .fallible or spec.result != .parameter) return null;
         const slot = spec.result.parameter;
+        const arg = instance[slot];
         if (arg == .inline_struct and arg.inline_struct == .tuple) {
             const fields = arg.inline_struct.tuple.fields orelse return error.UnsupportedSignature;
             return .{ .record = try params.parameterTuple(spec.params[slot].inst, baseline, fields) };
@@ -21774,7 +21780,7 @@ const NamedParams = struct {
                 } };
             }
             if (ptr.size != .slice or ptr.attrs.is_volatile or ptr.attrs.allow_zero) return error.UnsupportedSignature;
-            if ((ptr.child == .tuple_record or ptr.child == .pointer) and ptr.sentinel == null) {
+            if ((ptr.child == .tuple_record or ptr.child == .pointer or ptr.child == .single_pointer) and ptr.sentinel == null) {
                 for (params.record_slices) |entry| {
                     const src = entry orelse continue;
                     if (!std.meta.eql(try aggregateChild(src.elem), ptr.child)) continue;
@@ -35815,12 +35821,14 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
 fn aggregateSliceElement(elem: Program.Element) bool {
     return switch (elem) {
         .record, .union_storage, .enumeration => true,
+        .address => |addr| !addr.optional and addr.passing.isSingle(),
         .slice => |child| !child.optional and child.child == .integer,
         else => false,
     };
 }
 
 fn aggregateChild(elem: Program.Element) !Program.TypeValue {
+    if (elem == .address) return Program.Result.Single.init(elem.address.pointee(), elem.address.passing).typeValue();
     if (elem == .slice) return .{ .pointer = try elem.slice.info() };
     if (elem == .enumeration) {
         const e = elem.enumeration;

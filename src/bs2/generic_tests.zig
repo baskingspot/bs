@@ -34,6 +34,27 @@ test "a factory method passes a sibling alias of an imported record as a type ar
     try tests.checkFiles(&s, &.{ root, list }, "start", 12);
 }
 
+test "generic fallible identity preserves pointer slice elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Plain(comptime T: type) type {
+        \\    const info = @typeInfo(T).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn take(items: anytype) error{Bad}!@TypeOf(items) { return items; }
+        \\fn view(items: anytype) error{Bad}!Plain(@TypeOf(items)) { return try take(items); }
+        \\export fn start() u8 {
+        \\    var n: u8 = 35;
+        \\    const slots = [_]*u8{ &n, &n };
+        \\    const s: []const *u8 = &slots;
+        \\    const result = view(s) catch return 1;
+        \\    result[1].* += 7;
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
 test "generic pointer receivers resolve the nested declaration before the file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
