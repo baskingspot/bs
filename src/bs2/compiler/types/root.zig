@@ -29,6 +29,49 @@ test "declared alignment coerces to u29 before checking the byte count" {
     }
 }
 
+pub const Unary = enum {
+    negate,
+    negate_wrap,
+    bit_not,
+    bool_not,
+
+    pub const Lane = enum { signed, unsigned, comptime_int, float, boolean, other };
+    pub const Issue = enum { negation, wrapping_float, bitwise, boolean, expected_bool };
+
+    pub fn check(op: Unary, lane: Lane, vector: bool) ?Issue {
+        return switch (op) {
+            .negate, .negate_wrap => switch (lane) {
+                .signed, .comptime_int => null,
+                .float => if (op == .negate_wrap) .wrapping_float else null,
+                .unsigned => if (op == .negate_wrap) null else .negation,
+                .boolean, .other => .negation,
+            },
+            .bit_not => switch (lane) {
+                .signed, .unsigned, .boolean => null,
+                else => .bitwise,
+            },
+            .bool_not => if (lane == .boolean) null else if (vector) .boolean else .expected_bool,
+        };
+    }
+};
+
+test "unary operators check lane types; only scalar ! coerces to bool" {
+    for ([_]bool{ false, true }) |vector| {
+        try testing.expectEqual(.negation, Unary.negate.check(.unsigned, vector));
+        try testing.expectEqual(null, Unary.negate_wrap.check(.unsigned, vector));
+        try testing.expectEqual(null, Unary.negate.check(.signed, vector));
+        try testing.expectEqual(null, Unary.negate.check(.float, vector));
+        try testing.expectEqual(.wrapping_float, Unary.negate_wrap.check(.float, vector));
+        try testing.expectEqual(.negation, Unary.negate_wrap.check(.other, vector));
+        try testing.expectEqual(.bitwise, Unary.bit_not.check(.float, vector));
+        try testing.expectEqual(null, Unary.bit_not.check(.boolean, vector));
+        try testing.expectEqual(null, Unary.bool_not.check(.boolean, vector));
+    }
+    try testing.expectEqual(.bitwise, Unary.bit_not.check(.comptime_int, false));
+    try testing.expectEqual(.expected_bool, Unary.bool_not.check(.unsigned, false));
+    try testing.expectEqual(.boolean, Unary.bool_not.check(.unsigned, true));
+}
+
 pub const Layout = struct {
     size: u32,
     alignment: u32,

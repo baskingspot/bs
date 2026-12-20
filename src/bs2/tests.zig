@@ -2276,6 +2276,18 @@ test "division clears high product bits and checks zero at the first known stage
     try testing.expectEqual(.division_by_zero, s.diagnostic.?.reason);
 }
 
+test "unary diagnostics precede vector ABI rejection without enabling that ABI" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn f(x: @Vector(4, u32)) @Vector(4, u32) { return ";
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.TypeMismatch, s.supply(prefix ++ "-(-%x); }"));
+    try testing.expectEqual(prefix.len + 1, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("negation of type '@Vector(4, u32)'", s.diagnostic.?.reason.lowering);
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.UnsupportedSignature, s.supply(prefix ++ "-%x; }"));
+}
+
 test "saturation, masks, joined products and typed locals use the operand width before widening" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2320,6 +2332,7 @@ test "saturation, masks, joined products and typed locals use the operand width 
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return 16 *| 16; }", "start"));
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u16 { const x: u8 = 256; return x; }", "start"));
     try testing.expectError(error.UntypedBitNot, s.compile("export fn start() u8 { return ~42; }", "start"));
+    try testing.expectEqual(32, s.diagnostic.?.location.column);
     try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @bitReverse(42); }", "start"));
     try testing.expectError(error.UntypedReversal, s.compile("export fn start() u8 { return @byteSwap(42); }", "start"));
     try testing.expectError(error.Overflow, s.compile("export fn start() u8 { return @bitReverse(@as(u8, 1)) + 128; }", "start"));

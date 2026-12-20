@@ -48,6 +48,7 @@ const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
 const syscall_asm = @import("syscall_asm");
 const IntegerExtrema = @import("types").Extrema;
+const Unary = @import("types").Unary;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
@@ -5660,7 +5661,21 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const global = data == null and str == null;
     if (global and !cell and scope != .local) return null;
     if (global and owner == null and scope == .lexical) local_cell = try elementPointerGlobal(query, decl);
-    const storage = if (global) local_cell orelse try p.global(decl, owner, query) else null;
+    const storage = if (global) local_cell orelse p.global(decl, owner, query) catch |err| {
+        // Storage only accepts simple scalar constants. Check unary expressions
+        // in the declaring scope before reporting the encoding limitation.
+        if (err == error.UnsupportedExpression and owner == null and decl.type_body != null and decl.type_body.?.len == 1) {
+            const body = decl.value_body orelse return err;
+            for (body) |step| switch (p.tag(step)) {
+                .negate, .bit_not, .bool_not => {
+                    _ = try s.scalarExpr(bound.file, try p.result(body), &walk, 0, decl.src_node);
+                    break;
+                },
+                else => {},
+            };
+        }
+        return err;
+    } else null;
     return .{
         .decl = bound,
         .dependency = .{
@@ -6201,7 +6216,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         try s.resolved_enums.put(s.arena, arg.inline_enum.key, arg.inline_enum);
     };
     const inline_body = if (known != null) p.inlineBody(decl) else null;
-    var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+    var deferred_abi: ?Program.generic.Site = null;
+    var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing, .deferred_abi = &deferred_abi };
     var site: Program.generic.Site = .declaration;
     const info = p.resolveFunction(s.arena, decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
     s.return_enum = named.result;
@@ -6434,6 +6450,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         s.variadic_prefix = layout.count;
     }
     var input = try s.functionBody(info.body, result);
+    if (deferred_abi) |slot| return s.signatureFailure(s.caller, slot, error.UnsupportedSignature);
     if (known == null and !info.signature.variadic and !info.signature.c_abi) {
         s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
@@ -11690,6 +11707,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .bool_not => {
             const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+            try s.checkUnary(file, baseline, i, .bool_not, .scalar(value), null);
             return .{ .boolean = !(try s.coerceScalar(value, .boolean)).boolean };
         },
         .clz, .ctz, .pop_count => |tag| {
@@ -11712,12 +11730,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .bit_not => {
             var value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+            try s.checkUnary(file, baseline, i, .bit_not, .scalar(value), null);
             if (value == .boolean) return .{ .boolean = !value.boolean };
             if (value != .integer) return error.TypeMismatch;
-            const ty = value.integer.ty orelse {
-                s.reason = .untyped_bit_not;
-                return error.UntypedBitNot;
-            };
+            const ty = value.integer.ty.?;
             if (ty.bits() > 128) return error.UnsupportedExpression;
             const mask: Literal = if (ty.signedness() == .signed) -1 else (@as(Literal, 1) << @intCast(ty.bits())) - 1;
             value.integer.number ^= mask;
@@ -11843,6 +11859,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             defer s.values.shrinkRetainingCapacity(mark);
             const result = if (tag == .negate or tag == .abs) unary: {
                 const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+                if (tag == .negate) try s.checkUnary(file, baseline, i, .negate, .scalar(value), null);
                 if (value == .float_literal) {
                     const x: f128 = @bitCast(value.float_literal);
                     return .literal(if (tag == .abs) @abs(x) else -x);
@@ -14828,7 +14845,6 @@ fn integerAbs(s: *Sema, operand: Operand) !Operand {
 
 fn negate(s: *Sema, source: ?Inst.Index, operand: Operand, wrap: bool) !Operand {
     if (operand == .literal) return .{ .literal = try std.math.sub(Literal, 0, operand.literal) };
-    if (!wrap and operand.value.ty.signedness() == .unsigned) return error.UnsupportedExpression;
     return s.arithmetic(if (source) |i| .{ .inst = i } else null, if (wrap) .subwrap else .sub, .{ .literal = 0 }, operand);
 }
 
@@ -15639,6 +15655,7 @@ const NamedParams = struct {
     sema: *Sema,
     file: *const Files.File,
     enclosing: ?Files.Decl.Enclosing,
+    deferred_abi: ?*?Program.generic.Site = null,
     global_fields: bool = false,
     optional_element: ?usize = null,
     call: ?*std.ArrayList(Files.Namespace) = null,
@@ -15663,6 +15680,14 @@ const NamedParams = struct {
         ref: Inst.Ref,
         reached: std.ArrayList(Files.Namespace),
     } = null,
+
+    // Only body analysis may use private lane storage to find semantic errors.
+    // Neither a call nor a successfully checked export can use it as a C ABI.
+    pub fn deferVectorAbi(params: *const NamedParams, site: Program.generic.Site) bool {
+        const first = params.deferred_abi orelse return false;
+        if (first.* == null) first.* = site;
+        return true;
+    }
 
     // Check source types before lowering erases the distinction between a
     // C-incompatible type and a valid type without a bs2 argument codec.
@@ -21000,6 +21025,93 @@ fn argumentLanes(s: *Sema, v: Program.Argument.VectorArg) !Local {
     return .lanes(lane, refs);
 }
 
+const UnaryType = union(enum) {
+    integer: ?Int,
+    boolean,
+    float: Inst.Ref,
+    other: Inst.Ref,
+    fallible: @FieldType(Program.Result, "error_scalar"),
+
+    fn scalar(value: ScalarValue) ?UnaryType {
+        return switch (value) {
+            .integer => |n| .{ .integer = n.ty },
+            .boolean => .boolean,
+            .float => |x| .{ .float = floatRef(x.width) },
+            .float_literal => .{ .float = .comptime_float_type },
+            .type_value => .{ .other = .type_type },
+            .void_value => .{ .other = .void_type },
+            else => null,
+        };
+    }
+};
+
+fn checkUnary(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, i: Inst.Index, op: Unary, known: ?UnaryType, len: ?u32) !void {
+    const ty = known orelse return;
+    const lane: Unary.Lane = switch (ty) {
+        .integer => |int| if (int) |t| (if (t.signedness() == .signed) .signed else .unsigned) else .comptime_int,
+        .boolean => .boolean,
+        .float => .float,
+        .other, .fallible => .other,
+    };
+    const issue = op.check(lane, len != null) orelse return;
+    const p = &file.program;
+    const node = p.data(i).un_node.src_node.toAbsolute(baseline);
+    const span = p.tree.nodeToSpan(if (op == .negate or op == .negate_wrap) node else p.tree.nodeData(node).node);
+    if (issue == .bitwise and lane == .comptime_int) {
+        s.report(file, span, .untyped_bit_not);
+        return error.UntypedBitNot;
+    }
+    const name = switch (ty) {
+        .integer => |int| if (int) |t| try s.typeSpelling(try scalarTypeValue(.{ .integer = t })) else "comptime_int",
+        .boolean => "bool",
+        .float, .other => |ref| try s.typeSpelling(.{ .ref = ref }),
+        .fallible => |eu| try s.arena.print("{s}!{s}", .{ if (eu.errors) |set| try s.errorSetName(.{ .members = set.members }) else "anyerror", try s.typeSpelling(try scalarTypeValue(eu.payload)) }),
+    };
+    const found = if (len) |n| try s.arena.print("@Vector({d}, {s})", .{ n, name }) else name;
+    const prefix: []const u8 = switch (issue) {
+        .negation => "negation of type",
+        .wrapping_float => {
+            const kind: []const u8 = if (len != null) "vector" else if (ty.float == .comptime_float_type) "comptime_float" else "float";
+            s.report(file, span, .{ .lowering = try s.evaluation.scratch.print("invalid operands to binary expression: '{s}' and '{s}'", .{ kind, kind }) });
+            return error.TypeMismatch;
+        },
+        .bitwise => "bitwise not operation on type",
+        .boolean => "boolean not operation on type",
+        .expected_bool => "expected type 'bool', found",
+    };
+    s.report(file, span, .{ .lowering = try s.evaluation.scratch.print("{s} '{s}'", .{ prefix, found }) });
+    return error.TypeMismatch;
+}
+
+fn checkUnaryValue(s: *Sema, i: Inst.Index, op: Unary, value: Local) !void {
+    var len: ?u32 = if (value.hasLanes()) vectorLen(value) else null;
+    const ty: UnaryType = switch (value) {
+        .integer => |n| .{ .integer = if (n == .value) n.value.ty else null },
+        .spill => |x| .{ .integer = x.ty },
+        .wide_int => |x| .{ .integer = x.ty },
+        .wide => |x| .{ .integer = x.ty },
+        .int_vector, .selected_lanes, .byte_vector => .{ .integer = vectorInt(value) },
+        .wide_vector => |v| blk: {
+            len = v.len;
+            break :blk .{ .integer = v.lanes[0].ty };
+        },
+        .boolean, .bool_lanes => .boolean,
+        .bool_vector => |mask| blk: {
+            len = @backingInt(s.values.items[mask].width);
+            break :blk .boolean;
+        },
+        .float_literal => .{ .float = .comptime_float_type },
+        .float => |r| .{ .float = floatRef(s.values.items[r].width) },
+        .extended_float, .extended_pair => .{ .float = value.extendedType().? },
+        .float_vector => |refs| if (refs.len != 0) .{ .float = floatRef(s.values.items[refs[0]].width) } else return,
+        .void_value => .{ .other = .void_type },
+        .type_value => .{ .other = .type_type },
+        .fallible => |call| if (call.ty == .error_scalar and !call.nominalPayload()) .{ .fallible = call.ty.error_scalar } else return,
+        else => return,
+    };
+    try s.checkUnary(s.file, s.baseline, i, op, ty, len);
+}
+
 fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
     const value = try s.infer(arg, depth, null);
     if (value == .wide_int and value.wide_int.ty.isWordPair()) return .{ .wide = try s.wideOperand(value, value.wide_int.ty) };
@@ -22235,6 +22347,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
+            if (tag == .bit_not) try s.checkUnaryValue(i, .bit_not, value);
             if (value == .vector_arg or value == .indirect_vector) return s.largeVectorUnary(tag, value);
             if (value == .wide_vector) {
                 const v = value.wide_vector;
@@ -22268,12 +22381,8 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             }
             const operand = try s.integerOperand(arg, value);
             if (operand == .literal) {
-                if (tag != .bit_not) {
-                    s.reason = .expected_fixed_integer;
-                    return error.UntypedBitCount;
-                }
-                s.reason = .untyped_bit_not;
-                return error.UntypedBitNot;
+                s.reason = .expected_fixed_integer;
+                return error.UntypedBitCount;
             }
             const ty = operand.value.ty;
             if (ty == Program.zero_bit) return value;
@@ -22281,6 +22390,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
         },
         .negate, .negate_wrap, .abs => |tag| {
             const value = try s.unaryInput(p.data(i).un_node.operand, depth + 1);
+            if (tag != .abs) try s.checkUnaryValue(i, if (tag == .negate) .negate else .negate_wrap, value);
             if (tag == .abs) {
                 if (value.integerVector()) return s.vectorAbs(value);
                 if ((value == .vector_arg or value == .indirect_vector) and value.extendedVector() == null) return s.largeVectorUnary(tag, value);
@@ -22305,14 +22415,12 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (value == .wide) {
                 const x = value.wide;
                 if (tag == .abs) return .{ .wide = try s.wideAbs(x) };
-                if (tag == .negate and x.ty.signedness() == .unsigned) return error.UnsupportedExpression;
                 const zero = try s.wideOperand(.{ .integer = .{ .literal = 0 } }, x.ty);
                 return .{ .wide = try s.wideArithmetic(if (tag == .negate_wrap) .subwrap else .sub, zero, x, null) };
             }
             if (tag == .negate) if (literalNumber(value)) |n| return numberLocal(try n.negate(s.arena));
             if (value == .int_vector) {
                 const v = value.int_vector;
-                if (tag == .negate and v.lane.signedness() == .unsigned) return error.TypeMismatch;
                 const zeros = try s.arena.alloc(ir.Ref, v.refs.len);
                 @memset(zeros, try s.add(try s.constant(0, v.lane)));
                 return s.vectorArithmetic(if (tag == .negate) .sub else .subwrap, .{ .lane = v.lane, .refs = zeros }, v);
@@ -23185,7 +23293,11 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             .ty => |ty| .{ .type_value = ty },
             .present => unreachable,
         },
-        .bool_not, .int_from_bool => |tag| return s.booleanUnary(tag, try s.unaryInput(p.data(i).un_node.operand, depth + 1)),
+        .bool_not, .int_from_bool => |tag| {
+            const value = try s.unaryInput(p.data(i).un_node.operand, depth + 1);
+            if (tag == .bool_not) try s.checkUnaryValue(i, .bool_not, value);
+            return s.booleanUnary(tag, value);
+        },
         else => {},
     };
     return s.inferBuiltin(ref, depth, expected);
@@ -66801,6 +66913,11 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             return base.sequence;
         },
         .decl_val, .field_ptr_load, .as_node, .array_cat => try s.infer(arg, depth, null),
+        .negate, .negate_wrap, .bit_not, .bool_not => {
+            const v = try s.infer(arg, depth, null);
+            if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;
+            return s.vectorArray(v);
+        },
         .bitcast => blk: {
             const cast = p.storeOperands(i);
             if (call == null or !argumentType(p, call.?, cast.lhs)) return error.TypeMismatch;
@@ -70860,11 +70977,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             return if (result == .integer) result.integer else error.Overflow;
         },
         .abs => return s.integerAbs(try s.expression(d.un_node.operand, depth + 1, null)),
-        .negate, .negate_wrap => |tag| {
-            const operand = try s.expression(d.un_node.operand, depth + 1, null);
-            return s.negate(i, operand, tag == .negate_wrap);
-        },
-        .bit_not, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => return s.integerOperand(ref, try s.infer(ref, depth, null)),
+        .negate, .negate_wrap, .bit_not, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         // Keep spilled intermediates until the complete expression narrows.
         .add, .sub, .mul => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {

@@ -9581,8 +9581,15 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
-    const result_type = p.functionResult(decl, info, resolver, context, c_abi) catch |err| {
+    const result_type = p.functionResult(decl, info, resolver, context, c_abi) catch |err| result: {
         site.* = .result;
+        if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature and decl.linkage == .@"export" and info.ret_ty_body.len != 0) {
+            if (try p.vectorField(try p.result(info.ret_ty_body))) |field| {
+                if (!resolver.deferVectorAbi(.result)) return err;
+                const v = field.vector;
+                break :result Result{ .array = .fixed(.{ .elem = try v.storageLane(), .len = v.len }) };
+            }
+        }
         return err;
     };
     var sig: Signature = try .init(columns, info.total_params_len, result_type, &.{});
@@ -9941,8 +9948,9 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
-            if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
+            if (@TypeOf(resolver) == @TypeOf(null) or passing != .value) return err;
             const i = ref.toIndex() orelse return err;
+            if (decl.linkage != .normal and !(decl.linkage == .@"export" and p.tag(i) == .vector_type and resolver.deferVectorAbi(.{ .parameter = index }))) return err;
             if (!c_abi and p.tag(i) == .call) {
                 const call = try generic.directCall(p.zir, param_body[0 .. param_body.len - 1], ref, &.{});
                 break :blk .{ .scalar = switch (try resolver.computedResult(decl, call, &.{})) {
