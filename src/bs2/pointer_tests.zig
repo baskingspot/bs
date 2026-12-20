@@ -6390,6 +6390,31 @@ test "a record initializer borrows a record pointer parameter" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn edit(p: *const State) void {" ++ body, "start"));
 }
 
+test "an empty assignment through a receiver uses the pointee defaults" {
+    const head =
+        \\const List = struct {
+        \\    len: u8 = 3,
+        \\    capacity: u8 = 9,
+        \\    fn reset(self: *List) u8 {
+        \\        const old = self.len;
+        \\        self.* =
+    ;
+    const tail =
+        \\        return old;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var list = List{ .len = 12, .capacity = 13 };
+        \\    const old = list.reset();
+        \\    return old + list.len * 2 + list.capacity;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ " List{};" ++ tail, "start", 27);
+    try tests.checkSource(&s, head ++ " .{};" ++ tail, "start", 27);
+}
+
 test "imported record defaults poison only undefined integer fields" {
     const head = "const Range = struct { start: usize, len: u8 }; range: Range = .{ .start = undefined, .len = ";
     var files = [_]Session.Source{

@@ -37945,9 +37945,9 @@ fn stringVector(s: *Sema, operand: Inst.Ref, depth: u32) !struct { ptr: ir.Ref, 
 }
 
 fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
-    if (ty.slice.elem == .incomplete and !ty.slice.optional) {
-        const i = operand.toIndex() orelse return error.UnsupportedBody;
-        if (s.file.program.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedBody;
+    if (ty.slice.elem == .incomplete and !ty.slice.optional and
+        s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) == .struct_init_empty_ref_result)
+    {
         // The empty descriptor needs no element storage. Its address must
         // satisfy any possible alignment of the unresolved element.
         const addr = try s.stackSpace(.{ .size = 0, .alignment = 1 << 31 });
@@ -44110,6 +44110,11 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         }
         const rhs = store.rhs.toIndex() orelse return error.TypeMismatch;
         if (isAddress(p, rhs)) return error.TypeMismatch;
+        if (p.tag(rhs) == .struct_init_empty_result and !s.locals.contains(store.rhs)) {
+            if (dest.ty.publishesBorrow()) s.retention.stores_descriptor = true;
+            if (try s.initRecord(dest.ptr, 0, dest.ty, &.{}, null, 0)) return error.UnsupportedBody;
+            return true;
+        }
         const src: Local = if (p.tag(rhs) == .decl_literal)
             .{ .record = try s.recordOperand(store.rhs, dest.ty, 0) }
         else
