@@ -29,6 +29,23 @@ test "floating compound assignment evaluates the subscript once" {
     , "start", 42);
 }
 
+test "for pointer captures update float and bool elements in place" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var values = [_]f32{ -1.5, 2.25 };
+        \\    var signs: [2]bool = undefined;
+        \\    for (&values, &signs) |*value, *positive| {
+        \\        positive.* = value.* > 0;
+        \\        value.* = value.* * 2;
+        \\    }
+        \\    if (signs[0] or !signs[1]) return 1;
+        \\    return if (values[0] == -3 and values[1] == 4.5) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "generic switch results carry floating builtin operand types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

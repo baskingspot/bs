@@ -2612,6 +2612,21 @@ test "reflected child records keep their declaring file and distinct defaults" {
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "a reflected vector field without a default returns a typed null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Params = struct { lanes: @Vector(4, i32), scale: u8 = 7 };
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(Params).@"struct";
+        \\    inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\        if (attr.defaultValue(T)) |val| return val;
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 7);
+}
+
 test "reflected defaults skip explicit fields and distinguish absent arrays from scalar defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

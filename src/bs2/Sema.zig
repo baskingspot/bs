@@ -35304,8 +35304,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float or
         (use == .store and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional())))
     {
-        const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
-        return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs), .alignment = proof.alignment, .local_storage = seq.local_storage } };
+        return .{ .scalar = try s.scalarElement(seq, target.lhs, index) };
     }
     if (seq.elem == .scalar and seq.elem.scalar == .void_value) return .{ .field = .{
         .elem = seq.elem,
@@ -45076,6 +45075,11 @@ fn enumElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !@FieldTy
         .local_storage = seq.local_storage,
         .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
     };
+}
+
+fn scalarElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !ScalarPointer {
+    const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
+    return .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, base), .alignment = proof.alignment, .local_storage = seq.local_storage };
 }
 
 fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
@@ -58899,6 +58903,8 @@ const ForInputs = struct {
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
                             break :blk .{ .descriptor = try s.descriptorElement(seq, item.borrow, index) };
                         }
+                        if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
+                            break :blk .{ .scalar_ptr = try s.scalarElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
                     }
                     if (position == .literal and seq.elem.same(string_element)) {
@@ -77899,6 +77905,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         decl.instance = sig.instance;
     }
     const prove_reads = copy_reads != null or table_slot != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
+    // A local argument need not supply the pointer in a forwarded record.
+    // Check stores to the caller's result slot against the resolved bodies.
+    if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
+        result_borrow.recovered_inputs.count() == 0 and sig.result == .error_record and
+        output.result_ptr != null and output.result_ptr == s.return_ptr and sig.result.error_record.payload.hasBorrow(.record_address))
+    {
+        if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+        result_borrow.local = false;
+    }
     try s.bindings.append(s.arena, .{
         .comptime_site = if (s.evaluation.depth != 0) .{ .file = s.file, .node = p.data(i).pl_node.src_node.toAbsolute(s.baseline) } else null,
         .dependency = .{
@@ -81928,6 +81943,7 @@ const RecordAttributes = struct {
         }
         if (binding != .type_value or expected != .type_value or !std.meta.eql(expected.type_value, binding.type_value)) return error.TypeMismatch;
         const ty = binding.type_value;
+        if (ty == .vector and body == null) return .{ .inline_optional = try s.wrapWide(ty, null) };
         if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
             .elem = .{ .scalar = ty.array.ty.elem },
             .len = ty.array.ty.len,

@@ -8563,6 +8563,30 @@ test "a borrowed inline result remains local after catch" {
     , "start"));
 }
 
+test "forwarded fallible record checks which argument supplies the returned pointer on replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Cell = struct { n: u8 };
+        \\const Result = struct { ptr: *Cell, n: u8 };
+        \\fn forward(input: *Cell) error{Bad}!Result {
+        \\    var local = Cell{ .n = 9 };
+        \\    return make(input, &local);
+        \\}
+        \\export fn start() u8 {
+        \\    var cell = Cell{ .n = 31 };
+        \\    const r = forward(&cell) catch return 1;
+        \\    return r.ptr.n + r.n;
+        \\}
+        \\fn make(input: *Cell, temp: anytype) error{Bad}!Result {
+        \\    if (input.n == 0) return error.Bad;
+    ;
+    const good = prefix ++ "return .{ .ptr = input, .n = temp.n }; }";
+    try tests.checkSource(&s, good, "start", 40);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "return .{ .ptr = temp, .n = input.n }; }", "start"));
+    try tests.checkSource(&s, good, "start", 40);
+}
+
 test "fallible record forwarding preserves nominal identity and local borrows" {
     var s = Session.init(gpa);
     defer s.deinit();
