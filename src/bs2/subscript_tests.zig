@@ -3274,6 +3274,8 @@ test "undefined slice reads diagnose the first required value" {
         .{ "comptime { var a: [*c]u8 = null;", "_ = a[0..0];", 6, "slice of null pointer" },
         .{ "comptime { const a: [*c]u8 = null;", "_ = a[undefined..0];", 6, "slice of null pointer" },
         .{ "comptime { const a: [*]u8 = undefined;", "_ = a[3..4];", 6, "non-zero length slice of undefined pointer" },
+        .{ "export fn f() void {", "    const n = @as([*]i32, undefined)[3]; _ = n;", 37, illegal },
+        .{ "comptime { const a: [*]u16 = undefined;", "_ = a[0];", 6, illegal },
         .{ "comptime { const a: *u8 = undefined;", "_ = a.*;", 6, "cannot dereference undefined value" },
         .{ "export fn f() void { comptime var a: []const u16 = &.{ 1, 2 }; a.len = undefined;", "_ = &a.*;", 7, "cannot dereference slice with undefined length" },
         .{ "export fn f() void { comptime var a: []const u8 = \"abc\"; a.len = undefined;", "@compileError(a);", 15, "use of slice with undefined length here causes illegal behavior" },

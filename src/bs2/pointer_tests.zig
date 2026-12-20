@@ -394,6 +394,40 @@ test "pointer address space survives reborrowing and optional unwrap" {
     , "start", 31);
 }
 
+test "undefined pointer casts require an address only for nonzero destinations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.Uninitialized, s.supply(
+        \\comptime {
+        \\    var p: *i32 = undefined;
+        \\    const ptr: *i32 = @ptrCast(p);
+        \\    _ = &p;
+        \\    _ = ptr;
+        \\}
+    ));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("use of undefined value here causes illegal behavior", d.reason.lowering);
+    try testing.expectEqual(3, d.location.line);
+    try testing.expectEqual(32, d.location.column);
+
+    _ = try s.request("obj.zig", null);
+    _ = try s.supply(
+        \\comptime {
+        \\    var p: *i32 = undefined;
+        \\    const copy: *const i32 = p;
+        \\    const opt: ?*const u8 = @ptrCast(copy);
+        \\    const zero: *allowzero u8 = @ptrCast(p);
+        \\    _ = opt;
+        \\    _ = zero;
+        \\    var x: i32 = 1;
+        \\    p = &x;
+        \\    const valid: *i32 = @ptrCast(p);
+        \\    _ = valid;
+        \\}
+    );
+}
+
 test "pointer operations diagnose the operator or projection before reading bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

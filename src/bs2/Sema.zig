@@ -1501,6 +1501,7 @@ const Local = union(enum) {
     va_list: ir.Ref,
     source_location: *const Program.SourceLocation,
     undef: Program.TypeValue,
+    undef_pointer_slot: Inst.Ref,
     undef_optional_array: LayoutQuery.ArraySpec,
     undef_many: UndefinedMany,
     undef_integer: struct { ty: Int, address: ir.Ref },
@@ -3911,7 +3912,11 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindComptimeSlice(store.lhs, try s.sequenceArgument(store.rhs, elem, ty_ptr.passing, 0));
                         continue;
                     }
-                    if (ty_ptr.passing.isMany()) {
+                    if (ty_ptr.passing.isSingle() and store.rhs == .undef) {
+                        try s.locals.put(s.arena, store.lhs, .{ .undef_pointer_slot = target });
+                        continue;
+                    }
+                    if (ty_ptr.passing.isMany() or ty_ptr.passing.isSingle()) {
                         _ = try s.bindTypedLocal(target, store);
                         continue;
                     }
@@ -3978,6 +3983,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     try s.locals.put(s.arena, store.lhs, try outer.borrowInteger(local));
                 };
                 if (s.locals.get(store.lhs)) |local| switch (local) {
+                    .undef_pointer_slot => |target| {
+                        if (store.rhs != .undef) _ = try s.bindTypedLocal(target, store);
+                        continue;
+                    },
                     .comptime_record => |record| {
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
@@ -16923,6 +16932,13 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         };
     }
     const p = &s.file.program;
+    if (p.tag(i) == .load) {
+        const slot = p.data(i).un_node.operand;
+        if (s.locals.get(slot)) |value| if (value == .undef_pointer_slot) {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            return .{ .undef = try query.pointerOrOptionalType(value.undef_pointer_slot, depth) orelse return error.UnsupportedSignature };
+        };
+    }
     if (s.caller.enclosing != null) if (try s.capturedNumber(ref, false)) |value| {
         if (value == .undef) return value;
     };
@@ -17039,10 +17055,13 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (PointerCast.read(p, cast.operand)) |ptr| {
         if (ptr.dest != cast.dest_type) return null;
         const from = try s.undefinedType(ptr.source, depth + 1) orelse return null;
-        if (from != .single_pointer or !from.single_pointer.optional) return null;
-        const target = try s.boundType(ptr.dest);
-        if (target != .single_pointer or !target.single_pointer.optional) return error.TypeMismatch;
-        try ptr.checkOptional(try pointerLane(.{ .single_pointer = from.single_pointer }), try pointerLane(.{ .single_pointer = target.single_pointer }));
+        if (from != .single_pointer) return null;
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const target = try query.pointerOrOptionalType(ptr.dest, depth) orelse try s.boundType(ptr.dest);
+        if (target != .single_pointer) return null;
+        const dest = target.single_pointer;
+        try ptr.checkSingle(try pointerLane(.{ .single_pointer = from.single_pointer }), try pointerLane(.{ .single_pointer = dest }));
+        if (!dest.optional and !dest.allow_zero) return s.undefinedUse(s.file, p.tree.nodeToSpan(s.builtinArg(ptr.node, 0)));
         return .{ .undef = target };
     }
     if (cast.operand == .undef) {
@@ -17088,13 +17107,20 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (source == null and (target.extendedFloat() or target.is(.enum_literal_type) or target.is(.comptime_int_type) or target.is(.comptime_float_type) or target.is(.type_type) or target.is(.void_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
-        // *T to *[1]T changes the type without reading the address.
         if (from.undef == .single_pointer and !from.undef.single_pointer.optional) {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            const dest = try query.singlePointer(cast.dest_type, depth) orelse return error.TypeMismatch;
-            const ty = try query.singlePointerType(dest, depth);
-            if (ty != .array_pointer) return error.TypeMismatch;
+            const ty = try query.pointerOrOptionalType(cast.dest_type, depth) orelse return error.TypeMismatch;
             const one = from.undef.single_pointer;
+            if (ty == .single_pointer) {
+                const dest = ty.single_pointer;
+                if (one.allow_zero and !dest.allow_zero) return error.TypeMismatch;
+                if ((!one.writable and dest.writable) or (one.is_volatile and !dest.is_volatile)) return error.TypeMismatch;
+                if (one.child != .scalar or !std.meta.eql(one.child, dest.child)) return error.TypeMismatch;
+                try checkAlignment(.{ .scalar = one.child.scalar }, one.alignment, dest.alignment);
+                return .{ .undef = ty };
+            }
+            // *T to *[1]T changes the type without reading the address.
+            if (ty != .array_pointer) return error.TypeMismatch;
             const a = ty.array_pointer;
             if (one.is_volatile or one.child != .scalar or !one.child.scalar.zeroBit()) return error.TypeMismatch;
             if (a.ty.len != 1 or a.sentinel != null or !std.meta.eql(a.ty.elem, one.child.scalar)) return error.TypeMismatch;
@@ -35834,6 +35860,7 @@ const PointerCast = struct {
     dest: Inst.Ref,
     source: Inst.Ref,
     flags: Inst.FullPtrCastFlags,
+    node: Ast.Node.Offset,
 
     // Keep the relocation on the original storage. The cast changes only
     // the view, so replay also needs to observe the view declaration.
@@ -35866,6 +35893,10 @@ const PointerCast = struct {
 
     fn checkOptional(cast: PointerCast, src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
         if (src.nested or dest.nested or src.tagged() or dest.tagged()) return error.TypeMismatch;
+        try cast.checkSingle(src, dest);
+    }
+
+    fn checkSingle(cast: PointerCast, src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
         if (!src.passing.isSingle() or !dest.passing.isSingle() or src.child != .scalar or dest.child != .scalar) return error.TypeMismatch;
         if (dest.writable() and !src.writable() and !cast.flags.const_cast) return error.TypeMismatch;
         if (src.passing.isVolatile() and !dest.passing.isVolatile() and !cast.flags.volatile_cast) return error.TypeMismatch;
@@ -36442,7 +36473,7 @@ const PointerCast = struct {
         const i = ref.toIndex() orelse return null;
         if (p.tag(i) == .ptr_cast) {
             const bin = p.storeOperands(i);
-            return .{ .dest = bin.lhs, .source = bin.rhs, .flags = .{ .ptr_cast = true } };
+            return .{ .dest = bin.lhs, .source = bin.rhs, .flags = .{ .ptr_cast = true }, .node = p.data(i).pl_node.src_node };
         }
         if (p.tag(i) != .extended) return null;
         const ext = p.data(i).extended;
@@ -36450,7 +36481,7 @@ const PointerCast = struct {
         const flags: Inst.FullPtrCastFlags = @bitCast(@as(u5, @intCast(ext.small)));
         if (!flags.ptr_cast) return null;
         const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
-        return .{ .dest = bin.lhs, .source = bin.rhs, .flags = flags };
+        return .{ .dest = bin.lhs, .source = bin.rhs, .flags = flags, .node = bin.node };
     }
 
     fn operand(cast: PointerCast, s: *Sema, depth: u32) !Local {
@@ -46381,16 +46412,21 @@ fn comptimeSliceBounds(s: *Sema, op: subscript.Operands, first: Inst.Ref, depth:
 
 const UndefinedMany = struct { elem: Program.Element, attrs: pointer.Attributes };
 
-// pointer.Info only represents integer children. Keep void distinct from u0.
-fn undefinedNonIntMany(s: *Sema, source: Inst.Ref) !?UndefinedMany {
-    const p = &s.file.program;
+fn undefinedManyCast(p: *const Program, source: Inst.Ref) ?@FieldType(Inst.Data, "ptr_type") {
     const i = source.toIndex() orelse return null;
     if (p.tag(i) != .as_node) return null;
     const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
     const dest = cast.dest_type.toIndex() orelse return null;
     if (cast.operand != .undef or p.tag(dest) != .ptr_type) return null;
     const ptr = p.data(dest).ptr_type;
-    if (ptr.size != .many or ptr.flags.has_sentinel) return null;
+    return if (ptr.size == .many) ptr else null;
+}
+
+// pointer.Info only represents integer children. Keep void distinct from u0.
+fn undefinedNonIntMany(s: *Sema, source: Inst.Ref) !?UndefinedMany {
+    const p = &s.file.program;
+    const ptr = undefinedManyCast(p, source) orelse return null;
+    if (ptr.flags.has_sentinel) return null;
     const child = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
     if (child != .void_type) {
         if (child.toIndex() == null or p.tag(child.toIndex().?) != .ptr_type) return null;
@@ -46414,6 +46450,15 @@ fn sliceBound(s: *Sema, i: Inst.Index, ref: Inst.Ref, depth: u32, part: enum { s
         return s.undefinedRead(site, "use of undefined value here causes illegal behavior");
     };
     return s.coerce(value, usize_type);
+}
+
+fn undefinedManyBase(s: *const Sema, source: Inst.Ref) bool {
+    if (s.locals.get(source)) |value| return switch (value) {
+        .undef_many => true,
+        .undef => |ty| ty == .pointer and ty.pointer.size == .many,
+        else => false,
+    };
+    return undefinedManyCast(&s.file.program, source) != null;
 }
 
 fn undefinedMany(s: *Sema, i: Inst.Index, slice: Inst.SliceEnd, depth: u32) !?UndefinedMany {
@@ -46697,6 +46742,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     // AstGen wraps an explicit &obj.field in another ref for slicing.
     // Keep the payload address rather than loading a copy of its value.
     const source_ref = referenceBase(&s.file.program, lhs);
+    if (op == .elem_ptr_load and s.undefinedManyBase(source_ref)) {
+        const p = &s.file.program;
+        return s.undefinedUse(s.file, p.tree.nodeToSpan(p.data(i).pl_node.src_node.toAbsolute(s.baseline)));
+    }
     const storage = if (op == .slice_end and source_ref != lhs and source_ref.toIndex() != null and s.file.program.tag(source_ref.toIndex().?) == .field_ptr)
         try s.infer(source_ref, depth + 1, null)
     else
