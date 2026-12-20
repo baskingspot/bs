@@ -5776,6 +5776,10 @@ pub const Factory = struct {
                 }
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
+                    if (arg.type_arg == .array) {
+                        const a = arg.type_arg.array;
+                        return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+                    }
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
                     if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
                         return .{ .single = try arg.type_arg.single_pointer.address() };

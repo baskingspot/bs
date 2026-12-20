@@ -6354,6 +6354,14 @@ test "generated record checks observe nested packed types and imported edits" {
     try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
     files[1].bytes = lib ++ " u7" ++ end;
     try tests.checkFiles(&s, &files, "start", 16);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const T = lib.Table([3]u16);
+        \\    return @sizeOf(T);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 16);
 }
 
 test "a named factory method forwards the current record across file edits" {
