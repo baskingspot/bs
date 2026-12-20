@@ -2251,6 +2251,21 @@ test "a comptime anonymous variable reflects its literal pointer fields" {
     , "start", 2);
 }
 
+test "intFromPtr addresses the immutable slice descriptor rather than the first element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var data = [_]u16{ 31, 42 };
+        \\    const xs: []u16 = &data;
+        \\    const addr = @intFromPtr(&xs);
+        \\    if (addr == @intFromPtr(xs.ptr)) return 1;
+        \\    if (addr != @intFromPtr(&xs)) return 2;
+        \\    return @intCast(xs[1]);
+        \\}
+    , "start", 42);
+}
+
 test "intFromPtr addresses the mutable record pointer slot across reassignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -18068,6 +18068,12 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
         return;
     }
     if (use == .as_integer and s.evaluation.depth == 0) {
+        if (local.* == .sequence and !local.sequence.array and !local.sequence.array_ptr) {
+            const slot = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+            try s.storePair(slot, 0, local.sequence.ptr, local.sequence.len);
+            try s.const_addresses.put(s.arena, ref, .{ .pointer_slot = slot });
+            return;
+        }
         const address: ?ir.Ref = switch (local.*) {
             .incomplete_pointer => |ptr| ptr.ptr,
             .record => |r| if (r.borrow != .none) r.ptr else null,
