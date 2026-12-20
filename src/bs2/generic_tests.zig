@@ -26,6 +26,24 @@ test "anytype sees the selected nested switch arm's integer type" {
     , "start", 42);
 }
 
+test "an integer cast width can adjust the captured bit count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }
+        \\fn forward(x: anytype) u8 {
+        \\    return width(switch (@typeInfo(@TypeOf(x))) {
+        \\        .int => |info| switch (info.signedness) {
+        \\            .unsigned => @as(@Int(.signed, info.bits + 1), x),
+        \\            .signed => @as(@Int(.unsigned, info.bits -| 1), @intCast(x)),
+        \\        },
+        \\        else => @compileError("not an integer"),
+        \\    });
+        \\}
+        \\export fn start() u8 { return 2 * forward(@as(u16, 11)) + forward(@as(i8, 7)); }
+    , "start", 41);
+}
+
 test "factory captures a wide integer of a dependent type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
