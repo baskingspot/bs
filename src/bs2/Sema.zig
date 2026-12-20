@@ -44583,6 +44583,7 @@ fn enumField(s: *Sema, site: Inst.Index, ty: *const Enum, name: []const u8) !Loc
     } else inferred: {
         const value = try p.scalarBody(decl.value_body orelse return error.TypeMismatch);
         const i = value.toIndex() orelse break :inferred false;
+        if (s.file.program.tag(site) == .field_ptr) if (try s.enumReceiver(ty, name, decl)) |record| return .{ .record = record };
         break :inferred p.tag(i) == .enum_literal or p.tag(i) == .field_ptr_load or backend.readEnum(&p.zir, value, null) != null;
     };
     if (tag) return s.enumValue(site, ty, .{ .enum_literal = name });
@@ -60289,9 +60290,28 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
     const e = s.caller.enclosing.?;
     if (e.source != null or e.factory != null) return null;
-    const decl = s.file.program.zir.getDeclaration(index);
+    return s.memberReceiver(s.file, e, name, s.file.program.zir.getDeclaration(index));
+}
+
+// A constructor in an enum namespace needs the same frozen receiver as a
+// sibling constant, even when a comptime type parameter names the enum.
+fn enumReceiver(s: *Sema, ty: *const Enum, name: []const u8, decl: Program.Decl) !?RecordValue {
+    const file = ty.key.file;
+    const prefix = ty.name orelse return null;
+    if (file != s.file and !decl.is_pub) return error.PrivateFunction;
+    const record = try s.memberReceiver(file, .{
+        .source = null,
+        .owner = ty.key.index,
+        .factory = null,
+        .prefix = try s.symbols.print("{s}:{s}", .{ file.path, prefix }),
+    }, name, decl) orelse return null;
+    try s.visit(try s.arena.dupe(Files.Namespace, &.{try ty.namespace(s.files)}));
+    return record;
+}
+
+fn memberReceiver(s: *Sema, file: *const Files.File, e: Program.Enclosing, name: []const u8, decl: Program.Decl) !?RecordValue {
     if (decl.type_body != null) return null;
-    var root: Files.Decl = .init(s.file, decl, try e.memberSymbol(s.symbols, name));
+    var root: Files.Decl = .init(file, decl, try e.memberSymbol(s.symbols, name));
     root.enclosing = e;
     const value = try s.callInitializer(root) orelse return null;
     return value.record;
@@ -84317,7 +84337,14 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (try s.namedEnum(.init(target.start, target.fields[0..tag]), true)) |ty| {
                     if (!ty.fields.contains(target.fields[tag])) if (try enumDeclaration(ty, target.fields[tag])) |index| {
                         const zir = &ty.key.file.program.zir;
-                        if (namespace.container(zir, zir.getDeclaration(index)) != null) break :receiver;
+                        const decl = zir.getDeclaration(index);
+                        if (namespace.container(zir, decl) != null) break :receiver;
+                        if (try s.enumReceiver(ty, target.fields[tag], decl)) |record| {
+                            receiver = record;
+                            scope = try s.constantMethodScope(record.ty);
+                            target = .decl(member);
+                            break :receiver;
+                        }
                     };
                     namespace_receiver = try s.enumValue(i, ty, .{ .enum_literal = target.fields[tag] });
                     scope = .{ .file_namespace = try ty.namespace(s.files) };

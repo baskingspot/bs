@@ -954,6 +954,26 @@ test "a nested method follows edits to an imported namespace alias in its parent
     try tests.checkFiles(&s, &files, "start", 37);
 }
 
+test "enum namespace constructor supplies a receiver through a comptime type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Palette(comptime T: type) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        pub fn init(v: T) @This() { return .{ .value = @intFromEnum(v) }; }
+        \\        pub fn read(self: @This()) T { return if (self.value == 2) .green else .red; }
+        \\    };
+        \\}
+        \\const Color = enum {
+        \\    red, blue, green,
+        \\    pub const palette = Palette(Color).init(.green);
+        \\};
+        \\fn selected(comptime E: type) E { return E.palette.read(); }
+        \\export fn start() u8 { return @intFromEnum(selected(Color)) + @as(u8, @intFromEnum(Color.palette.read())); }
+    , "start", 4);
+}
+
 test "nested enum namespace calls distinguish types from tag receivers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
