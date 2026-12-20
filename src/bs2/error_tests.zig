@@ -8634,6 +8634,25 @@ test "fallible tagged returns separate status from the active field" {
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const v = try choose(2, &a); return v; }", "main"));
 }
 
+test "a fallible union consumer borrows a local slice through try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { done, data: []const u8, buf: []u8 };
+        \\fn next(bytes: []const u8) !U { return .{ .data = bytes }; }
+        \\fn run() !void {
+        \\    var a = [_]u8{ 11, 23 };
+        \\    try check(.done, try next(&a));
+        \\}
+        \\export fn start() u8 { run() catch return 1; return 0; }
+        \\var saved: []const u8 = "";
+        \\fn check(expected: U, actual: U) !void {
+        \\    if (expected != .done or actual.data[1] != 23) return error.Bad;
+    ;
+    try tests.checkSource(&s, source ++ "}", "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = actual.data; }", "start"));
+}
+
 test "a saved tagged result keeps inferred error names through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

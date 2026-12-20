@@ -77941,7 +77941,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (named.unions[index]) |u| {
             if (union_frame) {
                 const slot = try s.unionInput(i, arg, u, depth + 1);
-                if (slot.borrows_local) return error.UnsupportedBody;
+                if (slot.borrows_local) {
+                    if (s.query_depth != 0 or sig.c_abi or sig.variadic) return error.UnsupportedBody;
+                    frame.local.data = true;
+                }
                 const span = try sig.place(&frame.layout, index);
                 frame.inputs[span.start] = slot.ptr;
                 continue;
@@ -78430,6 +78433,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         return err;
     };
     var result_borrow = output.borrow;
+    // A void union consumer cannot return the snapshot's backing, but it
+    // can publish it. Recheck the resolved call graph on every revision.
+    if (union_frame and frame.local.data) result_borrow.check = .{ .line = s.debugLine().?, .column = s.location.column };
     const can_lend = result_borrow.local and runtime_result and
         s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
         result_borrow.recovered_inputs.count() == 0;
