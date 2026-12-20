@@ -15994,6 +15994,34 @@ const NamedParams = struct {
         return closedSet(value.error_set);
     }
 
+    pub fn namedCallback(params: *NamedParams, ref: Inst.Ref) !?*const Program.Signature {
+        const p = &params.file.program;
+        if (p.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = names.read(&p.zir, ref, null, &fields) catch return null;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const bound = s.files.bind(.scalar, s.arena, params.file, path, &reached, &origin) catch |err| switch (err) {
+            error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember => return null,
+            else => return err,
+        };
+        const file = bound.file;
+        const decl = bound.decl;
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 2 or file.program.tag(body[0]) != .block_inline or try file.program.result(body) != body[0].toRef()) return null;
+        var nested: NamedParams = .{ .sema = s, .file = file, .call = &reached, .enclosing = if (bound.owner) |owner| .{
+            .owner = owner,
+            .prefix = try s.arena.print("{s}:{s}", .{ file.path, reached.items[reached.items.len - 1].name.? }),
+            .source = null,
+            .factory = null,
+        } else null };
+        const sig = try file.program.functionCallback(body[0], &nested, s.symbols, bound.owner) orelse return null;
+        if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+        return sig;
+    }
+
     pub fn siblingSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
         const scope = params.enclosing orelse return null;
         const p = &params.file.program;

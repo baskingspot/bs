@@ -670,14 +670,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         if (slice.passing != .slice or slice.elem != .u8_type) return error.UnsupportedSignature;
         return .{ .indirect_optional = .{ .slice = .{ .child = .{ .integer = ir.Width.byte.integer() }, .writable = false, .optional = false } } };
     }
-    const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline) blk: {
-        var params: [max_parameters]generic.Callback.Parameter = undefined;
-        const proto = try generic.Callback.decodeFunction(p.zir, f.type_body[0], &params, &.{}) orelse return error.UnsupportedSignature;
-        break :blk try p.finishCallback(proto, null, p.local_records.arena, container, 0);
-    } else p.resolveCallback(f.type_body[0], f.type_body, null, p.local_records.arena, container) catch |err| {
-        if (err == error.IncompleteResult and f.default_body == null) return .{ .callback = .{ .deferred = f.type_body } };
-        return err;
-    };
+    const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline)
+        try p.functionCallback(f.type_body[0], null, p.local_records.arena, container) orelse return error.UnsupportedSignature
+    else
+        p.resolveCallback(f.type_body[0], f.type_body, null, p.local_records.arena, container) catch |err| {
+            if (err == error.IncompleteResult and f.default_body == null) return .{ .callback = .{ .deferred = f.type_body } };
+            return err;
+        };
     if (callback) |sig| {
         const target = if (f.default_body) |body| blk: {
             const ref = try p.result(body);
@@ -9415,7 +9414,10 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         };
         const set = try p.errorSet(bin.lhs, resolver);
         if (payload == .void_type) return .{ .error_void = set };
-        if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
+        if (try pointer.decode(&p.zir, payload)) |ptr| {
+            if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
+            if (ptr.passing.isSlice()) return .{ .error_slice = .{ .payload = .{ .elem = try p.element(ptr.elem), .passing = ptr.passing }, .errors = set } };
+        }
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
         return Result.errorScalar(try p.callbackScalar(payload, .result), set);
     };
@@ -9436,6 +9438,15 @@ pub fn callbackAlias(p: *const Program, ref: Inst.Ref) !?*const Signature {
     const sig = try p.callbackType(i, decl.value_body) orelse return null;
     try p.checkDecl(decl);
     return sig;
+}
+
+pub fn functionCallback(p: *const Program, block: Inst.Index, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !?*const Signature {
+    var params: [max_parameters]generic.Callback.Parameter = undefined;
+    const proto = generic.Callback.decodeFunction(p, block, &params, &.{}) catch |err| switch (err) {
+        error.NoSpaceLeft => return error.UnsupportedSignature,
+        else => return err,
+    } orelse return null;
+    return try p.finishCallback(proto, resolver, arena, owner, 0);
 }
 
 pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !?*const Signature {
@@ -9545,7 +9556,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
                 error.UnsupportedSignature => if (is_named) null else return err,
                 else => return err,
             },
-            .slice, .mutable_slice => if (try pointer.decode(&p.zir, operand)) |child|
+            .slice, .mutable_slice, .slice_z, .mutable_slice_z => if (try pointer.decode(&p.zir, operand)) |child|
                 try Element.sliceType(child)
             else if (is_named)
                 null
@@ -9802,7 +9813,16 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         };
-        if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse if (context == null and param_body.len == 2) try p.callbackAlias(ref) else null) |callback| {
+        if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse blk: {
+            if (context == null and param_body.len == 2) break :blk try p.callbackAlias(ref);
+            if (@TypeOf(resolver) == @TypeOf(null) or param_body.len < 3) break :blk null;
+            const ptr = (pointer.decode(&p.zir, ref) catch null) orelse break :blk null;
+            if (ptr.passing != .read_only) break :blk null;
+            const callback = try resolver.namedCallback(ptr.elem) orelse break :blk null;
+            const tail = try names.setPrefix(&p.zir, param_body, ptr.elem);
+            if (tail.len != 2 or tail[0].toRef() != ref) return error.UnsupportedSignature;
+            break :blk callback;
+        }) |callback| {
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
             sig.passing[index] = .value;

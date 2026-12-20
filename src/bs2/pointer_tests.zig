@@ -11529,10 +11529,10 @@ test "callbacks check parameter identity, argument mutability and expanded slot 
         \\export fn start() u8 { return apply(put); }
         \\fn apply(cb: *const fn (
     ;
-    inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, []i8", "*W, *u8" }) |params| {
+    inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, [:0]const u8", "*W, []i8", "*W, *u8" }) |params| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
-    inline for (.{ "*W, [*]u8", "*W, [:0]const u8", "*W, [][][]u8", "*W" ++ tests.repeat(", []u8", 32) }) |params| {
+    inline for (.{ "*W, [*]u8", "*W, [][][]u8", "*W" ++ tests.repeat(", []u8", 32) }) |params| {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
     const apply = prefix ++ "*W, []u8) void) u8 { var w = W{ .n = 1 };";

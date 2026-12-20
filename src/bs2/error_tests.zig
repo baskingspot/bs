@@ -1714,6 +1714,27 @@ test "bare merged error expressions in signatures and callback results" {
     , "start", 42);
 }
 
+test "qualified callback prototypes resolve sibling errors and preserve slice sentinels" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum {
+        \\    a, b,
+        \\    const Err = error{Empty} || error{Full};
+        \\    const Op = fn ([:0]const u8) Err![:0]const u8;
+        \\};
+        \\fn apply(f: *const Mode.Op, s: [:0]const u8) u8 {
+        \\    const bytes = f(s) catch |err| return if (err == error.Empty) 9 else 1;
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 { return apply(echo, "!") + apply(echo, ""); }
+        \\fn echo(s: [:0]const u8) Mode.Err!
+    ;
+    const body = "const u8 { if (s.len == 0) return error.Empty; return s; }";
+    try tests.checkSource(&s, source ++ "[:0]" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[]" ++ body, "start"));
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();
