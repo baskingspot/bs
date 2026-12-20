@@ -35855,6 +35855,8 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     var receiver: Inst.Ref = .none;
     for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .int, .negate, .float, .float128 => {},
+        .splat_op_result_ty, .splat => if (address) return error.UnsupportedExpression,
+        .as_node => if (address or p.splatOperand(inst.toRef()) == inst.toRef()) return error.UnsupportedExpression,
         .validate_ref_ty, .struct_init_empty_ref_result, .elem_type, .struct_init_ref => {},
         .decl_val => if (address or owner != .main_struct_inst) return error.UnsupportedExpression,
         .decl_ref => {

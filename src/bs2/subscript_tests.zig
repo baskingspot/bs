@@ -591,6 +591,15 @@ test "array splat defaults follow edits and leave explicit fields alone in recor
     ;
     try tests.checkSource(&s, prefix ++ "0" ++ body, "start", 152);
     try tests.checkSource(&s, prefix ++ "13" ++ body, "start", 191);
+
+    const set = "const Set = struct { ints: [2]u8, const empty: Set = .{ .ints = @splat(";
+    const query =
+        \\) }; };
+        \\const Query = struct { add: Set = .empty };
+        \\export fn start() u8 { const q: Query = .{}; return q.add.ints[1]; }
+    ;
+    try tests.checkSource(&s, set ++ "42" ++ query, "start", 42);
+    try testing.expectError(error.OutOfRange, s.begin(set ++ "256" ++ query, "start"));
 }
 
 test "nested record arrays copy rows at runtime and comptime across layout edits" {
