@@ -353,7 +353,7 @@ pub const RecordOutput = struct {
             var ty = field.ty;
             var base = start + field.offset;
             if (ty == .layout_only) ty = try parent.comptimeFactoryField(record, field_index);
-            if (ty == .array_storage) ty = .{ .array = try parent.comptimeArrayField(record, field_index) };
+            if (ty == .array_storage) ty = .{ .array = try parent.recordArrayField(record, field_index) };
             if (ty == .array and ty.array.elem == .record) {
                 const elem = ty.array.elem.record;
                 const count = ty.array.count();

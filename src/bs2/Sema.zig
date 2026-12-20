@@ -10635,6 +10635,15 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
             local.* = .{ .optional_pointer_type = try .init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel) };
             return .{ .resolved = local };
         };
+    } else if (p.tag(i) == .array_type) {
+        const array = try p.arrayType(ref);
+        if (try s.nominalType(def.file, try p.typeOperand(array.elem_type), walk)) |t| {
+            if (t.structDeclaration()) |d| if (d.schema().captures.len == 0) {
+                const len = std.math.cast(u32, try types.length(array.len, depth + 1)) orelse return error.Overflow;
+                return .{ .ty = .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } } };
+            };
+        }
+        walk.reached.shrinkRetainingCapacity(mark);
     };
     if (try types.singlePointer(ref, depth)) |one| {
         const ptr = try types.singleReflection(one, depth);
@@ -12883,6 +12892,10 @@ const LayoutQuery = struct {
         const ty = try q.resolveType(operand, depth + 1);
         if (ty.extendedFloat()) return .{ .layout = .{ .size = 16, .alignment = 16 }, .bits = (try NumericInfo.init(ty)).bits };
         if (ty == .layout_int) return q.integerShape(ty.layout_int.bits());
+        if (ty == .record_array) {
+            const a = try q.sema.recordArraySpec(ty.record_array);
+            return .{ .layout = try a.elem.layout().array(a.len), .bits = null };
+        }
         if (ty == .vector_array) {
             const a = ty.vector_array;
             const count = @as(u64, a.len) * (a.inner orelse 1);
@@ -19909,6 +19922,13 @@ pub const NamedParams = struct {
         const got = actual orelse return if (expected == null) false else error.TypeMismatch;
         if (passing != .value or got.optional or got.fields != expected) return error.TypeMismatch;
         return true;
+    }
+
+    pub fn recordArrayResult(params: *NamedParams, a: @FieldType(Program.TypeValue, "record_array")) !Program.Result.ArrayPayload {
+        const spec = try params.sema.recordArraySpec(a);
+        if (spec.elem.record.hasBorrow(.any)) return error.UnsupportedSignature;
+        _ = try spec.elem.layout().array(a.len);
+        return .{ .elem = spec.elem, .len = a.len };
     }
 
     pub fn callbackArray(params: *NamedParams, sig: *const Program.Signature, ty: Program.generic.Type) !?Program.Parameter {
@@ -38349,6 +38369,11 @@ fn alignAggregate(s: *Sema, value: *Local, a: AlignedLocal) !void {
     }
 }
 
+fn recordArraySpec(s: *Sema, a: @FieldType(Program.TypeValue, "record_array")) !LayoutQuery.ArraySpec {
+    const record = try s.resolveValueRecord(.init(s.files.by_path.getIndex(a.file).?, a.inst, null));
+    return .{ .elem = .{ .record = record }, .len = a.len, .sentinel = null };
+}
+
 fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     const i = ref.toIndex() orelse return null;
     const p = &s.file.program;
@@ -38373,6 +38398,7 @@ fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     return switch (local.type_value) {
         .array => |a| .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel },
         .vector_array => |a| .{ .elem = a.element(), .len = a.len, .sentinel = null },
+        .record_array => |a| try s.recordArraySpec(a),
         .address_array => |a| .{ .elem = .{ .address = a.elem }, .len = a.len, .sentinel = null },
         else => null,
     };
@@ -44721,7 +44747,7 @@ pub fn comptimeFactoryField(s: *Sema, record: *const Program.Record, index: usiz
     return .{ .scalar = try factoryWordScalar(child) };
 }
 
-pub fn comptimeArrayField(s: *Sema, record: *const Program.Record, index: usize) !@FieldType(Program.Record.FieldType, "array") {
+pub fn recordArrayField(s: *Sema, record: *const Program.Record, index: usize) !@FieldType(Program.Record.FieldType, "array") {
     const field = try PointerLayout.recordMember(s, record, index);
     const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
     const elem = try field.namedArrayElement(s, ns, .view) orelse return error.UnsupportedBody;
@@ -57490,6 +57516,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             try s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty, store.rhs, null);
             if (ty.publishesBorrow()) s.retention.stores_descriptor = true;
             return;
+        }
+        if (field.ty == .array_storage and field.ty.array_storage.copy == .plain and field.direct_index != null) {
+            const a = try s.recordArrayField(field.record.?, field.direct_index.?);
+            return s.copyArray(try s.fieldPtr(field.ptr, field.offset), a.elem, a.len, null, store.rhs, 0);
         }
         if (field.ty != .array) return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
     }
@@ -80444,8 +80474,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
             if (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index) switch (instance[index]) {
                 .type_arg => |ty| if (ty.is(.anyopaque_type)) try named.rejectOpaqueResult(decl.decl, .{ .type_value = ty }),
-                .inline_local => if (named.inline_locals[index].* == .nominal_type and named.inline_locals[index].nominal_type.isOpaque())
-                    try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*),
+                .inline_local => switch (named.inline_locals[index].*) {
+                    .nominal_type => |t| if (t.isOpaque()) try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*),
+                    // @TypeOf on a field and field_types must give the same result slot.
+                    .inline_array_type => |a| if (a.attrs == null and a.elem == .record and a.len != null) {
+                        const r = a.elem.record;
+                        if (r.fileOwned() and r.reified == null)
+                            instance[index] = .{ .type_arg = .{ .record_array = .{ .file = r.file, .inst = r.inst, .len = a.len.? } } };
+                    },
+                    else => {},
+                },
                 else => {},
             };
             if (instance[index] == .inline_enum or (g.wrapper == .plain and g.result == .parameter and g.result.parameter == index and
@@ -85972,6 +86010,7 @@ const RecordAttributes = struct {
                 try s.nullSingle(dest);
             return .{ .inline_optional = .{ .optional_single = value } };
         }
+        if (ty == .record_array and body == null) return .{ .inline_optional = try s.nullArray(.none, try s.recordArraySpec(ty.record_array)) };
         if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
             .elem = .{ .scalar = ty.array.ty.elem },
             .len = ty.array.ty.len,
@@ -87718,7 +87757,12 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             value.optional_record.borrows_local = child.publishesBorrow() and (!incoming or record.borrows_local or !f.ty.optional_storage.has_slice);
             break :blk value;
         },
-        .array_storage, .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
+        .array_storage => |storage| blk: {
+            if (storage.copy != .plain) return error.UnsupportedBody;
+            const a = try s.recordArrayField(record.ty, try record.ty.fieldIndex(f.name));
+            break :blk s.copyArrayField(record.ptr, f.offset, a);
+        },
+        .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
         .vector => |v| blk: {
             const ptr = try s.fieldPtr(record.ptr, f.offset);
             if (v.lane.child().is(.bool_type)) break :blk s.loadBoolField(ptr, v.len);

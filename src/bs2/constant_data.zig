@@ -1235,7 +1235,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const sema = writer.sema orelse return error.UnsupportedSignature;
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(i) != .splat) return error.UnsupportedSignature;
-            const array = try sema.comptimeArrayField(record, try record.fieldIndex(field.name));
+            const array = try sema.recordArrayField(record, try record.fieldIndex(field.name));
             const child = array.elem.record;
             const stride = child.layout.size;
             if (array.len == 0 or stride == 0) return error.UnsupportedSignature;

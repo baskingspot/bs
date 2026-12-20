@@ -3046,6 +3046,37 @@ test "reflected child records keep their declaring file and distinct defaults" {
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "reflected record arrays keep their extent and snapshot across generic returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = extern struct { code: u8, value: u32 };
+        \\pub const Table = extern struct { rows: [
+    ;
+    const tail = "]Entry };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("table.zig").Table;
+        \\fn fill(comptime T: type) T { return @splat(.{ .code = 5, .value = 37 }); }
+        \\export fn start() u32 {
+        \\    const info = @typeInfo(Table).@"struct";
+        \\    const F = info.field_types[0];
+        \\    if (info.field_attrs[0].defaultValue(F)) |_| return 1;
+        \\    var t: Table = undefined;
+        \\    t.rows = fill(F);
+        \\    const before = t.rows;
+        \\    t.rows[2].value = 6;
+        \\    const other = fill(@TypeOf(t.rows));
+        \\    return before[2].value + other[0].code + @sizeOf(F);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes = head ++ "3" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 66);
+    files[1].bytes = head ++ "5" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 82);
+}
+
 test "reflected enum fields without defaults return null" {
     var s = Session.init(gpa);
     defer s.deinit();

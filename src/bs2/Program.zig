@@ -9083,6 +9083,10 @@ pub const Signature = struct {
             return;
         }
         if (spec.wrapper != .optional) if (sig.boundType(p, spec.result)) |bound| {
+            if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and bound == .record_array) {
+                sig.result = .{ .array = try resolver.recordArrayResult(bound.record_array) };
+                return;
+            }
             if (spec.wrapper == .plain and bound == .array) {
                 sig.result = .{ .array = .fixed(bound.array.ty) };
                 sig.result.array.sentinel = bound.array.sentinel;
