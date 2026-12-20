@@ -88,7 +88,9 @@ fn execute(io: Io, image: []const u8) !Outcome {
     if (linux.errno(fd) != .SUCCESS) return error.CannotWatchTest;
     defer _ = linux.close(@intCast(fd));
     var watch = [_]linux.pollfd{.{ .fd = @intCast(fd), .events = linux.POLL.IN }};
-    if (try std.posix.poll(&watch, 1000) == 0) return .timeout;
+    // Match the native runner's per-test budget. Some std tests take more
+    // than a second even with upstream Zig's Debug backend.
+    if (try std.posix.poll(&watch, 5 * std.time.ms_per_s) == 0) return .timeout;
     if (watch[0].revents & linux.POLL.IN == 0) return error.CannotWatchTest;
     watch[0] = .{ .fd = child.stdout.?.handle, .events = linux.POLL.IN };
     _ = try std.posix.poll(&watch, 0);
