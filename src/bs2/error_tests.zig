@@ -9681,6 +9681,33 @@ test "a fallible copy can return its allocation but not the local source on repl
     try tests.checkSource(&s, head ++ "saved = dst; return dst; }", "main", 42);
 }
 
+test "a fallible copy through try rechecks the local source on a producer edit" {
+    const head =
+        \\const Limits = struct { max: usize };
+        \\var storage: [2]u32 = undefined;
+        \\fn reserve(n: usize) error{Full}![]u32 { return storage[0..n]; }
+        \\fn get(limits: Limits) error{Full}![]const u32 {
+        \\    var buf = [_]u32{7, 65537};
+        \\    const result = try copy(limits, &buf);
+        \\    return result;
+        \\}
+        \\export fn start() u32 {
+        \\    const result = get(.{ .max = 2 }) catch return 0;
+        \\    return result[1];
+        \\}
+        \\fn copy(limits: Limits, src: []const u32) error{Full}![]const u32 {
+        \\    if (src.len > limits.max) return error.Full;
+        \\    const dst = try reserve(src.len);
+        \\    @memcpy(dst, src);
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return dst; }", "start", 65537);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src[1..]; }", "start"));
+    try tests.checkSource(&s, head ++ "return dst; }", "start", 65537);
+}
+
 test "fallible slices reject escaping local views, incompatible payloads and foreign ABI" {
     var s = Session.init(gpa);
     defer s.deinit();

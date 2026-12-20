@@ -1457,12 +1457,15 @@ const Snapshot = struct {
         return writer.retention.read_addresses.isSet(edge.to);
     }
 
-    fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words) bool {
+    fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words, local_source: ?u8) bool {
         var edge = first;
         var inputs = call_borrow.Origin.resolve(args, call_borrow.unknown);
-        for (0..s.units.count()) |_| {
+        for (0..s.units.count()) |depth| {
             if (edge.kind != .call) return false;
             const unit = s.units.getPtr(edge.target) orelse return false;
+            // Only the first edge has the caller's argument layout. Reading
+            // the sole local address without exposing it rules out a loan.
+            if (depth == 0) if (local_source) |slot| if (unit.retention.read_addresses.isSet(slot)) return true;
             switch (unit.retention.origin) {
                 .unknown => return false,
                 .static => return true,
@@ -1846,7 +1849,7 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                     return error.Uninitialized;
                 };
-                if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
+                if (dep.require_external) |proof| if (!s.externalResult(r, proof.args, dep.local_source)) {
                     if (proof.allow_frame and frames == null) frames = try s.frameProofs(scratch, .resolved);
                     if (!proof.allow_frame or !frames.?[index].closed()) return s.rejectRetention(session, name, proof.site);
                 };

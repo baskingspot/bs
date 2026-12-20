@@ -2229,6 +2229,7 @@ pub const Dependency = struct {
     check_expanded: ?Location = null,
     receiver_factory: ?u32 = null,
     require_external: ?struct { site: Location, args: call_borrow.Words, allow_frame: bool = false } = null,
+    local_source: ?u8 = null,
     require_managed: ?Location = null,
     require_output: ?struct { slot: u8, width: ir.Width, site: Location } = null,
     require_reads: ?Reads = null,
@@ -74033,6 +74034,7 @@ const CallArguments = struct {
     local_bytes: call_borrow.Inputs = .empty,
     local_record_slices: call_borrow.Inputs = .empty,
     read_only_bytes: call_borrow.Inputs = .empty,
+    local_integer_slice: ?u8 = null,
     union_literals: call_borrow.Inputs = .empty,
     local_tables: call_borrow.Inputs = .empty,
     temporary_table: bool = false,
@@ -74853,6 +74855,7 @@ const CallArguments = struct {
                 if (seq.elem == .record and seq.local_storage) a.local_record_slices.set(slot);
                 if (seq.elem == .union_storage and seq.local_storage and seq.nonlocal_children and ty.passing == .slice and
                     !s.locals.contains(arg) and s.file.program.tag(arg.toIndex().?) == .array_init_ref) a.union_literals.set(slot);
+                if (seq.local_storage and ty.passing == .slice and ty.elem == .scalar and ty.elem.scalar == .integer) a.local_integer_slice = slot;
                 if (ty.elem.same(.byte)) {
                     a.byte_slices.set(slot);
                     if (seq.local_storage) a.local_bytes.set(slot);
@@ -79568,6 +79571,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 .factory = null,
             } else null,
             .sources = sources,
+            // A parameter record, one slice and the hidden result fill all
+            // four words. Only the slice can lend this frame's storage.
+            .local_source = if (can_check_reads and sig.result == .error_slice and frame.inputRecord(s)) frame.local_integer_slice else null,
             .scratch_input = frame.scratch_input,
             .packed_receiver_shift = packed_receiver_shift,
             .displacement = if (!sig.c_abi and !sig.variadic and sig.result == .single) s.alignedAddressInput(frame.words()) else .unknown,
