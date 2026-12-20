@@ -18693,7 +18693,10 @@ const NamedParams = struct {
             return isPacked(p, owner.toRef());
         }
         const scope = params.enclosing orelse return false;
-        return receiver and names.isThis(&p.zir, ref) and isPacked(p, scope.owner.toRef());
+        if (!receiver or !isPacked(p, scope.owner.toRef())) return false;
+        if (scope.factory == null) if (scope.parent) |parent| if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot|
+            return namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, slot);
+        return names.isThis(&p.zir, ref);
     }
 
     pub fn siblingArray(params: *NamedParams, ref: Inst.Ref) !?Program.TypeValue {
@@ -29322,7 +29325,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
-                if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .descriptor_ptr and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .sentinel_slice and member.ty != .many and member.ty != .record_many and member.ty != .array and member.ty != .vector) return null;
+                if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .optional_many and member.ty != .context and member.ty != .descriptor_ptr and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .sentinel_slice and member.ty != .many and member.ty != .record_many and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -42290,7 +42293,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base == .slice_ptr) {
             const many = base.slice_ptr;
             switch (many.elem) {
-                .address, .record, .slice, .packed_record => {},
+                .address, .record, .slice => {},
+                .packed_record => if (op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(try many.indexed(s, lhs, start), lhs, start) },
                 .row => if (op == .elem_ptr_node) return .{ .sequence = try s.rowElement(try many.indexed(s, lhs, start), lhs, start, i.toRef()) },
                 .scalar, .enumeration => if (op != .elem_ptr_load) return error.TypeMismatch,
                 else => return error.TypeMismatch,

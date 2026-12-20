@@ -5350,6 +5350,7 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\            key: Bits, used: u1 = 0,
         \\            const slot_free: u8 = @bitCast(Entry{ .key = free });
         \\            pub fn isFree(self: Entry) bool { return @as(u8, @bitCast(self)) == slot_free; }
+        \\            fn clear(self: *Entry) void { self.used = 0; }
         \\        };
         \\        items: ?[*]Entry = null,
         \\        size: T = 42,
@@ -5358,6 +5359,7 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\            var it = self.items.? + 2;
         \\            it += 1;
         \\            if (it[0].isFree()) return 0;
+        \\            self.items.?[3].clear();
         \\            return @intCast(@intFromPtr(it) - @intFromPtr(self.items.?));
         \\        }
         \\    };
