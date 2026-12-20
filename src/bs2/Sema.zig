@@ -4025,45 +4025,46 @@ fn factoryNominal(s: *Sema, n: Program.Factory.Nominal) !NamedType {
 fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local {
     const p = &s.file.program;
     const slot = p.data(inst).extended.small;
-    if (s.caller.enclosing.?.factory) |f| {
-        // A local method can run after the enclosing factory method has
-        // returned. Its reflected lists and type calls still use that factory.
-        if (s.caller.enclosing.?.factory_parent) |parent| {
-            const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
-            if (capture == .decl_val or capture == .decl_ref) {
-                const name = p.zir.nullTerminatedString(if (capture == .decl_val) capture.decl_val else capture.decl_ref);
-                if (capture == .decl_ref) if (parent.factory) |outer| {
-                    if (try s.nestedMethodScope(outer, name, inst)) |scope| return .{ .factory = scope.factory };
-                };
-                const index = try names.findMember(&p.zir, parent.container().scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
-                const decl = p.zir.getDeclaration(index);
-                // @field captures its type operand by reference.
-                if (capture == .decl_ref) {
+    const enclosing = s.caller.enclosing.?;
+    // A nested container can capture a parent declaration without being
+    // a factory itself. Resolve it in the parent's specialization.
+    if (enclosing.factory_parent) |parent| {
+        const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
+        if (capture == .decl_val or capture == .decl_ref) {
+            const name = p.zir.nullTerminatedString(if (capture == .decl_val) capture.decl_val else capture.decl_ref);
+            if (capture == .decl_ref) if (parent.factory) |outer| {
+                if (try s.nestedMethodScope(outer, name, inst)) |scope| return .{ .factory = scope.factory };
+            };
+            const index = try names.findMember(&p.zir, parent.container().scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
+            const decl = p.zir.getDeclaration(index);
+            // @field captures its type operand by reference.
+            if (capture == .decl_ref) {
+                try p.checkDecl(decl);
+                return .{ .enum_type = try s.factoryReifiedEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
+            }
+            if (enclosing.factory) |f| if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
+                return .{ .record_type = .{ .record = record, .symbol = enclosing.prefix } };
+            if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
+                if ((try p.result(decl.value_body.?)).toIndex()) |root| if (p.tag(root) == .call or p.tag(root) == .field_call) {
                     try p.checkDecl(decl);
-                    return .{ .enum_type = try s.factoryReifiedEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
-                }
-                if (f.record) |record| if (namespace.container(&p.zir, decl) == owner)
-                    return .{ .record_type = .{ .record = record, .symbol = s.caller.enclosing.?.prefix } };
-                if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
-                    if ((try p.result(decl.value_body.?)).toIndex()) |root| if (p.tag(root) == .call or p.tag(root) == .field_call) {
-                        try p.checkDecl(decl);
-                        _ = try p.scalarBody(decl.value_body.?);
-                        if (try s.scopedTypeCall(s.file, parent.*, decl, root, 0)) |ty| return ty;
-                    };
-                }
-                const saved = s.caller.enclosing;
-                defer s.caller.enclosing = saved;
-                s.caller.enclosing = parent.*;
-                if (try s.selectedCaptureDecl(decl)) |ref| return try s.findLocal(ref) orelse error.UnsupportedCapture;
-                if (try s.declaredFieldList(.{ .sibling = index }, 0)) |list| return list;
-                if (parent.factory) |outer| {
-                    var walk: ScalarWalk = .{};
-                    const value = try s.factoryScalar(s.file, outer, decl, &walk, 0);
-                    try s.visit(walk.reached.items);
-                    return s.scalarLocal(value);
-                }
+                    _ = try p.scalarBody(decl.value_body.?);
+                    if (try s.scopedTypeCall(s.file, parent.*, decl, root, 0)) |ty| return ty;
+                };
+            }
+            const saved = s.caller.enclosing;
+            defer s.caller.enclosing = saved;
+            s.caller.enclosing = parent.*;
+            if (try s.selectedCaptureDecl(decl)) |ref| return try s.findLocal(ref) orelse error.UnsupportedCapture;
+            if (try s.declaredFieldList(.{ .sibling = index }, 0)) |list| return list;
+            if (parent.factory) |outer| {
+                var walk: ScalarWalk = .{};
+                const value = try s.factoryScalar(s.file, outer, decl, &walk, 0);
+                try s.visit(walk.reached.items);
+                return s.scalarLocal(value);
             }
         }
+    }
+    if (enclosing.factory) |f| {
         const binding = try f.captureBinding(p, slot);
         if (f.nominal) |n| {
             const file = s.files.by_path.get(n.file).?;

@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested methods capture constants from the right parent specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime width: usize) type {
+        \\    return struct {
+        \\        const stride = width + 1;
+        \\        const Row = struct {
+        \\            fn offset(i: usize) usize { return stride * i; }
+        \\        };
+        \\        fn run() usize { return Row.offset(3); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(13).run() - Table(3).run(); }
+    , "start", 30);
+}
+
 test "a generic array pointer takes its length from the struct field names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
