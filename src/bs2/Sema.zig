@@ -7901,7 +7901,9 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
         }
         // A validation wrapper around a concrete pool can contain its
         // backing buffer. Only a wrapper around Allocator is all handle.
-        if (result == .record and result.record.fields.len == 1 and std.mem.eql(u8, result.record.file, "std:mem.zig")) {
+        if (result == .record and result.record.inst == .main_struct_inst and std.mem.eql(u8, result.record.file, "std:testing/FailingAllocator.zig")) {
+            s.retention.allocator_wrapper = s.retention.hidden_result;
+        } else if (result == .record and result.record.fields.len == 1 and std.mem.eql(u8, result.record.file, "std:mem.zig")) {
             switch (result.record.fields[0].ty) {
                 .record, .record_storage => |r| if (r.inst == .main_struct_inst and std.mem.eql(u8, r.file, "std:mem/Allocator.zig")) {
                     s.retention.allocator_wrapper = s.retention.hidden_result;

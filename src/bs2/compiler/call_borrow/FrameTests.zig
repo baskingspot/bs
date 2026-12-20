@@ -1306,3 +1306,57 @@ test "Allocator.alloc can return a pointer into the buffer supplied by its calle
         try testing.expectEqual(buffer != .local, actual[2].closed());
     }
 }
+
+test "a wrapped allocator's buffer and the word read from it have different lifetimes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const wrap = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+    }, &.{}, 1);
+    const Result = enum { buffer, external_word, local_word };
+    for (std.enums.values(Result)) |result| {
+        errdefer print("result={t}\n", .{result});
+        const get = try allocatorCall(a, .alloc, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+            .{ .width = .qword, .kind = .{ .constant = 8 } },
+            .{ .width = .qword, .kind = .{ .call = .{ .target = 3, .start = 0, .len = 4 } } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 5, .offset = 0 } } },
+        }, &.{ 1, 4, 4, 4 }, if (result == .buffer) 5 else 6);
+        // handle -> wrapper -> pool -> buffer -> word
+        const slot: ir.Value = .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } };
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                slot,
+                slot,
+                slot,
+                slot,
+                slot,
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = if (result == .local_word) 1 else 0 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = 2 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 2, .len = 1 } } },
+            },
+            .arguments = &.{ 3, 4, 5 },
+            .blocks = &.{.{ .end = 11, .exit = .{ .ret = 10 } }},
+            .result = .qword,
+        };
+        try f.validate();
+        const bindings: []const struct { call_ref: ?ir.Ref } = &.{ .{ .call_ref = 8 }, .{ .call_ref = 10 } };
+        const root = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
+        const actual = try Frame.solve(a, testing.allocator, &.{
+            .{ .body = null, .library = true, .targets = &.{} },
+            .{ .body = wrap, .library = false, .allocator_wrapper = 1, .targets = &.{} },
+            .init(get, &.{&.{0}}),
+            .init(root, &.{ &.{1}, &.{2} }),
+        });
+        try testing.expectEqual(result == .external_word, actual[3].closed());
+    }
+}

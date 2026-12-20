@@ -456,8 +456,8 @@ const Address = struct {
     numeric_field: bool = false,
     fragment_only: bool = false,
     // A handle word describes one store into a local wrapper. A backing
-    // candidate can cross several calls before we see that store.
-    allocator: enum { none, handle, backing } = .none,
+    // candidate or a load from it can cross calls before we see that store.
+    allocator: enum { none, handle, backing, contents } = .none,
 
     // After the first load, any second load and all deeper loads
     // together denote exactly the descendants of that first pointer.
@@ -851,6 +851,7 @@ const Scan = struct {
                 .child_prefix = p.child_prefix,
                 .grandchild_prefix = p.grandchild_prefix,
                 .numeric_field = numeric_field,
+                .allocator = if (p.first != .direct and (p.allocator == .backing or p.allocator == .contents)) .contents else .none,
             });
             return;
         }
@@ -1090,7 +1091,18 @@ const Scan = struct {
                     }
                 }
                 if (p.via == .deeper) for (s.children.items) |child| {
-                    const receiver = child.requirePrefix(p.grandchild_prefix, 0) orelse continue;
+                    var receiver = child.requirePrefix(p.grandchild_prefix, 0) orelse continue;
+                    if (p.allocator == .contents) {
+                        // The second load may still be the wrapped handle.
+                        // In that case its children can supply the buffer,
+                        // but only a further load can supply its contents.
+                        receiver = backing(receiver) orelse {
+                            s.intermediate.clearRetainingCapacity();
+                            try s.read(&s.intermediate, receiver.shift(.any), false);
+                            for (s.intermediate.items) |buffer| try s.descendants(into, buffer, p.numeric_field);
+                            continue;
+                        };
+                    }
                     try s.descendants(into, receiver, p.numeric_field);
                 };
             } else if (p.via == .direct) {

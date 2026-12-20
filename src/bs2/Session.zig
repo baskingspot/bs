@@ -1751,6 +1751,7 @@ const Snapshot = struct {
                 .loan_roots = u.retention.loan_roots.items,
                 .targets = &.{},
                 .library = std.mem.startsWith(u8, u.file, import_path.std_prefix ++ "heap/") or
+                    std.mem.eql(u8, u.file, import_path.std_prefix ++ "testing/FailingAllocator.zig") or
                     std.mem.eql(u8, u.file, import_path.std_prefix ++ "mem/Allocator.zig"),
             };
             const frame = u.frame orelse continue;
@@ -1862,12 +1863,19 @@ const Snapshot = struct {
                         return error.UnsupportedBody;
                     }
                 }
-                if (dep.require_reads) |proof| {
+                if (dep.require_reads) |proof| reads: {
                     const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
                     if (target == null or !proof.slots.subsetOf(units[target.?].retention.read_addresses) or
                         (proof.writer != null and !try s.consumesAddress(scratch, target.?, proof.writer.?)) or
                         !try s.consumesHandles(scratch, &units[target.?], u, proof))
                     {
+                        // A callee can copy a handle into private state instead
+                        // of forwarding its parameter. Follow those copies and
+                        // the result through the caller's entire frame.
+                        if (target != null and proof.handles.count() != 0 and proof.slots.count() == 0 and proof.writer == null) {
+                            if (frames == null) frames = try s.frameProofs(scratch, .resolved);
+                            if (frames.?[index].closed()) break :reads;
+                        }
                         try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                         return error.UnsupportedBody;
                     }

@@ -1060,6 +1060,27 @@ test "a wrapped allocator lends its buffer but not its handle to a pointer table
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root_head ++ "saved = @intFromPtr(ctx);" ++ root_tail;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+
+    // Unlike the validation wrapper, a failing allocator keeps counters
+    // alongside the child handle. Its child may still publish a pointer.
+    files[1].bytes = "pub const mem = @import(\"testing/FailingAllocator.zig\");";
+    files[2] = .{ .path = "std:testing/FailingAllocator.zig", .bytes =
+        \\pub const Allocator = @import("../mem/Allocator.zig");
+        \\const Wrapper = @This();
+        \\count: usize,
+        \\inner: Allocator,
+        \\pub fn wrap(a: Allocator) Wrapper { return .{ .count = 0, .inner = a }; }
+        \\pub fn handle(self: *Wrapper) Allocator { return .{ .ptr = self, .vtable = &.{ .alloc = take } }; }
+        \\fn take(ctx: *anyopaque, n: usize, a: u8, ra: usize) ?[*]u8 {
+        \\    const w: *Wrapper = @ptrCast(@alignCast(ctx));
+        \\    w.count += 1;
+        \\    return w.inner.vtable.alloc(w.inner.ptr, n, a, ra);
+        \\}
+    };
+    files[0].bytes = root_head ++ "_ = ctx;" ++ root_tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root_head ++ "saved = @intFromPtr(ctx);" ++ root_tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "a local pointer table follows its allocation through a wrapper edit" {
@@ -1233,6 +1254,38 @@ const local_handle = handle_types ++
     \\}
     \\fn inner(h: Handle, bytes: []const u8) error{Bad}!Section {
 ;
+
+test "a parser can copy a local handle but cannot publish its context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source = local_handle ++
+        \\    var parser = Parser{ .handle = h, .bytes = bytes };
+        \\    return consume(&parser);
+        \\}
+        \\const Parser = struct { handle: Handle, bytes: []const u8 };
+        \\fn read(p: *anyopaque) u8 {
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return owner.ready;
+        \\}
+        \\var saved: []const u8 = "";
+        \\fn consume(p: *Parser) error{Bad}!Section {
+        \\    if (p.handle.ops.read(p.handle.ptr) == 0) return error.Bad;
+    ;
+    const reader = source ++ "return .{ .bytes = p.bytes }; }";
+    try tests.checkSource(&s, reader, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\    const raw: [*]const u8 = @ptrCast(p.handle.ptr);
+        \\    return .{ .bytes = raw[0..1] };
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\    const raw: [*]const u8 = @ptrCast(p.handle.ptr);
+        \\    saved = raw[0..1];
+        \\    return .{ .bytes = p.bytes };
+        \\}
+    , "start"));
+    try tests.checkSource(&s, reader, "start", 42);
+}
 
 test "a forwarded handle rechecks the callback before lending its local context" {
     const source = local_handle ++
