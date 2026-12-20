@@ -58,7 +58,13 @@ large_values: ?[]Number = null,
 pub fn sameType(a: *const Enum, b: *const Enum) bool {
     if (a == b) return true;
     const p = &a.key.file.program;
-    return std.meta.eql(a.key, b.key) and p.tag(a.key.index) == .extended and p.data(a.key.index).extended.opcode == .enum_decl;
+    if (!std.meta.eql(a.key, b.key) or p.tag(a.key.index) != .extended) return false;
+    return switch (p.data(a.key.index).extended.opcode) {
+        .enum_decl => true,
+        // The generated tag's key does not encode the union's captures.
+        .union_decl => p.zir.getUnionDecl(a.key.index).captures.len == 0,
+        else => false,
+    };
 }
 
 pub fn number(e: *const Enum, index: usize) Number {

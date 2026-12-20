@@ -1319,6 +1319,11 @@ const Reader = struct {
             }
         }
         var array = source;
+        const union_init = if (source.toIndex()) |i| blk: {
+            const inst = r.zir.instructions.get(@backingInt(i));
+            if (inst.tag != .union_init) break :blk null;
+            break :blk r.zir.extraData(Inst.UnionInit, inst.data.pl_node.payload_index).data;
+        } else null;
         var coercion: Inst.Ref = .none;
         if (source.toIndex()) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
@@ -1477,6 +1482,12 @@ const Reader = struct {
                 const init = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
             },
+            .union_init => if (source != i.toRef()) return error.UnsupportedExpression,
+            .field_type_ref => {
+                const init = union_init orelse return error.UnsupportedExpression;
+                const field = r.zir.extraData(Inst.FieldTypeRef, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
+                if (field.container_type != init.union_type or field.field_name != init.field_name) return error.UnsupportedExpression;
+            },
             .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .struct_init_anon, .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
@@ -1486,7 +1497,12 @@ const Reader = struct {
                     .round_op => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
                     .select => if (!r.suppliesResult(i, body[next], value) and !r.selectResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
-                    .closure_get, .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+                    .closure_get => if (!r.suppliesResult(i, body[next], value)) {
+                        if (union_init) |init| if (init.union_type == i.toRef()) continue;
+                        const call = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
+                        if (call.tag != .field_call or r.zir.extraData(Inst.FieldCall, call.data.pl_node.payload_index).data.obj_ptr != i.toRef()) return error.UnsupportedExpression;
+                    },
+                    .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     // Never skip a volatile instruction independent of the arm result.
                     .@"asm", .asm_expr => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedAssembly,
                     else => return error.UnsupportedExpression,
@@ -1494,6 +1510,7 @@ const Reader = struct {
             },
             .block_comptime => {
                 if (value == i.toRef()) continue;
+                if (union_init) |init| if (init.union_type == i.toRef() or init.field_name == i.toRef()) continue;
                 if (r.selectResult(i.toRef(), body[next..], value)) continue;
                 // The result must consume the block as a value or type operand.
                 var consumer = next;

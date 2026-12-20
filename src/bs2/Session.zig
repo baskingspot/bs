@@ -189,6 +189,7 @@ const Snapshot = struct {
         selection: ?TestSelection,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
+        literals: std.StringHashMapUnmanaged([]const u8) = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
         retry: ?usize = null,
@@ -907,6 +908,7 @@ const Snapshot = struct {
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
                     .literal_aggregate => |t| t.symbol,
+                    .string => |str| if (str == .literal) queue.literals.get(str.literal) else null,
                     else => null,
                 };
                 const symbol = named orelse try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
@@ -963,6 +965,10 @@ const Snapshot = struct {
                         if (!slot.found_existing) {
                             const storage = try str.terminated(a);
                             slot.value_ptr.* = .rodata(symbol, storage[0 .. storage.len + 1], 1);
+                            // Equal literals share an address. Index only snapshot-owned
+                            // bytes, never the previous revision's replay input.
+                            if (str == .literal and binding.dependency.target == null)
+                                try queue.literals.put(queue.scratch, storage, symbol);
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },

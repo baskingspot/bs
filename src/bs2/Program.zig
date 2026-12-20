@@ -1943,6 +1943,7 @@ pub const Record = struct {
         captured: bool,
         file: []const u8,
         inst: Inst.Index,
+        bare: bool = false,
         parent: ?Inst.Index = null,
         name: []const u8,
         variants: []const Variant,
@@ -1962,11 +1963,11 @@ pub const Record = struct {
         }
 
         pub fn declaredBy(t: *const Tagged, file: []const u8, inst: Inst.Index) bool {
-            return t.tag_offset != null and t.inst == inst and std.mem.eql(u8, t.file, file);
+            return !t.bare and t.tag_offset != null and t.inst == inst and std.mem.eql(u8, t.file, file);
         }
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {
-            if (t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
+            if (t.bare != other.bare or t.inst != other.inst or !std.mem.eql(u8, t.file, other.file)) return false;
             if (t.factory != other.factory) {
                 const x = t.factory orelse return false;
                 const y = other.factory orelse return false;
@@ -2501,6 +2502,7 @@ pub const Element = union(enum) {
         // A safety tag has no language enum. Keep the defining file for
         // nominal checks and for resolving payloads in the callee.
         ordinary_file: ?[]const u8 = null,
+        bare: bool = false,
     };
 
     scalar: Scalar,
@@ -2669,7 +2671,7 @@ pub const Element = union(enum) {
         if (a == .union_storage and b == .union_storage) {
             if (a.union_storage.ordinary_file) |file| {
                 const other = b.union_storage.ordinary_file orelse return false;
-                return a.union_storage.inst == b.union_storage.inst and std.mem.eql(u8, file, other) and std.meta.eql(a.union_storage.storage, b.union_storage.storage);
+                return a.union_storage.bare == b.union_storage.bare and a.union_storage.inst == b.union_storage.inst and std.mem.eql(u8, file, other) and std.meta.eql(a.union_storage.storage, b.union_storage.storage);
             }
             const x = a.union_storage.tagged orelse return false;
             const y = b.union_storage.tagged orelse return false;
@@ -5717,6 +5719,7 @@ pub const Factory = struct {
     parent: ?*const Factory,
     members: std.StringHashMapUnmanaged(*const Record),
     scope: names.Scope,
+    selected: bool = false,
 
     // A method or test has no file declaration index. Its lexical owner
     // supplies both the specialized symbol and the source replay must check.
@@ -5925,7 +5928,7 @@ pub const Factory = struct {
         return .{ .slice = .{ .elem = .{ .scalar = scalar }, .passing = ptr.passing } };
     }
 
-    fn capturedEnumField(e: *const Enum) !Record.FieldType {
+    pub fn capturedEnumField(e: *const Enum) !Record.FieldType {
         if (e.tag != zero_bit) _ = try e.runtimeTag();
         return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
     }
@@ -6031,6 +6034,7 @@ pub const Factory = struct {
                     if (try resolver.fileRecord(field.ty, .value)) |r| return .{ .record = r };
                     return resolver.namedField(arena, field);
                 };
+                if (f.selected) return resolver.selectedAlias(f, p.zir.getDeclaration(idx));
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.platform());
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };

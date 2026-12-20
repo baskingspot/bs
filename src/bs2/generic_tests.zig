@@ -33,6 +33,100 @@ test "reflected optional union fields forward through nested generic calls" {
     , "start", 40);
 }
 
+test "selected struct field keeps the captured union tag across edits" {
+    const source =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Elem = switch (@typeInfo(T)) {
+        \\            .@"union" => |u| struct {
+        \\                const Tag = u.tag_type orelse @compileError("untagged");
+        \\                tags: Tag,
+        \\            },
+        \\            else => @compileError("not union"),
+        \\        };
+        \\        pub fn Field() type { return @FieldType(Elem, "tags"); }
+        \\    };
+        \\}
+        \\const A = union(enum) { a: u32, b: []const u8 };
+        \\const B = union(enum) { a: u32, b: []const u8 };
+        \\export fn start() u8 {
+        \\    if (List(A).Field() == List(B).Field()) return 1;
+        \\    return if (List(Selected).Field() == @typeInfo(A).@"union".tag_type.?) 17 else 42;
+        \\}
+        \\const Selected =
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ " A;", "start", 17);
+    try tests.checkSource(&s, source ++ " B;", "start", 42);
+    try tests.checkSource(&s, source ++ " A;", "start", 17);
+}
+
+test "selected struct round trips a bare union and preserves literal addresses across edits" {
+    const source =
+        \\fn Payload(comptime T: type) type {
+        \\    const u = switch (@typeInfo(T)) { .@"union" => |u| u, else => @compileError("not union") };
+        \\    return @Union(u.layout, null, u.field_names, u.field_types[0..], u.field_attrs[0..]);
+        \\}
+        \\fn TagOf(comptime T: type) type { return @typeInfo(T).@"union".tag_type.?; }
+        \\fn activeTag(x: anytype) TagOf(@TypeOf(x)) {
+        \\    const T = @TypeOf(x);
+        \\    return @as(TagOf(T), x);
+        \\}
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Elem = switch (@typeInfo(T)) {
+        \\            .@"union" => |u| struct {
+        \\                const Tag = u.tag_type orelse @compileError("untagged");
+        \\                const Bare = Payload(T);
+        \\                tags: Tag,
+        \\                data: Bare,
+        \\                fn pack(x: T) @This() {
+        \\                    const tag = activeTag(x);
+        \\                    return .{ .tags = tag, .data = switch (tag) {
+        \\                        inline else => |t| @unionInit(Bare, @tagName(t), @field(x, @tagName(t))),
+        \\                    } };
+        \\                }
+        \\                fn unpack(tag: Tag, bare: Bare) T {
+        \\                    return switch (tag) {
+        \\                        inline else => |t| @unionInit(T, @tagName(t), @field(bare, @tagName(t))),
+        \\                    };
+        \\                }
+        \\            },
+        \\            else => @compileError("not union"),
+        \\        };
+        \\        const Slice = struct {
+        \\            n: u32,
+        \\            fn get(self: @This(), elem: T) T {
+        \\                _ = self;
+        \\                const e = switch (@typeInfo(T)) { .@"union" => Elem.pack(elem), else => unreachable };
+        \\                return switch (@typeInfo(T)) { .@"union" => Elem.unpack(e.tags, e.data), else => unreachable };
+        \\            }
+        \\        };
+        \\        pub fn check() T {
+        \\            const s: Slice = .{ .n = 1 };
+        \\            return s.get(.{ .b = "zigzag" });
+        \\        }
+        \\    };
+        \\}
+        \\const A = union(enum) { a: u32, b: []const u8 };
+        \\const B = union(enum) { a: u32, b: []const u8 };
+        \\const C = union(enum) { a: i32, b: []const u8 };
+        \\export fn start() u8 {
+        \\    if (Payload(A) != Payload(B)) return 1;
+        \\    if (Payload(A) == Payload(C)) return 2;
+        \\    if (Payload(A) == A) return 3;
+        \\    const result = List(A).check();
+        \\    const want: []const u8 =
+    ;
+    const end = "; return if (result.b.ptr == want.ptr) 42 else 17; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "\"zigzag\"" ++ end, "start", 42);
+    try tests.checkSource(&s, source ++ "\"zigzog\"" ++ end, "start", 17);
+    try tests.checkSource(&s, source ++ "\"zigzag\"" ++ end, "start", 42);
+}
+
 test "nested methods capture constants from the right parent specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
