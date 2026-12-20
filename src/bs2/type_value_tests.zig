@@ -11,6 +11,20 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory array field calls another factory for its element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tile(comptime n: u8) type { return struct { bytes: [n]u8 }; }
+        \\fn Sheet(comptime n: u8) type {
+        \\    return struct { tiles: [n]Tile(n) };
+        \\}
+        \\const Small = Sheet(2);
+        \\const Big = Sheet(3);
+        \\export fn start() usize { return @sizeOf(Small) * 10 + @sizeOf(Big); }
+    , "start", 49);
+}
+
 test "nested factory field uses a sibling factory call with captured arguments" {
     var s = Session.init(gpa);
     defer s.deinit();
