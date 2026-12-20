@@ -133,6 +133,34 @@ test "nested slice exits still require compatible elements" {
     , "start"));
 }
 
+test "an argument tuple forwards a slice of records without copying the backing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { count: u32 };
+        \\fn update(args: anytype) void { args[0][1].count += @intCast(args[0].len); }
+        \\fn use(rows: []Row) void { update(.{rows}); }
+        \\export fn start() u32 {
+        \\    var rows = [_]Row{ .{ .count = 1 }, .{ .count = 40 } };
+        \\    use(&rows);
+        \\    return rows[1].count;
+        \\}
+    , "start", 42);
+}
+
+test "a referenced array literal resolves a qualified enum alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tree = struct { const Issue = struct { const Tag = enum { left, right }; }; };
+        \\const Tag = Tree.Issue.Tag;
+        \\fn check(keys: []const Tag) u32 {
+        \\    return if (keys.len == 2 and keys[0] == .right and keys[1] == .left) 42 else 0;
+        \\}
+        \\export fn start() u32 { return check(&[_]Tag{ .right, .left }); }
+    , "start", 42);
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();

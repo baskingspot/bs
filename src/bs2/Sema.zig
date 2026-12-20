@@ -10464,7 +10464,7 @@ const LayoutQuery = struct {
                 return q.sema.recordElement(ref) catch |err| switch (err) {
                     error.UnsupportedSignature => try q.taggedElement(ref) orelse blk: {
                         const name = try p.declName(ref);
-                        if (try q.sema.caller.lookup(name) == .file) if (try q.sema.rootEnum(name)) |e| {
+                        if (try q.sema.caller.lookup(name) == .file) if (try q.sema.enumTarget(ref)) |e| {
                             _ = try e.runtimeTag();
                             break :blk .{ .enumeration = e };
                         };
@@ -44027,6 +44027,11 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             else => return error.UnsupportedBody,
         };
         if (p.tag(alloc) == .alloc) if (try pointer.decode(&p.zir, operand)) |ptr| {
+            if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
+                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                try s.locals.put(s.arena, field.lhs, .{ .cursor = try s.newCursor(try query.viewElement(ptr), ptr.passing, false) });
+                continue;
+            }
             if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             const child = try params.pointerIdentity(try p.typeOperand(ptr.elem));
@@ -44054,16 +44059,16 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             try s.locals.put(s.arena, field.lhs, .{ .single_slot = slot });
             continue;
         }
-        if (try p.optionalPayload(operand)) |payload| {
-            try s.bindWideOptional(field.lhs, payload, .undef);
-            continue;
-        }
         if (operand != .none) if (try s.localPackedType(operand)) |record| {
             if (record.carrier.bits() > 64) return error.UnsupportedSignature;
             try s.variables.put(s.arena, field.lhs, .{ .ty = .{ .integer = record.carrier }, .packed_type = record, .ref = null });
             continue;
         };
         const binding = try s.typeBinding(operand);
+        if (binding == .type_value and binding.type_value == .optional) {
+            try s.bindWideOptional(field.lhs, binding.type_value.optional, .undef);
+            continue;
+        }
         const variable: Variable = switch (binding) {
             .enum_type => |ty| try .fromEnum(ty, null, false),
             .type_value => |ty| .{ .ty = try s.localScalar(ty), .ref = null },
@@ -44202,6 +44207,10 @@ fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
         if (field.lhs == .none) {
             try s.discardValue(field.rhs);
         } else if (s.cursorAt(field.lhs)) |slot| {
+            if (slot.passing.isSlice()) {
+                try s.storePointer(slot, field.rhs, 0);
+                continue;
+            }
             const value = try s.infer(field.rhs, 0, null);
             const addr = try FieldAddress.fromLocal(value);
             try s.checkPointee(addr, slot.elem, slot.passing.writableSingle());
@@ -66562,6 +66571,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             }
             if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
+            if (!seq.array and !seq.array_ptr and seq.elem == .record and use == .argument) continue;
             _ = try seq.sliceInfo(s);
             continue;
         }
@@ -66732,6 +66742,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                 needs_expansion = true;
                 continue;
             }
+            if (seq.elem == .record) needs_expansion = true;
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;

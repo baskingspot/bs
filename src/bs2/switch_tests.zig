@@ -2059,6 +2059,40 @@ test "a catch switch can skip a destructure after cleaning up its arm" {
     }
 }
 
+test "destructured slice exits retain each arm's length and backing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(key: u8, text: []const u8) usize {
+        \\    const word: []const u8, const changed: bool = pick: {
+        \\        if (key == 0) break :pick .{ "hi", true };
+        \\        if (key == 1) break :pick .{ "hello", false };
+        \\        break :pick .{ text, false };
+        \\    };
+        \\    if (changed) return word.len * 10;
+        \\    return word.len;
+        \\}
+        \\export fn start() usize { return run(0, "") + run(1, "") + run(2, "abcdefghijklmnopq"); }
+    , "start", 42);
+}
+
+test "switch destructuring resolves an optional scalar alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = u32;
+        \\const Key = enum { a, b };
+        \\fn run(n: Token, key: Key) Token {
+        \\    const first: Token, const label: ?Token = switch (key) {
+        \\        .a => .{ n + 2, n },
+        \\        .b => .{ n, null },
+        \\    };
+        \\    return first + (label orelse 0);
+        \\}
+        \\export fn start() u32 { return run(12, .a) + run(16, .b); }
+    , "start", 42);
+}
+
 test "runtime switch joins tuple stores only on arms reaching the destructure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
