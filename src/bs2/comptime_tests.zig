@@ -11,6 +11,27 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inferred comptime integer accepts typed results in an initializer loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn step(n: T) T { return n * 3 + 1; }
+        \\const table = blk: {
+        \\    var out: [4]u8 = undefined;
+        \\    var n = 1;
+        \\    for (&out) |*entry| {
+        \\        entry.* = n;
+        \\        n = step(n);
+        \\    }
+        \\    break :blk out;
+        \\};
+        \\export fn start() u8 { return table[0] + table[1] + table[2] + table[3]; }
+    ;
+    try tests.checkSource(&s, "const T = u8;" ++ source, "start", 58);
+    // All four entries fit in u6, but the last call still computes 40 * 3.
+    try testing.expectError(error.Overflow, s.begin("const T = u6;" ++ source, "start"));
+}
+
 test "an initializer calls a sibling helper through a specialized integer pointer" {
     var s = Session.init(gpa);
     defer s.deinit();

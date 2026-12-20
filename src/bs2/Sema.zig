@@ -62662,7 +62662,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             },
             .comptime_integer => |cell| {
                 if (conditional != null or cell.runtime_depth != s.runtime_depth or cell.inherited != null) return error.UnsupportedBody;
-                cell.value.* = try s.coercedInteger(try s.infer(store.rhs, 0, null), null);
+                cell.value.* = try s.integerNumber(store.rhs, 0);
                 return;
             },
             .comptime_pair => |cell| {
