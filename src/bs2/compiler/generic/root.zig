@@ -479,21 +479,32 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 break :result .{ .ref = tuple.toRef() };
             }
         }
-        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .vector_type) {
-            const vector = body[body.len - 2];
-            if (try operand(zir, func, body[body.len - 1]) != vector.toRef()) return error.UnsupportedSignature;
+        const array_vector = body.len >= 4 and tags[@backingInt(body[body.len - 2])] == .array_type and
+            tags[@backingInt(body[body.len - 3])] == .vector_type and for (body) |i|
+        {
+            if (tags[@backingInt(i)] == .call or tags[@backingInt(i)] == .field_call) break true;
+        } else false;
+        if (array_vector or (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .vector_type)) {
+            const pos = body.len - 2 - @as(usize, @intFromBool(array_vector));
+            const vector = body[pos];
+            const ref = try operand(zir, func, body[body.len - 1]);
+            if (ref != body[body.len - 2].toRef()) return error.UnsupportedSignature;
             const args = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(vector)].pl_node.payload_index).data;
             const lengths: Inst.Bin = if (args.lhs.toIndex()) |len| switch (tags[@backingInt(len)]) {
-                .add, .sub, .mul => zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(len)].pl_node.payload_index).data,
+                .add, .sub, .mul, .div => zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(len)].pl_node.payload_index).data,
                 else => args,
             } else args;
-            for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+            for (body[0..pos]) |i| switch (tags[@backingInt(i)]) {
                 .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .dbg_stmt, .int, .int_type => {},
-                .add, .sub, .mul => if (i.toRef() != args.lhs) return error.UnsupportedSignature,
+                .add, .sub, .mul, .div => if (i.toRef() != args.lhs) return error.UnsupportedSignature,
                 .call, .field_call => if (i.toRef() != args.rhs and i.toRef() != lengths.lhs and i.toRef() != lengths.rhs) return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
-            break :result .{ .ref = vector.toRef() };
+            if (array_vector) {
+                const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(body[pos + 1])].pl_node.payload_index).data;
+                if (bin.rhs != vector.toRef()) return error.UnsupportedSignature;
+            }
+            break :result .{ .ref = ref };
         }
         if (body.len >= 3 and !info.inferred_error_set) {
             const ref = try operand(zir, func, body[body.len - 1]);
@@ -1025,6 +1036,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .block => {
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             const steps = zir.bodySlice(block.end, block.data.body_len);
+            // A computed condition needs the callee's bindings. Keep the
+            // entire block so evaluation checks only the selected arm.
+            if (steps.len == 2) {
+                const tags = zir.instructions.items(.tag);
+                if (tags[@backingInt(steps[0])] == .cmp_eq and tags[@backingInt(steps[1])] == .condbr) return .{ .ref = result };
+            }
             if (steps.len != 1 and steps.len != 3) return error.UnsupportedSignature;
             const step = zir.instructions.get(@backingInt(steps[steps.len - 1]));
             if (step.tag != .condbr) return error.UnsupportedSignature;
@@ -1060,7 +1077,9 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             // Prototype return types are evaluated in the enclosing block.
             const start = Callback.resultStart(zir, func, inner, info.total_params_len) catch return error.UnsupportedSignature;
             const result_body = inner[start.index .. inner.len - 2];
-            if (result_body.len != 0) _ = try Callback.checkType(zir, result_body, info.ret_ty_ref, &.{});
+            if (result_body.len == 1 and zir.instructions.items(.tag)[@backingInt(result_body[0])] == .block) {
+                if (try typeExpr(zir, result_body, info.ret_ty_ref, params) != .ref) return error.UnsupportedSignature;
+            } else if (result_body.len != 0) _ = try Callback.checkType(zir, result_body, info.ret_ty_ref, &.{});
             return .{ .prototype = .{ .func = func, .outer = params, .is_inline = start.is_inline } };
         },
         .ptr_type => {

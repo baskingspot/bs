@@ -6205,6 +6205,7 @@ pub const Factory = struct {
             }
             return .{ .slice = .{ .elem = .{ .address = try a.addressElement() }, .passing = ptr.passing } };
         }
+        if (ty == .vector and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .vector = ty.vector }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         if (ty.is(.type_type) and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .type_value, .passing = ptr.passing } };
         const scalar: Scalar = if (ptr.passing.terminated()) try ty.scalar() else if (ty.is(.void_type)) .void_value else try ty.valueScalar();
@@ -8214,6 +8215,10 @@ pub const Signature = struct {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.rowSlice(index, p, ty.type_arg.array.asRow());
                 }
+                if (ty == .type_arg and ty.type_arg == .vector and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    return sig.rowSlice(index, p, .{ .vector = ty.type_arg.vector });
+                }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.setElement(index, .{ .address = try ty.type_arg.single_pointer.addressElement() });
@@ -8915,7 +8920,7 @@ pub const Signature = struct {
                 sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
                 return;
             };
-            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe) {
+            if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.isTypeQuery(i) or p.tag(i) == .optional_payload_safe or p.tag(i) == .array_type) {
                 if (@TypeOf(resolver) == @TypeOf(null) or spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = if (p.tag(i) == .switch_block)
                     try resolver.switchResult(decl, i)

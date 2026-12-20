@@ -11,6 +11,36 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed vector array result uses the argument lane and length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(comptime T: type) comptime_int { return @typeInfo(T).vector.len; }
+        \\fn Lane(comptime T: type) type { return @typeInfo(T).vector.child; }
+        \\fn split(comptime n: usize, v: anytype) [n]@Vector(width(@TypeOf(v)) / n, Lane(@TypeOf(v))) {
+        \\    const V = @Vector(2, u8);
+        \\    return [2]V{ V{v[0],v[2]}, V{v[1],v[3]} };
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = split(2, @Vector(4, u8){1, 7, 17, 23});
+        \\    return rows[0][1] + rows[1][0];
+        \\}
+    , "start", 24);
+}
+
+test "computed vector callback result selects the plain type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(2, u8);
+        \\fn sum(a: V, b: V) V { return a + b; }
+        \\fn apply(x: anytype, comptime E: type, comptime op: fn (@TypeOf(x), @TypeOf(x)) if (E == void) @TypeOf(x) else E!@TypeOf(x)) if (E == void) @TypeOf(x) else E!@TypeOf(x) {
+        \\    return op(x, x);
+        \\}
+        \\export fn start() u8 { return apply(V{7, 13}, void, sum)[1]; }
+    , "start", 26);
+}
+
 test "vector dimensions add calls on independent parameter types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

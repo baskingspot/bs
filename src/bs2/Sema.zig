@@ -2430,6 +2430,11 @@ const FunctionType = struct {
     convention: Convention = .auto,
     varargs: bool = false,
 
+    fn vectorSlot(slot: ?*const Local) ?Program.Vector {
+        const ty = slot orelse return null;
+        return if (ty.* == .type_value and ty.type_value == .vector) ty.type_value.vector else null;
+    }
+
     fn genericSlot(slot: ?*const Local) bool {
         const ty = slot orelse return true;
         if (ty.* == .function_type) return true;
@@ -2589,6 +2594,7 @@ pointer_layouts: std.AutoHashMapUnmanaged(*const Inst.Data, ?PointerLayout),
 enum_factories: std.AutoHashMapUnmanaged(struct { *const Files.File, usize, *const Enum }, Program.Factory),
 factory_enums: std.StringHashMapUnmanaged(*const Enum) = .empty,
 field_types: std.StringHashMapUnmanaged(Program.TypeValue) = .empty,
+vector_projections: std.AutoHashMapUnmanaged(VectorProjection, Number) = .empty,
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 anonymous_blocks: std.StringHashMapUnmanaged(Program.Anonymous),
 comptime_argument: bool,
@@ -3469,7 +3475,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
             return s.finish(.qword);
         }
         if (block_value != null and value == .union_slot) break :blk .{ .union_slot = value.union_slot };
-        if (block_value != null and (value == .int_vector or value == .float_vector or value == .bool_lanes))
+        if (value == .int_vector or value == .float_vector or value == .bool_lanes)
             break :blk .{ .inline_vector = value };
         if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
@@ -8206,14 +8212,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
                 .integer => |n| try s.integerResult(opt.child, null, n),
                 .float => |f| .{ .extended_float = f },
             } else null),
-            .inline_vector => |v| switch (v) {
-                .empty => |ty| .{ .empty_vector = ty },
-                .small => |lanes| .{ .int_vector = lanes },
-                .boolean => |lanes| .{ .bool_lanes = lanes },
-                .float => |lanes| .{ .float_vector = lanes.refs },
-                .wide => |lanes| .{ .wide_vector = lanes },
-                .array => |a| .{ .pair_array = a },
-            },
+            .inline_vector => |v| inlineVectorLocal(v),
             .enum_arg, .unnamed_enum, .null_enum => try s.parameterEnum(params[index], arg),
             .many_payload => |ptr| try s.manyPayload(params[index], ptr),
             .singleton => |kind| singletonValue(kind),
@@ -8238,6 +8237,17 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
         };
         try s.locals.put(s.arena, params[index].toRef(), local);
     }
+}
+
+fn inlineVectorLocal(v: @FieldType(Program.Argument, "inline_vector")) Local {
+    return switch (v) {
+        .empty => |ty| .{ .empty_vector = ty },
+        .small => |lanes| .{ .int_vector = lanes },
+        .boolean => |lanes| .{ .bool_lanes = lanes },
+        .float => |lanes| .{ .float_vector = lanes.refs },
+        .wide => |lanes| .{ .wide_vector = lanes },
+        .array => |a| .{ .pair_array = a },
+    };
 }
 
 fn scalarBinding(s: *Sema, v: Program.ScalarArgument) !Local {
@@ -22152,6 +22162,17 @@ const NamedParams = struct {
     }
 
     pub fn queryResult(params: *NamedParams, decl: Program.Decl, query: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Program.Result {
+        const ty = try params.queryBinding(decl, query, formals, instance);
+        if (ty == .record_type) return .{ .record = ty.record_type.record };
+        if (ty != .type_value) return error.UnsupportedSignature;
+        if (ty.type_value == .vector_array) {
+            const a = ty.type_value.vector_array;
+            return .{ .array = .{ .elem = a.element(), .len = a.len } };
+        }
+        return valueResult(ty.type_value);
+    }
+
+    fn queryBinding(params: *NamedParams, decl: Program.Decl, query: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
         const s = params.sema;
         if (s.inline_depth >= 16) return error.DepthExceeded;
         // A result query belongs to the callee's lexical scope. Its reads
@@ -22165,15 +22186,36 @@ const NamedParams = struct {
         child.inline_depth = s.inline_depth + 1;
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
-        const ty = if (params.file.program.tag(query) == .optional_payload_safe) blk: {
+        const p = &params.file.program;
+        if (p.tag(query) == .array_type or p.tag(query) == .block) {
+            const mark = child.values.items.len;
+            for (formals, instance) |param, arg| {
+                const local: Local = switch (arg) {
+                    .type_arg => |ty| .{ .type_value = ty },
+                    .inferred_vector => |v| .{ .undef = .{ .vector = v } },
+                    .inline_vector => |v| inlineVectorLocal(v),
+                    .value_arg => |v| try child.scalarBinding(v),
+                    .literal => |n| .{ .integer = .{ .literal = n } },
+                    else => continue,
+                };
+                try child.locals.put(s.arena, param.inst.toRef(), local);
+            }
+            if (p.tag(query) == .array_type) {
+                const vector = p.storeOperands(query).rhs.toIndex() orelse return error.UnsupportedSignature;
+                if (p.tag(vector) != .vector_type) return error.UnsupportedSignature;
+                const lane = p.storeOperands(vector).rhs;
+                if (lane.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try child.bindLocal(lane);
+            }
+            const ty = try child.infer(query.toRef(), 0, null);
+            try child.discardComptimeArgument(mark);
+            return ty;
+        }
+        return if (p.tag(query) == .optional_payload_safe) blk: {
             for (formals, instance) |param, arg| if (arg == .function) {
                 try child.locals.put(s.arena, param.inst.toRef(), try child.callbackLocal(param.inst, .{ .returned = arg.function }));
             };
             break :blk try child.infer(query.toRef(), 0, null);
         } else try child.typeQuery(query, .{ .formals = formals, .instance = instance, .inline_locals = &params.inline_locals });
-        if (ty == .record_type) return .{ .record = ty.record_type.record };
-        if (ty != .type_value) return error.UnsupportedSignature;
-        return valueResult(ty.type_value);
     }
 
     fn valueResult(ty: Program.TypeValue) !Program.Result {
@@ -34296,7 +34338,7 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         } });
         return null;
     }
-    if (value.numericVector() or value == .optional_record or value == .optional_array) {
+    if (value.numericVector() or value.booleanVector() or value == .optional_record or value == .optional_array) {
         try s.bindMutableAggregate(dest, value);
         return null;
     }
@@ -68730,7 +68772,7 @@ const InlineArrayType = struct {
         if (!value.arrayValue() and !value.sequence.array_ptr) return false;
         return switch (value.sequence.elem) {
             .optional_record_address => true,
-            .record => value.arrayValue(),
+            .record, .vector => value.arrayValue(),
             .row => |row| row.rows == null,
             .slice => |slice| value.arrayValue() and !slice.optional and slice.child == .integer,
             else => false,
@@ -73172,6 +73214,8 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
         .inline_struct => |fields| try child.locals.put(s.arena, param.toRef(), .{ .struct_type = fields }),
         .literal => |n| try child.locals.put(s.arena, param.toRef(), .{ .integer = .{ .literal = n } }),
         .void_value => try child.locals.put(s.arena, param.toRef(), .void_value),
+        .inferred_vector => |v| try child.locals.put(s.arena, param.toRef(), .{ .undef = .{ .vector = v } }),
+        .inline_vector => |v| try child.locals.put(s.arena, param.toRef(), inlineVectorLocal(v)),
         .inferred => |ty| try child.locals.put(s.arena, param.toRef(), .typed(ty, try child.add(.{ .width = ty.storage(), .kind = .{ .parameter = 0 } }))),
         else => {},
     };
@@ -77005,10 +77049,42 @@ fn fieldTypeKey(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, named: *c
     return key;
 }
 
+// Vector dimensions often repeat the same reflection call in each unrolled
+// step. Cache only a direct type switch whose selected arm reads its payload.
+const VectorProjection = struct { file: *const Files.File, node: Ast.Node.Index, vector: Program.Vector };
+
+fn vectorProjection(decl: Files.Decl, info: frontend.Zir.FnInfo) !?VectorProjection {
+    if (decl.enclosing != null or decl.instance.len != 1 or decl.instance[0] != .type_arg or decl.instance[0].type_arg != .vector) return null;
+    const p = &decl.file.program;
+    var projection = false;
+    for (info.body) |inst| switch (p.tag(inst)) {
+        .dbg_stmt, .restore_err_ret_index_fn_entry, .ret_node => {},
+        .block_comptime => for (p.comptimeBody(inst.toRef()).?) |step| switch (p.tag(step)) {
+            .break_inline, .dbg_stmt => {},
+            else => return null,
+        },
+        .type_info => if (try p.typeOperand(p.data(inst).un_node.operand) != info.param_body[0].toRef()) return null,
+        .switch_block => {
+            const block = p.zir.getSwitchBlock(inst);
+            if (p.tag(block.main_operand.toIndex() orelse return null) != .type_info) return null;
+            const sel = try switch_cases.selectEnum(p.zir, block, std.lang.TypeId.vector);
+            for (sel.body) |step| switch (p.tag(step)) {
+                .ref, .dbg_var_val, .dbg_stmt, .as_node, .@"break" => {},
+                .field_ptr_load => projection = true,
+                else => return null,
+            };
+        },
+        else => return null,
+    };
+    if (!projection) return null;
+    return .{ .file = decl.file, .node = decl.decl.src_node, .vector = decl.instance[0].type_arg.vector };
+}
+
 // Only these operands and bindings survive argument lowering. Pop its large
 // Debug frame before expanding the body, without allocating per call.
 const PendingExpansion = struct {
     field_type_key: ?[]const u8,
+    vector_projection: ?VectorProjection,
     decl: Files.Decl,
     info: frontend.Zir.FnInfo,
     sig: Program.Signature,
@@ -77149,6 +77225,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     if (budget) |saved| s.evaluation.budget.restore(saved);
     if (pending.field_type_key) |key| if (expanded == .type_value and left == s.evaluation.budget.branches.left) {
         try s.field_types.put(s.arena, key, expanded.type_value);
+    };
+    if (pending.vector_projection) |key| if (expanded == .literal and left == s.evaluation.budget.branches.left) {
+        try s.vector_projections.put(s.arena, key, expanded.literal);
     };
     if (pending.kind == .type_value and expanded == .layout_factory) {
         const factory = try s.arena.create(Program.Factory);
@@ -78339,7 +78418,8 @@ const ArgumentBinding = struct {
             break :blk .{ .function = key };
         } else if (param.ty == .prototype) blk: {
             const proto = param.ty.prototype;
-            if (proto.is_inline) {
+            const ret_index = callee.zir.getFnInfo(proto.func).ret_ty_ref.toIndex();
+            if (proto.is_inline or (ret_index != null and callee.tag(ret_index.?) == .block)) {
                 const expected = try s.declaredPrototype(decl, proto, instance[0..proto.outer.len]);
                 const key = try s.functionArgument(arg, depth + 1);
                 const coerced = s.coerceFunction(key, expected, arg.toIndex() orelse i) catch |err| {
@@ -79468,6 +79548,20 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const context = decl.context(s.symbols);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
     var spec = callee.genericSignature(decl.decl, s.arena, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err);
+    // Named and captured vector results use the same expansion as literal
+    // vectors. The source prototype resolves aliases in the callback's scope.
+    var vector_proto: ?*const FunctionType = null;
+    if (spec == null and scope == .callback and decl.decl.linkage == .normal) vector: {
+        const func = (try callee.result(decl.decl.value_body.?)).toIndex() orelse break :vector;
+        const info = callee.zir.getFnInfo(func);
+        if (info.ret_ty_body.len != 2 or info.inferred_error_set) break :vector;
+        const ret = info.ret_ty_body[0];
+        if (callee.tag(ret) != .decl_val and Program.generic.captureSlot(callee.zir, ret) == null) break :vector;
+        const proto = try s.sourcePrototype(decl);
+        named.vector_result = FunctionType.vectorSlot(proto.result) orelse break :vector;
+        vector_proto = proto;
+        spec = try Program.generic.decodeAt(callee.zir, func, try s.arena.alloc(Program.generic.Parameter, info.total_params_len), &site, &.{});
+    }
     if (spec == null and namespace_receiver != null and namespace_receiver.? == .anonymous) {
         // @This() is implicitly comptime when the receiver has no layout.
         const func = (try callee.result(decl.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
@@ -79509,7 +79603,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     const ordinary = s.evaluation.depth == 0 and !forced and expansion == null;
     const returns_names = if (spec) |g| g.wrapper == .plain and g.result == .slice and g.result.slice.elem == .slice_const_u8_sentinel_0_type else false;
-    const returns_vector = if (spec) |g| blk: {
+    const returns_vector = vector_proto != null or if (spec) |g| blk: {
         if (g.wrapper != .plain or g.result != .ref) break :blk false;
         break :blk named.vector_result != null or callee.tag(g.result.ref.toIndex() orelse break :blk false) == .vector_type;
     } else false;
@@ -80078,6 +80172,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = usize_type };
                 sig.aggregate_info[index] = .{ .record = null };
+            } else if (FunctionType.vectorSlot(if (vector_proto) |proto| proto.params[index].ty else null)) |v| {
+                sig.scalars[index] = try sig.vectorLane(index, v);
             } else sig.specialize(callee, decl.decl, param, index, &named) catch |err| {
                 if (err == error.MissingMember and instance[index] == .enum_arg) try s.enumDiagnostic(i, "enum has no member named '{s}'", .{instance[index].enum_arg});
                 if (err != error.UnsupportedSignature) return err;
@@ -80466,6 +80562,14 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             sig.result = .{ .slice = .{ .elem = try s.unionSliceElement(child.union_type), .passing = .forSlice(!slice.writable, false) } };
         } else if (g.wrapper == .plain and g.result == .type_of and sig.error_params.isSet(g.result.type_of)) {
             sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
+        } else if (g.wrapper == .plain and g.result == .ref and g.result.ref.toIndex() != null and callee.tag(g.result.ref.toIndex().?) == .block) {
+            const ty = try named.queryBinding(decl.decl, g.result.ref.toIndex().?, g.params, instance);
+            if (ty != .type_value) return error.UnsupportedSignature;
+            if (ty.type_value == .vector) {
+                named.vector_result = ty.type_value.vector;
+                inline_only = true;
+                kind = if (s.evaluation.depth == 0 or ty.type_value.vector.indirect()) .inline_vector else .vector;
+            } else sig.result = try NamedParams.valueResult(ty.type_value);
         } else if (g.wrapper == .plain and g.result == .type_call) {
             const ty = named.computedType(decl.decl, g.result.type_call, instance) catch |err| {
                 if (err == error.BranchQuotaExceeded and s.diagnostic != null) {
@@ -80759,6 +80863,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             s.next_order = order;
             return .{ .type_value = ty };
         };
+        const projection = if (kind == .literal and s.query_depth == 0 and s.next_order == order + 1 and reached.items.len == 0)
+            try vectorProjection(decl, expansion.?)
+        else
+            null;
+        if (projection) |key| if (s.vector_projections.get(key)) |n| {
+            try s.chargeBranch(i);
+            s.next_order = order;
+            return .{ .literal = n };
+        };
         try s.recordExpansion(order, reached.items);
         if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
@@ -80828,6 +80941,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             decl.enclosing == null and slots == 0 and borrowsEnum(instance);
         storage.pending = .{
             .field_type_key = field_type_key,
+            .vector_projection = projection,
             .decl = decl,
             .info = expansion.?,
             .sig = sig,
@@ -81170,6 +81284,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.enum_factories = from.enum_factories;
     s.factory_enums = from.factory_enums;
     s.field_types = from.field_types;
+    s.vector_projections = from.vector_projections;
     s.values = from.values;
     s.arguments = from.arguments;
     s.blocks = from.blocks;
@@ -83605,7 +83720,7 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
     const p = &s.file.program;
     slot.* = blk: {
         if (ref.toIndex()) |i| switch (p.tag(i)) {
-            .call, .field_call => break :blk try s.infer(ref, 0, null),
+            .call, .field_call, .block => break :blk try s.infer(ref, 0, null),
             .ptr_type => {
                 const ptr = p.data(i).ptr_type;
                 const child = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
@@ -86000,6 +86115,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return switch (a.elem) {
                 .scalar => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
+                .vector => |v| .{ .type_value = .{ .vector = v } },
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
                 .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
