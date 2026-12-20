@@ -28413,6 +28413,13 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 }
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
                 if (try ptr.recordToManyPointer(s, source)) |value| return value;
+                if (s.caller.enclosing) |scope| if (scope.factory) |factory| {
+                    var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
+                    if (try factory.pointerAlias(p, try p.typeOperand(ptr.dest), &params, .result)) |alias| {
+                        if (alias == .single and alias.single.child == .scalar)
+                            return ptr.single(s, ref, source, alias.single.typeValue());
+                    }
+                };
                 if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
                     // Literal views keep their comptime storage across the cast.
                     if (source != .literal_view and (ty.passing == .writable or ty.passing == .read_only) and Program.generic.comptimeOnly(p.zir, ty.elem)) {

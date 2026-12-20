@@ -6376,7 +6376,7 @@ pub const Factory = struct {
         return if (alias == .slice) alias.slice else null;
     }
 
-    fn pointerAlias(f: *const Factory, p: *const Program, ref: Inst.Ref, resolver: anytype, comptime use: enum { slice, fallible }) !?Result {
+    pub fn pointerAlias(f: *const Factory, p: *const Program, ref: Inst.Ref, resolver: anytype, comptime use: enum { slice, result }) !?Result {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const idx = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(idx);
@@ -6421,7 +6421,7 @@ pub const Factory = struct {
             try resolver.sema.aliasAlignment(resolver.file, f, decl, last)
         else
             return error.UnsupportedSignature;
-        if (use == .fallible and ptr.size == .one) {
+        if (use == .result and ptr.size == .one) {
             var alias = try f.capturedPointerType(p, child, .{ .elem = ptr.child, .passing = ptr.passing() }, resolver);
             if (alias != .single) return error.UnsupportedSignature;
             alias.single.alignment = alignment;
@@ -10212,7 +10212,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 else => return error.UnsupportedSignature,
             }
         };
-        if (context) |c| if (try c.factory.pointerAlias(p, ty.payload, resolver, .fallible)) |alias| {
+        if (context) |c| if (try c.factory.pointerAlias(p, ty.payload, resolver, .result)) |alias| {
             break :blk switch (alias) {
                 .slice => |slice| .{ .error_slice = .{ .payload = slice, .errors = set } },
                 .single => |single| .{ .error_single = .{ .payload = single, .errors = set } },

@@ -9031,6 +9031,33 @@ test "fallible factory method returns an aligned pointer alias" {
     try tests.checkSource(&s, aligned_factory ++ ".pair" ++ tail, "start", 8);
 }
 
+test "a factory pointer alias supplies the cast target without relaxing alignment or const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const Ptr = *align(8) T;
+        \\        fn get(raw: *
+    ;
+    const cast = "anyopaque) error{Bad}!Ptr { const ptr: Ptr = @ptrCast(";
+    const tail =
+        \\);
+        \\            return ptr;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 align(8) = 42;
+        \\    const p = View(u32).get(&n) catch return 1;
+        \\    return p.*;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ cast ++ "@alignCast(raw)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ cast ++ "raw" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ cast ++ "@alignCast(raw)" ++ tail, "start"));
+}
+
 test "fallible factory method returns an aligned array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
