@@ -5535,6 +5535,32 @@ test "a queue method returns the byte count of its captured union slice" {
     , "start", 24);
 }
 
+test "a captured local union with error payloads returns through an optional method" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Io = struct { pub const Cancelable = error{Canceled}; };
+        \\fn Select(U: type) type {
+        \\    return struct {
+        \\        closed: bool,
+        \\        fn cancel(s: *@This()) ?U {
+        \\            if (s.closed) return null;
+        \\            return .{ .foo = true };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const U = union(enum) { foo: bool, bar: Io.Cancelable!void, baz: error{Ignored}!u8 };
+        \\    var s: Select(U) = .{ .closed = false };
+        \\    defer _ = s.cancel();
+        \\    const item = s.cancel() orelse return 1;
+        \\    s.closed = true;
+        \\    if (s.cancel() != null) return 2;
+        \\    return if (item.foo) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "a queue method returns a captured local tagged union or a named error" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -1071,6 +1071,10 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
         variant.* = .{ .name = field.name, .ty = field.payload };
         if (@TypeOf(resolver) != @TypeOf(null) and field.payload.toIndex() != null and try pointer.decode(&p.zir, field.payload) == null) {
             const idx = field.payload.toIndex().?;
+            if (p.tag(idx) == .error_union_type) {
+                try resolver.errorPayload(variant);
+                continue;
+            }
             if (resolver.specialization != null and p.tag(idx) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(idx).un_node.operand)) |ptr| {
                     if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;

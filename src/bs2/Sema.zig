@@ -21516,6 +21516,13 @@ pub const NamedParams = struct {
             return v.sema.unionPayloadType(v.file, owner, ref);
         }
 
+        pub fn errorPayload(v: Variants, variant: *Program.Record.Tagged.Variant) anyerror!void {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const scope = if (v.enclosing) |e| e.container() else null;
+            variant.layout_only = try PointerLayout.resultPayload(v.sema, v.file, scope, variant, &reached);
+            try v.sema.visit(reached.items);
+        }
+
         pub fn variantType(v: Variants, arena: Allocator, owner: Inst.Index, ref: Inst.Ref) anyerror!Program.Record.FieldType {
             const p = &v.file.program;
             if (v.slice_element and v.file == v.sema.file) {
