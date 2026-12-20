@@ -1482,6 +1482,40 @@ test "a byte cursor past a padded header returns writable generic records" {
     , "start", 59);
 }
 
+test "incoming records with slice fields swap through bounded byte views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { items: []u32, mark: usize };
+        \\export fn start() usize {
+        \\    var x = [_]u32{ 3, 7 };
+        \\    var y = [_]u32{11};
+        \\    var a = R{ .items = &x, .mark = 13 };
+        \\    var b = R{ .items = &y, .mark = 17 };
+        \\    swap(R, &a, &b);
+        \\    if (a.mark != 17 or b.mark != 13 or a.items.len != 1 or b.items.len != 2) return 1;
+        \\    a.items[0] += 1;
+        \\    b.items[1] += 2;
+        \\    return y[0] * 10 + x[1];
+        \\}
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const left: []align(@alignOf(T)) u8 = @ptrCast(a);
+        \\    const right: []align(@alignOf(T)) u8 = @ptrCast(b);
+        \\    for (left, right) |*l, *r| {
+        \\        const tmp = l.*;
+        \\        l.* = r.*;
+        \\        r.* = tmp;
+        \\    }
+        \\}
+    , "start", 129);
+    const tail = "; b.mark = bytes.len; }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var copy = a.*; const bytes: []u8 = @ptrCast(&copy)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const p: *const T = a; const bytes: []u8 = @ptrCast(p)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const bytes: []u32 = @ptrCast(a)" ++ tail, "start"));
+}
+
 test "an incoming record with a context can expose its allocation as bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

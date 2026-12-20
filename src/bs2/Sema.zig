@@ -35829,10 +35829,9 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
             const addr = try FieldAddress.fromLocal(source);
             if (addr.is_volatile and !flags.volatile_cast) return error.TypeMismatch;
             if (addr.elem == .record and addr.elem.record.hasBorrow(.any)) {
-                // An external allocation can be passed back as bytes. Never
-                // erase the provenance of a local record or its descriptors.
-                if (source != .record or addr.local or addr.borrows_local or s.evaluation.depth != 0 or
-                    !mode.isMany() or !elem.same(.byte)) return error.TypeMismatch;
+                // A byte slice bounds the same external storage as a many
+                // pointer. Neither may hide a local record or its descriptors.
+                if (source != .record or addr.local or addr.borrows_local or s.evaluation.depth != 0 or !elem.same(.byte)) return error.TypeMismatch;
             }
             if (addr.elem == .union_storage) {
                 if (!mode.isSlice() or !elem.same(.byte) or s.evaluation.depth != 0) return error.UnsupportedExpression;
