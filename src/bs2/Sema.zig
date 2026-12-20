@@ -46724,8 +46724,8 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
         if (seq.local_storage) return error.UnsupportedBody;
         if (operand != .null_value and !empty_literal and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
     } else if (slot.ownership != .owned and !same_table and !empty_literal and !s.isDataAddress(seq.ptr)) {
-        if (seq.local_storage) return error.UnsupportedBody;
         if (slot.ownership == .returned) {
+            if (seq.local_storage) return error.UnsupportedBody;
             // A returned address carries no table identity across the call.
             switch (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody)) {
                 .param, .@"try" => {},
@@ -46740,18 +46740,22 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             if (s.evaluation.depth != 0) {
                 // Expanded calls share the interpreter frame. Only its own
                 // allocations are private; freezing checks any escaping strings.
-                if (s.inline_parent == null or origin != .alloc) return error.UnsupportedBody;
+                if (seq.local_storage or s.inline_parent == null or origin != .alloc) return error.UnsupportedBody;
             } else switch (origin) {
                 // A table returned directly, through a result slot or by an
                 // inlined branch can publish its children to another frame.
                 .call, .load, .merge => {
                     if (slot.local_storage) return error.UnsupportedBody;
-                    if (seq.table != null and origin != .load) return error.UnsupportedBody;
+                    if (seq.table != null and (origin != .load or seq.local_storage)) return error.UnsupportedBody;
+                    // A call can take a local address and return unrelated
+                    // storage. Check the actual store against the resolved
+                    // call graph before letting the slice leave this frame.
+                    if (seq.local_storage) try s.requireFrameCheck();
                     s.retention.stores_descriptor = true;
                 },
                 // Require the caller to supply private storage at this ABI slot.
                 .parameter => |index| {
-                    if (s.inline_depth != 0) return error.UnsupportedBody;
+                    if (seq.local_storage or s.inline_depth != 0) return error.UnsupportedBody;
                     if (s.retention.scratch_output) |other| if (other.slot != index) return error.UnsupportedBody;
                     s.retention.scratch_output = .{ .slot = index, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
                 },

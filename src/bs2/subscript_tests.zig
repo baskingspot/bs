@@ -5734,6 +5734,40 @@ test "an inline store to a returned table publishes its slice" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf: [3]u8 = undefined; buf[0] = bytes[0]; view(rows)[0] = &buf;" ++ tail, "start"));
 }
 
+test "a returned pointer stored through a table alias cannot publish its local input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var bytes = [_]u8{ 17, 40, 9 };
+        \\const State = struct { buf: [3]u8 };
+        \\fn get(ctx: *anyopaque, n: usize) ?[*]u8 {
+        \\    const state: *State = @ptrCast(@alignCast(ctx));
+        \\    if (state.buf[0] == n) return null;
+        \\    return &
+    ;
+    const tail =
+        \\;
+        \\}
+        \\fn view(rows: [][]u8) [][]u8 { return rows[1..]; }
+        \\fn put(rows: [][]u8, n: usize) void {
+        \\    var state = State{ .buf = .{ 5, 6, 7 } };
+        \\    const slot = &view(rows)[0];
+        \\    const ptr = get(&state, n) orelse return;
+        \\    slot.* = ptr[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var rows: [2][]u8 = undefined;
+        \\    put(&rows, 2);
+        \\    return rows[1][1] + rows[1].len;
+        \\}
+    ;
+    const good = head ++ "bytes" ++ tail;
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expect(s.committed.?.units.get("root.zig:put").?.retention.stores_descriptor);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.buf" ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "returned nested slices alias the caller's descriptors across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
