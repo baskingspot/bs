@@ -2342,6 +2342,8 @@ pub const Retention = struct {
     linux_body: linux_calls.Body,
     require_wait: ?linux_calls.Requirement,
     joined: ?linux_calls.Joined = null,
+    future: ?call_borrow.Frame.Future = null,
+    group: ?call_borrow.Frame.Future = null,
     outputs: []const call_borrow.Output = &.{},
     scratch_output: ?struct { slot: u8, site: Location } = null,
     packed_link: ?struct { site: Location, shift: u8 } = null,
@@ -2522,7 +2524,7 @@ pub const Binding = struct {
     call_ref: ?ir.Ref = null,
     try_split: ?ir.Ref = null,
     catch_split: ?ir.Ref = null,
-    stderr_loan: ?call_borrow.Frame.StderrLoan = null,
+    stderr_loan: ?call_borrow.Frame.Scope = null,
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
@@ -2761,6 +2763,8 @@ in_loop: bool,
 loop_address: ?struct { block: usize, site: Location } = null,
 status_read: ?linux_calls.Read,
 spawn_loan: ?linux_calls.Joined.Spawn = null,
+async_loan: ?call_borrow.Frame.Future.Launch = null,
+group_loan: ?call_borrow.Frame.Future.Launch = null,
 external_fields: std.ArrayList(struct { projection: call_borrow.Projection, site: Location }),
 snapshot_loop: bool,
 type_result: bool,
@@ -68552,6 +68556,8 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     s.retention.linux_body = linux_calls.classify(f, s.bindings.items);
     if (s.spawn_loan) |spawn| s.retention.joined = spawn.prove(f, s.bindings.items, s.retention.loan_roots.items);
+    if (s.async_loan) |launch| s.retention.future = try launch.prove(s.arena, f, s.bindings.items);
+    if (s.group_loan) |launch| s.retention.group = try launch.prove(s.arena, f, s.bindings.items);
     s.retention.arithmetic_only = call_borrow.arithmeticOnly(f);
     if (s.status_read) |read| {
         if (s.retention.joined != null and s.retention.joined.?.initializes(f, s.bindings.items, read)) {
@@ -83746,6 +83752,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         return failure;
     };
+    if (s.query_depth == 0 and s.evaluation.depth == 0 and frame.words().len != 0 and std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:Group:async")) {
+        s.group_loan = .{ .slot = frame.inputs[0], .start = body_start, .end = s.values.items.len, .group = true };
+    }
     if (budget) |saved| s.evaluation.budget.restore(saved);
     // Nested folds spend branches during expansion. Transfer that cost to
     // the call's executed path unless the fold changed the quota itself.
@@ -83977,6 +83986,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const slot = expanded.emitted.result_ptr orelse return error.UnsupportedBody;
                 if (s.values.items[slot].kind != .alloc) return error.UnsupportedBody;
                 if (std.mem.eql(u8, pending.decl.symbol, "std:Thread.zig:spawn")) s.spawn_loan = .{ .slot = slot, .status = expanded.emitted.value };
+                if (std.mem.eql(u8, pending.decl.symbol, "std:Io.zig:async") and sig.result == .record) {
+                    s.async_loan = .{ .slot = slot, .start = body_start, .end = s.values.items.len };
+                }
                 if (sig.result == .error_slice) {
                     if (!result_borrow.local or checked_storage) return error.UnsupportedBody;
                     try s.lendStorage(.{ .expanded_slice = slot });
@@ -88303,6 +88315,8 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.loop_address = from.loop_address;
     s.status_read = from.status_read;
     s.spawn_loan = from.spawn_loan;
+    s.async_loan = from.async_loan;
+    s.group_loan = from.group_loan;
     s.external_fields = from.external_fields;
     s.retention = from.retention;
     s.message_call = from.message_call;

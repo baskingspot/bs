@@ -257,15 +257,107 @@ pub fn clone(f: Frame, a: Allocator) !*const Frame {
     return body;
 }
 
-pub const StderrLoan = struct {
+// The pinned Io.async expansion passes its tuple and result separately.
+// Group.async passes the group instead of a result, and may run in a loop.
+// Retain only binding and value indices. Session checks the actual dispatch
+// targets again before substituting the task for the scheduler call.
+pub const Future = struct {
+    producer: Ref,
+    entry: u32,
+    slot: Ref,
+    completions: u32,
+    group: bool,
+
+    pub const Launch = struct {
+        slot: Ref,
+        start: usize,
+        end: usize,
+        group: bool = false,
+
+        pub fn prove(l: Launch, scratch: Allocator, f: ir.Function, bindings: anytype) !?Future {
+            if (l.end > f.values.len or l.slot >= l.end or f.values[l.slot].kind != .alloc) return null;
+            // A pre-existing result slot might already have aliases.
+            if (!l.group and l.slot + 1 < l.start) return null;
+            const producer: Ref = for (f.values[l.start..l.end], l.start..) |v, i| {
+                if (v.kind == .call) break @intCast(i);
+            } else return null;
+            const method = borrow.Handles.methodCall(f, producer) orelse return null;
+            const offset: u32 = if (l.group) @offsetOf(std.Io.VTable, "groupAsync") else @offsetOf(std.Io.VTable, "async");
+            if (method.offset != offset or f.values[method.handle].kind != .parameter) return null;
+            const call = f.values[producer].kind.call;
+            if (call.len != @as(u8, if (l.group) 6 else 8)) return null;
+            const entry = f.values[f.arguments[call.start + call.len - 1]].kind;
+            if (entry != .data) return null;
+            const block: Ref = for (f.blocks, 0..) |b, i| {
+                if (producer < b.end) {
+                    if (b.end < l.end) return null;
+                    break @intCast(i);
+                }
+            } else return null;
+
+            // No handle copy, overwrite, projection or alias is allowed after
+            // the expansion. Only completion may receive the private slot.
+            const after = if (l.group) init: {
+                if (f.arguments[call.start + 1] != l.slot or l.slot + 5 > producer or f.values[f.arguments[call.start + 2]].kind != .alloc) return null;
+                for (0..2) |i| {
+                    const v = f.values[l.slot + 2 + 2 * i];
+                    if (v.kind != .store or v.kind.store.ptr != l.slot or v.kind.store.offset != 8 * i or v.width != .qword) return null;
+                    if (v.kind.store.value != l.slot + 1 + 2 * i) return null;
+                    const zero = f.values[v.kind.store.value].kind;
+                    if (zero != .constant or zero.constant != 0) return null;
+                }
+                break :init l.slot + 5;
+            } else l.end;
+            var completions: u32 = 0;
+            for (f.values[after..]) |v| switch (v.kind) {
+                .alloc, .data, .constant, .merge, .loop_param, .trace_save => {},
+                .load => |a| if (a.ptr == l.slot) return null,
+                .store => |a| if (a.ptr == l.slot or a.value == l.slot) return null,
+                .binary => |a| if (a.lhs == l.slot or a.rhs == l.slot) return null,
+                .copy_bytes => |a| if (a.src == l.slot or a.dst == l.slot) return null,
+                .narrow => |a| if (a.operand == l.slot) return null,
+                .shift => |a| if (a.operand == l.slot or a.count == l.slot) return null,
+                .trace_restore, .trace_push, .widen, .copy => |a| if (a == l.slot) return null,
+                .call => |c| {
+                    if (c.target == l.slot or c.abi.extended_result != null) return null;
+                    if (c.len == 0 or f.arguments[c.start] != l.slot) continue;
+                    if (c.target != null or c.len != 2 or f.arguments[c.start + 1] != method.handle) return null;
+                    completions += 1;
+                },
+                else => return null,
+            };
+            if (completions == 0 or std.mem.countScalar(Ref, f.arguments, l.slot) != completions + @as(usize, @intFromBool(l.group))) return null;
+            for (f.blocks) |b| switch (b.exit) {
+                // Repeating a group submission is fine, reinitializing its
+                // token before completing the previous tasks is not.
+                .repeat => |r| if (l.group and b.end > producer and f.blocks[r.target - 1].end <= l.slot) return null,
+                .jump => |j| if (j.len == 1 and j.value == l.slot) return null,
+                .ret => |r| if (r == l.slot) return null,
+                .branch => |br| if (br.lhs == l.slot or br.rhs == l.slot) return null,
+                else => {},
+            };
+            const scope: Scope = .{
+                .success = block,
+                .after = @intCast(l.end - 1),
+                .receiver = l.slot,
+                .kind = if (l.group) .group else .future,
+            };
+            if (!try scope.released(scratch, f, bindings)) return null;
+            return .{ .producer = producer, .entry = entry.data, .slot = l.slot, .completions = completions, .group = l.group };
+        }
+    };
+};
+
+pub const Scope = struct {
     receiver: ?Ref,
     success: Ref,
     after: ?Ref = null,
+    kind: enum { stderr, future, group } = .stderr,
 
     // An inline return runs its defers before carrying a flag through the
     // loop header. The post-loop test cannot take the return arm on normal
     // exhaustion unless some live transfer supplied a nonzero flag.
-    fn returnTest(scope: StderrLoan, f: ir.Function, exit: Ref) ?ir.Branch {
+    fn returnTest(scope: Scope, f: ir.Function, exit: Ref) ?ir.Branch {
         const end = f.blocks[exit].exit;
         if (end != .branch) return null;
         const b = end.branch;
@@ -277,14 +369,14 @@ pub const StderrLoan = struct {
 
     // Follow the actual success edge through loops, early returns and lowered
     // defers. An exit reachable without releasing this receiver defeats the loan.
-    pub fn released(scope: StderrLoan, scratch: Allocator, f: ir.Function, bindings: anytype) !bool {
+    pub fn released(scope: Scope, scratch: Allocator, f: ir.Function, bindings: anytype) !bool {
         const seen = try scratch.alloc(bool, f.blocks.len);
         @memset(seen, false);
         var work: std.ArrayList(Ref) = .empty;
         try work.append(scratch, scope.success);
         next: while (work.pop()) |i| {
             if (seen[i]) {
-                if (scope.after != null and i == scope.success) return false;
+                if (scope.kind != .group and scope.after != null and i == scope.success) return false;
                 continue;
             }
             seen[i] = true;
@@ -292,6 +384,11 @@ pub const StderrLoan = struct {
             const start = if (i == scope.success and scope.after != null) scope.after.? + 1 else if (i == 0) 0 else f.blocks[i - 1].end;
             for (f.values[start..block.end], start..) |v, ref| {
                 if (v.kind != .call or v.kind.call.target != null) continue;
+                if (scope.kind != .stderr) {
+                    const c = v.kind.call;
+                    if (c.len == 2 and f.arguments[c.start] == scope.receiver) continue :next;
+                    continue;
+                }
                 const b = &bindings[borrow.bindingIndex(bindings, @intCast(ref)) orelse return false];
                 if (b.stderr_loan != null or std.mem.eql(u8, b.decl.symbol, "std:debug.zig:lockStderr")) return false;
                 const c = v.kind.call;
@@ -579,7 +676,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                     const symbol = bindings[b].decl.symbol;
                     if (std.mem.eql(u8, symbol, "std:Io.zig:LockedStderr:clear")) break :check .clear;
                     if (c.len != 3 or !std.mem.eql(u8, symbol, "std:debug.zig:lockStderr")) break :check .none;
-                    const scope: StderrLoan = .{ .receiver = null, .success = @intCast(bi), .after = i };
+                    const scope: Scope = .{ .receiver = null, .success = @intCast(bi), .after = i };
                     break :check if (try scope.released(scratch, f, bindings)) .debug else .none;
                 };
                 try calls.append(scratch, .{
@@ -999,6 +1096,7 @@ pub const Node = struct {
     allocator_factory: enum { none, arena, buffer_first } = .none,
     library: bool,
     loan_roots: []const Loan = &.{},
+    group_context: ?Ref = null,
     // An empty target list denotes an unresolved call, not a no-op.
     targets: []const []const usize,
 
@@ -1919,6 +2017,11 @@ const Scan = struct {
                 }
             }
             if (!s.progress) {
+                // A group can span several loop iterations. A copy of a
+                // loop-local address could outlive that iteration's slot.
+                if (node.group_context) |ctx| for (s.memory[ctx].items) |entry| {
+                    if (entry.from.base >= local) return error.TooComplex;
+                };
                 // A non-inline expansion ends before its caller does. A stack
                 // address in its result escapes even if the caller discards it.
                 for (node.loan_roots) |root| switch (root) {
