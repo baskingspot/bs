@@ -5085,7 +5085,9 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
         \\        size: T = 42,
         \\        fn read(self: @This()) T {
         \\            if (self.items == null) return self.size;
-        \\            return if (@intFromPtr(self.items.? + 2) != 0) 1 else 2;
+        \\            var it = self.items.? + 2;
+        \\            it += 1;
+        \\            return @intCast(@intFromPtr(it) - @intFromPtr(self.items.?));
         \\        }
         \\    };
         \\}
@@ -5112,6 +5114,29 @@ test "an allocation header pointer keeps the factory member's captures" {
         \\    };
         \\}
         \\export fn start() u8 { const t: Table(u8) = .{}; return @intCast(t.read()); }
+    , "start", 42);
+}
+
+test "a packed member method uses integer aliases from both lexical scopes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Hash = u64;
+        \\        const Entry = packed struct {
+        \\            const Bits = u7;
+        \\            key: Bits, used: u1,
+        \\            pub fn fingerprint(hash: Hash) Bits {
+        \\                const shift = @typeInfo(Hash).int.bits - @typeInfo(Bits).int.bits;
+        \\                return @truncate(hash >> shift);
+        \\            }
+        \\        };
+        \\        size: T = 0,
+        \\        fn read(self: @This(), hash: Hash) u8 { return self.size + Entry.fingerprint(hash); }
+        \\    };
+        \\}
+        \\export fn start() u8 { const t: Table(u8) = .{}; return t.read(0x5400000000000000); }
     , "start", 42);
 }
 

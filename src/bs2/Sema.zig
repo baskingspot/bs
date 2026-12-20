@@ -3809,6 +3809,10 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) anyerror!Local {
         };
     }
     const captured = namespace.captures(&p.zir, owner)[slot].unwrap();
+    if (captured == .decl_val and isPacked(p, owner.toRef())) {
+        const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        if (try params.capturedInteger(slot)) |ty| return .{ .type_value = ty };
+    }
     if (captured != .instruction) return error.UnsupportedCapture;
     const i = captured.instruction;
     const ref = i.toRef();
@@ -17549,6 +17553,10 @@ const NamedParams = struct {
         const p = &params.file.program;
         if (try params.nestedRecord(ref)) |record| return .{ .record = record };
         const sibling = try packedOrMember(p, e, ref);
+        if (e.source != null and sibling != null and isPacked(p, e.owner.toRef())) {
+            const alias = try p.nestedAlias(.local, p.zir.typeDecls(e.owner), p.zir.getDeclaration(sibling.?), params.sema.files.platform());
+            if (try integerAlias(p, alias)) |ty| return .{ .integer = try ty.integer() };
+        }
         if (sibling) |member| factory: {
             const decl = p.zir.getDeclaration(member);
             if (decl.kind != .@"const" or decl.type_body != null or e.source != null) break :factory;
@@ -17744,6 +17752,9 @@ const NamedParams = struct {
                 if (scope.parent) |parent| if (p.data(scope.owner).extended.opcode == .enum_decl and namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent), scope.owner, p.data(i).extended.small))
                     return .{ .enum_type = try params.selfEnum(scope) };
                 const capture = namespace.captures(&p.zir, scope.owner)[p.data(i).extended.small].unwrap();
+                if (capture == .decl_val and isPacked(p, scope.owner.toRef())) {
+                    if (try params.capturedInteger(p.data(i).extended.small)) |ty| return .{ .integer = try ty.integer() };
+                }
                 if (capture == .instruction and p.tag(capture.instruction) == .vector_type) {
                     const factory = scope.factory orelse return error.UnsupportedSignature;
                     const arg = try factory.capture(p, p.data(i).extended.small);
@@ -17945,6 +17956,21 @@ const NamedParams = struct {
         const child = try params.siblingContainer(owner, slot) orelse return null;
         if (params.file.program.data(child).extended.opcode != .struct_decl) return null;
         return child;
+    }
+
+    fn integerAlias(p: *const Program, decl: Program.Decl) !?Program.TypeValue {
+        const body = decl.value_body.?;
+        const ref = try p.result(body);
+        if (body.len != 1 and (body.len != 2 or body[0].toRef() != ref or p.tag(body[0]) != .int_type)) return null;
+        const ty = p.typeValue(ref);
+        _ = ty.integer() catch return null;
+        return ty;
+    }
+
+    fn capturedInteger(params: *const NamedParams, slot: u16) !?Program.TypeValue {
+        const e = params.enclosing orelse return null;
+        const decl = try params.siblingDecl(e.owner, slot) orelse return null;
+        return integerAlias(&params.file.program, decl);
     }
 
     fn siblingDecl(params: *const NamedParams, owner: Inst.Index, slot: u16) !?Program.Decl {
@@ -29518,6 +29544,8 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         if (ptr.is_c and ptr.alignment != null) return error.UnsupportedSignature;
         const passing: pointer.Passing = if (ptr.is_c)
             (if (ptr.writable) .mutable_c else .c)
+        else if (ptr.elem == .packed_record and ptr.sentinel == null)
+            try pointer.Passing.forMany(!ptr.writable, false).qualified(ptr.allow_zero)
         else
             (try ptr.info()).passing();
         const cursor = try s.newCursor(ptr.elem, passing, false);
