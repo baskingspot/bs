@@ -11,6 +11,31 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory result dimensions follow declared and specialized type options" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { Schema: type };
+        \\const Rows = struct { pub const width = 3; };
+        \\fn Grid(comptime n: usize) type { return struct { pub const width = n; }; }
+        \\const Wide = Grid(5);
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub fn read() !struct { bytes: [opts.Schema.width]u8 } {
+        \\            return .{ .bytes = @splat(9) };
+        \\        }
+        \\    };
+        \\}
+        \\const A = Page(.{ .Schema = Rows });
+        \\const B = Page(.{ .Schema = Wide });
+        \\export fn start() usize {
+        \\    const a = A.read() catch unreachable;
+        \\    const b = B.read() catch unreachable;
+        \\    return a.bytes.len * 10 + b.bytes.len;
+        \\}
+    , "start", 35);
+}
+
 test "factory array field calls another factory for its element type" {
     var s = Session.init(gpa);
     defer s.deinit();

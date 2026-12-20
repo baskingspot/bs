@@ -14720,8 +14720,25 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
-            const arg = try outer.capture(p, slot);
+            var arg = try outer.capture(p, slot);
             const name = p.zir.nullTerminatedString(field.field_name_start);
+            if (arg == .options) {
+                const option = if (first == selectors.len) name else selectors[first];
+                const value = for (arg.options.fields) |item| {
+                    if (std.mem.eql(u8, item.name, option)) break item.value;
+                } else return error.MissingMember;
+                if (first == selectors.len) return switch (value) {
+                    .boolean => |v| .{ .boolean = v },
+                    .integer => |v| .{ .integer = .{ .number = v.number, .ty = v.ty } },
+                    else => error.UnsupportedCapture,
+                };
+                first += 1;
+                arg = switch (value) {
+                    .declared => |d| .{ .inline_struct = .{ .declared = d } },
+                    .factory_type => |e| .{ .factory_type = e },
+                    else => return error.TypeMismatch,
+                };
+            }
             if (arg == .inline_struct or arg == .record_type or arg == .factory_type) {
                 const fields: Program.StructFields = switch (arg) {
                     .inline_struct => arg.inline_struct,
@@ -14750,16 +14767,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
                 }, walk, depth + 1);
                 return scalar;
             }
-            if (arg != .options or first != selectors.len) return error.UnsupportedCapture;
-            for (arg.options.fields) |item| {
-                if (!std.mem.eql(u8, item.name, name)) continue;
-                return switch (item.value) {
-                    .boolean => |v| .{ .boolean = v },
-                    .integer => |v| .{ .integer = .{ .number = v.number, .ty = v.ty } },
-                    else => error.UnsupportedCapture,
-                };
-            }
-            return error.MissingMember;
+            return error.UnsupportedCapture;
         }
     };
     const target = try s.nestedMember(file, i.toRef(), walk, depth) orelse return null;
