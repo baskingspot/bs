@@ -7,6 +7,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a flag written under an error capture guards later iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn token(x: u8) error{Bad}!u8 { if (x == 0) return error.Bad; return x; }
+        \\fn count(xs: []const u8) u8 {
+        \\    var reported = false;
+        \\    var n: u8 = 0;
+        \\    for (xs, 0..) |x, i| {
+        \\        if (token(x)) |y| {
+        \\            if (y == 2 and !reported) {
+        \\                reported = true;
+        \\                n += @intCast(i);
+        \\            }
+        \\        } else |err| switch (err) { error.Bad => {}, }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return count(&.{ 1, 0, 2, 2 }); }
+    , "start", 2);
+}
+
 test "a conditional slice arm runs stores and calls before the break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

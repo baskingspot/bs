@@ -1826,6 +1826,42 @@ test "fixed fields have no storage and writes must preserve their value" {
     try testing.expectError(error.RuntimeArgument, s.begin(head ++ init ++ "r.k = r.x; return r.x; }", "start"));
 }
 
+test "a reflected comptime field accepts only its default without touching storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { comptime k: f32 = 1.5, x: u8 };
+        \\export fn start() u8 {
+        \\    var r: R = .{ .x = 42 };
+        \\    const info = @typeInfo(R).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(f32)) |v| @field(&r, info.field_names[0]) =
+    ;
+    const tail = "; return r.x; }";
+    try tests.checkSource(&s, head ++ " v" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " v + 1" ++ tail, "start"));
+}
+
+test "a reflected nested slice field borrows the table and its rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { rows: []const []const u8 };
+        \\const Index = enum(u32) { root, _ };
+        \\fn set(out: anytype) void {
+        \\    if (@TypeOf(out.*) == Index) unreachable;
+    ;
+    const tail =
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    set(&@field(r, "rows"));
+        \\    return r.rows[1][0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "out.* = &.{ \"A\", \"B\" };" ++ tail, "start", 'B');
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var rows = [_][]const u8{ \"A\", \"B\" }; out.* = &rows;" ++ tail, "start"));
+}
+
 test "fixed aggregates compare in logical order including subfield writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

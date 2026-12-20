@@ -4852,10 +4852,17 @@ test "generic fallible results preserve zero-bit enum fields" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn make(T: type) error{Bad}!T { return .{ .tag = .only }; }
+        \\fn copy(T: type) error{Bad}!T {
+        \\    var value: T = undefined;
+        \\    value.tag = .only;
+        \\    return value;
+        \\}
         \\export fn start() u32 {
         \\    const R = struct { tag: enum { only } };
         \\    const v = make(R) catch return 1;
         \\    if (v.tag != .only) return 2;
+        \\    const w = copy(R) catch return 3;
+        \\    if (w.tag != .only) return 4;
         \\    return 42 + @sizeOf(R);
         \\}
     , "start", 42);

@@ -22243,7 +22243,7 @@ pub const NamedParams = struct {
             .inline_local => {
                 const value = params.inline_locals[i].*;
                 if (value == .union_type or value == .error_set or value == .optional_pointer_type or (value == .anonymous and value.anonymous.types_only) or
-                    (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .null_value)) or
+                    (p.tag(call.params[i]) == .param_comptime and (value == .optional or value == .optional_present or value == .optional_slice or value == .null_value)) or
                     (p.tag(call.params[i]) == .param_comptime and value == .record and value.record.frozen != null) or
                     (p.tag(call.params[i]) == .param_comptime and value == .enum_value and s.knownEnumTag(value) != null))
                     try child.locals.put(s.arena, call.params[i].toRef(), value);
@@ -47976,10 +47976,18 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         } };
         if (!member.fixed and member.ty == .slice) {
             const slice = member.ty.slice;
-            if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;
+            const child: @FieldType(Program.Element.Slice, "child") = switch (slice.elem) {
+                .scalar => |scalar| if (scalar == .integer) .{ .integer = scalar.integer } else return error.UnsupportedSignature,
+                .slice => |row| blk: {
+                    // The nested representation describes an ordinary []const T row.
+                    if (row.child != .integer or row.writable or row.optional or row.alignment != null or row.sentinel != null) return error.UnsupportedSignature;
+                    break :blk .{ .nested = row.child.integer };
+                },
+                else => return error.UnsupportedSignature,
+            };
             return .{ .descriptor = .{
                 .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
-                .child = .{ .child = .{ .integer = slice.elem.scalar.integer }, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment },
+                .child = .{ .child = child, .writable = slice.writable, .optional = slice.optional, .alignment = slice.alignment },
                 .alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, 8, member.alignment),
                 .writable = obj.record.writable(base),
                 .ownership = .field,
@@ -52988,6 +52996,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .void_value or field.ty == .type_fields or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
+        if (field.ty == .tag and field.ty.tag.ty.bits() == 0) continue;
         if (field.ty == .wide or field.ty == .extended or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
@@ -57649,10 +57658,22 @@ fn recordProjection(s: *Sema, ptr: Inst.Ref) !?struct { record: RecordValue, fie
 }
 
 fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record, field: Program.Record.Field } {
-    const proj = try s.recordProjection(ptr) orelse return null;
-    if (!proj.field.fixed) return null;
-    if (!proj.record.writable(proj.base)) return error.TypeMismatch;
-    return .{ .record = proj.record.ty, .field = proj.field };
+    const p = &s.file.program;
+    const i = ptr.toIndex() orelse return null;
+    const record, const base, const field = if (p.tag(i) == .field_ptr_named) blk: {
+        const named = try p.namedField(i);
+        const obj = s.addressLocal(named.object) orelse return null;
+        if (obj != .record) return null;
+        const name = try s.stringArgument(named.name.toRef(), 0);
+        const index = try obj.record.ty.fieldIndex(name);
+        break :blk .{ obj.record, referenceBase(p, named.object), obj.record.ty.fields[index] };
+    } else blk: {
+        const proj = try s.recordProjection(ptr) orelse return null;
+        break :blk .{ proj.record, proj.base, proj.field };
+    };
+    if (!field.fixed) return null;
+    if (!record.writable(base)) return error.TypeMismatch;
+    return .{ .record = record.ty, .field = field };
 }
 
 fn storeCapturedUnion(s: *Sema, ptr: ir.Ref, tagged: *const Program.Record.Tagged, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
@@ -69308,7 +69329,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         }
         if (left == .enum_type or right == .enum_type) {
             const peer = if (left == .enum_type) right else left;
-            if (peer == .type_value or peer == .struct_type or peer == .record_type) return .{ .known = op == .neq };
+            if (peer == .type_value or peer == .struct_type or peer == .record_type or peer == .reflected_pointer) return .{ .known = op == .neq };
         }
         if (left == .type_value or right == .type_value) {
             const ty = if (left == .type_value) left.type_value else right.type_value;
@@ -79144,7 +79165,13 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const ty = try s.files.bind(.scalar, s.arena, s.file, .init(.{ .import = "std" }, &.{ "lang", "Type" }), &imports, &path);
                 try s.visit(imports.items);
                 const bits = try PointerMethod.call(&ty.file.program, ty.decl, member, metadata);
-                const child = metadata.child orelse return .null_value;
+                const child = metadata.child orelse {
+                    if (info == .pointer_info and info.pointer_info.child == .pointer and info.pointer_info.child.pointer.size == .slice) {
+                        const slice = Program.Result.fromSlice(info.pointer_info.child.pointer).slice;
+                        return .{ .inline_optional = .{ .optional_slice = try s.optionalSliceValue(slice, .null_value, depth) } };
+                    }
+                    return .null_value;
+                };
                 if (child == .integer) return .{ .optional_int = .{ .ty = child.integer, .bits = bits } };
                 return .{ .optional_scalar = .{ .ty = try Program.Payload.fromScalar(child), .bits = bits } };
             }

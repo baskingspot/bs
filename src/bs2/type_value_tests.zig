@@ -4785,6 +4785,20 @@ test "pointer metadata method returns null for a pointer to a sentinel array" {
     try tests.checkFiles(&session, &files, "start", 1);
 }
 
+test "a nested slice sentinel passes as a comptime optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn Result(T: type, comptime end: ?T) type { return if (end == null) u8 else u16; }
+        \\fn check(T: type, comptime end: ?T) Result(T, end) { return 42; }
+        \\export fn start() u8 {
+        \\    const p = @typeInfo([]const []const u8).pointer;
+        \\    return check(p.child, p.sentinel());
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "pointer metadata method returns null for a reflected slice of unions" {
     var session = Session.init(gpa);
     defer session.deinit();
