@@ -13059,6 +13059,52 @@ test "anytype forwards a record array parameter by address" {
     , "start", 42);
 }
 
+test "anytype preserves the declaration and loans of a tagged union array through reflection" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types: Session.Source = .{ .path = "types.zig", .bytes =
+        \\pub const Value = union(enum) { number: u8, text: []const u8 };
+        \\pub const Other = union(enum) { number: u8, text: []const u8 };
+    };
+    const head =
+        \\const Value = @import("types.zig").Value;
+        \\const Other = @import("types.zig").Other;
+        \\fn read(v: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(v)).array;
+        \\    if (info.child != Value or info.child == Other or info.len != 2) return 1;
+        \\    return ptr(&v);
+        \\}
+        \\fn ptr(p: anytype) u8 {
+        \\    const Slice = []const Elem(@typeInfo(@TypeOf(p)).pointer.child);
+        \\    return consume(@as(Slice, p));
+        \\}
+        \\fn consume(p: anytype) u8 {
+        \\    if (@typeInfo(@TypeOf(p)).pointer.child != Value) return 2;
+        \\    return p[1].number + p[0].text[0];
+        \\}
+    ;
+    const init =
+        \\    var buf = [_]u8{17};
+        \\    const a = [_]Value{ .{ .text = &buf }, .{ .number = 22 } };
+        \\    buf[0] = 20;
+    ;
+    const root = head ++ "export fn start() u8 {" ++ init ++ "return read(a); }";
+    const good = root ++ "fn Elem(comptime T: type) type { switch (@typeInfo(T)) { .array => |a| return a.child, else => unreachable } }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = good }, types }, "start", 42);
+    const wrong = root ++ "fn Elem(comptime T: type) type { switch (@typeInfo(T)) { .array => return Other, else => unreachable } }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = wrong }, types }, "start"));
+    const escape =
+        \\const Value = @import("types.zig").Value;
+        \\fn leak(v: anytype) []const u8 { return v[0].text; }
+        \\fn escape() []const u8 {
+    ++ init ++
+        \\    return leak(a);
+        \\}
+        \\export fn start() u8 { return escape()[0]; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = escape }, types }, "start"));
+}
+
 test "a reflected record array element forms a slice type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

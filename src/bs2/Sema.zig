@@ -19814,7 +19814,7 @@ pub const NamedParams = struct {
         if (elem == .record and elem.record.hasBorrow(.any) and
             (value.sequence.writer != .none or !try value.sequence.knownArrayStores(s))) return error.UnsupportedBody;
         const snapshot = if (value.sequence.writer == .none) value else try s.arrayCopy(value.sequence);
-        if (elem == .address or elem == .optional_record_address or elem == .slice) try s.includeSequence(frame, arg, snapshot.sequence);
+        if (elem == .address or elem == .optional_record_address or elem == .slice or elem == .union_storage) try s.includeSequence(frame, arg, snapshot.sequence);
         return params.inlineLocal(index, snapshot);
     }
 
@@ -36967,8 +36967,8 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
             const result = try s.typeBinding(operand);
             if (result == .type_value) break :child result.type_value;
             const ty = s.nominalIdentity(result) orelse return error.TypeMismatch;
-            const decl = ty.structDeclaration() orelse return error.TypeMismatch;
-            break :child Program.TypeValue{ .tuple_record = .{ .file = decl.file.path, .inst = decl.inst, .layout = null } };
+            if (result != .union_type and ty.structDeclaration() == null) return error.TypeMismatch;
+            break :child Program.TypeValue{ .tuple_record = .{ .file = ty.file.path, .inst = ty.index, .layout = null } };
         };
         break :child try query.resolveType(operand, 0);
     };
@@ -37007,6 +37007,10 @@ fn aggregateChild(elem: Program.Element) !Program.TypeValue {
 fn aggregatePointerType(elem: Program.Element, size: pointer.Size, len: ?u32, attrs: pointer.Attributes) !Local {
     const ty = try aggregateChild(elem);
     const child: Program.TypeValue = if (len) |n| blk: {
+        if (elem == .union_storage and size == .one and attrs.is_const) {
+            const tagged = elem.union_storage.tagged.?;
+            if (!tagged.captured and tagged.factory == null) return .{ .inline_array_type = .{ .elem = elem, .len = n, .attrs = attrs } };
+        }
         if (elem != .record) return error.UnsupportedSignature;
         break :blk .{ .record_array = .{ .file = elem.record.file, .inst = elem.record.inst, .len = n } };
     } else ty;
@@ -37025,7 +37029,11 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
         const ty = NominalType.fromTuple(s.files, ptr.child).?;
         if (ty.isTaggedUnion()) {
             var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
-            break :blk try params.unionElementType(ty.file, ty.index);
+            const element = try params.unionElementType(ty.file, ty.index);
+            // Array views carry the byte slice's pointer loan as well as
+            // its length. Use that same layout when reflecting the view.
+            if (element.union_storage.tagged.?.read_only_bytes) break :blk try params.unionElement(ty.file, ty.index);
+            break :blk element;
         }
         break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
     } else if (ptr.child == .pointer) .{ .slice = try .fromInfo(ptr.child.pointer) } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
@@ -69537,6 +69545,7 @@ const InlineArrayType = struct {
         return switch (value.sequence.elem) {
             .optional_record_address => true,
             .record, .vector => value.arrayValue(),
+            .union_storage => |u| if (u.tagged) |t| value.sequence.writer == .none and !t.captured and t.factory == null else false,
             .row => |row| row.rows == null,
             .slice => |slice| value.arrayValue() and !slice.optional and slice.child == .integer,
             else => false,
@@ -83190,7 +83199,10 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             else => {},
         };
         if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
-        if (local == .union_type and local.union_type.bare) break :blk .{ .union_type = local.union_type };
+        if (local == .union_type) {
+            const u = local.union_type;
+            if (u.bare or (u.file != s.file and s.nominalIdentity(local) != null)) break :blk .{ .union_type = u };
+        }
         if (local == .union_type and local.union_type.file == s.file) {
             const u = local.union_type;
             if (u.reified()) break :blk .{ .union_type = u };
@@ -87054,6 +87066,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (ptr.child == .tuple_record) {
                     const r = ptr.child.tuple_record;
                     const file = s.files.by_path.get(r.file).?;
+                    if (file.program.data(r.inst).extended.opcode == .union_decl and namespace.captures(&file.program.zir, r.inst).len == 0)
+                        return s.taggedTypeBinding(file, r.inst);
                     if (file.program.isTupleDecl(r.inst)) {
                         if (file != s.file) return error.UnsupportedSignature;
                         return s.tupleDecl(r.inst, 0);
@@ -87116,6 +87130,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 .scalar => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
                 .vector => |v| .{ .type_value = .{ .vector = v } },
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
+                .union_storage => |u| try s.taggedTypeBinding(s.files.by_path.get(u.tagged.?.file).?, u.tagged.?.inst),
                 .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
                 .slice => |slice| .{ .type_value = .{ .pointer = try slice.info() } },
