@@ -5,6 +5,23 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested record queries its own specialized alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Row = struct {
+        \\            x: T,
+        \\            fn alignment() usize { return @alignOf(Row); }
+        \\        };
+        \\        fn run() usize { return Row.alignment(); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(u8).run() * 10 + Table(u64).run(); }
+    , "start", 18);
+}
+
 test "nested @This result follows its imported field layout across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11490,6 +11490,12 @@ const LayoutQuery = struct {
                     }
                 }
             };
+            if (q.file == q.sema.file) if (q.sema.caller.enclosing) |scope| if (i == scope.owner) {
+                if (scope.factory_parent) |parent| {
+                    var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = scope };
+                    if (try params.nestedFactoryRecord(parent.*, i)) |record| return q.recordLayout(record);
+                }
+            };
             if (q.file == q.sema.file and p.tag(i) == .decl_val)
                 if (try nestedSelf(q.sema, ref)) |ns| return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
             const sibling = q.sema.siblingType(i) catch |err| {
