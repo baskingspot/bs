@@ -1373,6 +1373,36 @@ test "word math moves operand contents across limbs without publishing storage o
     };
 }
 
+test "restoring an advanced cursor cannot expose a preceding pointer" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const advance = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 1, .pointer_check = .offset } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 0, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 6, .offset = 0 } } },
+    }, &.{}, 7);
+    for ([_]u32{ 8, 9, 24 }) |field| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 32, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = field, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .constant = 16 } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 3 } } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = 4 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 2 } } },
+        }, &.{ 5, 0 }, 7);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(advance, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(field == 8, actual[1].closed());
+    }
+}
+
 test "an indexed read through a tail slice cannot publish a preceding pointer" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -1428,7 +1428,17 @@ const Scan = struct {
             s.widenOffset(&old.from.third, from.third);
             s.widenOffset(&old.to.first, to.first);
             s.widenOffset(&old.to.offset, to.offset);
-            s.widenOffset(&old.from.offset, from.offset);
+            // A cursor advanced by an unsigned index can also be restored
+            // to its original position. Neither write moves it backwards.
+            if (old.from.offset != from.offset and
+                (old.from.offset.forwardOnly() or old.from.offset == .zero) and
+                (from.offset.forwardOnly() or from.offset == .zero))
+            {
+                if (old.from.offset != .forward) {
+                    old.from.offset = .forward;
+                    s.changed = true;
+                }
+            } else s.widenOffset(&old.from.offset, from.offset);
             return;
         }
         if (s.summary.effects.items.len == max_effects) return error.TooComplex;
