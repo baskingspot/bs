@@ -36682,17 +36682,29 @@ fn argumentFields(s: *Sema, call: Inst.Index, arg: Inst.Ref) !?[]const aggregate
 
 fn packedArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: PackedParam, depth: u32) !ir.Ref {
     const p = &s.file.program;
-    if (ty == .record) if (arg.toIndex()) |i| {
-        if (p.tag(i) == .bitcast and !s.locals.contains(arg)) {
+    const value = contextual: {
+        if (ty != .record or s.locals.contains(arg)) break :contextual try s.infer(arg, depth, null);
+        const i = arg.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(i) == .bitcast) {
             const cast = p.storeOperands(i);
             if (argumentType(p, call, cast.lhs)) return s.packedBitCast(ty.record, i, depth + 1);
         }
-    };
-    const literal = if (ty == .record) try s.argumentFields(call, arg) else null;
-    const value = if (literal) |fields| blk: {
         var walk: ScalarWalk = .{};
-        break :blk try s.packedLocal(ty.record, fields, null, &walk, depth, null);
-    } else try s.infer(arg, depth, null);
+        if (p.tag(i) == .decl_literal) {
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (argumentType(p, call, field.lhs)) {
+                const def = ty.record.def;
+                const owner = try fileContainerName(def.file, def.ref.toIndex().?);
+                const path: names.Path = .init(.{ .decl = owner }, &.{p.zir.nullTerminatedString(field.field_name_start)});
+                var origin: Files.Origin = .empty;
+                const bound = try s.files.bind(.scalar, s.arena, def.file, path, &walk.reached, &origin);
+                if (def.file != s.file and !bound.decl.is_pub) return error.PrivateFunction;
+                break :contextual try s.recordConstant(bound, &walk) orelse return error.TypeMismatch;
+            }
+        }
+        if (try s.argumentFields(call, arg)) |fields| break :contextual try s.packedLocal(ty.record, fields, null, &walk, depth, null);
+        break :contextual try s.infer(arg, depth, null);
+    };
     if (ty.intType().bits() > 64) return s.wordPointer(ty, value);
     if (value != .packed_value or ty != .record or !std.meta.eql(value.packed_value.ty.def, ty.record.def)) return error.TypeMismatch;
     return value.packed_value.ref;
@@ -37452,7 +37464,13 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
     const initial = if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
     else
-        try p.recordFields(.{ .record = record }, operand, fields, null);
+        p.recordFields(.{ .record = record }, operand, fields, null) catch |err| blk: {
+            if (err != error.ExpectedName or p.tag(i) != .struct_init) return err;
+            const literal = try aggregate.structInit(&p.zir, i, fields);
+            const actual = try s.literalElement(literal.ty);
+            if (actual != .record or !actual.record.sameType(record)) return error.TypeMismatch;
+            break :blk literal.fields;
+        };
     return .{ .local = try s.initRecord(ptr, offset, record, initial, stores, depth), .literal = initial };
 }
 

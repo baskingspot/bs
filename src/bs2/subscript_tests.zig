@@ -10,6 +10,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported extern record array literals initialize packed fields and defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 {
+        \\    const entries = [_]api.Entry{
+        \\        .{ .flags = .{ .size = .small, .active = false } },
+        \\        .{ .flags = .{ .size = .large, .active = true } },
+        \\    };
+        \\    return @as(u32, @bitCast(entries[1].flags)) + entries[0].extra;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Size = enum(u2) { small = 1, large = 2 };
+        \\const Flags = packed struct(u32) { size: Size, pad: u5 = 0, active: bool, rest: u24 = 0 };
+        \\pub const Entry = extern struct { flags: Flags, extra: u32 = 9 };
+        },
+    }, "start", 139);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 {
+        \\    const entries = [_]api.Entry{api.Other{ .n = 5 }};
+        \\    return entries[0].n;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Entry = extern struct { n: u32 }; pub const Other = extern struct { n: u32 };" },
+    }, "start"));
+}
+
 test "for diagnostics distinguish operands, discarded bodies and exhaustion" {
     var s = Session.init(gpa);
     defer s.deinit();

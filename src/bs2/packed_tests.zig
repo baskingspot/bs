@@ -8,6 +8,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed argument declaration literals follow the parameter namespace across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Mask = packed struct(u8) { bits: u8, pub const preset: Mask = @bitCast(@as(u8, ";
+    const tail = ")); }; pub fn read(mask: Mask) u8 { return mask.bits; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const api = @import(\"api.zig\"); export fn start() u8 { return api.read(.preset); }" },
+        .{ .path = "api.zig", .bytes = head ++ "41" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[1].bytes = head ++ "93" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 93);
+    files[1].bytes = "const Mask = packed struct(u8) { bits: u8, const preset: Mask = @bitCast(@as(u8, 93" ++ tail;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
 test "packed backing width points to the declaration even through a C parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
