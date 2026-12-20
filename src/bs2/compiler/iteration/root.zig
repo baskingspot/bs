@@ -155,7 +155,7 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var exhaustion: []const Inst.Index = &.{};
     if (syntax.ast.else_expr.unwrap()) |other| {
         fallback = valueFallback(tree, zir, other, loop, exit);
-        if (unroll and fallback == null and tree.nodeTag(ungroup(tree, other)) != .@"return" and !continuesOuter(tree, other)) return error.UnsupportedBody;
+        if (unroll and fallback == null and !z.voidBreak(exit, loop) and tree.nodeTag(ungroup(tree, other)) != .@"return" and !continuesOuter(tree, other)) return error.UnsupportedBody;
         exhaustion = no;
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
@@ -1280,8 +1280,10 @@ test "additional inputs and independent captures" {
     }
 }
 
-test "inline exhaustion remains unsupported" {
+test "inline exhaustion retains the statement arm" {
     var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = 0; inline for (xs) |x| { s += x; } else { s += 1; } return s; }");
     defer f.deinit();
-    try testing.expectError(error.UnsupportedBody, f.read());
+    const loop = try f.read();
+    try testing.expect(loop.fallback == null);
+    try testing.expect(loop.exhaustion.len > 1);
 }

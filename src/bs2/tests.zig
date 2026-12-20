@@ -4586,6 +4586,29 @@ test "inline ranges rebind captures and locals, carrying only outer effects" {
     }
 }
 
+test "inline for runs the else block only on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn match(n: usize) usize {
+        \\    var sum: usize = 0;
+        \\    inline for (0..3) |i| {
+        \\        sum += 1;
+        \\        if (n == i) break;
+        \\    } else {
+        \\        var extra: usize = 9;
+        \\        extra += 1;
+        \\        sum += extra;
+        \\        if (n == 4) return 20;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() usize {
+        \\    return match(0) + match(1) * 4 + match(3) + match(4);
+        \\}
+    , "start", 42);
+}
+
 test "inline ranges charge expanded back edges and require comptime continue" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

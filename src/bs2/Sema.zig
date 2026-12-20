@@ -55313,7 +55313,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         limit = try captures.prepare(s, inputs, syntax.?);
         if (captures.unroll) {
             if (field != null) return error.UnsupportedBody;
-            if (updates.exhaustion.len != 0 and value == null and (e.ends_break or handler == null or p.tree.nodeTag(handler.?) != .@"return")) return error.UnsupportedBody;
             const count = s.knownInt(.typed(usize_type, limit.?)) orelse return error.UnsupportedCondition;
             if (count != 0) try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
             return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures, .handler = handler }, value);
@@ -56319,13 +56318,29 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
         v.ref = try v.arm(s, updates.fallback orelse return error.UnsupportedExpression);
     } else if (range != null and updates.exhaustion.len != 0) {
         const last = updates.exhaustion[updates.exhaustion.len - 1];
-        if (!exitsFunction(s.file.program.tag(last))) return error.UnsupportedBody;
-        if (loop.pending.items.len == 0) {
-            try s.lowerReturn(last, result);
+        const handler = range.?.handler.?;
+        if (tree.nodeTag(handler) == .@"return") {
+            if (!exitsFunction(s.file.program.tag(last))) return error.UnsupportedBody;
+            if (loop.pending.items.len == 0) {
+                try s.lowerReturn(last, result);
+                return true;
+            }
+            try loop.terminate(s, last, result);
+            return false;
+        }
+        // Only the fallthrough path reaches the else block. Join earlier
+        // runtime breaks after its stores and cleanups have run.
+        const p = &s.file.program;
+        if (try p.exitTarget(last, .break_inline) != updates.block or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+        s.inline_loop = loop.parent;
+        s.trace_targets.on_transfer = outer_trace;
+        var buf: [2]Ast.Node.Index = undefined;
+        const stmts = tree.blockStatements(&buf, handler) orelse &.{handler};
+        if (try s.lowerStatements(stmts, updates.exhaustion, result, 1)) {
+            if (loop.pending.items.len != 0) return error.UnsupportedBody;
             return true;
         }
-        try loop.terminate(s, last, result);
-        return false;
+        s.variables.shrinkRetainingCapacity(outer);
     }
     try loop.finish(s);
     return false;
