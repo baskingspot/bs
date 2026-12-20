@@ -91,6 +91,80 @@ test "nested method constructs its packed factory through a captured self alias"
     , "start", 0x7f0001ca);
 }
 
+test "generic operands borrow anonymous comptime integer slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn diff(comptime T: type, a: []const T, b: []const T) T {
+        \\    if (a.ptr == b.ptr) return 0;
+        \\    return a[1] - b[0];
+        \\}
+        \\export fn probe() u8 { return comptime diff(comptime_int, &.{ 7, 38 }, &.{-3}); }
+    , "probe", 41);
+}
+
+test "generic operands take a wide integer address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u8 { return @truncate(p.* >> 64); }
+        \\fn pass(v: anytype) u8 { return read(&v); }
+        \\export fn probe() u8 {
+        \\    return pass(@as(u96, 0x200000000000000004)) + pass(@as(u200, 0x090000000000000003));
+        \\}
+    , "probe", 41);
+}
+
+test "generic operands compute an integer cast width from a call and a lower bound" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn widen(n: u16) u16 { return n + 2; }
+        \\fn width(v: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(v)).int;
+        \\    const x = @as(@Int(info.signedness, @max(8, widen(info.bits))), v);
+        \\    return @bitSizeOf(@TypeOf(x));
+        \\}
+        \\export fn probe() u8 { return width(@as(u3, 4)) + width(@as(i31, -1)); }
+    , "probe", 41);
+}
+
+test "generic operands cast to an optional sentinel pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: anytype) u16 {
+        \\    if (@TypeOf(p.?) != [*:5]u16) return 0;
+        \\    return p.?[1];
+        \\}
+        \\export fn probe() u16 {
+        \\    var a = [_]u16{ 7, 41, 5 };
+        \\    const ptr = @as(?[*:5]u16, @ptrCast(&a));
+        \\    return read(ptr);
+        \\}
+    , "probe", 41);
+}
+
+test "generic operands store exact byte counts from integer switch arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn put(comptime T: type, p: *[@divExact(@bitSizeOf(T), 8)]u8, v: T, swap: bool) void {
+        \\    p.* = switch (swap) { true => @bitCast(@byteSwap(v)), false => @bitCast(v) };
+        \\}
+        \\export fn probe() u8 {
+        \\    var z: [0]u8 = undefined;
+        \\    put(u0, &z, 0, true);
+        \\    var b: [16]u8 = @splat(3);
+        \\    put(u72, b[0..9], 0x110000000000000015, true);
+        \\    if (b[0] != 17 or b[8] != 21 or b[9] != 3) return 0;
+        \\    put(u24, b[0..3], 0x290102, false);
+        \\    if (b[0] != 2 or b[1] != 1 or b[3] != 0) return 0;
+        \\    return b[2];
+        \\}
+    , "probe", 41);
+}
+
 test "qualified factory child initializer resolves its own integer aliases" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

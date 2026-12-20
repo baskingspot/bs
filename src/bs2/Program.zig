@@ -4332,7 +4332,18 @@ pub const Result = union(enum) {
         child: Element,
         passing: pointer.Passing,
         alignment: ?std.mem.Alignment = null,
+        sentinel_bits: u64 = 0,
         nested: bool,
+
+        pub fn sentinel(ty: OptionalSingle) ?u64 {
+            return if (ty.passing.terminated()) ty.sentinel_bits else null;
+        }
+
+        pub fn manyInfo(ty: OptionalSingle) !pointer.Info {
+            var info = try pointer.Info.fromPassing(ty.child.scalar.integer, ty.passing, ty.alignment);
+            info.sentinel = ty.sentinel();
+            return info;
+        }
 
         pub fn recordPointer(record: *const Record, mutable: bool) OptionalSingle {
             return .{ .child = .{ .record = record }, .passing = .forSingle(mutable, false), .nested = false };

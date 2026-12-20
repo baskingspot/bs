@@ -1263,16 +1263,22 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
                 switch (arg.tag) {
                     .decl_val, .decl_ref, .field_ptr, .dbg_stmt, .decl_literal, .int, .int_type => {},
                     .typeof_builtin, .type_info, .ref => if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature,
-                    .field_ptr_load, .bit_size_of, .add, .extended => {
+                    .field_ptr_load, .bit_size_of, .add, .extended, .min, .max, .call, .field_call => {
                         if (arg.tag == .extended) {
                             if (arg.data.extended.opcode == .std_lang_value) continue;
                             if (captureSlot(zir, item) == null) return error.UnsupportedSignature;
                         }
                         if (tags[@backingInt(last)] != .reify_int) return error.UnsupportedSignature;
                         const ty = zir.instructions.items(.data)[@backingInt(last)].pl_node;
-                        const width = zir.extraData(Inst.Bin, ty.payload_index).data.rhs;
+                        const args = zir.extraData(Inst.Bin, ty.payload_index).data;
+                        if (args.lhs == item.toRef() and arg.tag == .field_ptr_load) continue;
+                        const width = args.rhs;
                         if (width == item.toRef()) continue;
                         const sum = zir.instructions.get(@backingInt(width.toIndex() orelse return error.UnsupportedSignature));
+                        if (sum.tag == .min or sum.tag == .max) {
+                            const refs = zir.refSlice(sum.data.pl_node.payload_index, 2);
+                            if (refs[0] == item.toRef() or refs[1] == item.toRef()) continue;
+                        }
                         if (sum.tag != .add or arg.tag != .bit_size_of) return error.UnsupportedSignature;
                         const operands = zir.extraData(Inst.Bin, sum.data.pl_node.payload_index).data;
                         if (operands.lhs != item.toRef() and operands.rhs != item.toRef()) return error.UnsupportedSignature;
