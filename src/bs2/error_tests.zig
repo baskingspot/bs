@@ -13232,6 +13232,42 @@ test "file container comptime blocks allow qualified sibling error set aliases" 
     , "start", 41);
 }
 
+test "nested factory method merges error sets from a captured sibling" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const First = error{Empty};
+        \\const Second = error{Full};
+        \\fn Store(comptime limit: u8) type {
+        \\    return struct {
+        \\        pub const Row = struct {
+        \\            n: u8,
+        \\            pub fn make(n: u8) Row { return .{ .n = n }; }
+        \\            pub const CheckError = Check.OpenError || Check.ReadError;
+        \\            pub fn check(self: Row) CheckError!void {
+        \\                if (self.n == 0) return error.Empty;
+        \\                if (self.n > limit) return error.Full;
+        \\            }
+        \\        };
+        \\        pub const Check = struct {
+        \\            pub const OpenError = First;
+        \\            pub const ReadError = Second;
+        \\        };
+        \\    };
+        \\}
+        \\const Small = Store(5);
+        \\fn score(n: u8) u8 {
+        \\    const row = Small.Row.make(n);
+        \\    row.check() catch |err| return switch (err) { error.Empty => 10, error.Full => 30 };
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (score(0) != 10 or score(5) != 2 or score(6) != 30) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "factory methods resolve private sibling error set aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

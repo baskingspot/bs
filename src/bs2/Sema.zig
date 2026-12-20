@@ -21466,7 +21466,7 @@ pub const NamedParams = struct {
             break :blk try p.signatureMember(container, ref) orelse return null;
         };
         const s = params.sema;
-        var walk: SetWalk = .{ .sema = s };
+        var walk: SetWalk = .{ .sema = s, .params = params };
         var builder: Program.SetBuilder = .empty;
         builder.visit(p, p.zir.getDeclaration(member), container, &walk) catch |err| {
             // Parameter classification also probes aliases like Order.Item,
@@ -24864,6 +24864,7 @@ fn namedType(s: *Sema, owner: *const Files.File, target: Inst.Ref, call: ?*std.A
 
 const SetWalk = struct {
     sema: *Sema,
+    params: ?*const NamedParams = null,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
     fn path(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, fields: [][]const u8) !names.Path {
@@ -24942,6 +24943,25 @@ const SetWalk = struct {
             },
             else => return error.UnsupportedSignature,
         };
+    }
+
+    pub fn visitField(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, scope: ?names.Container, i: Inst.Index) !void {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (field.lhs.toIndex()) |lhs| if (Program.generic.captureSlot(p.zir, lhs)) |slot| {
+            // A nested method's error alias can select a sibling in the parent factory.
+            const params = w.params orelse return error.UnsupportedSignature;
+            const factory = params.enclosing.?.factory orelse return error.UnsupportedSignature;
+            if (p != &params.file.program or scope == null or scope.?.owner != factory.owner) return error.UnsupportedSignature;
+            const capture = namespace.captures(&p.zir, factory.owner)[slot].unwrap();
+            if (capture != .decl_ref) return error.UnsupportedSignature;
+            const parent = factory.parent orelse return error.UnsupportedSignature;
+            const name = p.zir.nullTerminatedString(capture.decl_ref);
+            const member = p.zir.nullTerminatedString(field.field_name_start);
+            if (std.mem.findScalar(u8, name, ':') != null or std.mem.findScalar(u8, member, ':') != null) return error.ExpectedName;
+            return w.visit(builder, p, .{ .owner = parent.owner, .scope = parent.scope }, .init(.{ .decl = name }, &.{member}));
+        };
+        var fields: [names.max_fields][]const u8 = undefined;
+        try w.visit(builder, p, scope, try names.read(&p.zir, i.toRef(), null, &fields));
     }
 
     pub fn visit(w: *SetWalk, builder: *Program.SetBuilder, p: *const Program, scope: ?names.Container, target: names.Path) !void {

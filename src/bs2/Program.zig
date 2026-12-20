@@ -4496,10 +4496,10 @@ pub const SetBuilder = struct {
                 }
             },
             .decl_ref, .field_ptr, .import, .ref => {},
+            .extended => if (generic.captureSlot(p.zir, i) == null) return error.UnsupportedSignature,
             .field_ptr_load => {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.QualifiedSet;
-                var fields: [names.max_fields][]const u8 = undefined;
-                try resolver.visit(b, p, scope, try names.read(&p.zir, i.toRef(), null, &fields));
+                try resolver.visitField(b, p, scope, i);
             },
             .merge_error_sets => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
