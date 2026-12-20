@@ -669,6 +669,16 @@ pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.In
             };
             if (member) |index| {
                 const decl = p.zir.getDeclaration(index);
+                // A qualified alias names a pointee in another namespace. Keep
+                // its path relative to the field's file for lookup and replay.
+                const body = try p.fieldBody(decl);
+                const ref = try p.result(body);
+                if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+                    try Files.checkAlias(p, body[0 .. body.len - 1], ref);
+                    const target = try names.read(&p.zir, ref, null, &fields);
+                    if (target.start == .decl and !p.decls.contains(target.start.decl)) return error.UnsupportedSignature;
+                    return .{ .record_pointer = .{ .target = try target.clone(arena), .writable = ptr.passing == .writable } };
+                };
                 const child = try p.opaqueDecl(decl) orelse try p.recordDecl(decl);
                 return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
             }

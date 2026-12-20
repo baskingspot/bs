@@ -111,6 +111,33 @@ test "indirect optional fields preserve the selected slot and its const child" {
     try testing.expectError(error.UnsupportedBody, s.compile(save ++ slot ++ publish, "start"));
 }
 
+test "optional result carries an aligned pointer through an outer import alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Outer = struct {
+        \\    const H = @import("data.zig").Header;
+        \\    const Inner = struct {
+        \\        const Message = struct { header: *align(4) H };
+        \\        fn get(h: *align(4) H, present: bool) ?Message {
+        \\            if (!present) return null;
+        \\            return .{ .header = h };
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u32 {
+        \\    var h = @import("data.zig").Header{ .n = 23, .x = 5 };
+        \\    if (Outer.Inner.get(&h, false) != null) return 1;
+        \\    const msg = Outer.Inner.get(&h, true) orelse return 2;
+        \\    return msg.header.n;
+        \\}
+    };
+    var data: Session.Source = .{ .path = "data.zig", .bytes = "pub const Header = extern struct { n: u32, x: u8 };" };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 23);
+    data.bytes = "pub const Header = extern struct { x: u32, n: u32 };";
+    try tests.checkFiles(&s, &.{ root, data }, "start", 23);
+}
+
 test "a reflected pointer field keeps its anonymous child and writable slot" {
     var s = Session.init(gpa);
     defer s.deinit();
