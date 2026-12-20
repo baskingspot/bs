@@ -2738,6 +2738,27 @@ test "a many byte pointer borrows incoming record elements without changing thei
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const items: [*]const Item = @ptrCast(@alignCast(p)); return items[1].count; }", "start"));
 }
 
+test "a many byte pointer can address records with mutable slices and scalar rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { bytes: []u8, unused: void, stack: [1][8]usize };
+        \\fn distance(bytes: [*]
+    ;
+    const tail =
+        \\u8, off: usize) usize {
+        \\    const ptr: [*]Item = @ptrCast(@alignCast(bytes + off));
+        \\    return @intFromPtr(ptr) - @intFromPtr(bytes);
+        \\}
+        \\export fn start() usize {
+        \\    var bytes: [256]u8 align(8) = undefined;
+        \\    return distance(&bytes, 32);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 32);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+}
+
 test "a nested receiver retains its alignment in a many-byte view" {
     const head =
         \\const Outer = struct {

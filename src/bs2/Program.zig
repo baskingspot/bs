@@ -2337,10 +2337,11 @@ pub const Record = struct {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
+            .void_value => if (use != .many) return false,
             .array => |a| switch (use) {
                 .read_only => return false,
                 .relocate => if (!a.elem.same(.byte)) return false,
-                .many => if (a.elem != .scalar) return false,
+                .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
             .tag, .packed_record => if (use != .relocate) return false,
             .optional_record => |child| if (use != .relocate or !child.scalarFields()) return false,
@@ -2367,7 +2368,7 @@ pub const Record = struct {
                 found = true;
             },
             .slice => |slice| {
-                if (slice.writable or !slice.elem.same(.byte)) return false;
+                if ((slice.writable and use != .many) or !slice.elem.same(.byte)) return false;
                 found = true;
             },
             .optional_storage => |opt| {
