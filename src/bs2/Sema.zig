@@ -20299,12 +20299,27 @@ const NamedParams = struct {
 
     // Nested copies propagate borrows through initRecord and hasBorrow. Reject
     // fields whose layout doesn't say what the copy might retain.
-    fn copyableChild(s: *Sema, record: *const Program.Record) !bool {
+    fn copyableResult(s: *Sema, record: *const Program.Record) anyerror!bool {
         for (record.fields, 0..) |field, index| switch (field.ty) {
             .scalar => |ty| if (ty == .optional_context) return false,
-            .optional, .tag, .optional_tag, .slice, .record_pointer => {},
+            .optional, .tag, .optional_tag, .slice, .record_pointer, .optional_context, .optional_error => {},
             .optional_storage => |opt| if (!opt.has_slice or (try PointerLayout.recordMember(s, record, index)).optional_child == null) return false,
-            .record => |child| if (!try copyableChild(s, child)) return false,
+            .record => |child| if (!try copyableResult(s, child)) return false,
+            // The caller needs the extent even for an error-only result.
+            // copyRecordFields checks the element before copying live storage.
+            .array_storage => {},
+            .array => |a| if (a.elem != .record and (a.elem != .scalar or a.elem.scalar != .integer)) return false,
+            // A copied result outlives its slot. Layout alone cannot rule
+            // out a borrow in an opaque variant or error payload.
+            .tagged => |t| for (t.variants, 0..) |_, i| {
+                switch (try s.variantType(t, i)) {
+                    .void_value, .tag => {},
+                    .scalar => |ty| if (ty == .optional_context) return false,
+                    .record => |r| if (r.hasBorrow(.any)) return false,
+                    .error_union => |eu| if (eu.integer == null and (eu.record orelse return false).hasBorrow(.any)) return false,
+                    else => return false,
+                }
+            },
             else => return false,
         };
         return true;
@@ -20397,27 +20412,7 @@ const NamedParams = struct {
             const s = params.sema;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const record = try params.siblingLayout(index, &reached) orelse return err;
-            for (record.fields) |field| switch (field.ty) {
-                .scalar => |ty| if (ty == .optional_context) return err,
-                .record => |nested| if (!try copyableChild(s, nested)) return err,
-                // The caller needs the extent even for an error-only result.
-                // copyRecordFields checks the element before copying live storage.
-                .array_storage => {},
-                .array => |a| if (a.elem != .record and (a.elem != .scalar or a.elem.scalar != .integer)) return err,
-                .optional, .tag, .optional_tag => {},
-                // A copied result outlives its slot. Layout alone cannot rule
-                // out a borrow in an opaque variant or error payload.
-                .tagged => |t| for (t.variants, 0..) |_, i| {
-                    switch (t.payload(i) catch return err) {
-                        .void_value, .tag => {},
-                        .scalar => |ty| if (ty == .optional_context) return err,
-                        .record => |r| if (r.hasBorrow(.any)) return err,
-                        .error_union => |eu| if (eu.integer == null and (eu.record orelse return err).hasBorrow(.any)) return err,
-                        else => return err,
-                    }
-                },
-                else => return err,
-            };
+            if (!try copyableResult(s, record)) return err;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return .{ .record = record };
         } orelse {

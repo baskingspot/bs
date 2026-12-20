@@ -6976,6 +6976,39 @@ test "a sibling parameter layout resolves qualified and optional enum fields" {
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "a sibling result copies an imported context and tagged address alongside a slice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Info = @import("info.zig").Info;
+        \\const Stream = struct {
+        \\    const Output = struct {
+        \\        info: Info,
+        \\        data: []u8,
+        \\        err: ?Error = null,
+        \\        const Error = error{Failed};
+        \\    };
+        \\    fn make(info: Info, data: []u8) Output {
+        \\        return .{ .info = info, .data = data };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 5, 9 };
+        \\    const result = Stream.make(.{ .context = null, .address = .{ .port = 33 } }, &bytes);
+        \\    if (result.info.context != null or result.err != null) return 1;
+        \\    return result.data[1] + result.info.address.port;
+        \\}
+        },
+        .{ .path = "info.zig", .bytes =
+        \\const Endpoint = struct { bytes: [4]u8, port: u16 };
+        \\const Address = union(enum) { port: u8, endpoint: Endpoint };
+        \\pub const Info = struct { context: ?*anyopaque, address: Address };
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
 test "a fallible sibling result copies a partially filled array of imported records" {
     var session = Session.init(gpa);
     defer session.deinit();
