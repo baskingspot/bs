@@ -2374,6 +2374,39 @@ test "reflected nested record and union addresses write through to their parent"
     , "start", 0x3412);
 }
 
+test "factory method signature follows chained captured namespaces across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const data =
+        \\const width = 2;
+        \\pub const Input = [width]u8;
+        \\pub const Output = struct { value:
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = struct { pub const data = @import("data.zig"); };
+        \\fn Reader(comptime Source: type) type {
+        \\    return struct {
+        \\        pub const T = Source;
+        \\        fn read(input: T.data.Input) T.data.Output {
+        \\            return .{ .value = input[1] };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const result = Reader(Table).read(.{ 3, 7 });
+        \\    return result.value + @sizeOf(@TypeOf(result));
+        \\}
+        },
+        .{ .path = "data.zig", .bytes = data ++ " u16 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 9);
+    files[1].bytes = data ++ " u32 };";
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[1].bytes = "const Input = [2]u8; pub const Output = struct { value: u32 };";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "factory method parameter uses a sibling alias computed from the captured type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

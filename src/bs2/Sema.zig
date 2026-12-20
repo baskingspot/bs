@@ -15071,6 +15071,21 @@ fn fieldCountOperand(p: *const Program, i: Inst.Index, comptime kind: []const u8
     unreachable;
 }
 
+// A captured record has a slot, not a lexical declaration path.
+fn factoryProjectionBase(p: *const Program, field: Inst.Field, selectors: [][]const u8) !struct { Inst.Ref, usize } {
+    var first = selectors.len;
+    var lhs = field.lhs;
+    while (lhs.toIndex()) |ptr| {
+        if (p.tag(ptr) != .field_ptr) break;
+        if (first == 0) return error.NameTooDeep;
+        const step = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
+        first -= 1;
+        selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
+        lhs = step.lhs;
+    }
+    return .{ lhs, first };
+}
+
 // In a returned struct, `const A = F(T)` closes over the outer factory's
 // argument. Resolve A.member with the inner factory's captures, not by name
 // in the file or by the shared ZIR owner alone.
@@ -15102,18 +15117,8 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
     }
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    // A captured record has a slot, not a lexical declaration path.
     var selectors: [names.max_fields - 1][]const u8 = undefined;
-    var first = selectors.len;
-    var lhs = field.lhs;
-    while (lhs.toIndex()) |ptr| {
-        if (p.tag(ptr) != .field_ptr) break;
-        if (first == 0) return error.NameTooDeep;
-        const step = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
-        first -= 1;
-        selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
-        lhs = step.lhs;
-    }
+    const lhs, var first = try factoryProjectionBase(p, field, &selectors);
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
         const alias = p.data(ptr).str_tok.get(p.zir);
         const index = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), alias) orelse return null;
@@ -21697,6 +21702,7 @@ pub const NamedParams = struct {
 
     pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, callback, field }) anyerror!?(if (role == .value) *const Program.Record else Program.Element) {
         const s = params.sema;
+        if (role == .value) if (try params.capturedSignature(ref)) |ty| return if (ty == .record) ty.record else null;
         if (role == .callback) if (ref.toIndex()) |i| {
             const tag = params.file.program.tag(i);
             if (tag == .call or tag == .field_call) {
@@ -22584,9 +22590,49 @@ pub const NamedParams = struct {
         return params.signatureTypeFor(ref, .result);
     }
 
+    fn capturedSignature(params: *NamedParams, ref: Inst.Ref) anyerror!?NamedType {
+        const scope = params.enclosing orelse return null;
+        const f = scope.factory orelse return null;
+        const p = &params.file.program;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .field_ptr_load) return null;
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        var selectors: [names.max_fields - 1][]const u8 = undefined;
+        const lhs, const first = try factoryProjectionBase(p, field, &selectors);
+        if (first == selectors.len) return null;
+        const ptr = lhs.toIndex() orelse return null;
+        const base = switch (p.tag(ptr)) {
+            .ref => p.data(ptr).un_tok.operand.toIndex() orelse return null,
+            .decl_ref => blk: {
+                const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), p.data(ptr).str_tok.get(p.zir)) orelse return null;
+                break :blk try Program.Factory.memberInitializer(p, idx) orelse return null;
+            },
+            else => return null,
+        };
+        const slot = Program.generic.captureSlot(p.zir, base) orelse return null;
+        const s = params.sema;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const name = p.zir.nullTerminatedString(field.field_name_start);
+        const member = try s.capturedTypeMember(params.file, try f.capture(p, slot), selectors[first..], name, &reached);
+        const enclosing: ?names.Container = if (member.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+        var origin: Files.Origin = .empty;
+        const ty = try s.files.memberType(s.arena, member.file, enclosing, .decl(name), &reached, &origin);
+        if (namespace.structIndex(&ty.file.program.zir, ty.ref)) |index| {
+            const record = try ty.file.program.recordType(index) orelse
+                try PointerLayout.valueRecord(s, ty.container(s.files, index), &reached) orelse return error.UnsupportedSignature;
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .record = record };
+        }
+        var path: std.ArrayList(Files.Namespace) = .empty;
+        const result = try s.resolvedType(member.file, .decl(name), params.call orelse &path, .{ .file = ty.file, .ref = ty.ref, .baseline = ty.baseline }, reached);
+        if (params.call == null) try s.visit(path.items);
+        return result;
+    }
+
     fn signatureTypeFor(params: *NamedParams, ref: Inst.Ref, use: SignatureUse) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
+        if (try params.capturedSignature(ref)) |ty| return ty;
         if (namespace.structIndex(&p.zir, ref)) |i| {
             if (!isPacked(p, ref)) return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
             var walk: ScalarWalk = .{};
