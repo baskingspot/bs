@@ -827,7 +827,11 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
     return error.NameTooDeep;
 }
 
-pub const BoundFactory = struct { file: *const File, value: Program.Factory };
+pub const BoundFactory = struct {
+    file: *const File,
+    value: Program.Factory,
+    member: ?struct { decl: Inst.Index, owner: Inst.Index } = null,
+};
 
 pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {
     const p = &caller.program;
@@ -840,6 +844,7 @@ pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, 
     var origin: Origin = .empty;
     const target = files.bind(.scalar, scratch, caller, path, reached, &origin) catch |err| switch (err) {
         error.MissingFile, error.OutOfMemory => return err,
+        error.ExpectedNamespace => return files.factoryMember(scratch, caller, path, reached),
         else => return null,
     };
     if (target.index == null or target.field != null or target.receiver != null) return null;
@@ -847,6 +852,22 @@ pub fn bindFactoryAlias(files: *Files, scratch: Allocator, caller: *const File, 
     if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
     const selected = try files.selectedBody(scratch, &target.file.program, decl.value_body orelse return null, reached);
     return files.bindFactory(scratch, target.file, selected, reached);
+}
+
+pub fn factoryMember(files: *Files, scratch: Allocator, caller: *const File, path: names.Path, reached: *std.ArrayList(Namespace)) !?BoundFactory {
+    if (path.start != .decl or path.fields.len != 1) return null;
+    const decl = caller.program.decls.get(path.start.decl) orelse return null;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    var bound = try files.bindFactory(scratch, caller, decl.value_body orelse return null, reached) orelse return null;
+    const p = &bound.file.program;
+    const f = &bound.value;
+    const index = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), path.fields[0]) orelse return null;
+    const child = p.zir.getDeclaration(index);
+    if (bound.file != caller and !child.is_pub) return error.PrivateFunction;
+    const owner = try Program.Factory.structDecl(p, child, .probe) orelse return null;
+    try caller.program.checkDecl(decl);
+    bound.member = .{ .decl = index, .owner = owner };
+    return bound;
 }
 
 pub fn bindFactory(files: *Files, scratch: Allocator, caller: *const File, body: []const Inst.Index, reached: *std.ArrayList(Namespace)) !?BoundFactory {

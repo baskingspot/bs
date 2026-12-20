@@ -11900,6 +11900,7 @@ const LayoutQuery = struct {
                 if (p.decls.get(try p.declName(ref))) |decl| {
                     if (aggregate.reifiedDeclaration(&p.zir, decl.value_body orelse &.{})) try q.sema.bindLocal(ref);
                 }
+                if (try q.sema.fileFactoryRecord(ref)) |record| return q.recordLayout(record);
             }
             if (try q.sema.errorSetType(ref) != null) return error_shape;
             if (try q.sema.findLocal(ref)) |local| {
@@ -15389,6 +15390,12 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (parent.source == null and parent.factory == null and !target.explicit_container and target.start == .decl and target.fields.len != 0 and
             try s.caller.lookup(target.start.decl) == .missing) walk.container = parent.container();
     };
+    if (target.start == .decl and target.fields.len == 1 and try s.caller.lookup(target.start.decl) == .file) {
+        if (try s.files.factoryMember(s.arena, s.file, target, &walk.reached)) |factory| {
+            try s.visit(walk.reached.items);
+            return .{ .factory = try s.boundFactoryScope(factory) };
+        }
+    }
     const bound = try s.bindConstant(s.file, target, &walk, expr);
     if (bound.decl.kind == .@"const" and !bound.file.program.isFunctionDecl(bound.decl)) try comptime_reference.check(s, bound.file, bound.decl);
     if (bound.file == s.file and bound.field == null and bound.receiver == null) if (bound.index) |index| {
@@ -15511,7 +15518,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.index != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and bound.decl.linkage == .normal) probe: {
             const result = (ref orelse break :probe).toIndex() orelse break :probe;
             switch (owner.tag(result)) {
-                .call, .block, .block_inline, .switch_block => {},
+                .call, .block, .block_inline, .switch_block, .field_ptr_load => {},
                 else => break :probe,
             }
             var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -15519,16 +15526,14 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 error.OutOfMemory, error.MissingFile => return err,
                 else => break :probe,
             };
-            const factory = s.files.bindFactory(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
+            const factory = s.files.bindFactoryAlias(s.arena, bound.file, selected, &reached) catch |err| switch (err) {
                 error.OutOfMemory, error.MissingFile => return err,
                 else => break :probe,
             } orelse break :probe;
             try owner.checkDecl(bound.decl);
             try s.visit(walk.reached.items);
             try s.visit(reached.items);
-            const scope = try s.arena.create(Program.Enclosing);
-            scope.* = try s.factoryAliasScope(factory.file, factory.value);
-            return .{ .factory = scope };
+            return .{ .factory = try s.boundFactoryScope(factory) };
         }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .func, .func_inferred, .func_fancy => if (owner.zir.getFnInfo(result).body.len != 0) {
@@ -18325,6 +18330,13 @@ fn factoryAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.
     return bound;
 }
 
+fn boundFactoryScope(s: *Sema, bound: Files.BoundFactory) anyerror!*Program.Enclosing {
+    const parent = try s.arena.create(Program.Enclosing);
+    parent.* = try s.factoryAliasScope(bound.file, bound.value);
+    const child = bound.member orelse return parent;
+    return s.armScope(parent, bound.file.program.zir.getDeclaration(child.decl), child.owner);
+}
+
 fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory) anyerror!Program.Enclosing {
     try checkFactoryArgs(factory.args);
     try s.checkFactoryCaptures(file, factory);
@@ -18338,6 +18350,7 @@ fn checkFactoryCaptures(s: *Sema, file: *const Files.File, factory: Program.Fact
     for (factory.args, factory.params, 0..) |arg, param, pos| {
         if (arg != .enum_arg and arg != .null_enum and arg != .function) continue;
         const p = &file.program;
+        if (arg == .function and p.tag(param) == .param_anytype_comptime) continue;
         const ref = try p.parameterType(param);
         if (arg == .function) {
             const func = try functionPrototype(p, ref) orelse return error.UnsupportedSignature;
@@ -19315,7 +19328,7 @@ const NamedParams = struct {
         };
     }
 
-    pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
+    pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field, self: *const Program.Record) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
         if (try pointer.decode(&p.zir, field.ty)) |ptr| {
             const body = field.type_body;
@@ -19384,6 +19397,7 @@ const NamedParams = struct {
         const elem: Program.Element = if (i != null and p.tag(i.?) == .optional_type) blk: {
             const ptr = try pointer.decode(&p.zir, p.data(i.?).un_node.operand) orelse return error.UnsupportedSignature;
             if (ptr.passing != .writable) return error.UnsupportedSignature;
+            if (try f.isSelf(p, ptr.elem)) break :blk .{ .optional_record_address = self };
             const record = try f.memberRecord(params.sema.symbols, p, try p.declName(ptr.elem), params) orelse return error.UnsupportedSignature;
             break :blk .{ .optional_record_address = record };
         } else if (try pointer.decode(&p.zir, array.elem_type)) |ptr| blk: {
@@ -19590,7 +19604,7 @@ const NamedParams = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const bound = try s.factoryAlias(params.file, ref, &reached) orelse return null;
         try s.visit(reached.items);
-        return s.factoryLayout(&try s.factoryAliasScope(bound.file, bound.value));
+        return s.factoryLayout(try s.boundFactoryScope(bound));
     }
 
     fn lexicalType(params: *const NamedParams, scope: Program.Enclosing, ref: Inst.Ref) !?NamedType {
@@ -37427,8 +37441,7 @@ fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const bound = try s.factoryAlias(s.file, ref, &reached) orelse return null;
     try s.visit(reached.items);
-    const scope = try s.arena.create(Program.Enclosing);
-    scope.* = try s.factoryAliasScope(bound.file, bound.value);
+    const scope = try s.boundFactoryScope(bound);
     try s.bindConst(ref, .{ .factory = scope });
     return scope;
 }
@@ -38341,6 +38354,17 @@ fn emptyAggregate(s: *Sema, site: Inst.Index, ty: Inst.Ref, declared: ?Inst.Ref,
     return s.structLiteral(site, .{ .ty = ty, .fields = &.{} }, declared, null, depth);
 }
 
+fn fileFactoryRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
+    if (try s.caller.lookup(try s.file.program.declName(ref)) != .file) return null;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const bound = try s.factoryAlias(s.file, ref, &reached) orelse return null;
+    const scope = try s.boundFactoryScope(bound);
+    const p = &bound.file.program;
+    if (namespace.structIndex(&p.zir, scope.owner.toRef()) == null or p.zir.getStructDecl(scope.owner).layout != .auto) return null;
+    try s.visit(reached.items);
+    return s.factoryLayout(scope);
+}
+
 fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
     const owner = (try p.typeOperand(ty)).toIndex() orelse return null;
@@ -38360,6 +38384,7 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         _ = try s.observeRecord(record);
         return record;
     };
+    if (p.tag(owner) == .decl_val) if (try s.fileFactoryRecord(owner.toRef())) |record| return record;
     if (p.tag(owner) == .call or p.tag(owner) == .field_call) {
         // Keep the cast wrapper: a bare call can be its own argument's result location.
         const result = try s.typeBinding(ty);
@@ -39271,7 +39296,7 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
     if (scalar == .layout_int) return .{ .integer = scalar.layout_int };
     if (ref.toIndex()) |i| {
         if (p.tag(i) == .decl_val) if (try s.factoryAlias(file, ref, &walk.reached)) |bound| {
-            const scope = try s.factoryAliasScope(bound.file, bound.value);
+            const scope = (try s.boundFactoryScope(bound)).*;
             return .{ .record = try s.specializedPacked(bound.file, scope, walk, depth + 1) };
         };
         const def: TypeDefinition = if (p.tag(i) == .extended) .{ .file = file, .ref = ref } else blk: {
@@ -51141,7 +51166,10 @@ const PointerLayout = struct {
         const spec = try callee.genericSignature(callee.decls.values()[target.index], s.arena, null, null, &site) orelse return error.UnsupportedSignature;
         const args = try s.symbols.alloc(Program.Argument, spec.params.len);
         try callee.factoryArguments(spec, args, file, s.arena, direct, s.files, reached) orelse return error.UnsupportedSignature;
-        for (args) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
+        for (args) |arg| if (arg != .value_arg) {
+            const result = try callee.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
+            return s.factoryLayout(&try s.factoryAliasScope(target.file, result));
+        };
         const factory = try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
         return s.factoryLayout(&try s.factoryScope(target.file, factory));
     }
@@ -51170,7 +51198,7 @@ const PointerLayout = struct {
             const factory = try s.files.bindFactoryAlias(s.arena, bound.file, body, &reached) orelse return null;
             try p.checkDecl(decl);
             try s.visit(reached.items);
-            return .{ .record = try s.factoryLayout(&try s.factoryAliasScope(factory.file, factory.value)) };
+            return .{ .record = try s.factoryLayout(try s.boundFactoryScope(factory)) };
         }
         if (bound.owner == null and p.tag(call) == .call and mode != .member) {
             try p.checkDecl(decl);
@@ -66409,14 +66437,14 @@ fn selectedCaptureDecl(s: *Sema, decl: Program.Decl) !?Inst.Ref {
 }
 
 fn armScope(s: *Sema, parent: *const Program.Enclosing, decl: ?Program.Decl, owner: Inst.Index) !*Program.Enclosing {
-    const p = &s.file.program;
+    const p = &parent.factory_file.?.program;
     const factory = try s.symbols.create(Program.Factory);
     factory.* = .init(parent.factory.?.origin, owner, &.{}, &.{});
     factory.parent = parent.factory;
     factory.selected = true;
     const scope = try s.arena.create(Program.Enclosing);
     const prefix = if (decl) |d| try parent.memberSymbol(s.symbols, p.zir.nullTerminatedString(d.name)) else parent.prefix;
-    scope.* = .{ .source = parent.source, .prefix = prefix, .owner = owner, .parent = parent.owner, .factory = factory, .factory_parent = parent, .factory_file = s.file };
+    scope.* = .{ .source = parent.source, .prefix = prefix, .owner = owner, .parent = parent.owner, .factory = factory, .factory_parent = parent, .factory_file = parent.factory_file };
     return scope;
 }
 

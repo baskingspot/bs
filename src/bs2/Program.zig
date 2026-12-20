@@ -1511,12 +1511,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 .sentinel = @intCast(end & storageWidth(int).mask()),
             } };
         } else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentField(f))
-            try resolver.dependentField(context.?, f)
+            try resolver.dependentField(context.?, f, record)
         else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type and f.type_body.len >= 4 and p.tag(f.type_body[f.type_body.len - 3]) == .ptr_type) blk: {
             const array = p.storeOperands(f.ty.toIndex().?);
             const ptr = (pointer.decode(&p.zir, array.rhs) catch return null) orelse return null;
             if (@TypeOf(resolver) != @TypeOf(null) and context != null and (ptr.passing == .many or ptr.passing == .mutable_many))
-                break :blk try resolver.dependentField(context.?, f);
+                break :blk try resolver.dependentField(context.?, f, record);
             if (ptr.passing != .writable or !names.isThis(&p.zir, ptr.elem) or f.default_body != null) return null;
             const len = try p.fieldDimension(value, array.lhs, resolver) orelse return null;
             break :blk .{ .array = .{ .elem = .{ .record_address = record }, .len = len } };
@@ -2480,7 +2480,11 @@ pub const Record = struct {
         for (a.fields, b.fields) |x, y| {
             if (x.fixed != y.fixed or (x.default_body == null) != (y.default_body == null)) return false;
             if (x.empty_slice_default != y.empty_slice_default) return false;
-            if (x.offset != y.offset or x.alignment != y.alignment or !x.ty.same(y.ty) or !std.mem.eql(u8, x.name, y.name)) return false;
+            if (x.offset != y.offset or x.alignment != y.alignment or !std.mem.eql(u8, x.name, y.name)) return false;
+            // Comparing the pointees here would restart this record comparison.
+            if (x.ty == .array and x.ty.array.elem == .optional_record_address and x.ty.array.elem.optional_record_address == a) {
+                if (y.ty != .array or y.ty.array.elem != .optional_record_address or y.ty.array.elem.optional_record_address != b or x.ty.array.len != y.ty.array.len) return false;
+            } else if (!x.ty.same(y.ty)) return false;
         }
         return true;
     }
@@ -5824,7 +5828,7 @@ pub const Factory = struct {
     // Only Sema's sibling lookup can demand checks in the child's scope.
     const Use = enum { demand, probe, layout_only };
 
-    fn structDecl(p: *const Program, decl: Decl, use: Use) !?Inst.Index {
+    pub fn structDecl(p: *const Program, decl: Decl, use: Use) !?Inst.Index {
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
@@ -5841,7 +5845,7 @@ pub const Factory = struct {
         return body[0];
     }
 
-    pub fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8, resolver: anytype) !?*const Record {
+    pub fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8, resolver: anytype) anyerror!?*const Record {
         const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
         return f.memberRecordAt(arena, p, idx, .layout_only, resolver);
     }
@@ -6107,6 +6111,7 @@ pub const Factory = struct {
                 if (try resolver.memberInteger(f, field.ty)) |ty| return .{ .scalar = .{ .integer = ty } };
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
+                if (try f.memberRecord(arena, p, key, resolver)) |r| return .{ .record = r };
                 const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr));
                 const record = try resolver.generatedRecord(decl, call.inst, f, null);
                 try f.members.put(arena, key, record);
@@ -6148,6 +6153,10 @@ pub const Factory = struct {
             if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
             if ((ptr.passing == .writable or ptr.passing == .read_only) and ptr.elem == body[0].toRef() and try f.isSelf(p, ptr.elem))
                 return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
+            if ((ptr.passing == .writable or ptr.passing == .read_only) and ptr.elem == body[0].toRef() and p.tag(body[0]) == .decl_val) {
+                const name = try p.declName(ptr.elem);
+                if (try f.memberStruct(p, name) != null) return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable, .optional = true } };
+            }
             if (try p.optionalRecordPointer(arena, field, f.owner, resolver)) |ty| return ty;
             if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
             const child = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
@@ -6501,7 +6510,13 @@ pub const Factory = struct {
     pub fn sameType(a: *const Factory, b: *const Factory, p: *const Program) !bool {
         if (a == b) return true;
         if (a.owner != b.owner or !a.sameNominal(b)) return false;
-        for (0..namespace.captures(&p.zir, a.owner).len) |i| {
+        for (namespace.captures(&p.zir, a.owner), 0..) |capture_slot, i| {
+            // A declaration capture (including the child's own name) belongs
+            // to the specialized parent. A nested parameter only captures its value.
+            if (a.parent) |parent| if (capture_slot.tag == .decl_val or capture_slot.tag == .decl_ref) {
+                if (!try parent.sameType(b.parent orelse return false, p)) return false;
+                continue;
+            };
             const x = try a.capture(p, @intCast(i));
             const y = try b.capture(p, @intCast(i));
             if (x == .fixed or y == .fixed) return error.UnsupportedCapture;
@@ -6727,8 +6742,12 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             continue;
         }
         if (!param.is_comptime) return null;
-        if (param.ty == .prototype and !param.optional) {
-            arg.* = .{ .function = try files.factoryCallback(arena, file, expr, reached) };
+        if (param.ty == .any_type or (param.ty == .prototype and !param.optional)) {
+            const callback = files.factoryCallback(arena, file, expr, reached) catch |err| switch (err) {
+                error.MissingFile, error.OutOfMemory => return err,
+                else => return if (param.ty == .any_type) null else err,
+            };
+            arg.* = .{ .function = callback };
             continue;
         }
         const ref = try p.result(expr);

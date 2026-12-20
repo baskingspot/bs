@@ -11660,6 +11660,41 @@ test "a forwarded factory alias captures a callback beside an enum type" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "\nfn equal(a: []const u8, b: []const u8) u8 { return @intFromBool(a.len == b.len); }", "probe"));
 }
 
+test "anytype callback identity follows the captures of each nested type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn asc(a: anytype, b: anytype) bool { return a < b; }
+        \\fn desc(a: anytype, b: anytype) bool { return a > b; }
+        \\fn Tree(comptime Key: type, comptime less: anytype) type {
+        \\    return struct {
+        \\        root: ?*Node = null,
+        \\        state: State = .{},
+        \\        const State = struct { count: usize = 0 };
+        \\        pub const Item = struct { key: Key };
+        \\        pub const Node = struct { key: Key, parent: ?*Node, children: [2]?*Node };
+        \\        pub fn before(a: Key, b: Key) bool { return less(a, b); }
+        \\    };
+        \\}
+        \\const A = Tree(u64, asc);
+        \\const N = A.Node;
+        \\const B = Tree(u64, desc);
+        \\const C = Tree(u64, asc);
+        \\const D = Tree(i64, asc);
+        \\export fn start() u8 {
+        \\    if (A != C or A == B or A == D) return 1;
+        \\    if (N != C.Node or N == B.Node or N == D.Node) return 2;
+        \\    if (A.Item != B.Item or A.Item == D.Item) return 3;
+        \\    const tree = A{};
+        \\    if (@sizeOf(A) != 16 or @sizeOf([3]N) != 96) return 5;
+        \\    var nodes: [3]N = undefined;
+        \\    nodes[1].key = 3;
+        \\    if (!A.before(nodes[1].key, 7) or B.before(nodes[1].key, 7)) return 4;
+        \\    return @intCast(tree.state.count);
+        \\}
+    , "start", 0);
+}
+
 test "typed factory parameters preserve callback identity alongside enum arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
