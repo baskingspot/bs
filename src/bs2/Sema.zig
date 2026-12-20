@@ -4288,8 +4288,8 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
                     if (capture == .decl_val) return try s.findLocal(ref) orelse error.UnsupportedCapture;
                 }
             }
-            // @field captures its type operand by reference.
-            if (capture == .decl_ref) {
+            // @field captures its type operand by reference, @typeInfo by value.
+            if (capture == .decl_ref or (p.data(owner).extended.opcode == .enum_decl and namespace.container(&p.zir, decl) == owner)) {
                 try p.checkDecl(decl);
                 return .{ .enum_type = try s.factoryEnum(s.file, parent.*, decl) orelse return error.UnsupportedCapture };
             }
@@ -10301,7 +10301,7 @@ const ScalarWalk = struct {
     default_record: ?*const Program.Record = null,
     packed_default: ?Inst.Index = null,
     packed_layout_only: bool = false,
-    captures: ?struct { file: *const Files.File, factory: *const Program.Factory } = null,
+    captures: ?struct { file: *const Files.File, factory: *const Program.Factory, scope: ?*const Program.Enclosing = null } = null,
     named_type: bool = false,
     // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
     remaining: usize = 4096,
@@ -13926,10 +13926,17 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     const tag_type = Program.generic.typeInfoMember(p.zir, i, "enum", "tag_type");
     if (tag_type orelse enumFieldCountOperand(p, i)) |operand| {
         const slot = Program.generic.captureSlot(p.zir, operand.toIndex() orelse return error.TypeMismatch) orelse return null;
-        const arg = try outer.capture(p, slot);
-        if (arg != .inline_enum) return error.TypeMismatch;
-        if (tag_type != null) return .{ .type_value = (try s.enumInfoField(arg.inline_enum, "tag_type")).type_value };
-        return .{ .integer = .{ .number = arg.inline_enum.fields.count(), .ty = usize_type } };
+        const ty = blk: {
+            if (file == s.file) if (s.caller.enclosing) |scope| {
+                if (scope.factory == outer and p.data(outer.owner).extended.opcode == .enum_decl and try outer.isSelf(p, operand))
+                    break :blk s.factory_enums.get(scope.prefix) orelse return error.UnsupportedEnum;
+            };
+            const arg = try outer.capture(p, slot);
+            if (arg != .inline_enum) return error.TypeMismatch;
+            break :blk arg.inline_enum;
+        };
+        if (tag_type != null) return .{ .type_value = (try s.enumInfoField(ty, "tag_type")).type_value };
+        return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
     }
     // A captured record has a slot, not a lexical declaration path.
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -18656,6 +18663,7 @@ fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
     }
     switch (value) {
         .integer => |op| if (op == .value and op.value.ty.bits() == bits) return op.value.ref,
+        .packed_value => |v| if (v.ty.carrier.bits() == bits) return v.ref,
         .float => |ref| if (@backingInt(s.values.items[ref].width) == bits) return ref,
         .float_literal => {},
         else => return error.UnsupportedExpression,
@@ -19537,13 +19545,18 @@ const NamedParams = struct {
         return Program.generic.capturedName(z.*, namespace.captures(z, e.owner), ref.toIndex() orelse return null);
     }
 
-    pub fn parentSelf(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+    fn parentSelfScope(params: *const NamedParams, ref: Inst.Ref) !?*const Program.Enclosing {
         const name = params.parentName(ref) orelse return null;
         const parent = params.enclosing.?.factory_parent.?;
         const f = parent.factory orelse return null;
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(parent.owner), name) orelse return null;
         if (!try p.isThisAlias(member)) return null;
+        return parent;
+    }
+
+    pub fn parentSelf(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+        const parent = try params.parentSelfScope(ref) orelse return null;
         const record = try params.sema.factoryLayout(parent);
         return record;
     }
@@ -40849,6 +40862,13 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
     }
     const type_ref = try p.typeOperand(literal.ty);
     if (type_ref.toIndex()) |idx| if (error_flow.isCall(p.tag(idx))) try s.bindLocal(type_ref);
+    const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+    if (try params.parentSelfScope(type_ref)) |parent| if (isPacked(p, parent.owner.toRef())) {
+        if (declared) |dest| if (try p.typeOperand(dest) != type_ref) return error.TypeMismatch;
+        var walk: ScalarWalk = .{};
+        const layout = try s.specializedPacked(s.file, parent.*, &walk, depth);
+        return s.packedLocal(layout, literal.fields, stores, &walk, depth, null);
+    };
     if (try s.localUnion(literal.ty)) |ty| {
         if (declared) |dest| if (try s.localUnion(dest) != ty) return error.TypeMismatch;
         return s.unionLiteral(site, ty, literal.fields, stores, depth);
@@ -40955,7 +40975,7 @@ fn specializedPacked(s: *Sema, file: *const Files.File, scope: Program.Enclosing
     defer walk.container = previous;
     defer walk.captures = captures;
     walk.container = scope.container();
-    walk.captures = .{ .file = file, .factory = scope.factory.? };
+    walk.captures = .{ .file = file, .factory = scope.factory.?, .scope = saved };
     var layout = try s.packedLayout(.{ .file = file, .ref = scope.owner.toRef() }, walk, depth);
     layout.specialization = saved;
     return layout;
@@ -40967,12 +40987,14 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
     if (ref == .bool_type) return .boolean;
     if (Program.floatWidth(ref)) |width| return .{ .float = width };
     if (p.typeValue(ref).extendedFloat()) return .{ .extended_float = ref };
-    if (walk.factory(file)) |f| {
+    // Qualified field types can name an enum outside the specialization.
+    const qualified = if (ref.toIndex()) |i| p.tag(i) == .field_ptr_load else false;
+    if (walk.factory(file)) |f| if (!qualified) {
         const value = try s.scalarExpr(file, ref, walk, 0, p.zir.getStructDecl(f.owner).fields_baseline_src_node);
         if (value != .type_value) return error.TypeMismatch;
         const ty = value.type_value;
         return .{ .integer = if (ty == .layout_int) ty.layout_int else try ty.integer() };
-    }
+    };
     const scalar = p.typeValue(ref);
     if (scalar == .small) return .{ .integer = scalar.small };
     if (scalar == .layout_int) return .{ .integer = scalar.layout_int };
@@ -42409,15 +42431,24 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
                 ref = try s.packedMemberType(p, p.zir.typeDecls(scope.owner), ref);
             }
         };
+        const factory = walk.factory(def.file);
+        const scope = if (factory != null) walk.captures.?.scope else null;
         const computed = source != ref and ref.toIndex() != null and error_flow.isCall(p.tag(ref.toIndex().?));
         const query = if (ref.toIndex()) |i| p.tag(i) == .reify_int or isTypeQuery(p, i) else false;
-        const ty: PackedField = if (computed or query) blk: {
+        const enumeration = if (namespace.containerIndex(&p.zir, ref)) |i| p.data(i).extended.opcode == .enum_decl else false;
+        const ty: PackedField = if (source != ref and scope != null and enumeration) blk: {
+            // Keep the same enum identity for field initialization and its methods.
+            const member = try names.findMember(&p.zir, member_scope, decl.decls, try p.declName(source)) orelse return error.MissingMember;
+            const ty = try s.factoryEnum(def.file, scope.?.*, p.zir.getDeclaration(member)) orelse return error.UnsupportedEnum;
+            if (!walk.packed_layout_only) _ = try ty.runtimeTag();
+            break :blk .{ .tag = ty };
+        } else if (computed or query) blk: {
             // A computed alias needs its declaration for comptime evaluation.
             // Inline widths also resolve siblings in the declaring container.
             const previous = walk.container;
             defer walk.container = previous;
-            if (walk.factory(def.file) == null) walk.container = container;
-            break :blk try s.computedPackedField(def.file, if (computed) source else ref, walk, depth, decl.fields_baseline_src_node);
+            if (factory == null) walk.container = container;
+            break :blk try s.computedPackedField(def.file, if (computed or factory != null) source else ref, walk, depth, decl.fields_baseline_src_node);
         } else try s.packedField(def.file, ref, walk, depth);
         // Keep counting oversized records for the diagnostic. No field
         // offsets escape until finish has accepted the total.

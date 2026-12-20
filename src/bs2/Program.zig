@@ -10030,6 +10030,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const arg = blk: {
                 const f = c.factory;
                 if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (f.parent) |parent| {
+                    if (p.data(f.owner).extended.opcode == .enum_decl and try f.isSelf(p, i.toRef()))
+                        return resolver.enumResult(try resolver.selfEnum(resolver.enclosing.?), false);
                     if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), i)) |name| {
                         const alias = try resolver.factoryAliasArgument(parent, name);
                         if (alias == .type_arg and alias.type_arg == .ref) return .{ .scalar = try alias.type_arg.scalar() };

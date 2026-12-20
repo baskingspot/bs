@@ -8,6 +8,71 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "defer replaces a whole factory field through a pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(comptime T: type) type { return extern struct { first: T, second: T }; }
+        \\const Owner = struct { prefix: u32, pair: Pair(u16) };
+        \\const View = struct {
+        \\    pair: *const Pair(u16),
+        \\    fn sum(v: @This()) u32 { return v.pair.first + v.pair.second; }
+        \\};
+        \\fn make(n: u16) Pair(u16) { return .{ .first = n, .second = n + 3 }; }
+        \\fn replace(o: *Owner, n: u16) void {
+        \\    defer o.pair = make(n);
+        \\    o.prefix = 7;
+        \\}
+        \\var target: Owner = undefined;
+        \\export fn start() u32 {
+        \\    replace(&target, 14);
+        \\    const view: View = .{ .pair = &target.pair };
+        \\    return target.prefix + view.sum();
+        \\}
+    , "start", 38);
+}
+
+test "nested method constructs its packed factory through a captured self alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = struct { const Flag = enum(u1) { off, on }; };
+        \\fn payloadBits(comptime T: type) comptime_int { return if (T == u8) 4 else 2; }
+        \\fn Packet(comptime T: type) type {
+        \\    const bits = if (T == u8) 3 else 5;
+        \\    return packed struct {
+        \\        const Self = @This();
+        \\        const Payload = @Int(.unsigned, payloadBits(T));
+        \\        const Code = @Int(.signed, bits);
+        \\        const Kind = enum(@Int(.unsigned, bits)) {
+        \\            end = (1 << bits) - 2,
+        \\            _,
+        \\            const Raw = @typeInfo(Kind).@"enum".tag_type;
+        \\            fn from(code: Code) Kind {
+        \\                return @fromBackingInt(@intCast(@backingInt(Kind.end) +% @as(Raw, @bitCast(code))));
+        \\            }
+        \\        };
+        \\        payload: Payload,
+        \\        kind: Kind,
+        \\        flag: Header.Flag,
+        \\        upper: u24,
+        \\        const Builder = struct {
+        \\            value: u8,
+        \\            fn encode(b: Builder, flag: Header.Flag) f32 {
+        \\                return @bitCast(Self{ .payload = @truncate(b.value), .kind = .from(-1), .flag = flag, .upper = 0x3f8000 });
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\fn encode(comptime T: type) u32 {
+        \\    const P = Packet(T);
+        \\    const b: P.Builder = .{ .value = 19 };
+        \\    return @bitCast(b.encode(.on));
+        \\}
+        \\export fn start() u32 { return encode(u8) + encode(u16); }
+    , "start", 0x7f0001ca);
+}
+
 test "qualified factory child initializer resolves its own integer aliases" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
