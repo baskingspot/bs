@@ -9792,6 +9792,23 @@ const LayoutQuery = struct {
         return .{ .storage = try payload.finish(&abi, decl.kind.layout() == .auto, decl.field_names.len, if (explicit_tag) |e| e.tag else null) };
     }
 
+    fn unionTuple(q: LayoutQuery, ty: *const UnionType, i: Inst.Index, depth: u32, shapes: *Shapes) !Layout {
+        const p = &q.file.program;
+        const tuple = try aggregate.Tuple.read(&p.zir, i);
+        const layouts = try q.sema.arena.alloc(Layout, tuple.len());
+        for (layouts, 0..) |*layout, index| {
+            const item = tuple.field(index);
+            if (item.default != .none) return error.UnsupportedUnionType;
+            // Tuple fields share the union's lexical scope, not the caller's.
+            const ref = try q.sema.unionPayloadType(q.file, ty.owner, try aggregate.Tuple.operand(&p.zir, item.ty));
+            layout.* = if (try ty.payloadEnum(q.sema, ref)) |e|
+                q.integerShape(e.tag.bits()).layout
+            else
+                (try q.shape(ref, depth + 1, shapes)).layout;
+        }
+        return Layout.structure(.tuple, layouts, try q.sema.arena.alloc(u32, tuple.len()));
+    }
+
     fn reifiedStorage(q: LayoutQuery, ty: *const UnionType, depth: u32, shapes: *Shapes) anyerror!Layout.Union {
         if (ty.fields.count() == 0) return error.EmptyUnion;
         // Imported payload refs belong to the declaring ZIR, never to the
@@ -9816,6 +9833,8 @@ const LayoutQuery = struct {
                     else => unreachable,
                 };
                 const p = &ty.file.program;
+                if (!ty.reified()) if (ref.toIndex()) |i| if (isTupleDecl(p, i))
+                    break :blk try query.unionTuple(ty, i, depth, shapes);
                 // Plain pointers need no child layout. Leave explicit alignment
                 // and other attributes to the full type query below.
                 if (pointer.decode(&p.zir, ref) catch null) |ptr|

@@ -2039,6 +2039,26 @@ test "imported untagged union layout follows sibling payload edits" {
     }
 }
 
+test "untagged union tuple layout follows nested enum edits locally and across imports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var local = Session.init(testing.allocator);
+    defer local.deinit();
+    const query = "export fn start() usize { return @sizeOf(Node.Data) * 100 + @alignOf(Node.Data); }";
+    inline for (.{ u32, u8, u64 }) |Word| {
+        const Index = enum(Word) { root, _ };
+        const Data = union { pair: struct { Index, Index }, byte: u8 };
+        const expected = @sizeOf(Data) * 100 + @alignOf(Data);
+        const model = "pub const Node = struct { pub const Index = enum(" ++ @typeName(Word) ++
+            ") { root, _ }; pub const Data = union { pair: struct { Index, Index }, byte: u8 }; };";
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = "const Node = @import(\"model.zig\").Node;" ++ query },
+            .{ .path = "model.zig", .bytes = model },
+        }, "start", expected);
+        try tests.checkFiles(&local, &.{.{ .path = "root.zig", .bytes = model ++ query }}, "start", expected);
+    }
+}
+
 test "imported union layout reaches a nested enum before its named value across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
