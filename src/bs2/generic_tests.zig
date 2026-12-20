@@ -3983,6 +3983,35 @@ test "reflected argument tuples preserve integer and local record pointers throu
         \\    return c.value;
         \\}
     , "start", 42);
+    const root = head ++ erased ++ start ++
+        \\    const api = @import("api.zig");
+        \\    const step = api.step;
+        \\    const other = api.other;
+        \\    const Context = struct {
+        \\        value: usize,
+        \\        fn bump(self: *@This()) void { self.value += step.n; }
+        \\    };
+        \\    const Other = struct {
+        \\        value: usize,
+        \\        fn bump(self: *@This()) void { self.value += other.n; }
+        \\    };
+        \\    var c: Context = .{ .value = 35 };
+        \\    var d: Other = .{ .value = 1 };
+        \\    run(Context.bump, .{&c});
+        \\    run(
+    ;
+    const end =
+        \\.bump, .{&d});
+        \\    return c.value + d.value;
+        \\}
+    ;
+    const api: Session.Source = .{ .path = "api.zig", .bytes =
+        \\pub const Step = struct { n: usize };
+        \\pub const step: Step = .{ .n = 7 };
+        \\pub const other: Step = .{ .n = 11 };
+    };
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root ++ "Other" ++ end }, api }, "start", 54);
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = root ++ "Context" ++ end }, api }, "start"));
 }
 
 test "a factory freezes tuples built from function parameters across edits" {

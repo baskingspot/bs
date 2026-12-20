@@ -39914,6 +39914,13 @@ fn localContainerScope(s: *Sema, owner: Inst.Index, prefix: []const u8, captures
     var value: Program.Factory = .init(.{ .local = .{ .prefix = prefix, .source = scope.source.? } }, owner, params, s.caller.instance);
     try s.freezeCaptures(&value);
     if (value.args.len == 0) return scope;
+    // A method can capture a projected constant that the local record's
+    // fields never use. Keep @This() bound to the declaring body's record.
+    if (params.len == 0) for (value.args) |arg| {
+        if (arg != .fixed) break;
+    } else if (s.observedRecord(owner)) |record| {
+        if (record.factory == null) value.record = record;
+    };
     // An expanded caller's arguments are temporary unless freezeCaptures
     // already copied them along with the additional locals.
     if (s.inline_parent != null and value.args.ptr == s.caller.instance.ptr) value.args = try s.symbols.dupe(Program.Argument, value.args);
