@@ -12060,6 +12060,53 @@ test "callback loans distinguish defining files and follow receiver aliases acro
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "callback loans follow nested record parameters through imported aliases" {
+    const head =
+        \\const net = @import("bind_types.zig");
+        \\const Address = net.Address;
+        \\const api = @import("bind_io.zig");
+        \\var saved: usize = 0;
+        \\fn bind(_: ?*anyopaque, address: *const Address, options: Address.Options) net.Error!net.Socket {
+        \\    if (options.mode != .add) return error.Bad;
+    ;
+    const tail =
+        \\    return .{ .n = address.small + options.delta, .address = .{ .small = 9 } };
+        \\}
+        \\export fn start() u16 {
+        \\    const table: api.Table = .{ .bind = bind };
+        \\    const io: api.Io = .{ .context = null, .table = &table };
+        \\    const address: Address = .{ .small = 35 };
+        \\    const sock = address.bind(io, .{ .delta = 7, .mode = .add }) catch return 1;
+        \\    return sock.n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "bind_types.zig", .bytes =
+        \\pub const Address = union(enum) {
+        \\    small: u16, large: u64,
+        \\    pub const Options = struct { delta: u16, mode: Mode };
+        \\    pub const Mode = enum { add, sub };
+        \\    pub fn bind(address: *const Address, io: @import("bind_io.zig").Io, options: Options) Error!Socket {
+        \\        return io.table.bind(io.context, address, options);
+        \\    }
+        \\};
+        \\pub const Error = error{Bad};
+        \\pub const Socket = struct { n: u16, address: Address };
+        },
+        .{ .path = "bind_io.zig", .bytes =
+        \\const net = @import("bind_types.zig");
+        \\pub const Io = struct { context: ?*anyopaque, table: *const Table };
+        \\pub const Table = struct { bind: *const fn (?*anyopaque, *const net.Address, net.Address.Options) net.Error!net.Socket };
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "saved = @intFromPtr(address);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "callback loans follow record result aliases despite error widening" {
     const body =
         \\const View = struct { saved: []const u8 };

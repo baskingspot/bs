@@ -80139,6 +80139,15 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
     return local;
 }
 
+// A nested declaration can reach the prototype as Parent:Child and the
+// implementation as Parent.Child. Both must select the same retention edges.
+fn callbackRecordHash(seed: u64, record: *const Program.Record) u32 {
+    var hash = std.hash.Wyhash.hash(seed, record.file);
+    var parts = std.mem.splitAny(u8, record.name, ".:");
+    while (parts.next()) |part| hash = std.hash.Wyhash.hash(hash, part);
+    return @truncate(hash);
+}
+
 // acceptsCallback can widen errors and relax constness, but Result.same
 // preserves the record name and wrapper. sameParameters keeps pointer
 // positions, optionality and slice element identity even when the ABI
@@ -80158,15 +80167,14 @@ fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call
     };
     if (sig.result.recordPayload()) |record| {
         const wrapper: u64 = if (sig.result == .error_record) @backingInt(std.meta.activeTag(sig.result.error_record.wrapper)) else 0;
-        shape.records = @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(wrapper, record.file), record.name));
+        shape.records = callbackRecordHash(wrapper, record);
     }
     for (0..sig.count) |i| {
         if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) continue;
         if (sig.named_params.isSet(i)) return null;
         const param = sig.parameter(i);
         if ((param.passing == .value or param.passing.isSlice()) and param.elem == .record) {
-            const record = param.elem.record;
-            shape.records = @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(shape.records, record.file), record.name));
+            shape.records = callbackRecordHash(shape.records, param.elem.record);
         }
         if (param.passing.isSlice()) {
             if (shape.first_slice == 0) shape.first_slice = @intCast(i + 1);
