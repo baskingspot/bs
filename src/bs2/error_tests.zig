@@ -3671,6 +3671,28 @@ test "switch arms inherit the scalar type of each returned tuple element" {
     , "start", 66068);
 }
 
+test "a dereferenced capture supplies the namespace for a fallible constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: usize,
+        \\    fn make(n: usize) error{Denied}!Item {
+        \\        if (n == 2) return error.Denied;
+        \\        return .{ .n = n + 10 };
+        \\    }
+        \\};
+        \\fn fill(items: *[3]Item) !void {
+        \\    for (items, 0..) |*t, i| t.* = try .make(i);
+        \\}
+        \\export fn start() usize {
+        \\    var items = [3]Item{ .{ .n = 0 }, .{ .n = 0 }, .{ .n = 21 } };
+        \\    fill(&items) catch return items[0].n + items[1].n + items[2].n;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "a record field supplies the namespace for a fallible constructor" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -41161,6 +41161,9 @@ fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         .elem_type => {
             const ptr = s.resultLocationPtr(i) catch return null;
             if (s.contextual_record) |ctx| if (ptr == ctx.target) return ctx.ty;
+            if (ptr.toIndex()) |dest| if (p.tag(dest) == .ref_deref) {
+                if (s.pointerLocal(ptr)) |local| if (local == .record) return local.record.ty;
+            };
             const field = try s.resultField(ptr, 0) orelse return null;
             return if (field.ty == .record) field.ty.record else null;
         },
