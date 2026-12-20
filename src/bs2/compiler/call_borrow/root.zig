@@ -11,9 +11,11 @@ const ir = @import("ir");
 pub const Frame = @import("Frame.zig");
 pub const PrivateCopy = @import("PrivateCopy.zig");
 pub const Storage = @import("Storage.zig");
+pub const WordOutputs = @import("WordOutputs.zig");
 
 test {
     _ = Frame;
+    _ = WordOutputs;
     _ = @import("FrameTests.zig");
     _ = @import("FrameArithmeticTests.zig");
     _ = Storage;

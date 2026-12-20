@@ -18537,6 +18537,40 @@ test "a private scalar output stays initialized across an unrelated call" {
     try tests.checkSource(&s, full ++ call ++ tail, "start", 42);
 }
 
+test "storing the first scalar leaves an independent output initialized" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn second(p: *u64, n: u64) void { ";
+    const caller =
+        \\}
+        \\fn write(p: *u64, n: u64) void { p.* = n; }
+        \\fn collect(dest: *[2]u64) void {
+        \\    var x: u64 = undefined;
+        \\    write(&x, 37);
+        \\    var y: u64 = undefined;
+        \\    second(&y, 5);
+        \\    dest[0] = x;
+    ;
+    const tail =
+        \\    dest[1] = y;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [2]u64 = undefined;
+        \\    collect(&a);
+        \\    return @intCast(a[0] - a[1]);
+        \\}
+    ;
+    const full = head ++ "p.* = n;" ++ caller;
+    try tests.checkSource(&s, full ++ tail, "start", 32);
+    inline for (.{
+        "const low: *u8 = @ptrCast(p); low.* = @truncate(n);",
+        "if (n == 0) p.* = n;",
+        "p.* += n;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ caller ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(full ++ "y = undefined;" ++ tail, "start"));
+    try tests.checkSource(&s, full ++ tail, "start", 32);
+}
+
 test "two scalar outputs require independent full stores across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

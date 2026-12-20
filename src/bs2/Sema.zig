@@ -2839,6 +2839,7 @@ has_packed_views: bool = false,
 files: *Files,
 file: *const Files.File,
 values: std.ArrayList(ir.Value),
+word_outputs: ?*call_borrow.WordOutputs = null,
 arguments: std.ArrayList(ir.Ref),
 blocks: std.ArrayList(ir.Block),
 failures: std.ArrayList(DeferredError),
@@ -15837,7 +15838,7 @@ fn scalarOperandExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *Sc
             // The ordinary folder needs typed IR operands. Only the resulting
             // number and type escape into the observation, never scratch IR.
             const mark = s.values.items.len;
-            defer s.values.shrinkRetainingCapacity(mark);
+            defer s.rewindValues(mark);
             const result = if (tag == .negate or tag == .abs) unary: {
                 const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
                 if (tag == .negate) try s.checkUnary(file, baseline, i, .negate, .scalar(value), null);
@@ -23274,7 +23275,7 @@ pub const NamedParams = struct {
         const saved = s.locals.count();
         defer s.locals.shrinkRetainingCapacity(saved);
         const values = s.values.items.len;
-        defer s.values.shrinkRetainingCapacity(values);
+        defer s.rewindValues(values);
         for (p.blockBody(query)) |i| {
             const slot = Program.generic.captureSlot(p.zir, i) orelse continue;
             const capture = captures[slot].unwrap();
@@ -46999,7 +47000,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
         if (bindings + tree.slots.items.len != s.bindings.items.len) return value;
         try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
         s.bindings.shrinkRetainingCapacity(bindings);
-        s.values.shrinkRetainingCapacity(seq.ptr);
+        s.rewindValues(seq.ptr);
         seq.ptr = try tree.address(s);
         seq.len = try s.coerce(.{ .literal = array.len() }, usize_type);
         s.bindings.items[s.values.items[seq.ptr].kind.data].string_descriptors = tree.slots.items.len != 0;
@@ -55116,79 +55117,39 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !?Variable {
     return .{ .ty = ty, .ref = ref, .comptime_depth = s.runtime_depth };
 }
 
-// Crossing a call needs the whole lifetime in this block: even before the
-// writer another instruction could have exposed an alias. callOutput already
-// counted exactly one argument use, and the callee proof checks that store.
-fn privateWordOutput(s: *const Sema, slot: ir.Ref, writer: ir.Ref, start: ir.Ref) bool {
-    const values = s.values.items;
-    if (slot < start or values[slot].kind != .alloc or !values[slot].kind.alloc.scalar) return false;
-    for (values[slot + 1 ..], slot + 1..) |v, index| switch (v.kind) {
-        .constant, .alloc => {},
-        .poison => |fill| {
-            if (values[fill.dst].kind != .alloc or fill.bytes == slot) return false;
-            if (fill.dst == slot and index > writer) return false;
-        },
-        .load => |load| if (load.ptr == slot and index < writer) return false,
-        .binary => |op| if (op.lhs == slot or op.rhs == slot) return false,
-        .shift => |op| if (op.operand == slot or op.count == slot) return false,
-        .copy, .widen, .widen_signed => |ref| if (ref == slot) return false,
-        .narrow => |op| if (op.operand == slot) return false,
-        .call => |call| if (call.target != null or call.abi.extended_result != null) return false,
-        else => return false,
-    };
-    return true;
-}
-
 // Demand a store at the read, not when taking an address. An ordinary
 // call must dominate the read in this block; a try must enter it on success.
-fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
+fn callOutput(s: *Sema, slot: ir.Ref) !?struct { binding: *Binding, slot: u8 } {
     if (s.evaluation.depth != 0 or s.query_depth != 0 or s.in_loop) return null;
     const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
-    var it = std.mem.reverseIterator(s.bindings.items);
-    while (it.nextPtr()) |binding| {
-        const ref = binding.call_ref orelse continue;
-        if (s.values.items[ref].kind != .call) continue;
-        const sig = &binding.dependency.kind.call;
-        const result = sig.result;
-        const after = if (binding.try_split) |split| blk: {
-            if (result != .error_void or s.blocks.items[split].exit.branch.no != s.blocks.items.len) continue;
-            break :blk start;
-        } else blk: {
-            if (ref < start or (result != .scalar and result != .plain_void)) continue;
-            break :blk ref + 1;
-        };
-        const c = s.values.items[ref].kind.call;
-        const args = s.arguments.items[c.start..][0..c.len];
-        const output = std.mem.findScalar(ir.Ref, args, slot) orelse continue;
-        // An ordinary output must still be private to this call. Other
-        // loans may need a stronger proof over the entire control flow.
-        const uses = if (binding.try_split == null) s.arguments.items else args;
-        if (std.mem.countScalar(ir.Ref, uses, slot) != 1) return null;
+    if (s.word_outputs == null) {
+        s.word_outputs = try s.arena.create(call_borrow.WordOutputs);
+        s.word_outputs.?.* = .{};
+    }
+    const outputs = s.word_outputs.?;
+    try outputs.advance(s.arena, s.values.items, s.arguments.items, s.bindings.items);
+    const index = outputs.writer(slot, start, s.bindings.items) orelse return null;
+    const binding = &s.bindings.items[index];
+    const c = s.values.items[binding.call_ref.?].kind.call;
+    const args = s.arguments.items[c.start..][0..c.len];
+    const sig = &binding.dependency.kind.call;
+    if (binding.try_split) |split| {
+        if (sig.result != .error_void or s.blocks.items[split].exit.branch.no != s.blocks.items.len) return null;
+        if (std.mem.countScalar(ir.Ref, args, slot) != 1) return null;
+    } else {
+        if (sig.result != .scalar and sig.result != .plain_void) return null;
         // A copy from another pointer needs a separate proof that the
         // source was initialized (see copyOutput).
-        if (binding.try_split == null) {
-            var writer = false;
-            for (sig.passing, 0..) |passing, i| {
-                if (!sig.runtime(i) or passing == .value or passing == .array_value) continue;
-                if (passing != .writable or sig.parameter(i).elem != .scalar) return null;
-                writer = true;
-            }
-            if (!writer) return null;
+        var writer = false;
+        for (sig.passing, 0..) |passing, i| {
+            if (!sig.runtime(i) or passing == .value or passing == .array_value) continue;
+            if (passing != .writable or sig.parameter(i).elem != .scalar) return null;
+            writer = true;
         }
-        for (s.values.items[after..]) |v| switch (v.kind) {
-            // Preparing fresh outputs for the next call cannot poison this one.
-            .alloc => {},
-            .poison => |fill| if (fill.dst < after or s.values.items[fill.dst].kind != .alloc) return null,
-            .constant, .load, .binary, .shift, .copy, .widen, .widen_signed, .narrow => {},
-            .call => {
-                if (binding.try_split != null or !s.privateWordOutput(slot, ref, start)) return null;
-                break;
-            },
-            else => return null,
-        };
-        return .{ .binding = binding, .slot = @intCast(output) };
+        if (!writer) return null;
     }
-    return null;
+    const output = std.mem.findScalar(ir.Ref, args, slot) orelse return null;
+    return .{ .binding = binding, .slot = @intCast(output) };
 }
 
 // A spawn passes the address in a packet, not in the call's argument list.
@@ -55256,7 +55217,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         }
         if (current.uninitialized_slot) |slot| {
             if (current.byte_view_passed) return s.loadScalar(slot, current.ty);
-            if (s.callOutput(slot)) |output| {
+            if (try s.callOutput(slot)) |output| {
                 const required = &output.binding.dependency.require_outputs;
                 for (required.*) |proof| {
                     if (proof.slot == output.slot) break;
@@ -59332,7 +59293,7 @@ const PointerLayout = struct {
     fn integerFactoryLayout(s: *Sema, file: *const Files.File, index: usize, instance: []const Program.Argument, dest: *Field) !Layout {
         // Keep comptime evaluation out of the caller's parameter slots.
         const mark = s.values.items.len;
-        defer s.values.shrinkRetainingCapacity(mark);
+        defer s.rewindValues(mark);
         const result = try expandFactory(.{ .sema = s, .file = file, .enclosing = null }, index, instance, .type_value);
         if (result != .type_value) return error.UnsupportedSignature;
         const scalar = try result.type_value.scalar();
@@ -59402,7 +59363,7 @@ const PointerLayout = struct {
             }
             var factory = if (element == null) blk: {
                 const mark = s.values.items.len;
-                defer s.values.shrinkRetainingCapacity(mark);
+                defer s.rewindValues(mark);
                 break :blk try layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, instance);
             } else try callee.returnedStruct(target.index, instance) orelse {
                 if (destination == null) return null;
@@ -59464,7 +59425,7 @@ const PointerLayout = struct {
             // Evaluating the factory emits scratch IR. During signature resolution the
             // next value still has to be the first runtime parameter.
             const mark = s.values.items.len;
-            defer s.values.shrinkRetainingCapacity(mark);
+            defer s.rewindValues(mark);
             const factory = try s.symbols.create(Program.Factory);
             factory.* = try layoutOptions(s, p, i, argument, target.file, target.index, reached);
             resolver.call = reached;
@@ -60837,7 +60798,7 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
         };
         // Evaluate guards before accepting the returned namespace.
         const mark = s.values.items.len;
-        defer s.values.shrinkRetainingCapacity(mark);
+        defer s.rewindValues(mark);
         break :evaluated try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
     };
     // mixedArguments and freezeCaptures already own these in symbols. A
@@ -73398,7 +73359,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
             if (s.query_depth == 0 and v.ref == null and v.loop_scratch == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
-                (v.uninitialized_slot == null or (!s.possibleThreadOutput(v.uninitialized_slot.?) and s.callOutput(v.uninitialized_slot.?) == null)))
+                (v.uninitialized_slot == null or (!s.possibleThreadOutput(v.uninitialized_slot.?) and try s.callOutput(v.uninitialized_slot.?) == null)))
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };
@@ -74517,6 +74478,11 @@ fn add(s: *Sema, value: ir.Value) !ir.Ref {
     return s.emitter().add(value);
 }
 
+fn rewindValues(s: *Sema, len: usize) void {
+    if (s.word_outputs) |outputs| outputs.rewind(len);
+    s.values.shrinkRetainingCapacity(len);
+}
+
 fn outOfRange(n: Literal, to: Int) Reason {
     return .{ .out_of_range = .{ .value = n, .bits = to.bits(), .signed = to.signedness() == .signed, .name = std.enums.tagName(Int, to) } };
 }
@@ -75565,7 +75531,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
     const bindings = s.bindings.items.len;
     const sites = s.instruction_sites.items.len;
     defer s.instruction_sites.shrinkRetainingCapacity(sites);
-    defer s.values.shrinkRetainingCapacity(values);
+    defer s.rewindValues(values);
     defer s.blocks.shrinkRetainingCapacity(blocks);
     defer s.arguments.shrinkRetainingCapacity(arguments);
     defer s.bindings.shrinkRetainingCapacity(bindings);
@@ -79248,7 +79214,7 @@ fn enumArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, expected:
 fn discardComptimeArgument(s: *Sema, start: usize) !void {
     // A folded result must not hide runtime work in its operands.
     for (s.values.items[start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
-    s.values.shrinkRetainingCapacity(start);
+    s.rewindValues(start);
 }
 
 fn comptimeArgumentWord(s: *Sema, input: ir.Ref) !u64 {
@@ -79814,7 +79780,7 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
         s.diagnostic = d;
     };
     const mark = child.values.items.len;
-    defer child.values.shrinkRetainingCapacity(mark);
+    defer child.rewindValues(mark);
     for (proto.outer, args) |param, arg| switch (arg) {
         .type_arg => |ty| try child.locals.put(s.arena, param.toRef(), .{ .type_value = ty }),
         .inline_struct => |fields| try child.locals.put(s.arena, param.toRef(), .{ .struct_type = fields }),
@@ -84552,7 +84518,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const result = try s.inlineVector(expanded.inline_vector, true);
         expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
     } else if (pending.branch == null and !pending.inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value and expanded != .union_slot and expanded != .comptime_record) {
-        s.values.shrinkRetainingCapacity(pending.argument_start);
+        s.rewindValues(pending.argument_start);
         // Discard the temporary string relocations along with their record stores.
         if (pending.kind == .type_value) {
             try s.queries.appendSlice(s.arena, s.bindings.items[pending.argument_bindings..]);
@@ -88837,7 +88803,7 @@ fn frameErrors(s: *Sema, decl: Files.Decl, ranked: bool) anyerror!Program.ErrorS
 
 // Only one frame writes the IR and ordered dependencies at a time. Pointer
 // identities are revision-wide; bare ZIR references stay local to the file.
-fn resumeOutput(s: *Sema, from: *const Sema) void {
+fn resumeOutput(s: *Sema, from: *Sema) void {
     s.trace = from.trace;
     s.snapshot_loop = from.snapshot_loop;
     s.loop_address = from.loop_address;
@@ -88859,6 +88825,9 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.vector_projections = from.vector_projections;
     s.enum_offsets = from.enum_offsets;
     s.values = from.values;
+    // If an expansion is abandoned, its index must not outlive its IR.
+    s.word_outputs = from.word_outputs;
+    from.word_outputs = null;
     s.arguments = from.arguments;
     s.blocks = from.blocks;
     s.failures = from.failures;
@@ -90083,7 +90052,7 @@ fn finishFold(child: *Sema, parent: *const Sema, body_start: usize) !void {
     // A folded return keeps the observation but emits no relocation.
     try child.queries.appendSlice(child.arena, child.bindings.items[parent.bindings.items.len..]);
     child.bindings.shrinkRetainingCapacity(parent.bindings.items.len);
-    child.values.shrinkRetainingCapacity(parent.values.items.len);
+    child.rewindValues(parent.values.items.len);
 }
 
 fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
