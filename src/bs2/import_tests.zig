@@ -36,7 +36,8 @@ test "reflected pointer slices freeze named records and their interior strings a
     const source = prefix ++ " comptime" ++ suffix;
     try helpers.checkSource(&s, source ++ " \"abc\" }; };", "start", 137);
     try helpers.checkSource(&s, source ++ " \"abd\" }; };", "start", 138);
-    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ suffix ++ " \"abc\" }; };", "start"));
+    // Runtime iteration is valid, but @field requires a comptime-known name.
+    try testing.expectError(error.RuntimeArgument, s.compile(prefix ++ suffix ++ " \"abc\" }; };", "start"));
 }
 
 test "empty imported arrays retain nominal record identity after alias edits" {

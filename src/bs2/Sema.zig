@@ -47267,7 +47267,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         peer.facts.kind = .array;
         return .{ .qualified_address = addr };
     }
-    if (base != .sequence and base != .slice_ptr) return s.invalidProjection(i, lhs, base, error.TypeMismatch);
+    if (base != .sequence and base != .slice_ptr and base != .field_names) return s.invalidProjection(i, lhs, base, error.TypeMismatch);
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
         const operand = s.expression(start_ref, depth + 1, usize_type) catch |err| return s.indexFailure(i, start_ref, err);
         const start = s.coerce(operand, usize_type) catch |err| return s.indexFailure(i, start_ref, err);
@@ -47345,7 +47345,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     // Keep the fused count: subtracting a runtime start from the checked
     // end would lose the fixed array length of xs[start..][0..4].
     var count: ?Operand = null;
-    const end = if (open) base.sequence.len else switch (op) {
+    const end = if (open) switch (base) {
+        .field_names => |fields| try s.coerce(.{ .literal = fields.len() }, usize_type),
+        else => base.sequence.len,
+    } else switch (op) {
         inline .slice_end, .slice_sentinel => |slice| try s.sliceBound(i, slice.end, depth + 1, .end),
         .slice_length => |slice| blk: {
             count = .typed(usize_type, try s.coerce(try s.expression(slice.len, depth + 1, usize_type), usize_type));
@@ -47371,7 +47374,21 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return if (a == null or b == null) error.RuntimeArgument else error.IndexOutOfBounds;
         }
     }
-    const seq = if (many) base.slice_ptr.view(lhs, end) else base.sequence;
+    const seq = switch (base) {
+        .slice_ptr => |ptr| ptr.view(lhs, end),
+        .field_names => |fields| blk: {
+            // Keep names available to @field in expanded loops. Only dynamic
+            // bounds need the relocated string descriptors.
+            const lo = s.knownInt(.typed(usize_type, start));
+            const hi = s.knownInt(.typed(usize_type, end));
+            if (requested != .none or lo == null or hi == null) break :blk try s.fieldNameTable(fields);
+            const last = try subscript.knownIndex(hi, fields.len() + 1);
+            const first = try subscript.knownIndex(lo, last + 1);
+            const labels = if (fields == .anonymous) fields.anonymous.labels else try s.reflectedLabels(.{ .field_names = fields });
+            return .{ .field_names = .{ .anonymous = .{ .labels = labels[first..last] } } };
+        },
+        else => base.sequence,
+    };
     var sentinel = seq.sentinel;
     if (many) {
         if (base.slice_ptr.extent) |limit| try s.checkBound(end, if (requested != .none) .lt else .lte, limit);
@@ -58746,7 +58763,7 @@ const ForInputs = struct {
                 .element => |e| e,
             };
             const base = s.recordSource(elem.iterable);
-            const iterable = s.loopInput(base, input, f.unroll) catch |err| {
+            var iterable = s.loopInput(base, input, f.unroll) catch |err| {
                 if (err == error.ExpectedName and f.unroll and runtimeSlice(p, base)) return s.inlineCondition(node);
                 if (err == error.UnsupportedExpression and s.diagnostic == null) return notIndexable(s, node, elem.iterable, null);
                 return err;
@@ -58772,10 +58789,14 @@ const ForInputs = struct {
             }
             if (ReflectedList.from(iterable)) |list| {
                 if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument) f.unroll = true;
-                if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
-                item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
-                item.value = .{ .reflected = list };
-                continue;
+                if (elem.by_ref) return error.UnsupportedBody;
+                if (f.unroll) {
+                    item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
+                    item.value = .{ .reflected = list };
+                    continue;
+                }
+                if (list != .field_names) return error.UnsupportedBody;
+                iterable = .{ .sequence = try s.fieldNameTable(list.field_names) };
             }
             switch (iterable) {
                 .optional_records => |a| {

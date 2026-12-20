@@ -487,6 +487,43 @@ test "reflected field names support checked dynamic indexing across edits" {
     try testing.expectError(error.IndexOutOfBounds, s.begin("const E = enum { a, ab };" ++ body, "start"));
 }
 
+test "reflected field name slices retain comptime labels and runtime descriptors across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn run() u8 {
+        \\    const names = @typeInfo(E).@"enum".field_names[1..];
+        \\    var n: u8 = 0;
+        \\    for (names, 0..) |name, i| n += @intCast((i + 1) * @backingInt(@field(E, name)));
+        \\    return n;
+        \\}
+        \\fn byte(lo: usize) u8 { return @typeInfo(E).@"enum".field_names[lo..][0][1]; }
+        \\export fn start() u8 { return (comptime run()) + byte(1); }
+    ;
+    try tests.checkSource(&s, "const E = enum(u8) { skip, blue = 4, red = 13 };" ++ body, "start", 138);
+    try tests.checkSource(&s, "const E = enum(u8) { skip, gray = 5, red = 13 };" ++ body, "start", 145);
+}
+
+test "reflected field name slices check bounds against the selected range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const S = struct { first: u8, second: u32, third: u8 };
+        \\export fn start() u8 {
+        \\    const names = @typeInfo(S).@"struct".field_names[1..3];
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const tail = names[1..][0..1];
+        \\    var size: usize = names[2..].len;
+        \\    for (names) |name| size += name.len;
+        \\    return names[0][0] + tail[0][1] + @as(u8, @intCast(size));
+        \\}
+    , "start", 230);
+    inline for (.{ "3..", "0..3", "2..1", "1..][0..2" }) |range| {
+        try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return @intCast(names[" ++ range ++ "].len); }", "start"));
+    }
+}
+
 test "undefined slice defaults stay uninitialized until the descriptor is written" {
     var s = Session.init(gpa);
     defer s.deinit();
