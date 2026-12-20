@@ -23522,6 +23522,7 @@ pub const NamedParams = struct {
         if (factory.origin == .local) return error.UnsupportedSignature;
         const result = try params.computedType(params.file.program.decls.values()[factory.origin.file], call, &.{});
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
+        if (result == .inline_array_type) return .{ .array = result.inline_array_type };
         if (result != .type_value) return error.TypeMismatch;
         if (result.type_value == .array) return result.type_value.array.asField();
         if (result.type_value.wordPair()) |int| return .{ .wide = int };
@@ -75856,6 +75857,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
+    if (result == .inline_array_type) return .{ .inline_array_type = .{ .elem = result.inline_array_type.elem, .len = result.inline_array_type.len } };
     if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .optional_pointer_type) return .{ .optional_pointer_type = result.optional_pointer_type };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
@@ -77571,6 +77573,7 @@ const CallResult = union(enum) {
     optional_scalar: struct { ty: Program.Payload, bits: ?u64 },
     optional_literal_string: ?[]const u8,
     type_value: Program.TypeValue,
+    inline_array_type: @FieldType(Program.Record.FieldType, "array"),
     reflected_pointer: pointer.Reflection,
     optional_pointer_type: pointer.Reflection,
     vector: Comptime.Vector,
@@ -87650,6 +87653,11 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         const local = try child.typeBinding(operand);
         if (local == .reflected_pointer) break :blk .{ .reflected_pointer = local.reflected_pointer };
         if (local == .optional_pointer_type) break :blk .{ .optional_pointer_type = local.optional_pointer_type };
+        if (local == .inline_array_type) {
+            const a = local.inline_array_type;
+            if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
+            break :blk .{ .inline_array_type = .{ .elem = a.elem, .len = a.len orelse return error.RuntimeArgument } };
+        }
         if (local == .nominal_type) {
             const ty = local.nominal_type;
             if (ty.pointer_mutable == null) switch (ty.file.program.data(ty.index).extended.opcode) {

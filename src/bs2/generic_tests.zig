@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned array type retains its row and length across files and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const grid = @import("grid.zig");
+        \\export fn start() u8 {
+        \\    const T = grid.Rows(n);
+        \\    if (T != [n + 1][4]u32) return 1;
+        \\    if (T == [n + 1][4]i32) return 2;
+        \\    if (T == grid.Rows(n + 1)) return 3;
+        \\    return @sizeOf(grid.Box(n));
+        \\}
+        \\const n =
+    ;
+    const grid =
+        \\pub fn Rows(comptime count: usize) type {
+        \\    return [count + 1][4]u32;
+        \\}
+        \\pub fn Box(comptime count: usize) type {
+        \\    return struct { data: Rows(count) };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "2;" },
+        .{ .path = "grid.zig", .bytes = grid },
+    };
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[0].bytes = root ++ "4;";
+    try tests.checkFiles(&s, &files, "start", 80);
+}
+
 test "anonymous factory result lays out sibling types with a computed field size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
