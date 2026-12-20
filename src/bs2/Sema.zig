@@ -95794,7 +95794,10 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
             .call, .field_call, .elem_type, .array_init_elem_type, .struct_init_field_type, .splat_op_result_ty => return cast.operand,
-            .ret_type => if (s.folded_return != null or s.vector_result != null or (s.outer != null and s.evaluation.depth != 0)) return cast.operand,
+            .ret_type => {
+                if (s.folded_return != null or s.vector_result != null or (s.outer != null and s.evaluation.depth != 0)) return cast.operand;
+                if (s.body_result) |result| if (result == .optional_single) return cast.operand;
+            },
             else => {},
         };
     };

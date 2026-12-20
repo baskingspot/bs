@@ -32,6 +32,35 @@ test "switch captures an inferred optional record pointer from calls and null" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "1 => a(), 2 => wrong(), else => null," ++ tail, "start"));
 }
 
+test "returned switch checks nested conditional addresses against the optional pointer result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Model = struct { n: u8 };
+        \\const Data = struct {
+        \\    const alpha: Model = .{ .n = 17 };
+        \\    const beta: Model = .{ .n = 25 };
+        \\};
+        \\fn read(k: u8, b: bool) u8 {
+        \\    if (select(k, b)) |m| return m.n;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read(1, true) + read(2, false) + read(3, false); }
+        \\fn select(k: u8, b: bool) ?*
+    ;
+    const tail =
+        \\Model {
+        \\    return switch (k) {
+        \\        1 => &Data.alpha,
+        \\        2 => if (b) &Data.alpha else &Data.beta,
+        \\        else => null,
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const " ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
 test "a switch expression lends the surviving enum payload after an early return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
