@@ -527,6 +527,32 @@ test "memset snapshots an aliased fill and updates existing views at runtime and
     }
 }
 
+test "memset accepts a declaration literal but not a local loan for records with slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Row = struct {
+        \\    n: u32,
+        \\    mem: ?[]u8,
+        \\    const init: Row = .{ .n = 21, .mem = undefined };
+        \\};
+        \\export fn start() u32 {
+        \\    var rows: [2]Row = undefined;
+        \\    fill(&rows);
+        \\    return rows[0].n + rows[1].n;
+        \\}
+        \\fn fill(rows: []Row) void {
+    ;
+    const good = head ++ "@memset(rows, .init); }";
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\    var buf = [_]u8{1};
+        \\    @memset(rows, .{ .n = 21, .mem = &buf });
+        \\}
+    , "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "memset snapshots rows and padded records before overwriting aliased elements" {
     var s = Session.init(gpa);
     defer s.deinit();

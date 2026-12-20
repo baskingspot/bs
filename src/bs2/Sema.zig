@@ -53048,17 +53048,18 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         .slice_ptr => |ptr| if (ptr.writable and p.tag(inst) != .memset) ptr.elem else return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     };
-    if (elem == .incomplete and p.tag(inst) == .memset) {
+    if (p.tag(inst) == .memset and (elem == .incomplete or (elem == .record and elem.record.hasBorrow(.any)))) {
         // Undefined writes the full stride, including padding, without copying any borrows.
         if (bin.rhs == .undef) return s.poison(dest.sequence.ptr, try s.sequenceBytes(dest.sequence));
         // A declaration literal has independent storage even when the
         // record includes pointers. Do not generalize this to borrowed values.
         if (p.tag(bin.rhs.toIndex() orelse return error.UnsupportedBody) != .decl_literal) return error.UnsupportedBody;
         var seq = dest.sequence;
-        const info = try s.incompleteElementLayout(seq);
-        const record = try info.layout.materialize(s, info.ns, .value);
-        seq.elem = .{ .record = record };
-        const value = try s.recordOperand(bin.rhs, record, 0);
+        if (elem == .incomplete) {
+            const info = try s.incompleteElementLayout(seq);
+            seq.elem = .{ .record = try info.layout.materialize(s, info.ns, .value) };
+        }
+        const value = try s.recordOperand(bin.rhs, seq.elem.record, 0);
         if (value.borrows_local) return error.TypeMismatch;
         return s.memoryLoop(seq, .{ .fill = value.ptr }, false);
     }
