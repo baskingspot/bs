@@ -10,6 +10,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "copying back an input slice cannot publish a sibling stack slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Buf = struct { bytes: []u8 };
+        \\const Outer = struct { inner: Buf, scratch: []u8 };
+        \\fn update(dst: *Buf) void {
+        \\    var a = [_]u8{ 3, 4 };
+        \\    var tmp: Outer = .{ .scratch = &a, .inner = .{ .bytes = dst.bytes } };
+        \\    defer dst.bytes = tmp.
+    ;
+    const tail =
+        \\;
+        \\    tmp.inner.bytes = tmp.inner.bytes[1..];
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 42 };
+        \\    var b: Buf = .{ .bytes = &a };
+        \\    update(&b);
+        \\    return b.bytes[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "inner.bytes" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "scratch" ++ tail, "start"));
+}
+
 test "imported extern record array literals initialize packed fields and defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

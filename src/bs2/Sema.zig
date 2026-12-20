@@ -49388,7 +49388,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             const owner = &root.record;
             if (field.ty.slice.elem == .slice) owner.owns_table = false;
-            if (local) try owner.borrowLocal(s.in_loop);
+            if (local and owner.borrow != .none) {
+                // A sibling field can borrow stack bytes without the selected
+                // descriptor doing so. Check the actual store on every edit.
+                if (s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0 or s.in_loop or
+                    field.pointer_only or !field.ty.slice.elem.same(.byte) or
+                    p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody) != .field_ptr_load) return error.UnsupportedBody;
+                if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+            } else if (local) try owner.borrowLocal(s.in_loop);
             if (owner.borrow != .none) s.retention.stores_descriptor = true;
             return;
         }
