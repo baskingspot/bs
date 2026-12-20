@@ -1242,6 +1242,7 @@ const TupleStorage = struct {
 
     fn read(t: TupleStorage, s: *Sema, index: usize) !Local {
         const field = t.fields[index];
+        if (field.fixed == null and field.ty == .tuple_enum) return s.loadTag(t.ptr, t.offsets[index], field.ty.tuple_enum);
         if (field.fixed == null and field.ty == .vector) {
             const v = field.ty.vector;
             return s.loadLanes(try s.fieldPtr(t.ptr, t.offsets[index]), try v.storageLane(), v.len, false);
@@ -1250,7 +1251,6 @@ const TupleStorage = struct {
             if (t.initial.len != 0) return t.initial[index];
             if (field.fixed != null) return s.tupleDefault(field);
             if (field.ty.is(.void_type)) return .void_value;
-            if (field.ty == .tuple_enum) return s.loadTag(t.ptr, 0, field.ty.tuple_enum);
             if (field.ty == .tuple_record) return .{ .record = .{ .ty = try s.tupleFieldRecord(field.ty), .ptr = t.ptr } };
             return .typed(.{ .integer = Program.zero_bit }, try s.coerce(.{ .literal = 0 }, byte));
         }
@@ -6448,6 +6448,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
     for (fields, record.fields) |*field, member| {
         field.* = .{ .ty = switch (member.ty) {
             .scalar => |scalar| try scalarTypeValue(scalar),
+            .tag => .{ .tuple_enum = try s.fieldEnum(record, member.ty) },
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
             .tuple_enum_pointer => |ptr| .{ .tuple_pointer = ptr },

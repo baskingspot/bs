@@ -723,6 +723,20 @@ test "a reflected name subrange copies descriptors without changing the original
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "4" ++ suffix, "start"));
 }
 
+test "tuple array elements retain slice lengths and enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum { a, b, c };
+        \\const Pair = struct { []const u8, Tag };
+        \\export fn probe() u32 {
+        \\    const rows = [_]Pair{ .{ "abc", .c }, .{ "x", .b } };
+        \\    if (rows[0][1] != .c or rows[1][0][0] != 'x') return 0;
+        \\    return @intCast(rows[0][0].len + @intFromEnum(rows[1][1]));
+        \\}
+    , "probe", 4);
+}
+
 test "tuple array reads use padded stride and copy the element before mutation" {
     var s = Session.init(gpa);
     defer s.deinit();

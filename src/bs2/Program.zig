@@ -1191,7 +1191,7 @@ fn tupleParameter(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?*co
         const body = decl.value_body orelse return null;
         if (body.len < 2) return null;
         i = body[body.len - 2];
-        if (!p.isTupleDecl(i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .file)) return null;
+        if (!p.isTupleDecl(i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .local)) return null;
         try p.checkDecl(decl);
         if (try p.result(body) != i.toRef()) return null;
     }
@@ -1222,10 +1222,25 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
         const item = tuple.field(i);
         if (item.default != .none) return error.UnsupportedSignature;
         var ref = item.ty;
+        field.* = .{ .name = try arena.print("{d}", .{i}), .ty = undefined, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+        if (try p.sliceField(&.{}, ref)) |ty| if (ty == .slice) {
+            field.ty = ty;
+            layout.* = .{ .size = 16, .alignment = 8 };
+            continue;
+        };
         if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
             const name = try p.declName(item.ty);
-            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature;
-            ref = (try p.recordDecl(p.zir.getDeclaration(member))).toRef();
+            const decl = if (owner == .main_struct_inst)
+                p.decls.get(name) orelse return error.UnsupportedSignature
+            else
+                p.zir.getDeclaration(try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature);
+            if (owner == .main_struct_inst) if (namespace.container(&p.zir, decl)) |child| if (p.data(child).extended.opcode == .enum_decl) {
+                try p.checkDecl(decl);
+                field.ty = try p.enumField(name, child);
+                layout.* = (Scalar{ .integer = field.ty.tag.ty }).layout();
+                continue;
+            };
+            ref = (try p.recordDecl(decl)).toRef();
         };
         const elem: Element = elem: {
             if (owner) |container| if (ref.toIndex()) |idx| if (generic.captureSlot(p.zir, idx)) |slot| {
@@ -1233,13 +1248,12 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
             };
             break :elem try p.plainElement(try p.typeOperand(ref));
         };
-        const ty: Record.FieldType = switch (elem) {
+        field.ty = switch (elem) {
             .scalar => |t| .{ .scalar = t },
             .vector => |v| .{ .vector = v },
             .record => |r| if (r.layout.size == 0) .{ .record = r } else return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         };
-        field.* = .{ .name = try arena.print("{d}", .{i}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
         layout.* = elem.layout();
     }
     const offsets = try arena.alloc(u32, fields.len);
@@ -2719,6 +2733,9 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
     if (ty.toIndex()) |i| if (p.isTupleDecl(i)) return .{ .record = try p.tupleLayout(i, null, .root) };
+    if (ty.toIndex()) |i| if (p.tag(i) == .decl_val) {
+        if (try p.tupleParameter(ty, null)) |record| return .{ .record = record };
+    };
     return p.plainElement(ty);
 }
 
@@ -4609,7 +4626,8 @@ pub const TupleField = struct {
     }
 
     pub fn layout(field: TupleField) !Layout {
-        if (field.fixed != null or field.ty.is(.void_type) or field.ty == .tuple_enum or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.ty == .tuple_enum) return (Scalar{ .integer = field.ty.tuple_enum.tag }).layout();
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer or field.ty == .tuple_pointer) return .{ .size = 8, .alignment = 8 };
