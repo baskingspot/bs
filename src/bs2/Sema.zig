@@ -34527,8 +34527,8 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
             return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record, .borrow = .writable } };
         }
         const address = try s.recordElementAddress(seq, target.lhs, index) orelse {
-            // A read-only view cannot replace a pointer field. For a whole
-            // store, keep the slot distinct from a writable field projection.
+            // A store can check the incoming borrows at the write site.
+            // A writable alias could replace a pointer field elsewhere.
             if (base == .sequence and !seq.array) {
                 const writable = writableElement(seq, target.lhs);
                 if (underaligned(seq.elem, seq.alignment) or (use == .store and !writable)) return error.TypeMismatch;
@@ -41920,7 +41920,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const obj = s.locals.get(operand);
             const union_addr = obj != null and (obj.? == .union_slot or obj.? == .union_value);
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
-            if (union_addr or captured != null or tag == .field_ptr_load or tag == .load) {
+            if (union_addr or captured != null or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
@@ -52574,6 +52574,7 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
             .borrows_local = false,
         } };
         if (addr == .union_slot) return if (use == .store) try addr.union_slot.parent(s) else .{ .union_slot = addr.union_slot };
+        if (addr == .field and addr.field.elem == .record and addr.field.writable) return addr.field.value();
         if (addr != .record) return error.TypeMismatch;
         return .{ .record = addr.record };
     }
@@ -53650,7 +53651,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (field.ty == .record_pointer and store.rhs == .null_value)
             return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
         // A temporary receiver disappears after this store and cannot own a borrow.
-        const temporary_link = element != null and field.record != null and field.ty == .record_pointer and field.ty.record_pointer.optional;
+        const temporary_link = element != null and field.record != null and field.ty == .record_pointer;
         if (temporary_link or (field.ty == .single and field.record == null)) {
             if (try s.storePointerField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0)) return error.UnsupportedBody;
             if (store.rhs != .undef) s.retention.stores_descriptor = true;

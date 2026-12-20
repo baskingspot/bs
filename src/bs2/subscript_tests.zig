@@ -2772,6 +2772,60 @@ test "borrowed record slices preserve pointer identity across whole element copi
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Entry = entries; view[i] = entry.*; }", "start"));
 }
 
+test "a record slice field can retain another slice's element but not a local" {
+    const head =
+        \\const Info = struct { x: usize };
+        \\const Entry = struct { pc: usize, info: *Info };
+        \\const Ops = struct { put: *const fn ([]Entry, []Info, usize) void = put };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn put(entries: []Entry, src: []Info, i: usize) void {
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(head ++ "entries[i].info = &src[i]; }", "start");
+    const field = s.state.building.units.get("root.zig:put").?;
+    try testing.expect(field.retention.stores_descriptor);
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const out = try mem.alloc(32, 8);
+    const src = try mem.alloc(16, 8);
+    try mem.store(out + 16, 8, 3);
+    var scratch: [128]u64 = undefined;
+    _ = try field.state.ready.executeMemory(&.{ out, 2, src, 2, 1 }, &.{}, &scratch, 128, &mem, &.{});
+    try testing.expectEqual(3, try mem.load(out + 16, 8));
+    try testing.expectEqual(src + 8, try mem.load(out + 24, 8));
+    try testing.expectError(error.OutOfBounds, field.state.ready.executeMemory(&.{ out, 2, src, 1, 1 }, &.{}, &scratch, 128, &mem, &.{}));
+    s.cancel();
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]Info{.{ .x = src.len }}; entries[i].info = &tmp[0]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Entry = entries; view[i].pc = src[i].x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Info = src; entries[i].info = &view[i]; }", "start"));
+}
+
+test "fallible field stores in a record slice preserve the destination on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Peer = struct { x: u32 };
+        \\const Row = struct { n: i64, peer: *Peer };
+        \\fn read(comptime T: type, fail: bool) !T {
+        \\    if (fail) return error.No;
+        \\    return if (T == i32) -7 else 0x100000001;
+        \\}
+        \\fn fill(rows: []Row, narrow: bool, fail: bool) !void {
+        \\    rows[1].n = if (narrow) try read(i32, fail) else try read(i64, fail);
+        \\}
+        \\export fn start() u8 {
+        \\    var rows: [2]Row = undefined;
+        \\    fill(&rows, true, false) catch return 1;
+        \\    if (rows[1].n != -7) return 2;
+        \\    fill(&rows, false, false) catch return 3;
+        \\    if (fill(&rows, true, true)) return 4 else |err| if (err != error.No) return 5;
+        \\    if (fill(&rows, false, true)) return 6 else |err| if (err != error.No) return 7;
+        \\    return if (rows[1].n == 0x100000001) 42 else 8;
+        \\}
+    , "start", 42);
+}
+
 test "whole record element stores publish incoming slices but reject stack views" {
     const head =
         \\const Entry = struct { name: []const u8, inode: u64 };
