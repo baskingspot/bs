@@ -32800,10 +32800,11 @@ fn fieldSignature(s: *Sema, record: *const Program.Record, cb: Program.Record.Ca
     if (cb == .known) return cb.known.signature;
     const file = s.files.by_path.get(record.file).?;
     if (cb == .optional) return s.containerCallback(file, record.inst, cb.optional);
+    if (cb == .file_alias) return s.deferredSignature(file, null, cb.file_alias);
     return s.deferredSignature(file, record.inst, cb.deferred);
 }
 
-fn deferredSignature(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !*const Program.Signature {
+fn deferredSignature(s: *Sema, file: *const Files.File, owner: ?Inst.Index, body: []const Inst.Index) !*const Program.Signature {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &reached };
     const sig = try file.program.resolveCallback(body[0], body, &params, s.arena, owner) orelse
@@ -32933,6 +32934,13 @@ fn callbackScope(s: *Sema, value: Callback) CallScope {
 fn callbackBinding(s: *Sema, value: Callback, use: FunctionUse) !Binding {
     const key = try s.callbackKey(value);
     return s.bindFunctionAddress(.decl(key.name), s.callbackScope(value), use);
+}
+
+pub fn freezeCallback(s: *Sema, decl: Files.Decl) !*const Binding {
+    if (decl.enclosing != null or decl.instance.len != 0) return error.UnsupportedBody;
+    const binding = try s.arena.create(Binding);
+    binding.* = try s.callbackBinding(.{ .returned = try s.fileCallback(decl) }, .address);
+    return binding;
 }
 
 fn externType(slot: ?*const Local) !Program.TypeValue {

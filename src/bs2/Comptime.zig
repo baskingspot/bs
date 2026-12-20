@@ -424,7 +424,16 @@ pub const RecordOutput = struct {
                 .tag, .optional, .slice, .sentinel_slice => {},
                 else => return error.UnsupportedBody,
             };
-            if (ty == .callback) return error.UnsupportedBody;
+            if (ty == .callback) {
+                const token = try mem.load(address + base, 8);
+                const index: ir.Ref = @truncate(token);
+                if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) return error.UnsupportedBody;
+                const decl = graph.decls.values()[index] orelse return error.UnsupportedBody;
+                var word: Word = .scalar(base, .qword, 0);
+                word.global = try parent.freezeCallback(decl);
+                try out.words.append(arena, word);
+                continue;
+            }
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .single or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = mem.load(address + base, 8) catch |err| {
                     if (err != error.Uninitialized or (ty != .context and ty != .optional_context)) return err;

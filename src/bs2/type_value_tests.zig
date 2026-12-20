@@ -27,6 +27,24 @@ test "integer type width from a fallible comptime call" {
     , "start", 40);
 }
 
+test "a callback field alias preserves its record result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const F = *const fn ([]const u8) Out;
+        \\const Box = struct { f: F, const Out = @This(); };
+        \\const box = Box{ .f = get };
+        \\const Out = struct { x: u8 };
+        \\const Other = struct { x: u8 };
+        \\fn read(b: Box) u8 { return b.f("*").x; }
+        \\export fn start() u8 { return read(box); }
+        \\fn get(v: []const u8)
+    ;
+    const body = " { return .{ .x = v[0] }; }";
+    try tests.checkSource(&s, source ++ " Out" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ body, "start"));
+}
+
 test "a factory iterator retains its captured union element type" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1001,6 +1001,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (try p.vectorField(try p.result(body))) |ty| return ty;
     if (f.default_body == null) {
         const ref = try p.result(body);
+        if (body.len >= 3 and p.isPrototype(body[0].toRef())) {
+            const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
+            if (ptr.passing == .read_only and ptr.elem == body[0].toRef()) return .{ .callback = .{ .file_alias = body } };
+        }
         if (body.len == 2 and ref == body[0].toRef()) if (try p.optionalField(ref)) |ty| return ty;
         if (try p.sliceField(body, ref)) |slice| return slice;
     }
@@ -2147,6 +2151,7 @@ pub const Record = struct {
     pub const CallbackField = union(enum) {
         known: struct { signature: *const Signature, default_name: []const u8 },
         deferred: []const Inst.Index,
+        file_alias: []const Inst.Index,
         optional: Inst.Index,
     };
 
@@ -2327,6 +2332,7 @@ pub const Record = struct {
                 return switch (a.callback) {
                     .known => |x| b.callback == .known and x.signature.eql(b.callback.known.signature) and std.mem.eql(u8, x.default_name, b.callback.known.default_name),
                     .deferred => |body| b.callback == .deferred and body.ptr == b.callback.deferred.ptr,
+                    .file_alias => |body| b.callback == .file_alias and body.ptr == b.callback.file_alias.ptr,
                     .optional => |ptr| b.callback == .optional and ptr == b.callback.optional,
                 };
             }
