@@ -16648,9 +16648,11 @@ fn enumConstant(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDec
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, try p.scalarBody(ty), null, &fields) catch return null;
     const parent = if (bound.owner) |container| fileContainerName(bound.file, container) catch return null else "";
-    const def: TypeDefinition, const owner: Program.Decl = if (bound.owner) |container| blk: {
+    const local = if (bound.owner) |container| blk: {
         if (path.start != .decl or path.fields.len != 0) return null;
-        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl) orelse return null;
+        break :blk try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl);
+    } else null;
+    const def: TypeDefinition, const owner: Program.Decl = if (local) |index| blk: {
         const sibling = p.zir.getDeclaration(index);
         if (sibling.kind != .@"const" or sibling.type_body != null or sibling.linkage != .normal) return null;
         try p.checkDecl(sibling);
@@ -35888,23 +35890,24 @@ fn methodReceiver(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     };
     const scope = s.caller.enclosing orelse return null;
     const i = ref.toIndex() orelse return null;
-    const factory = scope.factory orelse return null;
+    if (scope.factory == null and scope.source != null) return null;
     if (p.tag(i) != .decl_ref) return null;
     const name = try p.declName(ref);
     const found = try s.caller.lookup(name);
     if (found != .sibling) return null;
     // Field layout already specialized the sibling alias with this factory's captures.
-    if (factory.members.get(name)) |record| if (record.factory) |child| {
+    if (scope.factory) |factory| if (factory.members.get(name)) |record| if (record.factory) |child| {
         if (child.parent == null) return .{ .factory = (try s.constantMethodScope(record)).factory };
     };
     // A typed sibling enum constant is a receiver, not a namespace alias.
     const decl = p.zir.getDeclaration(found.sibling);
     if (decl.kind != .@"const" or decl.type_body == null) return null;
+    const body = decl.value_body orelse return null;
+    if (scope.factory == null and (body.len != 2 or p.tag(body[0]) != .decl_literal)) return null;
     var fields: [names.max_fields][]const u8 = undefined;
     const path = names.read(&p.zir, try p.result(decl.type_body.?), null, &fields) catch return null;
     const ty = try s.namedEnum(path, true) orelse return null;
     try p.checkDecl(decl);
-    const body = decl.value_body orelse return null;
     const value = if (body.len == 2 and Program.generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[0].toRef())
         try s.enumValue(i, ty, try s.capturedScalar(scope.owner, body[0]))
     else

@@ -592,6 +592,28 @@ test "a projected constructor rechecks its private splat operand" {
     }
 }
 
+test "a sibling enum constant calls its file type's method in a comptime check" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Kind = enum(u8) {
+        \\    low, high,
+        \\    fn isHigh(k: Kind) bool { return k == .high; }
+        \\};
+        \\const Options = struct {
+        \\    const code = 7;
+        \\    comptime { if (!current.isHigh()) @compileError("invalid options"); }
+        \\    const current: Kind =
+    ;
+    const end =
+        \\};
+        \\export fn start() u8 { return Options.code; }
+    ;
+    try tests.checkSource(&s, source ++ ".high;" ++ end, "start", 7);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ ".low;" ++ end, "start"));
+    try testing.expectEqualStrings("invalid options", s.diagnostic.?.reason.lowering);
+}
+
 test "a namespace option projects in the selected initializer and field default scopes" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.Options.settings.limit; }";
     const lib =
