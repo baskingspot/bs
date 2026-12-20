@@ -5862,6 +5862,25 @@ test "method receivers and explicit arguments use the imported union layout" {
     }, "start", 103);
 }
 
+test "record arguments snapshot ordinary unions with qualified record payloads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Item = struct { n: u8, text: ?[]const u8 };
+        \\const Data = struct { const Payload = struct { item: Item }; };
+        \\const U = union { num: u8, data: Data.Payload };
+        \\const R = struct { state: U };
+        \\fn read(r: R, ptr: *R) u8 {
+        \\    ptr.* = .{ .state = U{ .num = 19 } };
+        \\    return r.state.data.item.n + r.state.data.item.text.?[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var r: R = .{ .state = U{ .data = .{ .item = .{ .n = 57, .text = "A" } } } };
+        \\    return read(r, &r);
+        \\}
+    , "start", 122);
+}
+
 test "record union projections snapshot mutable storage and guard inactive reads" {
     var session = Session.init(gpa);
     defer session.deinit();

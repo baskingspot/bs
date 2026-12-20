@@ -917,8 +917,24 @@ const UnionType = struct {
 
     fn checkCopyLeaf(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !void {
         if (ref == .void_type or ref == .noreturn_type) return;
-        if (try ty.valueEnum(s, ref) != null or try ty.packedPayload(s, ref) != null) return;
+        if (try ty.qualifiedPayload(s, ref)) |member| return switch (member) {
+            .tag => {},
+            .record => |r| checkCopyRecord(r),
+            else => error.UnsupportedSignature,
+        };
+        if (try ty.payloadEnum(s, ref) != null or try ty.packedPayload(s, ref) != null) return;
         _ = try Program.Scalar.fromElementRef(ref);
+    }
+
+    fn checkCopyRecord(record: *const Program.Record) error{UnsupportedSignature}!void {
+        for (record.fields) |part| switch (part.ty) {
+            .scalar => |scalar| if (scalar == .optional_context) return error.UnsupportedSignature,
+            .tag => {},
+            .record => |child| try checkCopyRecord(child),
+            // storeUnion rejects record payloads that borrow local storage.
+            .slice => |slice| if (slice.writable or !slice.elem.same(.byte)) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
     }
 
     fn qualifiedPayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
@@ -50306,11 +50322,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                     };
                     if (namespace.structIndex(&p.zir, ref)) |inst| if (!isPacked(p, ref)) {
                         const child = try s.unionRecord(ty.file, ty.owner, inst);
-                        for (child.fields) |part| switch (part.ty) {
-                            .scalar => |scalar| if (scalar == .optional_context) return error.UnsupportedSignature,
-                            .tag => {},
-                            else => return error.UnsupportedSignature,
-                        };
+                        try UnionType.checkCopyRecord(child);
                         continue;
                     };
                     try ty.checkCopyLeaf(s, ref);
