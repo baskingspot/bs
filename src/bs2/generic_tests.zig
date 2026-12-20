@@ -14133,12 +14133,15 @@ test "fallible single pointer alignment belongs to the optional record pointer s
     defer s.deinit();
     const prefix =
         \\const A = enum(u6) {
-        \\    small = 1, large = 4, _,
+        \\    small = 1, natural = 3, large = 4, _,
         \\    pub fn units(a: A) usize { return @as(usize, 1) << @backingInt(a); }
         \\};
         \\const Error = error{Empty};
         \\fn get(comptime T: type, comptime opt: ?A) Error!*align(if (opt) |a| a.units() else @alignOf(T)) T {
-        \\    return @ptrFromInt(64);
+        \\    const bytes: [*]align(16) u8 = @ptrFromInt(64);
+        \\    const a: A = opt orelse .natural;
+        \\    const p: *align(a.units()) T = @ptrCast(bytes);
+        \\    return p;
         \\}
         \\fn forward(comptime T: type, comptime opt: ?A) Error!*align(@alignOf(T)) T {
         \\    return get(T, opt);
@@ -14159,6 +14162,30 @@ test "fallible single pointer alignment belongs to the optional record pointer s
     ;
     try tests.checkSource(&s, prefix ++ ".large" ++ suffix, "start", 90);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ".small" ++ suffix, "start"));
+}
+
+test "byte casts to reflected optional record pointer slots check alignment and mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn check(comptime T: type, bytes: [*]";
+    const suffix =
+        \\u8) u8 {
+        \\    const p: *T = @ptrCast(bytes);
+        \\    p.* = null;
+        \\    return if (p.* == null) 42 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const R = struct { n: u8 };
+        \\    const Box = struct { link: *const ?*const R };
+        \\    const b: Box = .{ .link = &null };
+        \\    var bytes: [8]u8 align(8) = @splat(255);
+        \\    const x = check(@TypeOf(b.link.*), &bytes);
+        \\    return x + bytes[7];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "align(8) " ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "align(2) " ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "align(8) const " ++ suffix, "start"));
 }
 
 test "generic methods distinguish null from an optional enum with tag zero" {

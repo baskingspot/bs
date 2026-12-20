@@ -2254,6 +2254,14 @@ const Local = union(enum) {
         } };
     }
 
+    fn optionalRecordSlot(ty: Program.Result.Single, ptr: ir.Ref, local: bool) Local {
+        return .{ .borrowed_single_slot = .{
+            .slot = .{ .ty = .recordPointer(ty.child.optional_record_address, !ty.inner_const), .ptr = ptr, .local_storage = local },
+            .writable = ty.writable,
+            .alignment = ty.alignment,
+        } };
+    }
+
     fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, sig: *const Program.Signature, index: usize) Local {
         if (sig.optional_pointer_slots.isSet(index)) return .{ .borrowed_single_slot = .{
             .slot = .{ .ptr = ptr, .ty = .{ .child = ty.elem, .passing = .forSingle(sig.writable_children.isSet(index), false), .nested = false } },
@@ -24219,13 +24227,7 @@ pub const NamedParams = struct {
 
     pub fn inlinePointerResult(params: *NamedParams, slot: usize, passing: pointer.Passing) !Program.Result.Single {
         const binding = params.inline_locals[slot].*;
-        if (binding == .indirect_type) {
-            const ty = binding.indirect_type;
-            if (ty.layer != .optional or ty.elem != .record or ty.outer_refs != 0) return error.UnsupportedSignature;
-            var single = Program.Result.Single.init(.{ .optional_record_address = ty.elem.record }, passing);
-            single.inner_const = !ty.writable;
-            return single;
-        }
+        if (binding == .indirect_type) return binding.indirect_type.recordSlot(passing);
         if (binding != .inline_array_type) return error.UnsupportedSignature;
         const a = binding.inline_array_type;
         if (a.attrs != null or a.elem != .row) return error.UnsupportedSignature;
@@ -40352,6 +40354,14 @@ const PointerCast = struct {
             else => null,
         };
         const child = if (data != null) s.locals.get(i.toRef()) else null;
+        if (child) |binding| if (binding == .indirect_type) {
+            if (one.allow_zero or one.is_volatile) return error.UnsupportedExpression;
+            var ty = try binding.indirect_type.recordSlot(.forSingle(one.writable, false));
+            ty.alignment = one.alignment;
+            const bytes = data.?;
+            try cast.checkRecordBytes(s, bytes, ty.child, ty.writable, ty.alignment);
+            return Local.optionalRecordSlot(ty, bytes.ptr, bytes.local_storage);
+        };
         var params: NamedParams = .{ .sema = s, .file = q.file, .enclosing = s.caller.enclosing };
         const generic = if (child) |binding| switch (binding) {
             .struct_type => |fields| try params.runtimeStruct(fields),
@@ -76297,6 +76307,13 @@ const IndirectType = struct {
     alignment: ?std.mem.Alignment = null,
     outer_refs: u32 = 0,
 
+    fn recordSlot(ty: IndirectType, passing: pointer.Passing) !Program.Result.Single {
+        if (ty.layer != .optional or ty.elem != .record or ty.outer_refs != 0) return error.UnsupportedSignature;
+        var single = Program.Result.Single.init(.{ .optional_record_address = ty.elem.record }, passing);
+        single.inner_const = !ty.writable;
+        return single;
+    }
+
     fn recordPointer(value: Local) !IndirectType {
         const ty = (try OptionalSingle.fromLocal(value)).ty;
         if (ty.child != .record) return error.TypeMismatch;
@@ -77570,11 +77587,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .writable = ty.writable,
     } };
     if (ty.child == .packed_record) return .{ .packed_ptr = try s.packedAddress(ty.child, ptr, ty.alignment, ty.writable, call.borrows_local) };
-    if (ty.child == .optional_record_address) return .{ .borrowed_single_slot = .{
-        .slot = .{ .ty = .recordPointer(ty.child.optional_record_address, !ty.inner_const), .ptr = ptr, .local_storage = call.borrows_local },
-        .writable = ty.writable,
-        .alignment = ty.alignment,
-    } };
+    if (ty.child == .optional_record_address) return Local.optionalRecordSlot(ty, ptr, call.borrows_local);
     if (ty.child == .record_address) return .{ .record_slot_ptr = .{
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
         .writable = ty.writable,
