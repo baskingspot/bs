@@ -4209,6 +4209,56 @@ test "generic result storage lends a reflected field to an indirect writer" {
     }
 }
 
+test "a fresh expanded record checks its scratch and result separately from an earlier address" {
+    const head =
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\const Token = opaque {};
+        \\fn Box(T: type) type { return struct {
+        \\    next: ?*Token, data: T,
+        \\    fn take(self: *@This()) T { return self.data; }
+        \\}; }
+        \\const Queue = struct {
+        \\    ctx: ?*anyopaque, run: *const fn (?*anyopaque, []u8) ?*Token,
+        \\    fn make(q: Queue, f: anytype, args: Args(@TypeOf(f))) Box(@typeInfo(@TypeOf(f)).@"fn".return_type.?) {
+        \\        _ = args;
+        \\        const R = @typeInfo(@TypeOf(f)).@"fn".return_type.?;
+        \\        var b: Box(R) = undefined;
+        \\        b.next = q.run(q.ctx, @ptrCast(&b.data));
+        \\        return b;
+        \\    }
+        \\};
+        \\fn bytes() [4]u8 { return @splat(5); }
+        \\var saved: usize = 0;
+        \\const Item = struct { n: u8 };
+        \\fn note(x: *Item) void { saved = @intFromPtr(x); }
+        \\export fn start() u8 {
+        \\    var y = Item{ .n = 7 };
+        \\    note(&y);
+        \\    saved = 0;
+        \\    const q: Queue = .{ .ctx = &y, .run = run };
+        \\    var b = q.make(bytes, .{});
+        \\    const arr = b.take();
+        \\    return arr[1] + arr[3];
+        \\}
+        \\fn run(ctx: ?*anyopaque, p: []u8) ?*Token {
+        \\    @memset(p, 11);
+        \\    p[3] = 31;
+    ;
+    const safe = head ++ "_ = ctx; return null; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe, "start", 42);
+    inline for (.{ "_ = ctx; saved = @intFromPtr(p.ptr);", "saved = @intFromPtr(ctx);" }) |leak| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ leak ++ "return null; }", "start"));
+        try tests.checkSource(&s, safe, "start", 42);
+    }
+}
+
 test "an erased writer calls a void callback without writing to its result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

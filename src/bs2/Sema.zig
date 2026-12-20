@@ -83382,6 +83382,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (sig.result == .error_slice) {
                     if (!result_borrow.local or checked_storage) return error.UnsupportedBody;
                     try s.lendStorage(.{ .expanded_slice = slot });
+                } else if (sig.result == .record and slot + 1 == body_start) {
+                    // The expansion owns the result and its scratch allocations,
+                    // not unrelated storage that predates the call.
+                    try s.lendStorage(.{ .expanded_result = slot });
+                    for (s.values.items[body_start..], body_start..) |v, ref| {
+                        if (v.kind == .alloc) try s.lendStorage(.{ .storage = @intCast(ref) });
+                    }
                 } else {
                     if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
                     try s.retention.loan_roots.append(s.symbols, .{ .expanded_result = slot });
