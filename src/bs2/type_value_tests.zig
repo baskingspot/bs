@@ -9140,6 +9140,50 @@ test "imported union storage resolves record payloads outside the caller's ZIR" 
     }, "start", 42);
 }
 
+test "pointer reflection retains captured optional child identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn alignment(T: type) u8 { return @alignOf(T); }
+        \\fn matches(P: type, Expected: type) bool {
+        \\    const T = @typeInfo(@typeInfo(P).optional.child).pointer.child;
+        \\    if (alignment(T) != 8) return false;
+        \\    for (@typeInfo(T).@"struct".field_types) |Field| {
+        \\        const Opt = @typeInfo(Field).pointer.child;
+        \\        if (@typeInfo(@typeInfo(Opt).optional.child).pointer.child != Expected) return false;
+        \\    }
+        \\    return true;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    const B = struct { n: u8 };
+        \\    const Box = struct { ptr: *const ?*const A };
+        \\    if (comptime matches(?*Box, B)) return 1;
+        \\    return if (comptime matches(?*Box, A)) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
+test "nested tagged union layout follows imported payload edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("api.zig").Choice;
+        \\fn width(T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return width(Choice); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\pub const Choice = union(enum) { empty, inner: union(enum) { none, item: data.Item } };
+        },
+        .{ .path = "data.zig", .bytes = "pub const Item = struct { n: u32, pub fn get() u8 { return 1; } };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 12);
+    files[2].bytes = "pub const Item = struct { n: u64, pub fn get() u8 { return 1; } };";
+    try tests.checkFiles(&session, &files, "start", 24);
+}
+
 test "imported union type arguments use the declaring file for payload layouts" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -11897,6 +11941,20 @@ test "imported tagged results retain nested payload layouts and borrows" {
         \\}
     ;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "ordinary union arguments carry extended floats at runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { empty, real: f128 };
+        \\fn read(v: Value) u8 {
+        \\    return if (v.real == 1.5) 17 else if (v.real == -2.5) 25 else 1;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{ .real = 1.5 }) + read(.{ .real = -2.5 });
+        \\}
+    , "start", 42);
 }
 
 test "imported union literals carry extended floats through mutable storage" {

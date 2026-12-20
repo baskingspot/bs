@@ -6,6 +6,52 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "anytype preserves the address of a captured local record across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const Item = struct { n: u8 };
+        \\    const Box = struct { link: *const ?*const Item, n: u8 };
+        \\    return @import("api.zig").run(?*Box);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\fn set(p: anytype) void { p.n = 42; }
+        \\pub fn run(P: type) u8 {
+        \\    const T = @typeInfo(@typeInfo(P).optional.child).pointer.child;
+        \\    var box: T = undefined;
+        \\    box.n = 12;
+        \\    set(&box);
+        \\    return box.n;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "anytype preserves the address of an array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { a: [2]u32 };
+        \\fn change(out: anytype) void {
+        \\    if (@TypeOf(out.*) != [2]u32) unreachable;
+        \\    out[1] = 35;
+        \\}
+        \\fn first(a: *[2]u32) void { a[0] = 9; }
+        \\fn fill(row: *Row) void {
+        \\    change(&@field(row, "a"));
+        \\    first(&@field(row, "a"));
+        \\}
+        \\export fn start() u8 {
+        \\    var row = Row{ .a = .{ 7, 13 } };
+        \\    fill(&row);
+        \\    return @intCast(row.a[0] + row.a[1]);
+        \\}
+    , "start", 44);
+}
+
 test "noreturn and noalias checks follow signature demand" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

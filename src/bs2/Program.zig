@@ -9103,7 +9103,7 @@ pub const Signature = struct {
                 if (arg_type == .inline_struct and !ptr.many and @TypeOf(resolver) != @TypeOf(null))
                     return sig.setElement(index, try resolver.structPointee(index, ptr.child.parameter, sig.instance, param.optional));
                 if (arg_type == .inline_local and !ptr.many and @TypeOf(resolver) != @TypeOf(null)) {
-                    if (!param.optional) if (try resolver.unionPointee(index, ptr.child.parameter)) |elem| return sig.setElement(index, elem);
+                    if (!param.optional) if (try resolver.inlinePointee(sig, index, ptr.child.parameter)) |elem| return sig.setElement(index, elem);
                     var child_slice = try Element.Slice.fromInfo(try resolver.optionalSliceInfo(ptr.child.parameter));
                     child_slice.optional = true;
                     return sig.nestedSlice(index, child_slice);

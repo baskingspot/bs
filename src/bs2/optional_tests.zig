@@ -762,11 +762,12 @@ test "optional record pointer references preserve slot constness, payload type a
     try testing.expectError(error.UnsupportedBody, s.compile(head ++
         "fn set(p: *?*Node) void { var node: Node = undefined; p.* = &node; }" ++ tail, "start"));
     const save = head ++ "fn save(p: *?*Node, node: *Node) void { p.* = node; }";
+    const forward = "fn set(p: *?*Node) void { var node: Node = undefined; save(p, &node); }" ++ tail;
+    try tests.checkSource(&s, head ++ "fn save(p: *?*Node, _: *Node) void { p.* = null; }" ++ forward, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.compile(save ++
         "const Box = struct { slot: ?*Node };" ++
         "fn set(p: *?*Node) void { var node: Node = undefined; var box = Box{ .slot = null }; save(&box.slot, &node); p.* = box.slot; }" ++ tail, "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(save ++
-        "fn set(p: *?*Node) void { var node: Node = undefined; save(p, &node); }" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(save ++ forward, "start"));
     try testing.expectError(error.UnsupportedBody, s.compile(save ++
         "fn set(p: *?*Node) void { var node: Node = undefined; var tmp: ?*Node = null; save(&tmp, &node); p.* = tmp; }" ++ tail, "start"));
 }

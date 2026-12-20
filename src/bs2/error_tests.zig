@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible type parameter returns a nullable pointer to a local record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(T: type, out: *T) void { out.* = null; }
+        \\fn get(T: type, fail: bool) error{Bad}!T {
+        \\    var result: T = undefined;
+        \\    if (fail) return error.Bad;
+        \\    clear(T, &result);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { n: u32 };
+        \\    const p = get(?*Item, false) catch return 1;
+        \\    if (p != null) return 2;
+        \\    _ = get(?*const Item, true) catch return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "plain array call fills an error union success payload" {
     var s = Session.init(gpa);
     defer s.deinit();
