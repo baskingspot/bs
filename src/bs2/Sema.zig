@@ -40374,7 +40374,18 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     const optional = annotation.len == 3 and names.isThis(&p.zir, annotation[0].toRef()) and p.tag(annotation[1]) == .optional_type and
         p.data(annotation[1]).un_node.operand == annotation[0].toRef() and try p.result(annotation) == annotation[1].toRef();
     const address = try p.isConstSelfPointer(annotation);
-    if (!optional and !address and !try p.isThisBody(annotation)) {
+    const ty = try p.result(annotation);
+    if (named != null and ty.toIndex() != null and p.tag(ty.toIndex().?) == .field_ptr_load) {
+        if ((try names.setPrefix(&p.zir, annotation, ty)).len != 1) return null;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, ty, null, &fields);
+        const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const ns = try s.files.bindScoped(.alias, s.arena, file, scope, path, &reached, &origin) orelse return null;
+        if (!ns.identifies(s.files, named.?.record)) return null;
+        try s.visit(reached.items);
+    } else if (!optional and !address and !try p.isThisBody(annotation)) {
         if (named == null or annotation.len != 2 or p.tag(annotation[0]) != .decl_val or try p.result(annotation) != annotation[0].toRef()) return null;
         const name = try p.declName(annotation[0].toRef());
         const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name);

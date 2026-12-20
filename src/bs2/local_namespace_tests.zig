@@ -1058,6 +1058,27 @@ test "imported record declaration literals recheck value, visibility and nominal
     try tests.checkFiles(&s, &files, "start", 53);
 }
 
+test "file declaration literals resolve qualified annotations in the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 { return @import("stamp.zig").read(); }
+        },
+        .{ .path = "stamp.zig", .bytes =
+        \\const Stamp = @This();
+        \\const api = @import("api.zig");
+        \\n: u8,
+        \\pub const zero: api.Stamp = .{ .n = 37 };
+        \\pub fn read() u8 { const value: Stamp = .zero; return value.n; }
+        },
+        .{ .path = "api.zig", .bytes = "pub const Stamp = @import(\"stamp.zig\");" },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[2].bytes = "pub const Stamp = struct { n: u8 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "record declaration literals reject a different owner with the same fields" {
     inline for (.{ ".item", ".make()" }) |rhs| {
         var s = Session.init(gpa);
