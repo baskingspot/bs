@@ -1172,6 +1172,27 @@ test "padded integer bit casts load only the bytes in the array" {
     , "start", 42);
 }
 
+test "array bit casts regroup disjoint rows and split a wide product" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(input: []const u8) bool {
+        \\    const words: Words = @bitCast([_][4]u8{ input[0..4].*, input[input.len - 4 ..][0..4].* });
+        \\    return words[0] == 0x67452301 and words[1] == 0xefcdab89;
+        \\}
+        \\export fn start() u8 { return @intFromBool(read(&.{ 1, 35, 69, 103, 0, 137, 171, 205, 239 })); }
+    ;
+    try tests.checkSource(&s, "const Words = [2]u32;\n" ++ source, "start", 1);
+    try testing.expectError(error.InvalidBitCast, s.begin("const Words = [3]u32;\n" ++ source, "start"));
+    try tests.checkSource(&s,
+        \\fn fold(a: u64, b: u64) u64 {
+        \\    const words: [2]u64 = @bitCast(@as(u128, a) *% b);
+        \\    return words[0] + words[1] * 10;
+        \\}
+        \\export fn start() u8 { return @intCast(fold(0x8000000000000001, 4)); }
+    , "start", 24);
+}
+
 test "array bit casts regroup native bytes into independent storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

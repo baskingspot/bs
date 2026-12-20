@@ -39966,7 +39966,7 @@ fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
         }
         return .{ .sequence = seq };
     }
-    if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value or input.extendedType() != null or multiwordType(input) != null)) {
+    if (elem == .scalar and (CastBits.needsPacking(input) or input == .bool_vector or input == .packed_value or input == .wide or input == .wide_int or input.extendedType() != null or multiwordType(input) != null)) {
         const lanes = try s.castLanes(input, elem.scalar, len);
         return .{ .sequence = try s.vectorArray(lanes) };
     }
@@ -52925,7 +52925,6 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
             const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
             if (p.tag(dest) != .elem_type or try s.resultLocationPtr(dest) != store.lhs) return error.TypeMismatch;
             const input = try s.infer(cast.rhs, 0, null);
-            if (multiwordType(input) == null) return error.InvalidBitCast;
             try s.storeVector(dst, try s.castLanes(input, dst.elem.scalar, @intCast(len)));
             return true;
         }
@@ -52968,6 +52967,10 @@ fn initArrayField(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sent
     if (p.tag(dest) != .struct_init_field_type and p.tag(dest) != .elem_type) return error.TypeMismatch;
     if (sentinel != null or elem != .scalar or elem.scalar != .integer or elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
     const input = try s.bitCastInput(cast.rhs, depth);
+    if (input.hasLanes()) {
+        const slots: Sequence = .{ .ptr = dst, .elem = elem, .len = try s.coerce(.{ .literal = len }, usize_type), .array = true };
+        return s.storeVector(slots, try s.castLanes(input, elem.scalar, len));
+    }
     if (input != .sequence or !input.sequence.array) return error.UnsupportedExpression;
     const src = input.sequence;
     if (src.elem != .scalar or src.elem.scalar != .integer) return error.UnsupportedExpression;
@@ -58526,7 +58529,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const a = field.ty.array;
             const dst = try s.fieldPtr(field.ptr, field.offset);
             if (store.rhs == .undef) return s.poison(dst, try s.coerce(.{ .literal = a.elem.layout().size * a.len }, usize_type));
-            return s.copyArray(dst, a.elem, a.len, a.sentinel, store.rhs, 0);
+            return s.initArrayField(dst, a.elem, a.len, a.sentinel, store.rhs, 0);
         }
         // Clearing a link cannot publish a borrow through an alias.
         if (field.ty == .record_pointer and store.rhs == .null_value)
@@ -72821,6 +72824,10 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     else => null,
                 } else if (try s.recordProjection(ptr)) |proj| switch (proj.field.ty) {
                     .wide => |ty| ty,
+                    .vector => |v| if (p.tag(i) == .typeof or p.tag(i) == .extended)
+                        return .{ .type_value = .{ .vector = v } }
+                    else
+                        null,
                     .extended => |ty| return .{ .type_value = .{ .ref = ty } },
                     else => null,
                 } else null;

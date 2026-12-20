@@ -739,6 +739,34 @@ test "vector pointer indexing preserves lane permissions" {
     , "start", 42);
 }
 
+test "compound vector field assignment and bitcast stores through record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(3, u64);
+        \\const Block = extern struct {
+        \\    raw: [24]u8,
+        \\    inline fn store(ptr: *Block, val: V) void { ptr.raw = @bitCast(val); }
+        \\};
+        \\const State = struct {
+        \\    lanes: V,
+        \\    fn mix(self: *State, val: V) void { self.lanes ^= val; }
+        \\};
+        \\export fn start() u8 {
+        \\    var s: State = .{ .lanes = .{ 0x1234, 2, 0xabcd } };
+        \\    s.mix(.{ 0x5600, 8, 0xef });
+        \\    var a: Block = undefined;
+        \\    a.store(s.lanes);
+        \\    if (a.raw[1] != 0x44 or a.raw[16] != 0x22) return 1;
+        \\    var buf: [24]u8 = undefined;
+        \\    const blocks: []Block = @ptrCast(&buf);
+        \\    for (blocks) |*block| block.store(s.lanes);
+        \\    if (buf[0] != 0x34 or buf[8] != 10 or buf[17] != 0xab) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "bitcast argument splits a captured vector in lane order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
