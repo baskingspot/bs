@@ -586,7 +586,7 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
         else => false,
     };
     const chain = tag == .block and (tree.nodeTag(lhs) == .@"catch" or tree.nodeTag(lhs) == .@"orelse");
-    const expression = tag == .as_node and !stored;
+    const expression = !stored and (tag == .as_node or (tag == .switch_block and tree.fullSwitch(lhs) != null));
     if (!stored and !chain and !expression and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;

@@ -60,6 +60,32 @@ test "field stores follow a switched pointer across reassignment and respect poi
     try testing.expectEqualStrings("cannot assign to constant", s.diagnostic.?.reason.lowering);
 }
 
+test "catch unreachable on a switch joins plain and fallible records only on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: u32, m: u32 };
+        \\fn make(n: u32) error{Bad}!R {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .n = n, .m = 3 };
+        \\}
+        \\fn plain(n: u32) R { return .{ .n = n, .m = 4 }; }
+        \\fn pick(n: u32, flag: bool) R {
+        \\    return switch (n) {
+        \\        0 => plain(11),
+        \\        else => switch (n) {
+        \\            1 => if (flag) make(n) else plain(5),
+        \\            else => make(n - 2),
+        \\        },
+        \\    } catch unreachable;
+        \\}
+        \\export fn start() u32 { return pick(0, false).n + pick(1, true).m * 10 + pick(1, false).n + pick(9, false).n; }
+        \\export fn bad() u32 { return pick(2, true).n; }
+    ;
+    try tests.checkSource(&s, source, "start", 53);
+    try tests.checkSource(&s, source, "bad", error.ReachedUnreachable);
+}
+
 test "a runtime for expression in a switch arm yields the break or exhaustion tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

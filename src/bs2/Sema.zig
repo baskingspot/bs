@@ -57764,6 +57764,13 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     };
     if (p.tree.nodeTag(p.data(block).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch") try s.checkPayloadTest(condition);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
+    if (unwrap.source == .expression and p.tag(unwrap.operand) == .switch_block and unwrap.trap != null and !unwrap.capture) {
+        var caught: CaughtRecords = .{ .unwrap = unwrap };
+        const value = try caught.value(s, unwrap.operand.toRef(), depth);
+        if (!caught.fallible) return error.TypeMismatch;
+        try s.bindConst(unwrap.payload, value);
+        return .{ .edge = .{ .known = true } };
+    }
     if (unwrap.source == .expression) return error.UnsupportedExpression;
     if (unwrap.capture) {
         var body = branch_data.no;
@@ -88710,7 +88717,51 @@ fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Resul
     return false;
 }
 
+// A trapping catch has no recovery edge. Check each fallible producer before
+// joining its payload with plain records, while its own error codes are live.
+const CaughtRecords = struct {
+    unwrap: error_flow.Catch,
+    fallible: bool = false,
+
+    fn value(ctx: *CaughtRecords, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &s.file.program;
+        if (ref.toIndex()) |i| if (!s.locals.contains(ref)) {
+            if (p.tag(i) == .switch_block) {
+                const key, var sw = try s.decodeSwitch(i, depth, .inferred);
+                try s.switchReturns(i, key, &sw, depth, null);
+                return s.switchValue(key, sw, depth, .{ .caught = ctx });
+            }
+            if (p.tag(i) == .block) if (p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |b| {
+                if (b.payload_token != null or b.error_token != null) return error.UnsupportedExpression;
+                const cond = try p.conditional(i);
+                const edge = try s.conditionBranch(i, cond.condition, depth);
+                if (edge == .known) return ctx.value(s, try p.result(if (edge.known) cond.yes else cond.no), depth + 1);
+                s.runtime_depth += 1;
+                defer s.runtime_depth -= 1;
+                var peers: RecordPeers = .{};
+                const left = try ctx.value(s, try p.result(cond.yes), depth + 1);
+                const yes = try s.endArm(try peers.arm(s, left));
+                try s.beginElse(edge.runtime);
+                const right = try ctx.value(s, try p.result(cond.no), depth + 1);
+                const no = try s.endArm(try peers.arm(s, right));
+                if (peers.optional) return error.TypeMismatch;
+                const ptr = try s.merge(edge.runtime, yes, no, .qword);
+                return .{ .record = .{ .ty = peers.ty.?, .ptr = ptr, .borrows_local = peers.borrows_local } };
+            };
+        };
+        const input = try s.conditionalOperand(ref, depth, null, null);
+        if (input != .fallible) return input;
+        const call = input.fallible;
+        if (call.ty != .error_record or call.ty.error_record.wrapper != .plain) return error.UnsupportedExpression;
+        ctx.fallible = true;
+        _ = try s.catchBranch(ctx.unwrap.payload, ctx.unwrap.trap, call);
+        return .{ .record = call.recordValue() };
+    }
+};
+
 const ArmContext = union(enum) {
+    caught: *CaughtRecords,
     scalar: ?Program.Scalar,
     slice: Program.Result.Slice,
     optional_pointer: Program.Result.OptionalSingle,
@@ -88719,6 +88770,7 @@ const ArmContext = union(enum) {
     array: struct { lhs: Inst.Ref, ty: Int },
 
     fn value(ctx: ArmContext, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
+        if (ctx == .caught) return ctx.caught.value(s, ref, depth);
         if (ctx == .optional_pointer) return .{ .optional_single = try s.optionalSingleValue(ctx.optional_pointer, s.armOperand(ref), depth) };
         if (ctx == .scalar) return s.conditionalOperand(ref, depth, ctx.scalar, null);
         if (ctx == .slice) {
