@@ -4203,6 +4203,33 @@ test "comptime slices snapshot concatenated bytes across resets and same-length 
     try tests.checkSource(&s, "const fmt: []const u8 = \"x\\x07\\x00\\x03\\x0b\";" ++ body, "main", 40);
 }
 
+test "comptime block grows and trims byte slices without changing saved views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn main() u8 {
+        \\    const result = comptime out: {
+        \\        var text: []const u8 = "A";
+        \\        var tail: []const u8 = "bc";
+        \\        for (0..2) |_| {
+        \\            text = text ++ tail ++ "!";
+        \\            tail = tail ++ "d";
+        \\        }
+        \\        const saved = tail;
+        \\        for (0..2) |_| {
+        \\            tail = tail[step..];
+        \\            text = text ++ tail;
+        \\        }
+        \\        break :out text ++ saved ++ ".";
+        \\    };
+        \\    return result.len + result[8] - result[13];
+        \\}
+    ;
+    try tests.checkSource(&s, "const step = 1;" ++ body, "main", 19);
+    try tests.checkSource(&s, "const step = 2;" ++ body, "main", 15);
+    try testing.expectError(error.IndexOutOfBounds, s.begin("const step = 3;" ++ body, "main"));
+}
+
 test "comptime slice stores require known bytes and control flow" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -18751,7 +18751,14 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 if (s.locals.get(ptr)) |local| if (local.comptimeValueCell()) return s.loadVariable(ptr);
                 if (s.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
-            if (result.toIndex()) |root| if (p.tag(root) == .array_cat) return s.comptimeConcat(body[0 .. body.len - 1], result);
+            if (result.toIndex()) |root| if (p.tag(root) == .array_cat) concat: {
+                // Mutable locals need the interpreter to replay stores in order.
+                for (body) |step| switch (p.tag(step)) {
+                    .alloc_comptime_mut, .alloc_inferred_comptime_mut => break :concat,
+                    else => {},
+                };
+                return s.comptimeConcat(body[0 .. body.len - 1], result);
+            };
         }
     }
     // A saved value uses the declared set's status ranks, not the caller's
@@ -62566,7 +62573,7 @@ fn writesComptimeLocal(s: *Sema, body: []const Inst.Index) bool {
         const action = if (p.tag(i) == .ensure_result_used) (p.ifStatement(i) catch continue).action else i;
         if (p.tag(action) != .store_node) continue;
         const local = s.locals.get(p.storeOperands(action).lhs) orelse continue;
-        if (local == .comptime_integer or local == .comptime_function or local == .comptime_float_cell or local == .comptime_strings) return true;
+        if (local == .comptime_integer or local == .comptime_function or local == .comptime_float_cell or local == .comptime_strings or local == .comptime_slice) return true;
     }
     return false;
 }

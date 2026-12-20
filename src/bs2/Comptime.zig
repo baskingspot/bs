@@ -1263,6 +1263,19 @@ const Graph = struct {
     }
 
     fn freezePointer(g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Result) !*const Sema.Binding {
+        // A folded concatenation points at immutable, zero-terminated input.
+        // Copy the whole allocation, leaving the pointer type to describe its view.
+        if (g.strings.get(ptr)) |bytes| {
+            if (ty != .single or ty.single.writable or !ty.single.child.same(.byte)) return error.UnsupportedBody;
+            const view = ty.single;
+            const len = view.array_len orelse return error.UnsupportedBody;
+            if (len >= bytes.len or bytes[bytes.len - 1] != 0) return error.UnsupportedBody;
+            if (view.array_sentinel) |sentinel| if (sentinel != bytes[len]) return error.UnsupportedBody;
+            if (view.alignment) |alignment| if (alignment.toByteUnits() > 1) return error.UnsupportedBody;
+            const binding = try parent.arena.create(Sema.Binding);
+            binding.* = parent.inlineData(.{ .string = .{ .literal = try parent.arena.dupe(u8, bytes[0 .. bytes.len - 1]) } });
+            return binding;
+        }
         // A const view alone proves nothing about the lifetime of its source.
         // Require a whole sealed allocation without mutable aliases or relocations.
         const index = g.seals.types.get(ptr) orelse return g.freezeGlobal(parent, ptr);
