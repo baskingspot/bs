@@ -51,6 +51,28 @@ test "enum index factory selects an empty namespace before accessing tags" {
     , "start", 42);
 }
 
+test "fallible generic enum results preserve the tag and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime E: type, ok: bool) error{Empty}!E {
+        \\    if (!ok) return error.Empty;
+        \\    return .good;
+        \\}
+        \\export fn start() u8 {
+        \\    const Tag = enum(u16) { first, good = 298 };
+        \\    const value = read(Tag, true) catch return 1;
+        \\    if (value != .good) return 2;
+        \\    _ = read(Tag, false) catch |err| {
+        \\        if (err != error.Empty) return 3;
+        \\        return @truncate(@backingInt(value));
+        \\    };
+        \\    return 4;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "mutable locals use the imported switch-selected enum" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8118,8 +8118,9 @@ pub const Signature = struct {
             return;
         }
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
-            if (spec.wrapper == .fallible) return error.UnsupportedSignature;
-            sig.result = try resolver.enumResult(e, spec.wrapper == .optional);
+            if (spec.optional_payload) return error.UnsupportedSignature;
+            const payload = try resolver.enumResult(e, spec.wrapper == .optional);
+            sig.result = if (spec.wrapper == .fallible) try Result.errorScalar(payload.scalar, set) else payload;
             return;
         };
         if (spec.result == .ref) {
