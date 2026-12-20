@@ -2844,6 +2844,31 @@ test "comptime integer arguments keep their optional and error union wrappers" {
     , "start", 42);
 }
 
+test "imported tuple forwarding preserves distinct caller-local record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const forward = @import("forward.zig").forward;
+        \\fn get(comptime T: type, p: *T) error{Bad}!*T { return p; }
+        \\export fn start() u8 {
+        \\    const A = extern struct { n: u8, pad: u8 };
+        \\    const B = extern struct { pad: u8, n: u8 };
+        \\    var a = A{ .n = 40, .pad = 7 };
+        \\    var b = B{ .n = 2, .pad = 9 };
+        \\    return forward(get(A, &a)) + forward(get(B, &b));
+        \\}
+        },
+        .{ .path = "forward.zig", .bytes =
+        \\pub fn forward(x: anytype) u8 {
+        \\    if (x) |p| return via(.{p}) else |_| return 0;
+        \\}
+        \\fn via(args: anytype) u8 { return read(args[0]); }
+        \\fn read(p: anytype) u8 { return p.n; }
+        },
+    }, "start", 42);
+}
+
 test "recursive calls through an expanded tuple retain the caller-local specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

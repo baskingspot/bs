@@ -37374,9 +37374,13 @@ fn anonymousSymbol(s: *Sema, node: Ast.Node.Index) ![]const u8 {
     return s.symbols.print(":anonymous:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, @backingInt(s.baseline.toOffset(node)) });
 }
 
+fn localPrefix(s: *const Sema, ordinal: usize) ![]const u8 {
+    return s.symbols.print(":local:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, ordinal });
+}
+
 fn localScope(s: *Sema, ordinal: usize) !Program.Enclosing {
     const ns = s.namespaces.items[ordinal];
-    const prefix = try s.symbols.print(":local:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, ordinal });
+    const prefix = try s.localPrefix(ordinal);
     return s.localContainerScope(ns.owner, prefix, ns.captures);
 }
 
@@ -64288,6 +64292,13 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
         // Its enclosing type argument and field identify it across calls.
         var frame: ?*const Sema = s;
         while (frame) |current| : (frame = current.inline_parent) {
+            // An expanded error capture can carry a pointer without a type
+            // argument. Only the declaring frame owns the local ordinal.
+            if (current != s and current.file == file and (file.program.local_records.types.get(record.inst) orelse null) == record) {
+                for (current.namespaces.items, 0..) |ns, ordinal| {
+                    if (ns.owner == record.inst and ns.captures.len == 0) break :identity try current.localPrefix(ordinal);
+                }
+            }
             for (current.caller.instance) |arg| {
                 if (arg != .record_type) continue;
                 const parent = arg.record_type;
