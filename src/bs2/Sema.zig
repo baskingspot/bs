@@ -62260,8 +62260,11 @@ const CallArguments = struct {
         if (!writer.owned or !writer.local_address or !writer.writable or writer.temporary_slot != null) return .none;
         const ptr = a.inputs[writer.address_slot orelse if (has_receiver and index == 1) 0 else return .none];
         if (s.values.items[ptr].kind != .alloc) return .none;
+        // A byte-only helper can still update a descriptor in the local
+        // writer. Check where its stores land when we own both contexts.
+        if (handle.local) return .frame;
         if (!writer.local and proof.forwardsBytes(a.inputs[slot], ptr)) return .bytes;
-        return if (handle.local) .frame else .none;
+        return .none;
     }
 
     // The only short-lived inputs are whole allocations in this frame.

@@ -10229,6 +10229,38 @@ test "an expanded writer with a local handle rechecks escaping addresses" {
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded byte writer can store a descriptor inside its local frame" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Writer = struct {
+        \\    bytes: []const u8,
+        \\    inline fn send(w: *Writer, h: Handle, data: []const u8) void {
+        \\        put(w, h, data[0]);
+        \\    }
+        \\};
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var w = Writer{ .bytes = "!" };
+        \\    var sink = Writer{ .bytes = "#" };
+        \\    var data = [_]u8{7};
+        \\    w.send(.{ .ctx = &sink }, &data);
+        \\    return w.bytes[0] + data[0];
+        \\}
+        \\fn put(w: *Writer, h: Handle, b: u8) void {
+        \\    const src: *Writer = @ptrCast(@alignCast(h.ctx));
+        \\    if (b == 7) w.bytes = src.bytes;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    const escape = head ++ "saved = @intFromPtr(w); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
 test "an expanded writer can publish static inputs only while every caller supplies them" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
