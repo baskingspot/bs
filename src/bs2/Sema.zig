@@ -92899,6 +92899,10 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
         if (p.integer(ref)) |n| return .{ .integer = .{ .literal = n } } else |_| {}
     }
     if (ref.toIndex()) |i| {
+        if (t.index == .main_struct_inst and decl.type_body == null) {
+            const root = t.file.declaration(p.decls.getIndex(name).?);
+            if (try s.callInitializer(root)) |value| return value;
+        }
         if (t.file != s.file) return error.UnsupportedUnionType;
         if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedUnionType;
         for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {

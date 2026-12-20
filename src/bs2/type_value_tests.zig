@@ -2890,6 +2890,40 @@ test "an imported file struct folds only the selected return stores into comptim
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "grouped type info prongs guard a declaration lookup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Item = @import("item.zig");
+        \\pub const Score = struct {
+        \\    n: u8,
+        \\    pub fn init(n: u8) Score { return .{ .n = n }; }
+        \\};
+        \\fn score(comptime T: type) Score {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct", .@"enum", .@"union" => {
+        \\            if (@hasDecl(T, "score")) return T.score;
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return Score.init(1);
+        \\}
+        \\export fn start() u8 {
+        \\    const Row = struct { item: Item };
+        \\    const T = @typeInfo(Row).@"struct".field_types[0];
+        \\    return score(T).n + score(Score).n + score(u8).n;
+        \\}
+        },
+        .{ .path = "item.zig", .bytes =
+        \\bytes: []const u8,
+        \\const root = @import("root.zig");
+        \\pub const score = root.Score.init(40);
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "type info switches reflect the bound record's declaring file across layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
