@@ -3826,6 +3826,39 @@ test "returned nested slices distinguish slot and element mutability" {
     , "main"));
 }
 
+test "returned array element follows descriptor writes across helper edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { name: []const u8 };
+        \\fn fill(src: []const u8, other: []const u8, out: []Entry) error{Failed}!usize {
+        \\    if (src.len == 0 or other.len == 0) return error.Failed;
+        \\    const alias = out;
+        \\    alias[0] = .{ .name =
+    ;
+    const tail =
+        \\    };
+        \\    return 1;
+        \\}
+        \\fn next(src: []const u8) error{Failed}!?Entry {
+        \\    var local = [_]u8{17};
+        \\    var buffer: [1]Entry = undefined;
+        \\    while (true) {
+        \\        const n = try fill(src, &local, &buffer);
+        \\        if (n == 1) return buffer[0];
+        \\        if (n == 0) return null;
+        \\    }
+        \\}
+        \\export fn answer() u8 {
+        \\    const entry = (next("*") catch return 1) orelse return 2;
+        \\    return entry.name[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " src" ++ tail, "answer", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " other" ++ tail, "answer"));
+    try tests.checkSource(&s, head ++ " src" ++ tail, "answer", 42);
+}
+
 test "returned nested slices cannot escape the backing frame or publish an unrelated borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
