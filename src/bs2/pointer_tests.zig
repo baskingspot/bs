@@ -4263,8 +4263,12 @@ test "scalar integer addresses retain the pointer type and check alignment befor
         \\export fn start() u8 { return addr(42); }
     , "start"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *const u8 = @ptrFromInt(1); const q: *u8 = p; _ = q; return 0; }", "start"));
+    try testing.expectEqualStrings("cast discards const qualifier", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *allowzero u8 = @ptrFromInt(1); const q: *u8 = p; _ = q; return 0; }", "start"));
+    try testing.expectEqualStrings("'*allowzero u8' could have null values which are illegal in type '*u8'", s.diagnostic.?.notes[0].message);
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *u8 = @ptrFromInt(4); const q: *u16 = p; _ = q; return 0; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: *align(1) u16 = @ptrFromInt(3); const q: *u16 = p; _ = q; return 0; }", "start"));
+    try testing.expectEqualStrings("pointer alignment '1' cannot cast into pointer alignment '2'", s.diagnostic.?.notes[0].message);
     inline for (.{ "*u16 = @ptrFromInt(0)", "*u16 = @ptrFromInt(3)", "?*u16 = @ptrFromInt(3)", "*u8 = @ptrFromInt(-1)" }) |init| {
         try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { const p: " ++ init ++ "; _ = p; return 1; }", "start"));
     }

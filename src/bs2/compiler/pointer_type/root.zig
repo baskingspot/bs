@@ -3,6 +3,7 @@ const testing = std.testing;
 
 const Int = @import("types").Int;
 
+pub const Conversion = @import("Conversion.zig");
 pub const Peers = @import("Peers.zig");
 
 pub const Passing = enum {
@@ -175,6 +176,7 @@ pub fn nullPeer(size: Size) enum { zero_address, optional } {
 }
 
 test {
+    _ = Conversion;
     _ = Peers;
 }
 
