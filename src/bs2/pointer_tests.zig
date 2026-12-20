@@ -10,6 +10,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a reflected aligned pointer field is writable even when its pointee is const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { v: *align(8) const u8 };
+        \\fn replace(out: anytype, fresh: *align(8) u8) void {
+        \\    if (@TypeOf(out.*) != *align(8) const u8) @compileError("wrong child");
+        \\    fresh.* += out.*.*;
+        \\    out.* = fresh;
+        \\}
+        \\fn update(s: *S, fresh: *align(8) u8) void {
+        \\    inline for (@typeInfo(S).@"struct".field_names) |name| replace(&@field(s, name), fresh);
+        \\}
+        \\export fn start() u32 {
+        \\    const n: u8 align(8) = 39;
+        \\    var x: u8 align(8) = 3;
+        \\    var s: S = .{ .v = &n };
+        \\    update(&s, &x);
+        \\    return s.v.*;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible record result preserves an aligned pointer to a qualified record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
