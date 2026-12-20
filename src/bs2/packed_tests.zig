@@ -1206,6 +1206,26 @@ test "optional many pointers index packed fields without erasing the declaration
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
 }
 
+test "generic packed union arguments retain their layout and bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn compare(a: anytype, b: anytype) bool {
+        \\    return same(@TypeOf(a, b), a, b);
+        \\}
+        \\fn same(comptime T: type, a: T, b: T) bool {
+        \\    if (@typeInfo(@TypeOf(b)) != .@"union") return false;
+        \\    return @as(u16, @bitCast(a)) == @as(u16, @bitCast(b));
+        \\}
+        \\export fn start() u8 {
+        \\    const U = packed union { raw: u16, x: f16 };
+        \\    const a: U = .{ .x = 1.5 };
+        \\    if (!compare(a, U{ .raw = 0x3e00 })) return 1;
+        \\    return if (compare(a, U{ .raw = 0x3e01 })) 2 else 42;
+        \\}
+    , "start", 42);
+}
+
 test "packed union defaults query the enclosing layout and overlay nested fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

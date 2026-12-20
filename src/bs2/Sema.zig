@@ -23915,12 +23915,20 @@ const PackedType = struct {
     const Field = struct { name: []const u8, slot: PackedInit.Slot, default: ?[]const Inst.Index };
 
     fn of(value: Local) ?PackedType {
-        const ty = switch (value) {
+        return switch (value) {
             .packed_value => |v| v.ty,
             .packed_words => |v| if (v.ty == .record) v.ty.record else return null,
             else => return null,
         };
-        return if (ty.overlay) null else ty;
+    }
+
+    fn shape(ty: PackedType, s: *Sema) !Local {
+        if (ty.overlay) {
+            const owner = ty.def.ref.toIndex().?;
+            if (ty.def.file.program.data(owner).extended.opcode == .reify_union) return error.UnsupportedSignature;
+            return .{ .union_type = try s.namedUnion(ty.def.file, owner) };
+        }
+        return .{ .struct_type = ty.declaration() };
     }
 
     fn declaration(ty: PackedType) Program.StructFields {
@@ -25773,6 +25781,11 @@ fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, align
 }
 
 fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32, ordinary: bool) !Local {
+    if (fields.overlay) |record| {
+        const ty: PackedParam = .{ .record = record.* };
+        const bits = try s.packedArgument(call, ref, ty, depth);
+        return ty.local(if (ordinary) try s.runtimeValue(bits) else bits);
+    }
     return s.unionArgumentValue(try s.unionOperand(call, ref, fields, depth, if (ordinary) .expanded else .stored), fields, ordinary);
 }
 
@@ -73102,7 +73115,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
                 if (!std.meta.eql(ty.def, peer.def)) return error.TypeMismatch;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .struct_type = ty.declaration() };
+            return ty.shape(s);
         }
         if (local == .null_value or local == .undefined_value) {
             if (type_peer and local == .null_value) return error.UnsupportedSignature;
@@ -73731,7 +73744,10 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local.literalPointer())
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
-    if (PackedType.of(local)) |ty| return .{ .struct_type = ty.declaration() };
+    if (PackedType.of(local)) |ty| {
+        const shape = try ty.shape(s);
+        return shape;
+    }
     if (local == .pair_array) return .{ .pair_array_type = .{ .len = @intCast(local.pair_array.lanes.len), .lane = local.pair_array.lane } };
     if (local == .empty_vector) return .{ .type_value = .{ .vector = local.empty_vector } };
     if (local == .indirect_vector) return .{ .type_value = .{ .vector = local.indirect_vector.ty } };
