@@ -10744,7 +10744,7 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
     const record = try p.resultRecord(array.elem, resolver, context);
     if (record == null and alignment == null and ty.size == .one) return null;
     if (record) |r| if (r.hasBorrow(.any)) return error.UnsupportedSignature;
-    return .{ .payload = try p.arrayPayload(array, record), .passing = passing, .alignment = alignment };
+    return .{ .payload = try p.arrayPayload(array, record, resolver), .passing = passing, .alignment = alignment };
 }
 
 // Signature literals may include AstGen's coercion to the element type.
@@ -11181,7 +11181,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (array.mode == .value) {
                 const record = try p.resultRecord(array.elem, resolver, context);
                 if (record == null) array.elem = try p.arrayScalarRef(array.elem, resolver);
-                return p.errorArray(array, record, set, ty.optional);
+                return p.errorArray(array, record, set, ty.optional, resolver);
             }
             if (ty.optional) return error.UnsupportedSignature;
             const fixed = try Signature.fixedArray(&.{}, p, array);
@@ -11376,18 +11376,20 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     return p.resultRecord(ref, resolver, null);
 }
 
-fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record) !Result.ArrayPayload {
+fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record, resolver: anytype) !Result.ArrayPayload {
+    const len = if (@TypeOf(resolver) != @TypeOf(null) and array.named_len)
+        try resolver.namedDimension(array.len)
+    else
+        try Signature.dimension(&.{}, p, array.params, array.len, 0);
     if (record) |r| {
-        const len = try Signature.dimension(&.{}, p, array.params, array.len, 0);
         _ = try r.layout.array(len);
         return .{ .elem = .{ .record = r }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
     }
-    const fixed = try Signature.fixedArray(&.{}, p, array);
-    return .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len };
+    return .fixed(try Signature.fixedArrayLen(&.{}, p, array, len, null));
 }
 
-fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool) !Result {
-    return .{ .error_array = .{ .payload = try p.arrayPayload(array, record), .errors = set, .wrapper = if (optional) .optional_union else .plain } };
+fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool, resolver: anytype) !Result {
+    return .{ .error_array = .{ .payload = try p.arrayPayload(array, record, resolver), .errors = set, .wrapper = if (optional) .optional_union else .plain } };
 }
 
 fn selfUnionResult(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?Result {
@@ -11430,7 +11432,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
             const array = p.storeOperands(a);
             const elem = generic.Callback.Binding.substitute(outer, array.rhs);
             const child = try p.callbackRecord(elem, resolver, owner);
-            return p.errorArray(.{ .mode = .value, .params = &.{}, .len = array.lhs, .named_len = false, .elem = elem }, child, try p.errorSet(bin.lhs, resolver), false);
+            return p.errorArray(.{ .mode = .value, .params = &.{}, .len = array.lhs, .named_len = false, .elem = elem }, child, try p.errorSet(bin.lhs, resolver), false, null);
         };
         const record = try p.callbackRecord(payload, resolver, owner);
         // Cache the spelling of both sides, never an imported set or enum.
@@ -11930,7 +11932,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (array.mode == .value) return error.UnsupportedSignature;
                 if (try p.resultRecord(array.elem, resolver, context)) |record| {
                     if (record.hasBorrow(.any)) return error.UnsupportedSignature;
-                    const payload = try p.arrayPayload(array, record);
+                    const payload = try p.arrayPayload(array, record, resolver);
                     const shape = try resolver.sema.symbols.create(Signature.NestedArray);
                     shape.* = .{ .elem = payload.elem, .len = payload.len };
                     sig.nested_arrays.set(index);

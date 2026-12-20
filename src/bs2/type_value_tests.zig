@@ -11,6 +11,28 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory error union returns an array sized by a sibling constant" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Page(comptime n: usize) type {
+        \\    return struct {
+        \\        const width = n + 1;
+        \\        pub fn fill(v: u8) ![width]u8 {
+        \\            if (v == 0) return error.Empty;
+        \\            return @splat(v);
+        \\        }
+        \\    };
+        \\}
+        \\const A = Page(2);
+        \\export fn start() usize {
+        \\    const a = A.fill(7) catch return 1;
+        \\    _ = A.fill(0) catch return a.len + a[2];
+        \\    return 2;
+        \\}
+    , "start", 10);
+}
+
 test "array parameter length calls a sibling with a comptime argument" {
     var s = Session.init(gpa);
     defer s.deinit();
