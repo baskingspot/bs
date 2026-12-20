@@ -11,7 +11,7 @@ const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
-pub const Action = enum { ordinary, expand, evaluate, keep_frame };
+pub const Action = enum { ordinary, expand, evaluate, keep_frame, tail };
 
 /// bs2 emits non-suspending, non-tail calls. A comptime call has no
 /// machine frame, so only the positive guarantees become vacuous there.
@@ -20,9 +20,14 @@ pub fn action(mode: std.lang.CallModifier, evaluating: bool) error{UnsupportedEx
         .auto, .no_suspend => .ordinary,
         .always_inline => if (evaluating) .ordinary else .expand,
         .compile_time => if (evaluating) .ordinary else .evaluate,
-        .always_tail => if (evaluating) .ordinary else error.UnsupportedExpression,
-        .never_tail, .never_inline => if (evaluating) error.UnsupportedExpression else .keep_frame,
+        .always_tail => if (evaluating) .ordinary else .tail,
+        .never_tail => if (evaluating) error.UnsupportedExpression else .ordinary,
+        .never_inline => if (evaluating) error.UnsupportedExpression else .keep_frame,
     };
+}
+
+pub fn requiresKnown(mode: std.lang.CallModifier) bool {
+    return mode == .always_inline or mode == .compile_time;
 }
 
 pub const Arguments = struct {

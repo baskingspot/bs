@@ -11929,6 +11929,36 @@ test "@call distinguishes evaluating a call from forcing its arguments to compti
     try testing.expectError(error.UnsupportedSignature, s.begin("noinline " ++ prefix ++ "return @call(.always_inline, f, .{1}); }", "start"));
 }
 
+test "@call converts saved tuple fields and allows never_tail on an inline function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "inline fn f(x: u32) u32 { return x; } export fn start() u32 { const args = .{";
+    const suffix = "}; return @call(.never_tail, f, args); }";
+    const bad = prefix ++ "42.5" ++ suffix;
+    try testing.expectError(error.TypeMismatch, s.begin(bad, "start"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("args", bad[span.start..span.end]);
+    try tests.checkSource(&s, prefix ++ "42.0" ++ suffix, "start", 42);
+}
+
+test "optional callees require unwrapping and inline pointers require a known target" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "fn f(x: u32) u32 { return x; } export fn start() u32 { ";
+    inline for (.{ "const p: ?fn (u32) u32 = f; ", "const p: ?*const fn (u32) u32 = &f; " }) |binding| {
+        const bad = prefix ++ binding ++ "return p(42); }";
+        try testing.expectError(error.TypeMismatch, s.begin(bad, "start"));
+        const span = s.diagnostic.?.span;
+        try testing.expectEqualStrings("p", bad[span.start..span.end]);
+        try tests.checkSource(&s, prefix ++ binding ++ "return p.?(42); }", "start", 42);
+    }
+    try tests.checkSource(&s, "inline " ++ prefix ++ "const p = &f; return p(42); }", "start", 42);
+    try tests.checkSource(&s, prefix ++ "const p = &f; return @call(.compile_time, p, .{19}) + @call(.always_inline, p, .{23}); }", "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin("inline " ++ prefix ++ "var p = &f; p = p; return p(42); }", "start"));
+    try testing.expectEqualStrings("function being called inline must be comptime-known", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, prefix ++ "var p: *const fn (u32) u32 = undefined; p = &f; return p(42); }", "start", 42);
+}
+
 test "always_inline through a container alias evaluates arguments once in order and follows method edits" {
     const prefix =
         \\fn next() u8 { n += 1; return n; }

@@ -1393,6 +1393,9 @@ const Local = union(enum) {
     extern_function: FunctionPointer,
     function_pointer: FunctionPointer,
     optional_callback: FunctionPointer,
+    optional_function: struct { ty: *const FunctionType, value: ?Callback },
+    inline_slot: *const FunctionType,
+    runtime_inline: *const FunctionType,
     function_slot: FunctionPointer,
     incomplete_pointer: struct {
         ptr: ir.Ref,
@@ -15729,6 +15732,12 @@ pub fn comptimeReason(s: *Sema, owner: Files.Decl, node: Ast.Node.Index) !void {
     const d = &s.diagnostic.?;
     if (tree.nodeTag(node) == .@"comptime")
         return s.addNote(d, owner.file, tree.nodeToSpan(node), "'comptime' keyword forces comptime evaluation");
+    var buf: [2]Ast.Node.Index = undefined;
+    if (tree.builtinCallParams(&buf, node)) |args| {
+        if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call") and
+            std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ungroup(tree, args[0]))), "compile_time"))
+            return s.addNote(d, owner.file, tree.nodeToSpan(node), "'.compile_time' call modifier forces comptime evaluation");
+    }
     const variable = tree.fullVarDecl(owner.decl.src_node) orelse return;
     const token = tree.nodeMainToken(node);
     if (variable.ast.type_node.unwrap()) |ty| {
@@ -24984,7 +24993,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 const owner = &decl.file.program;
                 if (decl.decl.value_body) |body| {
                     const func = (try owner.result(body)).toIndex() orelse return error.ExpectedFunction;
-                    if (Program.generic.hasGenericParameters(owner.zir, func)) return .{ .function = value };
+                    if (Program.generic.hasGenericParameters(owner.zir, func) or Program.generic.isInline(owner.zir, func)) return .{ .function = value };
                 }
                 return .{ .function_pointer = try s.runtimeCallback(value) };
             }
@@ -25198,6 +25207,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
         },
         .load => {
             const ptr = p.data(i).un_node.operand;
+            if (s.locals.get(ptr)) |obj| if (obj == .inline_slot) return .{ .runtime_inline = obj.inline_slot };
             if (s.locals.get(ptr)) |obj| if (obj == .record_states) {
                 const items = try s.arena.dupe(RecordState, obj.record_states.items);
                 for (items) |*item| try item.snapshot(s.arena);
@@ -25454,6 +25464,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 return .{ .incomplete_pointer = ptr };
             }
             if (value == .optional_callback) return .{ .function_pointer = value.optional_callback };
+            if (value == .optional_function) return .{ .function = value.optional_function.value orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) };
             if (value == .optional_single) {
                 var ptr = value.optional_single;
                 if (payload_slot) |slot| return .{ .single_payload = slot };
@@ -29119,6 +29130,21 @@ fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
     return .{ .signature = sig, .ptr = try s.dataAddress(binding) };
 }
 
+// A constant address still names its declaration. A load or a runtime
+// selection has only the prototype, even if its inputs are known symbols.
+fn knownCallee(s: *Sema, value: Local) !?Local {
+    if (value == .runtime_inline) return null;
+    if (value == .extern_function) return .{ .function_pointer = value.extern_function };
+    if (value != .function_pointer) return value;
+    const address = s.values.items[value.function_pointer.ptr].kind;
+    if (address != .data) return null;
+    const binding = s.bindings.items[address.data];
+    if (!binding.dependency.function_address) return null;
+    // An external symbol has a known address but no Zig body to rebind.
+    if (binding.dependency.kind == .extern_address) return value;
+    return .{ .function = .{ .returned = try s.fileCallback(binding.decl) } };
+}
+
 // Direct calls and callback arguments must select the same captured owner.
 fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
@@ -29182,6 +29208,21 @@ fn callbackFromInt(s: *Sema, op: Inst.Index, sig: *const Program.Signature, dept
 
 fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Local {
     const p = &s.file.program;
+    if ((try p.typeOperand(ty)).toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+        const child = try p.typeOperand(p.data(idx).un_node.operand);
+        if ((try functionPrototype(p, child)) orelse child.toIndex()) |i| switch (p.tag(i)) {
+            .ptr_type => if (try s.localCallbackType(i, arg)) |sig| return .{ .optional_callback = .{
+                .signature = sig,
+                .ptr = try s.optionalCallbackArgument(arg, sig, depth),
+            } },
+            .func, .func_fancy => {
+                const proto = try s.prototype(i);
+                const value: ?Callback = if (arg == .null_value) null else .{ .returned = try s.coerceFunction(try s.functionArgument(arg, depth), proto, arg.toIndex() orelse i) };
+                return .{ .optional_function = .{ .ty = proto, .value = value } };
+            },
+            else => {},
+        };
+    };
     const alias = try p.optionalCallbackAlias(ty) orelse return null;
     try s.reads.append(s.arena, .declSource(p, alias.index));
     return .{ .optional_callback = .{
@@ -30254,10 +30295,10 @@ fn functionAddress(s: *Sema, rhs: Inst.Ref) !?Callback {
     }
 }
 
-fn bindFunctionSlot(s: *Sema, dest: Inst.Ref, value: FunctionPointer) !void {
+fn bindFunctionSlot(s: *Sema, dest: Inst.Ref, sig: *const Program.Signature, initial: ?ir.Ref) !void {
     const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
-    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ptr } } });
-    try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = value.signature } });
+    if (initial) |value| _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+    try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = sig } });
 }
 
 fn vaList(s: *Sema, ref: Inst.Ref) !ir.Ref {
@@ -30406,13 +30447,22 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
     }
     if (value == .function) {
         const tag = s.file.program.tag(rhs.toIndex().?);
+        if (isAddress(p, rhs.toIndex().?)) {
+            const ty = try s.functionType(value.function);
+            if (ty.convention == .@"inline") {
+                // Mutation loses the function identity. No callable symbol
+                // exists for the backend to put into a runtime slot.
+                try s.locals.put(s.arena, dest, .{ .inline_slot = ty });
+                return null;
+            }
+        }
         if (tag == .field_ptr or tag == .elem_ptr_node) {
             const fp = try s.runtimeCallback(value.function);
             value = .{ .function_pointer = fp };
         }
     }
     if (value == .function_pointer) {
-        try s.bindFunctionSlot(dest, value.function_pointer);
+        try s.bindFunctionSlot(dest, value.function_pointer.signature, value.function_pointer.ptr);
         return null;
     }
     if (value == .tuple or value == .anonymous) {
@@ -30678,8 +30728,8 @@ fn projectionBase(s: *Sema, ref: Inst.Ref, storage: Local) !Local {
 
 fn indirectRecord(shape: *const Program.Element.ConstIndirect, ptr: ir.Ref) Local {
     return .{ .record_slot_ptr = .{
-        .slot = .{ .ty = shape.record, .borrow = .read_only, .ptr = ptr },
-        .writable = false,
+        .slot = .{ .ty = shape.record, .borrow = if (shape.writable) .writable else .read_only, .ptr = ptr },
+        .writable = shape.writable,
         .depth = shape.depth,
     } };
 }
@@ -31297,7 +31347,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
     }
     if (operand.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
         if (try p.callbackType(i, null)) |sig| {
-            try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
+            try s.bindFunctionSlot(store.lhs, sig, if (store.rhs == .undef) null else try s.callbackArgument(store.rhs, sig, 0));
             return null;
         }
         const ty = try pointer.aligned(&p.zir, p.data(i).ptr_type);
@@ -31312,7 +31362,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
     const decoded = try pointer.decode(&p.zir, operand);
     if (decoded) |ptr| {
         if (try s.callbackType(operand, ptr)) |sig| {
-            try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
+            try s.bindFunctionSlot(store.lhs, sig, if (store.rhs == .undef) null else try s.callbackArgument(store.rhs, sig, 0));
             return null;
         }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
@@ -51398,6 +51448,16 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 _ = try s.storeRecordPointer(slot.ptr, 0, slot.ty, .{ .target = null, .writable = slot.borrow == .writable, .alignment = slot.field_alignment }, store.rhs, 0);
                 return;
             },
+            .inline_slot => |ty| {
+                const value = try s.infer(store.rhs, 0, null);
+                const actual = switch (value) {
+                    .runtime_inline => |other| other,
+                    .function => |f| try s.functionType(f),
+                    else => return error.TypeMismatch,
+                };
+                if (!try ty.same(actual.*, s, store.lhs.toIndex().?)) return error.TypeMismatch;
+                return;
+            },
             .function_slot => |slot| {
                 if (conditional != null) return error.UnsupportedBody;
                 const address = try s.callbackArgument(store.rhs, slot.signature, 0);
@@ -60567,6 +60627,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .optional_literal_string) return .{ .known = (local.optional_literal_string == null) == (op == .eq) };
     if (local == .pointer_alignment) return .{ .known = (local.pointer_alignment == null) == (op == .eq) };
     if (local == .optional_literal) return .{ .known = (local.optional_literal == null) == (op == .eq) };
+    if (local == .optional_function) return .{ .known = (local.optional_function.value == null) == (op == .eq) };
     if (local == .optional_wide) return s.compare(op, try s.widePresence(local), try s.widePresence(.null_value), byte);
     const tag: struct { ref: ir.Ref, ty: Int = usize_type, absent: u1 = 0 } = switch (local) {
         .optional_string, .optional_identity => |ptr| .{ .ref = ptr },
@@ -63355,13 +63416,17 @@ fn argumentPayloadRange(s: *Sema, op: *const CallOperand, decl: Files.Decl) void
     s.conversionFailure(s.file, node);
     const d = if (s.diagnostic) |*d| d else return;
     if (d.reason != .lowering or d.span.main != s.file.program.tree.nodeToSpan(node).main or !std.mem.eql(u8, d.file, s.file.path)) return;
+    s.parameterNote(d, decl, op.index) catch return;
+}
+
+fn parameterNote(s: *Sema, d: *Diagnostic, decl: Files.Decl, index: usize) !void {
     const tree = &decl.file.program.tree;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return;
     var it = proto.iterate(tree);
-    for (0..op.index) |_| _ = it.next() orelse return;
+    for (0..index) |_| _ = it.next() orelse return;
     const param = it.next() orelse return;
-    s.addNote(d, decl.file, tree.nodeToSpan(param.type_expr orelse return), "parameter type declared here") catch return;
+    try s.addNote(d, decl.file, tree.nodeToSpan(param.type_expr orelse return), "parameter type declared here");
 }
 
 fn payloadRangeDiagnostic(s: *Sema, d: *Diagnostic, file: *const Files.File, span: Ast.Span) !void {
@@ -66397,6 +66462,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
 // expressions that initialized it. Resolve the callee before taking it.
 const CallOperands = struct {
     parent: ?*CallOperands = null,
+    tail: bool = false,
     saved: ?ir.Ref = null,
     refs: []const Inst.Ref = &.{},
     nodes: []const Ast.Node.Index = &.{},
@@ -66407,7 +66473,7 @@ const CallOperands = struct {
     fn prepare(args: *CallOperands, s: *Sema, call: Inst.Index, sig: *const Program.Signature, member: bool, decl: ?Files.Decl, depth: u32) !void {
         const len = if (args.tuple) |ref| blk: {
             const value = try s.infer(ref, depth + 1, null);
-            if (value != .tuple) return error.TypeMismatch;
+            if (value != .tuple) return s.expectedTuple(args.nodes[0], value);
             args.values = value.tuple.values;
             if (args.values.len > Program.max_parameters) return error.UnsupportedSignature;
             break :blk args.values.len;
@@ -66557,6 +66623,7 @@ fn indirectValue(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
 
 const CallOperand = struct {
     call: Inst.Index,
+    decl: ?*const Files.Decl = null,
     ref: Inst.Ref,
     value: ?*const Local,
     index: usize,
@@ -66574,6 +66641,17 @@ const CallOperand = struct {
         if (op.value != null) return op.tuple_nodes[0];
         const nodes = if (op.tuple_nodes.len != 0) op.tuple_nodes else p.tree.fullCall(&buf, src).?.ast.params;
         return nodes[op.index - op.skip];
+    }
+
+    fn mismatch(op: *const CallOperand, s: *Sema, expected: []const u8, actual: Local) anyerror {
+        const err = s.typeDiagnostic(op.node(s), "expected type '{s}', found '{s}'", .{ expected, try s.argumentTypeName(actual) }, &.{});
+        if (err == error.TypeMismatch) if (op.decl) |decl| try s.parameterNote(&s.diagnostic.?, decl.*, op.index);
+        return err;
+    }
+
+    fn checkVoid(op: *const CallOperand, s: *Sema, depth: u32) !void {
+        const value = if (op.value) |v| v.* else try s.infer(op.ref, depth + 1, null);
+        if (value != .void_value) return op.mismatch(s, "void", value);
     }
 
     // AstGen breaks with canonical void after emitting the builtin in the
@@ -66687,6 +66765,10 @@ const CallOperand = struct {
     fn scalar(op: *const CallOperand, s: *Sema, ty: Program.Scalar, depth: u32) !ir.Ref {
         if (op.inferred != .none) return op.inferred.word;
         const p = &s.file.program;
+        if (if (op.value) |v| v.* == .void_value else op.ref == .void_value) {
+            if (ty != .void_value and !(ty == .optional and ty.optional == .void_value))
+                return op.mismatch(s, try s.typeSpelling(try scalarTypeValue(ty)), .void_value);
+        }
         if (op.value == null) if (op.ref.toIndex()) |i| if (try aggregate.typedInitializer(&p.zir, i)) |literal| {
             const q: LayoutQuery = .{ .sema = s, .file = s.file };
             if (literal.ty == op.call.toRef()) {
@@ -66698,6 +66780,10 @@ const CallOperand = struct {
         };
         const result = if (op.value) |v| switch (ty) {
             .optional => |payload| s.optionalOperand(payload, v.*),
+            .integer => |int| if (v.* == .float_literal) blk: {
+                const n = s.floatInteger(v.float_literal, int, false) catch |err| break :blk err;
+                break :blk s.coerce(.{ .literal = n.small }, int);
+            } else s.payloadBits(.{ .integer = int }, v.*),
             else => s.payloadBits(try .fromScalar(ty), v.*),
         } else s.scalarValue(ty, op.ref, depth + 1);
         return result catch |err| {
@@ -67076,8 +67162,7 @@ const CallArguments = struct {
             return null;
         }
         if (sig.void_params.isSet(index)) {
-            const value = if (op.value) |v| v.* else try s.infer(arg, depth + 1, null);
-            if (value != .void_value) return error.TypeMismatch;
+            try op.checkVoid(s, depth);
             return null;
         }
         if (sig.callbacks.isSet(index)) {
@@ -67176,6 +67261,7 @@ const CallArguments = struct {
                 if (value != .record_slot_ptr) return error.TypeMismatch;
                 const src = value.record_slot_ptr;
                 if (src.depth != shape.depth or !src.slot.ty.sameType(shape.record)) return error.TypeMismatch;
+                if (shape.writable and (!src.writable or src.slot.borrow != .writable)) return error.TypeMismatch;
                 a.inputs[slot] = src.slot.ptr;
             }
             a.local.data = true;
@@ -67938,6 +68024,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         op.enum_type = params.enums[index];
         _ = try frame.lower(s, sig, &op, span, depth, null);
     }
+    if (args.tail) return s.checkTailResult(call, sig.result);
     if (sig.c_abi and sig.result == .extended) {
         frame.extended_result = .{
             .ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 }),
@@ -68167,7 +68254,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     s.retention.stores_descriptor = false;
     defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
     var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
-        if (s.naked_ops != null and s.diagnostic != null) {
+        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and err == error.TypeMismatch)) and s.diagnostic != null) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
@@ -68357,6 +68444,33 @@ const ResolvedCall = struct {
     namespace_receiver: ?Local,
 };
 
+// A tail call returns from the current function, even inside an expansion.
+// Check that conversion before refusing a tail transfer we cannot emit.
+fn checkTailResult(s: *Sema, i: Inst.Index, actual: Program.Result) anyerror {
+    const expected = s.body_result orelse return error.UnsupportedExpression;
+    if (expected == .scalar and actual == .scalar) {
+        s.reason = scalarKindMismatch(expected.scalar, actual.scalar) orelse return error.UnsupportedExpression;
+        s.scalarDiagnostic(s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline));
+        return error.TypeMismatch;
+    }
+    return error.UnsupportedExpression;
+}
+
+fn argumentTypeName(s: *Sema, value: Local) ![]const u8 {
+    return switch (value) {
+        .void_value => "void",
+        .boolean => "bool",
+        .integer => |n| if (n == .literal) "comptime_int" else try s.typeSpelling(try scalarTypeValue(.{ .integer = n.value.ty })),
+        .float_literal => "comptime_float",
+        .null_value => "@TypeOf(null)",
+        else => return error.TypeMismatch,
+    };
+}
+
+fn expectedTuple(s: *Sema, node: Ast.Node.Index, value: Local) anyerror {
+    return s.typeDiagnostic(node, "expected a tuple, found '{s}'", .{try s.argumentTypeName(value)}, &.{});
+}
+
 // Resolve the callee before reserving the scratch for argument lowering.
 // Calls through a pointer can finish here without a direct declaration.
 fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, args: *CallOperands, storage: *CallStorage, resolved: *ResolvedCall) anyerror!?CallResult {
@@ -68373,19 +68487,39 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const buf = &storage.refs;
     const builtin_call = p.tag(i) == .builtin_call;
     var action: comptime_call.Action = .ordinary;
+    var known_required = false;
+    var local_target: ?Local = null;
     const node = d.pl_node.src_node.toAbsolute(s.baseline);
     var selected: ?Callback = null;
     args.refs = if (builtin_call) builtin: {
         const call = p.zir.extraData(Inst.BuiltinCall, d.pl_node.payload_index).data;
         const mode = std.meta.stringToEnum(std.lang.CallModifier, try literalName(p, call.modifier)) orelse return error.MissingMember;
-        action = try comptime_call.action(mode, s.evaluation.depth != 0);
+        var scratch: [2]Ast.Node.Index = undefined;
+        const params = p.tree.builtinCallParams(&scratch, node).?;
+        action = comptime_call.action(mode, s.evaluation.depth != 0) catch |err| {
+            s.report(s.file, p.tree.nodeToSpan(params[0]), .{ .lowering = try s.evaluation.scratch.print("unable to perform '{s}' call at compile-time", .{@tagName(mode)}) });
+            return err;
+        };
+        args.tail = action == .tail;
+        known_required = comptime_call.requiresKnown(mode);
+        if (known_required) if (try s.localCallee(call.callee, depth)) |callee| {
+            local_target = try s.knownCallee(callee) orelse {
+                s.report(s.file, p.tree.nodeToSpan(params[1]), .{ .lowering = try s.evaluation.scratch.print("modifier '{s}' requires a comptime-known function", .{@tagName(mode)}) });
+                return error.UnsupportedExpression;
+            };
+        };
         if (action == .evaluate) {
+            const saved = s.locals.get(call.callee);
+            if (local_target) |target_value| try s.locals.put(s.arena, call.callee, target_value);
+            defer if (local_target != null) {
+                if (saved) |original| s.locals.getPtr(call.callee).?.* = original else assert(s.locals.swapRemove(call.callee));
+            };
             // .compile_time applies to the invocation, not to the tuple
             // expression. Freeze it here before entering the interpreter.
             const bind = call.args != .empty_tuple and !s.locals.contains(call.args);
             if (bind) {
                 const tuple = try s.infer(call.args, depth + 1, null);
-                if (tuple != .tuple) return error.TypeMismatch;
+                if (tuple != .tuple) return s.expectedTuple(params[2], tuple);
                 try s.locals.put(s.arena, call.args, tuple);
             }
             defer if (bind) assert(s.locals.swapRemove(call.args));
@@ -68476,6 +68610,14 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processRecord(local) else try s.projectionBase(call.data.obj_ptr, local);
+            if (obj == .record_slot_ptr) {
+                const slot = obj.record_slot_ptr;
+                const owner = s.recordOwner(slot.slot.ty) orelse return error.MissingMember;
+                var name = try s.containerName(owner.file, owner.index);
+                for (0..slot.depth) |_| name = try s.arena.print("*{s}{s}", .{ if (slot.slot.borrow == .writable) "" else "const ", name });
+                const field = s.memberNode(i) orelse return error.MissingMember;
+                return s.typeDiagnostic(field, "no field or member function named '{s}' in '{s}'", .{ member, name }, &.{ "method invocation only supports up to one level of implicit pointer dereferencing", "use '.*' to dereference pointer" });
+            }
             if (try obj.namespaceRef(s)) |ref| {
                 target = try names.readLexical(&p.zir, ref, member, &fields);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
@@ -68750,8 +68892,21 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (try s.undefinedValue(ref, depth + 1)) |callee| {
             if (callee == .undef_function or callee == .undef_callback) return s.undefinedUse(s.file, p.tree.nodeToSpan(node));
         }
-        if (try s.localCallee(ref, depth)) |value| {
+        if (!known_required) local_target = try s.localCallee(ref, depth);
+        if (local_target) |value| {
             switch (value) {
+                .optional_function, .optional_callback, .runtime_inline => {
+                    var scratch: [2]Ast.Node.Index = undefined;
+                    const site = if (builtin_call) p.tree.builtinCallParams(&scratch, node).?[1] else p.tree.fullCall(scratch[0..1], node).?.ast.fn_expr;
+                    if (value == .runtime_inline) {
+                        s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = "unable to resolve comptime value" });
+                        try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(site), "function being called inline must be comptime-known");
+                        return error.UnsupportedSignature;
+                    }
+                    const is_pointer = value == .optional_callback;
+                    const ty = if (is_pointer) try s.callbackPrototype(value.optional_callback.signature) else value.optional_function.ty;
+                    return s.typeDiagnostic(site, "cannot call optional type '?{s}{s}'", .{ if (is_pointer) "*const " else "", try s.functionName(ty) }, &.{"consider using '.?', 'orelse' or 'if'"});
+                },
                 .extern_function, .function_pointer => |fp| {
                     if (forced) {
                         const kind = s.values.items[fp.ptr].kind;
@@ -69005,16 +69160,15 @@ const ArgumentBinding = struct {
             if (value != .empty_vector or !std.meta.eql(value.empty_vector, ty)) return error.TypeMismatch;
             ctx.inline_only.* = true;
             break :blk .{ .inline_vector = .{ .empty = ty } };
+        } else if (sig.isVoid(param.ty)) blk: {
+            try op.checkVoid(s, depth);
+            break :blk .void_value;
         } else if (op.value != null and param.ty != .any_type) blk: {
             const value = op.value.?.*;
             if (value == .source_location) break :blk .{ .source_location = value.source_location };
             if (sig.typeArgument(param)) {
                 if (value != .type_value) return error.TypeMismatch;
                 break :blk .{ .type_arg = value.type_value };
-            }
-            if (sig.isVoid(param.ty)) {
-                if (value != .void_value) return error.TypeMismatch;
-                break :blk .void_value;
             }
             if (sig.comptimeInt(param.ty)) {
                 if (value != .integer) return error.TypeMismatch;
@@ -69220,9 +69374,6 @@ const ArgumentBinding = struct {
             }
             if (callee != p) return error.UnsupportedSignature;
             break :blk try s.optionArgument(i, arg, param.ty.struct_decl);
-        } else if (sig.isVoid(param.ty)) blk: {
-            if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
-            break :blk .void_value;
         } else if (param.is_comptime and param.ty == .ref and callee.typeValue(param.ty.ref) == .optional_comptime_int)
             try named.inlineLocal(index, .{ .optional_literal = try s.optionalLiteral(arg, depth + 1) })
         else if (param.is_comptime and param.ty == .ref and param.ty.ref.toIndex() != null and callee.tag(param.ty.ref.toIndex().?) == .error_union_type) blk: {
@@ -70039,6 +70190,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const callee = &decl.file.program;
     var expansion = callee.inlineBody(decl.decl);
     const declared_inline = expansion != null;
+    if (declared_inline and action == .keep_frame) {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "cannot perform inline call with 'never_inline' modifier" });
+        return error.UnsupportedSignature;
+    }
     var site: Program.generic.Site = .declaration;
     const context = decl.context(s.symbols);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
@@ -70100,7 +70256,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         const info = callee.zir.getFnInfo(func);
         if (s.evaluation.depth == 0 and Program.generic.isNoInline(callee.zir, func)) {
-            if (forced or narrow or codes == null or !info.inferred_error_set) return error.UnsupportedSignature;
+            if (forced) {
+                const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+                s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = "inline call of noinline function" });
+                return error.UnsupportedSignature;
+            }
+            if (narrow or codes == null or !info.inferred_error_set) return error.UnsupportedSignature;
             infer_frame = true;
         } else expansion = info;
     }
@@ -70321,6 +70482,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     for (skip..sig.count) |index| {
         var op = args.operand(i, index, skip);
+        op.decl = &decl;
         errdefer s.argumentPayloadRange(&op, decl);
         try op.voidEffect(s, depth);
         const arg = op.ref;
@@ -70748,12 +70910,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                     break :blk s.viewFailureAt(op.node(s), arg, param.sequenceType(), if (passing.isArray()) param.array_len else null, err);
                 };
                 if (s.diagnostic == null) return failure;
-                var buf: [1]Ast.Node.Index = undefined;
-                const proto = callee.tree.fullFnProto(&buf, decl.decl.src_node) orelse return failure;
-                var it = proto.iterate(&callee.tree);
-                for (0..index) |_| _ = it.next() orelse return failure;
-                const ty = (it.next() orelse return failure).type_expr orelse return failure;
-                try s.addNote(&s.diagnostic.?, decl.file, callee.tree.nodeToSpan(ty), "parameter type declared here");
+                try s.parameterNote(&s.diagnostic.?, decl, index);
                 return failure;
             }) orelse continue;
             // A generic merge may transfer descriptors in either direction
@@ -70959,6 +71116,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             ptr.array_len == null and ptr.child == .scalar and ptr.child.scalar == .integer,
         else => false,
     };
+    if (args.tail) return s.checkTailResult(i, sig.result);
     const can_expand = decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
     // Independent parameters lose the common base and offset that let
     // lowerComparison prove equality in the caller's frame.
@@ -73448,6 +73606,10 @@ fn scalarMismatch(s: *const Sema, expected: Program.Scalar, ref: Inst.Ref) ?Reas
         .zero_usize, .one_usize => .{ .integer = usize_type },
         else => return if (expected == .integer and @backingInt(ref) <= @backingInt(Inst.Ref.noreturn_type)) .{ .found_type = diagnosticInt(expected.integer) } else null,
     };
+    return scalarKindMismatch(expected, found);
+}
+
+fn scalarKindMismatch(expected: Program.Scalar, found: Program.Scalar) ?Reason {
     if (expected == .boolean and found == .integer) return .{ .expected_bool = diagnosticInt(found.integer) };
     if (expected == .integer and found == .boolean) return .{ .found_bool = diagnosticInt(expected.integer) };
     return null;

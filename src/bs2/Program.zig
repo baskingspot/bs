@@ -2465,7 +2465,7 @@ pub const Element = union(enum) {
     callback: *const Signature,
     type_value,
 
-    pub const ConstIndirect = struct { record: *const Record, depth: u8 };
+    pub const ConstIndirect = struct { record: *const Record, depth: u8, writable: bool };
     pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
     pub const OptionalAddress = struct {
         identity: *const Inst.Data,
@@ -2590,7 +2590,7 @@ pub const Element = union(enum) {
     }
 
     pub fn same(a: Element, b: Element) bool {
-        if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.record.same(b.const_indirect.record);
+        if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.writable == b.const_indirect.writable and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
@@ -8373,7 +8373,7 @@ pub const Signature = struct {
         const info = sig.aggregate_info[index];
         if (sig.indirect_records.isSet(index)) return .{
             .elem = .{ .const_indirect = info.const_indirect },
-            .passing = .read_only,
+            .passing = sig.passing[index],
             .array_len = 0,
             .tagged_optional = false,
         };
@@ -9978,14 +9978,16 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
 fn indirectRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?Element.ConstIndirect {
     var child = ref;
     var depth: u8 = 0;
+    var writable = false;
     while (pointer.decode(&p.zir, child) catch return null) |ptr| {
-        if (ptr.passing != .read_only) return null;
+        if (depth == 0) writable = ptr.passing == .writable;
+        if (ptr.passing != (if (writable) pointer.Passing.writable else .read_only)) return null;
         depth = std.math.add(u8, depth, 1) catch return error.UnsupportedSignature;
         child = ptr.elem;
     }
-    if (depth < 2) return null;
+    if (depth < 2 or (writable and depth != 2)) return null;
     const record = try p.resultRecord(child, resolver, context) orelse return null;
-    return .{ .record = record, .depth = depth - 1 };
+    return .{ .record = record, .depth = depth - 1, .writable = writable };
 }
 
 fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, c_abi: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
@@ -10173,9 +10175,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         };
         var passing: pointer.Passing = .value;
         var nested: ?Element = null;
-        if (decl.linkage == .normal and !c_abi) {
+        if ((decl.linkage == .normal and !c_abi) or decl.linkage == .@"export") {
             const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
-            if (try p.tupleParameter(ref, enclosing)) |tuple| nested = .{ .record = tuple };
+            if (!c_abi) if (try p.tupleParameter(ref, enclosing)) |tuple| {
+                nested = .{ .record = tuple };
+            };
             const optional = if (ref.toIndex()) |i| p.tag(i) == .optional_type else false;
             const child = if (optional) p.data(ref.toIndex().?).un_node.operand else ref;
             if (try p.indirectRecord(child, resolver, context)) |shape| {
@@ -10185,7 +10189,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 sig.indirect_records.set(index);
                 sig.optional_pointers.setValue(index, optional);
                 sig.aggregate_info[index] = .{ .const_indirect = saved };
-                sig.passing[index] = .read_only;
+                sig.passing[index] = if (shape.writable) .writable else .read_only;
                 _ = try sig.place(&layout, index);
                 continue;
             }

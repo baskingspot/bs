@@ -3191,6 +3191,24 @@ test "an extern call diagnoses the executed call and the enclosing comptime requ
     try testing.expectEqual(1, s.state.building.units.get("start").?.relocations.len);
 }
 
+test "a known extern address has no body to inline or evaluate" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const outside = @extern(*const fn () callconv(.c) u8, .{ .name = "external" });
+        \\export fn start() u8 { return @call(.
+    ;
+    const tail = ", outside, .{}); }";
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "always_inline" ++ tail, "start"));
+    try testing.expectEqualStrings("inline call of extern function", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.ComptimeExtern, s.begin(head ++ "compile_time" ++ tail, "start"));
+    try testing.expectEqualStrings("comptime call of extern function", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("'.compile_time' call modifier forces comptime evaluation", s.diagnostic.?.notes[0].message);
+    try s.begin(head ++ "auto" ++ tail, "start");
+    try testing.expectEqual(1, s.state.building.units.get("start").?.relocations.len);
+}
+
 test "a nested extern failure keeps only the innermost comptime reason across files" {
     var s = Session.init(gpa);
     defer s.deinit();
