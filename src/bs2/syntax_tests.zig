@@ -6,6 +6,7 @@ pub const comptime_call = @import("compiler/comptime_call/root.zig");
 pub const enum_decl = @import("compiler/enum_decl/root.zig");
 pub const error_flow = @import("compiler/error_flow/root.zig");
 pub const expression_site = @import("compiler/expression_site/root.zig");
+pub const function_coercion = @import("compiler/function_coercion/root.zig");
 pub const generic = @import("compiler/generic/root.zig");
 pub const local_namespace = @import("compiler/local_namespace/root.zig");
 pub const subscript = @import("compiler/subscript/root.zig");

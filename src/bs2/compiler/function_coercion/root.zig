@@ -1,6 +1,8 @@
 //! Explain an already rejected conversion. Sema supplies slot compatibility
 //! because representation-preserving casts need not have identical names.
+
 const std = @import("std");
+
 const Function = @import("names").Function;
 
 pub const Comparison = struct {
