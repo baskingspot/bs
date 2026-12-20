@@ -35,6 +35,7 @@ const Files = @import("Files.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
+const session_tests = @import("tests.zig");
 const test_start = @import("test_start.zig");
 const TypeFailure = @import("TypeFailure.zig");
 const x86 = @import("x86.zig");
@@ -2680,7 +2681,6 @@ test "synchronous supply preserves the runner channel and needs no worker jobs" 
 
 test "nested constructors recheck each handle destination after a leaf edit" {
     const testing = std.testing;
-    const tests = @import("tests.zig");
     const head =
         \\const Handle = struct { ptr: *anyopaque, tag: usize };
         \\const View = struct { bytes: []u8 };
@@ -2704,7 +2704,7 @@ test "nested constructors recheck each handle destination after a leaf edit" {
     var required: call_borrow.Inputs = .empty;
     required.set(0);
     inline for (.{ "", write, "" }) |edit| {
-        try tests.checkSource(&s, head ++ edit ++ tail, "start", if (edit.len == 0) 43 else 45);
+        try session_tests.checkSource(&s, head ++ edit ++ tail, "start", if (edit.len == 0) 43 else 45);
         const snap = s.committed.?;
         const run = snap.units.get("root.zig:run").?;
         try testing.expectEqual(edit.len == 0, snap.excludesDestinations(run.relocations[0], .empty, required));
@@ -2713,7 +2713,6 @@ test "nested constructors recheck each handle destination after a leaf edit" {
 
 test "immutable table demands private functions and retargets a reused load and indirect call" {
     const testing = std.testing;
-    const tests = @import("tests.zig");
     const memory = @import("memory");
     const gpa = testing.allocator;
     const left = "fn left() u8 { return 19; }\n";
@@ -2744,7 +2743,7 @@ test "immutable table demands private functions and retargets a reused load and 
         for (make.state.ready.values) |v| try testing.expect(v.kind != .alloc);
         var cells: [64]memory.Cell = undefined;
         var mem = memory.Memory.init(&cells);
-        const graph = try tests.prepareGraph(&fresh, "start", &mem);
+        const graph = try session_tests.prepareGraph(&fresh, "start", &mem);
         var stack: [2]ir.Frame = undefined;
         var words: [64]u64 = undefined;
         try testing.expectEqual(expected, try graph.execute(&.{}, &stack, &words, .{ .blocks = 8 }, &mem));
@@ -2752,7 +2751,7 @@ test "immutable table demands private functions and retargets a reused load and 
         try fresh.generate();
         const image = try fresh.finish();
         defer gpa.free(image);
-        if (tests.native) try tests.execute(image, .{ .exited = expected });
+        if (session_tests.native) try session_tests.execute(image, .{ .exited = expected });
 
         _ = try incremental.request(Files.root, null);
         try testing.expectEqual(null, try incremental.supplyAndGenerate(source));
@@ -2763,6 +2762,6 @@ test "immutable table demands private functions and retargets a reused load and 
         defer resolved.deinit();
         const linked = try elf.linkWithData(gpa, resolved.atoms, resolved.data, "start");
         defer gpa.free(linked);
-        if (tests.native) try tests.execute(linked, .{ .exited = expected });
+        if (session_tests.native) try session_tests.execute(linked, .{ .exited = expected });
     }
 }
