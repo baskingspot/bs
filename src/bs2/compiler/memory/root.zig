@@ -22,6 +22,7 @@ pub const Memory = struct {
     // after the pointer itself has been stored and reloaded.
     tagged: bool,
     seals: ?*Seals,
+    arena: ?Allocator = null,
 
     pub const Seals = struct {
         arena: Allocator,
@@ -43,6 +44,12 @@ pub const Memory = struct {
         return .{ .cells = cells, .base = 1, .used = 0, .tagged = true, .seals = null };
     }
 
+    pub fn initArena(arena: Allocator) Memory {
+        var m = initComptime(&.{});
+        m.arena = arena;
+        return m;
+    }
+
     /// Reuse storage, never virtual addresses. Reserve maxInt(u64) as the
     /// highest possible exclusive end so even the last reset cannot wrap.
     pub fn reset(m: *Memory) void {
@@ -60,9 +67,14 @@ pub const Memory = struct {
         const address = std.math.add(u64, next, padding) catch return error.Exhausted;
         if (size > std.math.maxInt(u64) - address) return error.Exhausted;
         const start = if (m.used == 0) 0 else address - m.base;
-        if (start > m.cells.len or size > m.cells.len - start) return error.Exhausted;
         const end = std.math.cast(u32, start + size) orelse return error.Exhausted;
         if (m.tagged and (end >= 1 << 31 or address + size > 1 << 32)) return error.Exhausted;
+        if (end > m.cells.len) {
+            const arena = m.arena orelse return error.Exhausted;
+            const limit = 1024 * 1024;
+            if (end > limit) return error.Exhausted;
+            m.cells = try arena.realloc(m.cells, @max(end, 4096, @min(limit, m.cells.len * 2)));
+        }
 
         if (m.used == 0) m.base = address;
         @memset(m.cells[m.used..start], .{ .value = null, .end = 0, .read_only = false });
@@ -85,10 +97,11 @@ pub const Memory = struct {
     /// retain their original permissions.
     pub fn seal(m: *Memory, src: u64, len: usize, alignment: usize, ty: u32) !u64 {
         const s = m.seals orelse return error.InvalidSize;
-        const from = try m.range(src, len);
+        // Validate before allocating, but don't retain a slice across growth.
+        _ = try m.range(src, len);
         try s.types.ensureUnusedCapacity(s.arena, 1);
         const dst = try m.alloc(len, alignment);
-        for (m.cells[m.used - len .. m.used], from) |*cell, source| {
+        for (m.cells[m.used - len .. m.used], try m.range(src, len)) |*cell, source| {
             cell.value = source.value;
             cell.read_only = true;
         }
@@ -173,6 +186,23 @@ pub const Memory = struct {
         for (cells, 0..) |*cell, i| cell.value = @truncate(value >> @intCast(i * 8));
     }
 };
+
+test "arena growth preserves tagged addresses and sealed snapshots" {
+    var m = Memory.initArena(testing.allocator);
+    defer testing.allocator.free(m.cells);
+    var seals: Memory.Seals = .init(testing.allocator);
+    defer seals.types.deinit(testing.allocator);
+    m.seals = &seals;
+    const src = try m.alloc(40000, 8);
+    try m.store(src + 39999, 1, 42);
+    const dst = try m.seal(src, 40000, 16, 7);
+    try m.store(src + 39999, 1, 13);
+    try testing.expectEqual(42, try m.load(dst + 39999, 1));
+    try testing.expectError(error.ReadOnly, m.store(dst, 1, 1));
+    try testing.expectError(error.OutOfBounds, m.load(src + 40000, 1));
+    try testing.expectError(error.Exhausted, m.alloc(1024 * 1024, 1));
+    try testing.expectEqual(13, try m.load(src + 39999, 1));
+}
 
 test "sealed snapshots own exact bases across repeated execution and failure" {
     var cells: [16]Cell = undefined;

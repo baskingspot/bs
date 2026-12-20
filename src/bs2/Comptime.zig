@@ -552,8 +552,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     // Calls may fill the wrapper's factory caches, so lower in its arena.
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
-    var graph: Graph = .{ .arena = s.arena, .seals = .init(a), .file_initializer = null };
-    graph.mem = .initComptime(try a.alloc(memory.Cell, 65536));
+    var graph: Graph = .{ .arena = s.arena, .mem = .initArena(a), .seals = .init(a), .file_initializer = null };
     graph.mem.seals = &graph.seals;
     const quota = ctx.quota;
     const left = ctx.branches_left;
@@ -609,7 +608,8 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     defer if (factory) |f| {
         f.* = saved.?;
     };
-    var graph: Graph = .{ .arena = a, .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
+    var graph: Graph = .{ .arena = a, .mem = .initArena(a), .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
+    graph.mem.seals = &graph.seals;
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .request = request } });
     const run = try execute(a, &graph, parent, wrapper, .{ .owner = &owner, .node = if (request == .expression) request.expression.node else owner.decl.src_node });
     return finish(ctx, parent, &graph, run.bits, run.slots);
@@ -900,7 +900,7 @@ const Graph = struct {
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     call_sites: std.AutoHashMapUnmanaged(*const ir.Value, Sema.Failure) = .empty,
-    mem: memory.Memory = .init(&.{}),
+    mem: memory.Memory,
     seals: memory.Memory.Seals,
     error_strings: ?u64 = null,
     inputs: std.array_hash_map.String(u64) = .empty,
@@ -1077,10 +1077,6 @@ const Graph = struct {
         var cursor: usize = 0;
         for (body.values, 0..) |v, i| {
             if (v.kind == .tls_address) return error.RuntimeArgument;
-            if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0) {
-                g.mem = .initComptime(try a.alloc(memory.Cell, 65536));
-                g.mem.seals = &g.seals;
-            }
             if (v.kind != .data and v.kind != .call) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
             const binding = sema.bindings.items[cursor];
