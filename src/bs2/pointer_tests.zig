@@ -438,7 +438,7 @@ test "labeled argument gives each pointer cast the record parameter type" {
     defer s.deinit();
     const source =
         \\const Pair = extern struct { a: u8, b: u8 };
-        \\fn read(p: *const Pair) u8 { return p.b; }
+        \\var saved: usize = 0;
         \\fn choose(first: bool) u8 {
         \\    var data = [4]u8{ 1, 7, 2, 31 };
         \\    return read(pick: {
@@ -452,9 +452,17 @@ test "labeled argument gives each pointer cast the record parameter type" {
         \\    });
         \\}
     ;
-    inline for (.{ "", "comptime " }) |mode| {
-        try tests.checkSource(&s, source ++ "export fn start() u8 { return " ++ mode ++ "(choose(false) - choose(true)); }", "start", 25);
-    }
+    const tail = "(choose(false) - choose(true)); } fn read(p: *const Pair) u8 { ";
+    const start = source ++ "export fn start() u8 { return ";
+    try tests.checkSource(&s, start ++ "comptime " ++ tail ++ "return p.b; }", "start", 25);
+    try tests.checkSource(&s, start ++ tail ++ "return p.b; }", "start", 25);
+    const escape = start ++ tail ++ "saved = @intFromPtr(p); return p.b; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, start ++ tail ++ "return p.a; }", "start", 1);
 }
 
 test "recursive record slices use the declaring record as the element" {

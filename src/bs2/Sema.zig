@@ -63761,6 +63761,9 @@ const LoopValue = struct {
             const target = &v.address.?;
             const addr = try s.recordAddress(s.armOperand(operand), target.ty.child, target.ty.writable(), false, target.ty.alignment, v.depth + 1);
             if (addr.temporary or addr.recovered_field or addr.base != null) return error.UnsupportedBody;
+            // The join has no single owner to mark. Check publication of
+            // either local address against the resolved callee on replay.
+            if (addr.local and s.query_depth == 0 and s.retention.check_frame == null) s.retention.check_frame = s.debugSite();
             target.local_storage = target.local_storage or addr.local;
             return addr.ptr;
         }
