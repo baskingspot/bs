@@ -175,10 +175,11 @@ test "fieldParentPtr accounts for nested union factory captures and checks the c
         \\        const Format = T;
         \\        const count = Format.width - skip;
         \\        const Wide = extern struct { bytes: [count]u8 };
-        \\        const Narrow = struct { bytes: [U.width]u8 };
+        \\        const Item = U;
+        \\        const Narrow = struct { bytes: [Item.width]u8 };
         \\    };
         \\}
-        \\const Choice = union(enum) { a: Storage(B, B, 5), b: Storage(A, B, 2) };
+        \\const Choice = union(enum) { a: Storage(B, Input, 5), b: Storage(A, B, 2) };
         \\const Leaf = struct { n: u8 };
         \\const Other = struct { n: u8 };
         \\const Parent = struct { choice: Choice, child: Leaf };
@@ -191,8 +192,9 @@ test "fieldParentPtr accounts for nested union factory captures and checks the c
         \\    return offset(@ptrCast(&storage[32]));
         \\}
     ;
-    try tests.checkSource(&s, "const Child = Leaf;" ++ body, "start", 11);
-    try testing.expectError(error.TypeMismatch, s.begin("const Child = Other;" ++ body, "start"));
+    try tests.checkSource(&s, "const Input = B; const Child = Leaf;" ++ body, "start", 11);
+    try tests.checkSource(&s, "const Input = A; const Child = Leaf;" ++ body, "start", 13);
+    try testing.expectError(error.TypeMismatch, s.begin("const Input = A; const Child = Other;" ++ body, "start"));
 }
 
 test "a factory field uses the array type selected by a helper" {

@@ -15086,7 +15086,8 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
             const parent = outer.parent orelse return error.UnsupportedCapture;
             const alias = p.zir.nullTerminatedString(capture.decl_ref);
             const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
-            if (first != selectors.len) return s.factoryAliasProjection(file, parent, index, selectors[first..], field, walk, depth);
+            if (try s.factoryAliasProjection(file, parent, index, selectors[first..], field, walk, depth)) |value| return value;
+            if (first != selectors.len) return null;
             const decl = p.zir.getDeclaration(index);
             const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
                 var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
