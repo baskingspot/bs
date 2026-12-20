@@ -11929,10 +11929,14 @@ const LayoutQuery = struct {
     fn autoLayout(q: LayoutQuery, inst: Inst.Index, parent: ?Inst.Index, depth: u32, shapes: *Shapes) anyerror!struct { layout: Layout, offsets: []const u32 } {
         const p = &q.file.program;
         const decl = p.zir.getStructDecl(inst);
-        if (decl.field_align_body_lens != null or decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
+        if (decl.field_align_body_lens != null or (decl.field_comptime_bits != null and decl.captures.len != 0)) return error.UnsupportedDeclaration;
         const layouts = try q.sema.arena.alloc(Layout, decl.field_names.len);
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
+            if (field.is_comptime) {
+                layouts[field.idx] = .{ .size = 0, .alignment = 1 };
+                continue;
+            }
             if (parent == null) if (try q.factoryField(inst, field.type_body)) |layout| {
                 layouts[field.idx] = layout;
                 continue;
@@ -12380,10 +12384,20 @@ const LayoutQuery = struct {
                 }
                 if (local == .struct_type and local.struct_type == .declared) {
                     const t = local.struct_type.declared;
-                    if (t.schema().layout == .@"packed") {
+                    const schema = t.schema();
+                    if (schema.layout == .@"packed") {
                         var walk: ScalarWalk = .{};
                         const record = try q.sema.packedType(.{ .file = t.file, .ref = t.inst.toRef() }, &walk);
                         return q.integerShape(record.carrier.bits());
+                    }
+                    if (schema.layout == .auto and schema.field_comptime_bits != null and schema.captures.len == 0) {
+                        // Field instructions belong to the argument's file, not the generic's.
+                        var walk: ScalarWalk = .{ .container = .{ .owner = t.inst, .scope = .checked } };
+                        const nested: LayoutQuery = .{ .sema = q.sema, .file = t.file, .scalar = .{ .walk = &walk, .baseline = schema.fields_baseline_src_node } };
+                        var nested_shapes: Shapes = .empty;
+                        const info = try nested.autoLayout(t.inst, null, depth, &nested_shapes);
+                        try q.sema.visit(walk.reached.items);
+                        return .{ .layout = info.layout, .bits = null };
                     }
                 }
                 if (local == .struct_type and Program.generic.captureSlot(p.zir, i) != null) {

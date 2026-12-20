@@ -5,6 +5,21 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic size excludes comptime fields but retains runtime defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const A = struct { comptime tag: u64 = 1, x: u32 };
+        \\    const B = struct { tag: u64 = 1, x: u32 };
+        \\    if (size(A) != 4) return 1;
+        \\    if (size(B) != 16) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "sizeOf resolves a computed array bound in the field's namespace across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
