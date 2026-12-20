@@ -21280,6 +21280,35 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "by-value parameter follows a sibling factory member across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Row(comptime n: usize) type { return struct { cells: [n]u8 }; }
+        \\fn Table(comptime n: usize) type {
+        \\    return struct { const Line = Row(n); };
+        \\}
+        \\fn Page(comptime n: usize) type {
+        \\    return struct {
+        \\        const Data = Table(n);
+        \\        const Entry = Data.
+    ;
+    const end =
+        \\;
+        \\        fn read(line: Entry) u8 { return line.cells[n - 1]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const row: Row(width) = .{ .cells = @splat(40 + width) };
+        \\    return Page(width).read(row);
+        \\}
+        \\const width =
+    ;
+    try tests.checkSource(&s, source ++ "Line" ++ end ++ "2;", "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(source ++ "Missing" ++ end ++ "2;", "start"));
+    try tests.checkSource(&s, source ++ "Line" ++ end ++ "3;", "start", 43);
+}
+
 test "method takes a sibling factory call alias with specialized fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

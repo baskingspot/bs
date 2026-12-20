@@ -22708,14 +22708,9 @@ pub const NamedParams = struct {
                 const record = try f.memberRecord(s.symbols, &file.program, projection.name, &resolver) orelse break :factory;
                 return .{ .record = record };
             };
-            if (e.factory) |outer| if (body.len == 3 and result == body[1] and p.tag(result) == .field_ptr_load) {
-                if (borrowsEnum(outer.args)) if (try params.projectedArgument(outer, decl)) |arg| {
-                    if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
-                };
-                try p.checkDecl(decl);
-                const record = try params.projectedMemberRecord(outer, result.toRef()) orelse break :factory;
-                return .{ .record = record };
-            };
+            if (e.factory) |outer| {
+                if (try params.projectedSignature(outer, decl)) |ty| return ty;
+            }
             if (e.factory != null and p.tag(result) == .field_call) {
                 const value = try params.sema.memberTypeCall(params.file, e, decl) orelse break :factory;
                 if (value == .factory) return .{ .record = try params.sema.factoryLayout(value.factory) };
@@ -22774,6 +22769,19 @@ pub const NamedParams = struct {
             .record_type => |r| .{ .record = r.record },
             else => null,
         };
+    }
+
+    fn projectedSignature(params: *NamedParams, outer: *const Program.Factory, decl: Program.Decl) !?NamedType {
+        const p = &params.file.program;
+        if (borrowsEnum(outer.args)) if (try params.projectedArgument(outer, decl)) |arg| {
+            if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+        };
+        if (!try Program.Factory.canAliasType(p, decl)) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 3 or p.tag(body[1]) != .field_ptr_load or try p.result(body) != body[1].toRef()) return null;
+        try p.checkDecl(decl);
+        const record = try params.projectedMemberRecord(outer, body[1].toRef()) orelse return null;
+        return .{ .record = record };
     }
 
     pub fn projectedMemberRecord(params: *NamedParams, outer: *const Program.Factory, ref: Inst.Ref) !?*const Program.Record {
@@ -22992,10 +23000,9 @@ pub const NamedParams = struct {
                     return .{ .integer = ty.wordPair() orelse try ty.integer() };
                 }
                 if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
-                if (borrowsEnum(f.args)) if (try f.signatureMember(p, ref)) |member| {
-                    if (try params.projectedArgument(f, p.zir.getDeclaration(member))) |arg| if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
-                };
-                if (scope.factory_parent != null and try f.signatureMember(p, ref) == null) {
+                if (try f.signatureMember(p, ref)) |member| {
+                    if (try params.projectedSignature(f, p.zir.getDeclaration(member))) |ty| return ty;
+                } else if (scope.factory_parent != null) {
                     if (try params.siblingType(ref, use)) |ty| return ty;
                 }
             };
