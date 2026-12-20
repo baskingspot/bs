@@ -16949,3 +16949,23 @@ test "a checked array index cannot read the adjacent local pointer" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "self.data[i] = 0; dst.* = @intFromPtr(self.link);" ++ tail, "start"));
     try tests.checkSource(&s, safe, "start", 42);
 }
+
+test "a generic float output slot takes its first value through a fallible call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn fill(T: type, out: *T, x: u8) error{Empty}!void {
+        \\    if (x == 0) return error.Empty;
+        \\    out.* = @floatFromInt(x);
+        \\}
+        \\fn read(T: type, x: u8) error{Empty}!T {
+        \\    var value: T = undefined;
+        \\    try fill(T, &value, x);
+        \\    return value;
+        \\}
+    ;
+    inline for (.{ "f32", "f64" }) |ty| {
+        try tests.checkSource(&s, head ++ "export fn start() u8 { return @intFromFloat(read(" ++ ty ++ ", 42) catch return 1); }", "start", 42);
+        try tests.checkSource(&s, head ++ "export fn start() u8 { return @intFromFloat(read(" ++ ty ++ ", 0) catch return 1); }", "start", 1);
+    }
+}

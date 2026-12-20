@@ -8543,3 +8543,17 @@ test "comptime tuple arrays store reflected names and nominal enum values" {
     try testing.expectError(error.Uninitialized, s.begin(head ++ "rows[0] = .{ \"small\", .small };" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "rows[1] = .{ \"large\", 37 };" ++ tail, "start"));
 }
+
+test "an undefined by-value record can be passed but not read at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Item = struct { a: u32, b: u8 };\n";
+    try tests.checkSource(&s, head ++
+        \\fn take(_: Item, n: u8) u8 { return n; }
+        \\export fn start() u8 { return take(undefined, 42); }
+    , "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++
+        \\fn read(item: Item) u8 { return item.b + 1; }
+        \\export fn start() u8 { return comptime read(undefined); }
+    , "start"));
+}

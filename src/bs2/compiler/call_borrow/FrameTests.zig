@@ -59,8 +59,9 @@ test "float comparison returns a boolean but a cast can still carry borrowed bit
         .{ .width = .qword, .kind = .{ .float_cast = 1 } },
         .{ .width = .byte, .kind = .{ .float_compare = .{ .lhs = 0, .rhs = 2, .op = .eq } } },
         .{ .width = .qword, .kind = .{ .widen = 3 } },
+        .{ .width = .qword, .kind = .{ .float_from_int = .{ .operand = 0, .sign = .unsigned } } },
     };
-    for ([_]ir.Ref{ 4, 2 }) |result| {
+    for ([_]ir.Ref{ 4, 2, 5 }) |result| {
         const body = try analyze(a, &values, &.{}, result);
         const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
         try testing.expectEqual(result == 4, summaries[0].closed());

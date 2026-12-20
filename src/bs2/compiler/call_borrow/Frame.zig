@@ -213,7 +213,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 continue;
             },
             .narrow => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any, .refinement = if (op.checked and op.bits <= 8) .checked_byte else .none },
-            inline .narrow_signed, .unary, .shift => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
+            inline .narrow_signed, .unary, .shift, .float_from_int => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
             .bounds => |b| blk: {
                 bound = i;
                 break :blk .{ .op = .move, .dst = i, .src = b.index };

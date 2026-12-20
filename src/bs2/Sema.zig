@@ -47936,7 +47936,11 @@ fn copyArrayField(s: *Sema, ptr: ir.Ref, offset: u32, a: @FieldType(Program.Reco
 }
 
 fn recordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, elem: Program.Element, depth: u32) !RecordValue {
-    if (arg == .undef and elem.record.layout.size == 0) return .{ .ty = elem.record, .ptr = try s.stackSpace(elem.record.layout) };
+    if (arg == .undef) {
+        const ptr = try s.stackSpace(elem.record.layout);
+        if (elem.record.layout.size != 0) try s.poisonElement(ptr, elem);
+        return .{ .ty = elem.record, .ptr = ptr };
+    }
     if (try s.argumentFields(call, arg)) |fields| return (try s.recordInitAt(arg.toIndex().?, elem, fields, null, depth)).record;
     // A pointer parameter can carry just the declaration identity. The
     // by-value parameter supplies the layout for the argument snapshot.
@@ -70161,8 +70165,8 @@ const CallArguments = struct {
                     dest.alignment = ty.alignment;
                     // Delay materializing an undefined output until its first
                     // writable loan. Earlier reads still diagnose undefined.
-                    if (child == .boolean and dest.writable and s.query_depth == 0) {
-                        if (s.variables.get(arg)) |v| if (v.ty == .boolean and v.ref == null) {
+                    if ((child == .boolean or child == .float) and dest.writable and s.query_depth == 0) {
+                        if (s.variables.get(arg)) |v| if (std.meta.eql(v.ty, child) and v.ref == null) {
                             try s.borrowVariable(arg, v);
                             _ = s.variables.orderedRemove(arg);
                             if (s.evaluation.depth == 0 and s.retention.check_frame == null)
