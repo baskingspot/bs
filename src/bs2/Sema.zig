@@ -4881,7 +4881,13 @@ fn checkFailedAlignment(s: *Sema, origin: Files.Origin) !void {
 
 fn checkAlignmentDecl(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
     const issue = try file.program.alignmentIssue(decl) orelse return;
-    s.report(file, file.program.tree.nodeToSpan(issue.node), issue.reason);
+    return s.alignmentFailure(file, issue.node, issue.reason);
+}
+
+fn alignmentFailure(s: *Sema, file: *const Files.File, node: Ast.Node.Index, reason: Reason) anyerror {
+    const span = file.program.tree.nodeToSpan(node);
+    s.report(file, span, reason);
+    if (reason == .runtime_alignment) try s.addNote(&s.diagnostic.?, file, span, "alignment must be comptime-known");
     return error.OutOfRange;
 }
 
@@ -5888,8 +5894,7 @@ fn checkFieldAlignments(s: *Sema, file: *const Files.File, decl: anytype) !void 
             defer index += 1;
             if (index != field.idx) continue;
             const node = f.ast.align_expr.unwrap() orelse return error.OutOfRange;
-            s.report(file, p.tree.nodeToSpan(node), a.invalid);
-            return error.OutOfRange;
+            return s.alignmentFailure(file, node, a.invalid);
         }
         return error.OutOfRange;
     }
@@ -6372,6 +6377,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
     s.beginFunction();
+    try s.checkAlignmentDecl(s.file, decl);
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
     for (s.caller.instance) |arg| if (arg == .inline_enum) {
@@ -7428,6 +7434,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             }
         }
         switch (p.tag(inst)) {
+            .ptr_type => {
+                if (p.data(inst).ptr_type.flags.has_align) try s.checkPointerAlignment(inst);
+                continue;
+            },
             .@"defer" => {
                 if (s.exit_defers.len != 0) return unsupported;
                 s.exit_defers = cleanups.firstRun(p.zir, body[index..]);
@@ -11158,6 +11168,7 @@ fn bindConstant(s: *Sema, file: *const Files.File, path: names.Path, walk: *Scal
             .file => |index| .{ .file = file, .decl = p.decls.values()[index], .index = index },
             .missing => return s.pathFailure(error.MissingMember, file, expr, .empty),
         };
+        try s.checkAlignmentDecl(file, bound.decl);
         try p.checkDecl(bound.decl);
         return bound;
     }
@@ -31141,6 +31152,28 @@ fn explicitAlignment(s: *Sema, ref: Inst.Ref) !std.mem.Alignment {
     return (try s.alignmentValue(ref)).get();
 }
 
+// Validate closed operands at the type instruction, before the child or
+// initializer can fail. Leave calls and captures to the layout resolver.
+fn checkPointerAlignment(s: *Sema, inst: Inst.Index) !void {
+    const p = &s.file.program;
+    const ptr = p.data(inst).ptr_type;
+    const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
+    const ref = try p.typeOperand(p.zir.refSlice(extra.end + @as(usize, @intFromBool(ptr.flags.has_sentinel)), 1)[0]);
+    const a = p.simpleAlignment(ref) orelse blk: {
+        const i = ref.toIndex() orelse return;
+        const x = if (p.tag(i) == .as_node) typed: {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            const width = Program.floatWidth(cast.dest_type) orelse return;
+            break :typed ir.floatValue(width, floatDataBits(p, cast.operand, width) catch return);
+        } else floatMagnitude(p, i) catch return;
+        if (@trunc(x) == x) return;
+        break :blk Program.Alignment{ .invalid = floatToIntegerFailure(x, try Int.init(.unsigned, 29), true) };
+    };
+    if (a == .valid) return;
+    const ty = p.tree.fullPtrType(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.OutOfRange;
+    return s.alignmentFailure(s.file, ty.ast.align_node.unwrap() orelse return error.OutOfRange, a.invalid);
+}
+
 fn alignmentValue(s: *Sema, ref: Inst.Ref) !Program.Alignment {
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
@@ -31244,7 +31277,8 @@ fn pointerSentinel(s: *Sema, ref: Inst.Ref, child: Program.TypeValue, depth: u32
 }
 
 fn pointerAlignment(s: *Sema, ref: Inst.Ref) !Program.Alignment {
-    const n = s.knownInt(try s.expression(ref, 0, usize_type)) orelse return error.RuntimeArgument;
+    if (s.file.program.simpleAlignment(ref)) |a| return a;
+    const n = s.knownInt(try s.expression(ref, 0, try Int.init(.unsigned, 29))) orelse return .{ .invalid = .runtime_alignment };
     return .resolve(n);
 }
 
@@ -31326,6 +31360,25 @@ fn viewFacts(dst: Program.Result.Slice, len: ?u32) pointer_type.Peers.Peer {
 }
 
 fn singleConversion(s: *Sema, site: Inst.Index, arg: Inst.Ref, depth: u32, dst: Program.Result.Single) !Local {
+    if (s.evaluation.depth != 0) if (PointerCast.alignOperand(&s.file.program, arg)) |operand| {
+        if (try s.findLocal(operand)) |value| if (value == .target_address) {
+            const addr = value.target_address;
+            if (addr.lane != .single_pointer or dst.array_len != null) return error.TypeMismatch;
+            const from = addr.lane.single_pointer;
+            const to = dst.typeValue().single_pointer;
+            if (from.optional or !std.meta.eql(from.child, to.child) or (to.writable and !from.writable) or
+                (from.is_volatile and !to.is_volatile) or (from.allow_zero and !to.allow_zero)) return error.TypeMismatch;
+            const required = alignmentBytes(dst.child, dst.alignment);
+            const bits = s.knownInt(.typed(usize_type, addr.ptr)) orelse return error.RuntimeArgument;
+            if (@mod(bits, required) != 0) {
+                const p = &s.file.program;
+                const node = expression_site.instruction(p.zir, s.baseline, site.toRef()) orelse return error.OutOfRange;
+                const src = unaryOperand(&p.tree, node) orelse return error.OutOfRange;
+                return s.typeDiagnostic(src, "pointer address 0x{X} is not aligned to {d} bytes", .{ @as(u64, @intCast(bits)), required }, &.{});
+            }
+            return .{ .target_address = .{ .ptr = addr.ptr, .lane = .{ .single_pointer = to } } };
+        };
+    };
     return s.coerceSingle(arg, depth, dst) catch |err| {
         if (err != error.TypeMismatch or s.diagnostic != null) return err;
         const p = &s.file.program;
@@ -32206,12 +32259,18 @@ fn alignedLocal(s: *Sema, alloc: Inst.Index, in_comptime: bool) !AlignedLocal {
     if (!flags.has_align or flags.is_comptime != in_comptime) return error.UnsupportedBody;
     const extra = p.zir.extraData(Inst.AllocExtended, ext.operand);
     const refs = p.zir.refSlice(extra.end, if (flags.has_type) 2 else 1);
-    const a = try s.alignmentValue(refs[refs.len - 1]);
+    const ref = refs[refs.len - 1];
+    const a = try s.alignmentValue(ref);
     if (a == .invalid) {
-        const local = p.tree.fullVarDecl(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.OutOfRange;
-        const node = local.ast.align_node.unwrap() orelse return error.OutOfRange;
-        s.report(s.file, p.tree.nodeToSpan(node), a.invalid);
-        return error.OutOfRange;
+        const node = if (p.tree.fullVarDecl(extra.data.src_node.toAbsolute(s.baseline))) |local|
+            local.ast.align_node.unwrap() orelse return error.OutOfRange
+        else blk: {
+            // Destructured allocations share the assignment node.
+            const block = ref.toIndex() orelse return error.OutOfRange;
+            if (p.tag(block) != .block_comptime) return error.OutOfRange;
+            break :blk p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+        };
+        return s.alignmentFailure(s.file, node, a.invalid);
     }
     return .{
         .ty = if (flags.has_type) refs[0] else null,
@@ -35045,8 +35104,8 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
                     .pointer_alignment => |a| a,
                     .integer => |n| blk: {
                         const a = Program.Alignment.resolve(s.knownInt(n) orelse return error.RuntimeArgument);
-                        if (a == .invalid) s.report(s.file, p.tree.nodeToSpan(p.data(site).pl_node.src_node.toAbsolute(s.baseline)), a.invalid);
-                        break :blk try a.get();
+                        if (a == .invalid) return s.alignmentFailure(s.file, p.data(site).pl_node.src_node.toAbsolute(s.baseline), a.invalid);
+                        break :blk a.valid;
                     },
                     else => return error.TypeMismatch,
                 };
@@ -70677,8 +70736,8 @@ fn structLabels(s: *Sema, ref: Inst.Ref) ![]const []const u8 {
 
 fn fieldAttributeAlignment(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref) !std.mem.Alignment {
     const a = try s.alignmentValue(ref);
-    if (a == .invalid) s.report(s.file, s.constructorSpan(node, 4), a.invalid);
-    return a.get();
+    if (a == .invalid) return s.alignmentFailure(s.file, s.builtinArg(s.baseline.toOffset(node), 4), a.invalid);
+    return a.valid;
 }
 
 fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {

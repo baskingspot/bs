@@ -10,6 +10,7 @@ pub const ArgumentCount = @import("ArgumentCount.zig");
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
 pub const Reason = union(enum) {
+    runtime_alignment,
     non_power_alignment: u29,
     // Numeric names are static primitive names. Unnamed integers use bits and signedness.
     out_of_range: struct { value: i130, bits: u16, signed: bool = false, name: ?[]const u8 = null },
@@ -221,6 +222,7 @@ pub const Diagnostic = struct {
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
+            .runtime_alignment => try w.writeAll("unable to resolve comptime value\n"),
             .non_power_alignment => |n| try w.print("alignment value '{d}' is not a power of two\n", .{n}),
             inline .out_of_range, .overflow => |r, tag| {
                 try w.writeAll(if (tag == .overflow) "overflow of integer type '" else "type '");

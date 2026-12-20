@@ -2743,6 +2743,55 @@ test "alignment errors point at the declared expression even through calls and t
     try testing.expect(s.diagnosticAt(5) == null);
 }
 
+test "alignment errors survive a bad export and use the alignment operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.OutOfRange, s.supply(
+        \\var n: u29 = 4;
+        \\export fn a() void { _ = *align(0) u8; }
+        \\export fn b() align(3) void {}
+        \\export fn c() void { _ = []align(false) u16; }
+        \\export fn d() void { _ = *align(@as(f32, 2.5)) u8; }
+        \\export fn e() u8 { const x: u8 align(n), const y = .{ 1, 2 }; return x | y; }
+    ));
+    var buf: [512]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    var i: usize = 0;
+    while (s.diagnosticAt(i)) |d| : (i += 1) try d.write(&w);
+    try testing.expectEqualStrings(
+        \\obj.zig:2:33: error: alignment must be >= 1
+        \\obj.zig:3:21: error: alignment value '3' is not a power of two
+        \\obj.zig:4:34: error: expected type 'u29', found 'bool'
+        \\obj.zig:5:33: error: fractional component prevents float value '2.5' from coercion to type 'u29'
+        \\obj.zig:6:38: error: unable to resolve comptime value
+        \\obj.zig:6:38: note: alignment must be comptime-known
+        \\
+    , w.buffered());
+}
+
+test "comptime alignment casts check the target address and preserve its bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(
+        \\comptime { const x: *align(1) u16 = @ptrFromInt(0x1a); const y: *align(8) u16 = @alignCast(x); _ = y; }
+    ));
+    var buf: [128]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.diagnostic.?.write(&w);
+    try testing.expectEqualStrings("obj.zig:1:92: error: pointer address 0x1A is not aligned to 8 bytes\n", w.buffered());
+    _ = try s.request("obj.zig", null);
+    _ = try s.supply(
+        \\comptime {
+        \\    const x: *align(1) u16 = @ptrFromInt(0x18);
+        \\    const y: *align(8) u16 = @alignCast(x);
+        \\    if (@intFromPtr(y) != 24) @compileError("changed address");
+        \\}
+    );
+}
+
 test "object diagnostics follow export order across a failed edit and revert" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

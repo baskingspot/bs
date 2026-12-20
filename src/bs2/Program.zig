@@ -6491,16 +6491,25 @@ pub fn declAlignment(p: *const Program, decl: Decl) !?std.mem.Alignment {
     return alignment;
 }
 
+pub fn simpleAlignment(p: *const Program, value: Inst.Ref) ?Alignment {
+    if (value == .bool_true or value == .bool_false) return .{ .invalid = .{ .found_bool = .{ .bits = 29 } } };
+    if (value.toIndex()) |i| if (p.tag(i) == .decl_val) {
+        const decl = p.decls.get(p.data(i).str_tok.get(p.zir)) orelse return null;
+        if (decl.kind == .@"var") return .{ .invalid = .runtime_alignment };
+    };
+    return .resolve(p.integer(value) catch return null);
+}
+
 fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Alignment {
     const inner = p.comptimeBody(ref);
     if (inner != null and body.len > 1) return error.UnsupportedAlignment;
     const steps = if (inner) |b| b[0 .. b.len - 1] else body;
     for (steps) |i| switch (p.tag(i)) {
-        .int, .negate, .size_of, .bit_size_of, .mul, .add, .div_exact => {},
+        .decl_val, .int, .negate, .size_of, .bit_size_of, .mul, .add, .div_exact => {},
         else => return error.UnsupportedAlignment,
     };
     const value = if (inner) |b| try p.result(b) else ref;
-    if (value.toIndex() == null or p.tag(value.toIndex().?) == .negate) return .resolve(try p.integer(value));
+    if (p.simpleAlignment(value)) |a| return a;
     return .resolve(try Signature.dimension(&.{}, p, &.{}, value, 0));
 }
 

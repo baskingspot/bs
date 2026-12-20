@@ -279,7 +279,10 @@ const Snapshot = struct {
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.gpa, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
-                try q.checkDecl(file, decl);
+                // Diagnose function alignment with its body, in export order.
+                // Failing discovery here would hide all other object errors.
+                if (s.output != .object or !file.program.isFunctionDecl(decl) or try file.program.alignmentIssue(decl) == null)
+                    try q.checkDecl(file, decl);
                 try q.addExport(s, file.declaration(index));
             }
         }
