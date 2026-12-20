@@ -13636,6 +13636,31 @@ test "an expanded call lends a named reader beside a copied handle" {
     try tests.checkSource(&s, head ++ "io.send(io.ctx, \"!\");" ++ tail, "start", 40);
 }
 
+test "forwarded fallible byte slice checks which tuple input reaches the return slot" {
+    const head =
+        \\fn select(args: anytype) error{Bad}![]const u8 {
+        \\    if (args[0][0] == 0) return error.Bad;
+        \\    return args[
+    ;
+    const tail =
+        \\];
+        \\}
+        \\fn make(base: []const u8) error{Bad}![]const u8 {
+        \\    var prefix = [_]u8{ 7, 9 };
+        \\    return select(.{ prefix[0..], base });
+        \\}
+        \\export fn start() u8 {
+        \\    const name = make("*") catch return 1;
+        \\    return name[0];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "0" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
+}
+
 test "returned aligned header borrows incoming bytes but cannot escape local bytes" {
     const head =
         \\const Header = extern struct { n: u32 };

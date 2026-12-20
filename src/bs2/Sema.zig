@@ -87942,6 +87942,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (can_check_reads and s.inline_depth == 0 and result_borrow.local and !prove_reads and
         result_borrow.recovered_inputs.count() == 0 and output.result_ptr != null and output.result_ptr == s.return_ptr and
         ((sig.result == .error_record and (sig.result.error_record.payload.hasBorrow(.record_address) or sig.result.error_record.payload.hasBorrow(.slice))) or
+            (sig.result == .error_slice and sig.result.error_slice.payload.passing.isSlice() and sig.result.error_slice.payload.elem.same(.byte)) or
             (sig.result == .error_tagged and sig.result.error_tagged.payload.has_slice) or
             (sig.result == .optional_record and sig.result.optional_record.hasBorrow(.record_address)) or
             (sig.result == .record and frame.recordSnapshots(s, sig.result) == .values)))
