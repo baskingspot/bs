@@ -59531,14 +59531,22 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
     try s.storeUnionTag(slot, index);
     const ty = slot.ty.fields.values()[index];
     if (try slot.ty.valueEnum(s, ty)) |e| return s.storeTag(slot.ptr, slot.storage.payload_offset, e, field.operand, 0);
-    if (try pointer.decode(&slot.ty.file.program.zir, ty)) |slice| {
-        if (slice.passing == .slice or slice.passing == .mutable_slice) {
+    if (try pointer.decode(&slot.ty.file.program.zir, ty)) |ptr| {
+        if (ptr.passing == .writable or ptr.passing == .read_only) {
+            const elem = try s.variantElement(slot.ty.file, slot.ty.owner, ptr.elem);
+            if (elem != .incomplete and elem != .record) return error.UnsupportedUnionType;
+            const addr = try s.recordAddress(field.operand, elem, ptr.passing == .writable, false, null, 0);
+            if (addr.local) return error.UnsupportedBody;
+            s.retention.stores_descriptor = true;
+            return s.storeAddress(slot.ptr, slot.storage.payload_offset, addr.ptr);
+        }
+        if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
             const query: LayoutQuery = .{ .sema = s, .file = slot.ty.file };
-            const elem: Program.Element = if (slice.elem.toIndex() != null)
-                try query.globalPointee(slice.elem, slot.ty.owner)
+            const elem: Program.Element = if (ptr.elem.toIndex() != null)
+                try query.globalPointee(ptr.elem, slot.ty.owner)
             else
-                .{ .scalar = try slot.ty.file.program.typeValue(slice.elem).scalar() };
-            const seq = try s.sequenceAs(field.operand, .{ .elem = elem, .passing = slice.passing }, 0);
+                .{ .scalar = try slot.ty.file.program.typeValue(ptr.elem).scalar() };
+            const seq = try s.sequenceAs(field.operand, .{ .elem = elem, .passing = ptr.passing }, 0);
             if (seq.local_storage) return error.UnsupportedBody;
             s.retention.stores_descriptor = true;
             return s.writeSliceField(slot.ptr, slot.storage.payload_offset, seq);
