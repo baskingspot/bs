@@ -30,6 +30,54 @@ test "fallible type parameter returns a nullable pointer to a local record" {
     , "start", 42);
 }
 
+test "catch on a labeled block joins error breaks but skips a successful return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn inner(n: u8, out: *u8) error{Failed, Invalid}!u8 {
+        \\    var code: u8 = 2;
+        \\    (attempt: {
+        \\        try check(n -% 1);
+        \\        errdefer add(out, 90);
+        \\        const x = read(n) catch |err| { break :attempt err; };
+        \\        defer add(out, 1);
+        \\        check(x) catch |err| break :attempt err;
+        \\        if (x == 1) {
+        \\            code = 5;
+        \\            break :attempt error.Small;
+        \\        }
+        \\        return x;
+        \\    }) catch {
+        \\        out.* += code;
+        \\        return error.Failed;
+        \\    };
+        \\}
+        \\fn read(n: u8) error{Empty}!u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    return n;
+        \\}
+        \\fn check(n: u8) error{Invalid}!void {
+        \\    if (n == 3) return error.Invalid;
+        \\}
+        \\fn add(out: *u8, n: u8) void { out.* += n; }
+        \\fn run(n: u8, out: *u8) error{Failed, Invalid}!u8 {
+        \\    return inner(n, out);
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    const a = run(0, &out) catch out;
+        \\    const b = run(1, &out) catch out;
+        \\    const c = run(3, &out) catch out;
+        \\    const d = run(4, &out) catch out;
+        \\    const success = run(9, &out) catch return 0;
+        \\    if (a != 2 or b != 8 or c != 11 or d != 11 or out != 12) return 1;
+        \\    return success;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 9);
+    try tests.checkSource(&s, "inline " ++ source, "start", 9);
+}
+
 test "plain array call fills an error union success payload" {
     var s = Session.init(gpa);
     defer s.deinit();

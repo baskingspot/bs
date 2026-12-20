@@ -54820,7 +54820,7 @@ fn optionalBlock(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, bod
         if (!singleBreak(p.tree, loop.ast.else_expr.unwrap() orelse return error.UnsupportedBody)) return error.UnsupportedBody;
         const slot: RecordValue = .{ .ty = record, .ptr = try s.stackSpace(try record.layout.withPresence(true)) };
         try s.storePresence(slot.ptr, record.layout, .{ .known = false });
-        if (try s.labeledStatement(block, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .ref = dest, .value = slot, .optional = true })) return error.UnsupportedBody;
+        if (try s.labeledStatement(block, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .record = .{ .ref = dest, .value = slot, .optional = true } })) return error.UnsupportedBody;
         return (try s.loadOptionalRecord(slot.ptr, record)).optional_record;
     }
     if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
@@ -54939,7 +54939,7 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                     const elem = try s.recordElement(runtime_type.?);
                     if (elem != .record) return error.UnsupportedExpression;
                     const slot: RecordValue = .{ .ty = elem.record, .ptr = try s.stackSpace(elem.record.layout) };
-                    if (try s.labeledStatement(i, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .ref = dest, .value = slot })) return error.UnsupportedBody;
+                    if (try s.labeledStatement(i, stmts, s.body_result orelse return error.UnsupportedBody, depth, .{ .record = .{ .ref = dest, .value = slot } })) return error.UnsupportedBody;
                     return .{ .local = .{ .record = slot } };
                 }
                 const binding = try s.optionalAggregateType(try p.typeOperand(p.data(ty).un_node.operand)) orelse return error.UnsupportedExpression;
@@ -64281,7 +64281,8 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         };
         // A mutable initializer needs the ordinary variable binding on the
         // success edge. Leave the break pending until the label closes.
-        const label = if (use == .binding and edge == .runtime) s.catch_label else null;
+        const error_break = is_statement and s.catch_label != null and s.catch_label.?.errors_only;
+        const label = if ((use == .binding or error_break) and edge == .runtime) s.catch_label else null;
         if (label != null and valueTarget(p, body) == @backingInt(label.?.target)) {
             const handler = p.tree.nodeData(node).node_and_node[1];
             try label.?.breakArm(s, edge.runtime, handler, body[1..], result, depth);
@@ -64694,6 +64695,22 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const p = &s.file.program;
     const cond = try p.conditional(block);
     try s.checkPayloadTest(cond.condition);
+    if (use == .statement and result != null) {
+        const lhs = ungroup(p.tree, p.tree.nodeData(use.statement).node_and_node[0]);
+        var buf: [2]Ast.Node.Index = undefined;
+        if (p.tree.blockStatements(&buf, lhs)) |stmts| {
+            const test_op = error_flow.PayloadTest.read(p.tree, p.zir, s.baseline, cond.condition) orelse return error.UnsupportedBody;
+            const operand = test_op.operand.toIndex() orelse return error.UnsupportedBody;
+            if (p.tag(operand) != .block or p.data(operand).pl_node.src_node.toAbsolute(s.baseline) != lhs) return error.UnsupportedBody;
+            const traces = s.trace_targets;
+            defer s.trace_targets = traces;
+            const saved = try s.saveTrace(cond.no);
+            // The tail exits the function. Only error breaks reach the handler,
+            // so there is no success payload or error code to materialize.
+            if (try s.labeledStatement(operand, stmts, result.?, depth, .errors)) return true;
+            return s.resumeTrace(saved, try s.catchArm(block, .{ .known = true }, cond.no, result.?, depth, true));
+        }
+    }
     const unwrap = (error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) catch |err| {
         if (s.diagnostic == null)
             s.diagnostic = try s.typeFailure(s.file).caughtInitializer(cond.condition, s.baseline, if (s.caller.enclosing) |e| e.container() else null);
@@ -64766,7 +64783,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     if (s.catch_label) |label| {
         const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
         if (fallbackTag(p.tree, node) == .@"break" and try p.voidTarget(cond.no[cond.no.len - 1]) == label.target) {
-            if (failed != .runtime) return error.UnsupportedBody;
+            if (failed != .runtime or label.errors_only) return error.UnsupportedBody;
             if (s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
             try label.exit(s, failed.runtime, cond.no, label.trace orelse saved);
             return s.resumeTrace(saved, false);
@@ -69573,6 +69590,7 @@ const SliceExit = struct {
 const CatchLabel = struct {
     const RecordExit = struct { ref: Inst.Ref, value: RecordValue, optional: bool = false };
     record_exit: ?RecordExit = null,
+    errors_only: bool = false,
     target: Inst.Index,
     base: usize,
     depth: u32,
@@ -69608,7 +69626,10 @@ const CatchLabel = struct {
         const base = s.deferred.items.len;
         defer s.deferred.shrinkRetainingCapacity(base);
         if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body, result, depth + 1, null) or label.crosses(split)) return error.UnsupportedBody;
-        try s.voidBreakOperand(body[body.len - 1]);
+        if (label.errors_only) {
+            const value = try s.infer(try p.result(body), depth + 1, null);
+            if (value != .error_literal and value != .captured_error) return error.UnsupportedBody;
+        } else try s.voidBreakOperand(body[body.len - 1]);
         try s.leaveScope(label.base);
         s.runtime_depth += 1;
         try label.finishExit(s, split, label.trace);
@@ -69665,7 +69686,7 @@ fn loopValueExit(s: *const Sema) ?Inst.Index {
     return if (loop.value != null) loop.targets.exit else null;
 }
 
-fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, record_exit: ?CatchLabel.RecordExit) !bool {
+fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32, exit: ?union(enum) { record: CatchLabel.RecordExit, errors }) !bool {
     const p = &s.file.program;
     const body = p.blockBody(block);
     if (body.len == 0) return error.UnsupportedBody;
@@ -69673,19 +69694,22 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
     defer s.variables.shrinkRetainingCapacity(outer);
     var scope: BreakScope = .{ .target = block, .statements = statements };
     const last = body[body.len - 1];
+    const errors_only = exit != null and exit.? == .errors;
+    if (errors_only and (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"return")) return error.UnsupportedBody;
     // Fallthrough and an explicit final break to this label share a void
     // terminator. A break to an enclosing value block still needs its operand.
     const local_break = p.tag(last) == .@"break" and try p.breakTarget(last) == block;
     scope.ends_continue = s.loop_continue != null and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"continue" and
         p.tag(last) == .@"break" and try p.voidTarget(last) == s.loop_continue.?.targets.step;
-    if (local_break or scope.ends_continue or exitsFunction(p.tag(last))) {
+    if (errors_only or local_break or scope.ends_continue or exitsFunction(p.tag(last))) {
         const explicit = local_break and statements.len != 0 and p.tree.nodeTag(statements[statements.len - 1]) == .@"break";
         if (local_break and p.data(last).@"break".operand != .void_value) {
             if (!explicit) return error.UnsupportedBody;
             scope.void_operand = p.tree.nodeData(statements[statements.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
         }
         const previous = s.catch_label;
-        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth, .record_exit = record_exit };
+        var label: CatchLabel = .{ .target = block, .base = s.deferred.items.len, .depth = s.runtime_depth, .errors_only = errors_only };
+        if (exit != null and exit.? == .record) label.record_exit = exit.?.record;
         if (previous) |parent| label.slice_exit = parent.slice_exit;
         s.catch_label = &label;
         defer {
@@ -69693,10 +69717,32 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             s.runtime_depth = label.depth;
         }
         const pending = s.early_returns.items.len;
-        const terminated = try s.scopedStatements(statements[0 .. statements.len - @intFromBool(explicit or scope.ends_continue)], body, result, depth + 1, &scope);
+        const caught: ?[2]ir.Ref = if (errors_only and s.inline_depth != 0) .{
+            try s.coerce(.{ .literal = 0 }, byte),
+            try s.coerce(.{ .literal = 0 }, result.storage().integer()),
+        } else null;
+        // Error breaks carry a value, so leave them to breakArm rather than
+        // the void-tail shortcut for ordinary labeled statements.
+        const stmts = statements[0 .. statements.len - @intFromBool(explicit or scope.ends_continue)];
+        const terminated = try s.scopedStatements(stmts, body, result, depth + 1, if (errors_only) null else &scope);
+        if (errors_only and !terminated) return error.UnsupportedBody;
         if (label.pending.items.len == 0) return terminated;
-        if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         s.variables.shrinkRetainingCapacity(outer);
+        if (caught) |failure| {
+            // A try before the first break still guards the entire catch.
+            // Carry the inline return past the breaks with a separate flag.
+            if (pending != s.early_returns.items.len and s.early_returns.items[s.early_returns.items.len - 1].split >= label.pending.items[0].split)
+                return error.UnsupportedBody;
+            var returned = [2]ir.Ref{ try s.coerce(.{ .literal = 1 }, byte), s.inline_result orelse return error.UnsupportedBody };
+            s.inline_result = null;
+            while (label.pending.pop()) |edge| {
+                var plan = try assignment_join.plan(s.variables, edge.left, s.variables);
+                returned = try s.mergeReturns(edge.split, edge.yes, try s.endArm(returned[0]), &plan, failure, returned);
+            }
+            try s.resumeGuardedReturn(returned[0], returned[1]);
+            return false;
+        }
+        if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         if (terminated) {
             // A return or repeat contributes no definitions to the label.
             // Start the continuation with the last break's definitions.
