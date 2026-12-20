@@ -8834,9 +8834,10 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
             if (context) |c| {
                 if (try c.factory.selfType(c.arena, p, ref, resolver)) |r| return r;
                 if (try c.factory.memberRecord(c.arena, p, try p.declName(ref), resolver)) |r| return r;
-            } else if (@TypeOf(resolver) != @TypeOf(null)) {
+            }
+            if (@TypeOf(resolver) != @TypeOf(null)) {
                 if (try resolver.siblingResult(ref)) |ty| return if (ty == .record) ty.record else null;
-                if (try resolver.selfType(ref, false)) |r| return r;
+                if (context == null) if (try resolver.selfType(ref, false)) |r| return r;
             }
             if (try p.recordType(i)) |r| return r;
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.factoryResult(ref)) |r| return r;

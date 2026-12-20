@@ -80,6 +80,26 @@ test "factory nested fields select scalar or void storage" {
     , "start", 161);
 }
 
+test "factory method returns a sibling factory call alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime V: type) type {
+        \\    return struct {
+        \\        value: V,
+        \\        const View = Box(V);
+        \\        fn Box(comptime T: type) type { return struct { item: T }; }
+        \\        fn view(self: @This()) View { return .{ .item = self.value }; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const a: Table(u32) = .{ .value = 317 };
+        \\    const b = a.view();
+        \\    return b.item;
+        \\}
+    , "start", 317);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

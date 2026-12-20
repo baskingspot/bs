@@ -17660,7 +17660,7 @@ const NamedParams = struct {
         }
         if (sibling) |member| factory: {
             const decl = p.zir.getDeclaration(member);
-            if (decl.kind != .@"const" or decl.type_body != null or e.source != null) break :factory;
+            if (decl.kind != .@"const" or decl.type_body != null or (e.source != null and e.factory == null)) break :factory;
             const body = decl.value_body orelse break :factory;
             const result = (try p.result(body)).toIndex() orelse break :factory;
             if (p.tag(result) != .call) break :factory;
