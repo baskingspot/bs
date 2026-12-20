@@ -21805,7 +21805,7 @@ const NamedParams = struct {
         if (result == .optional_pointer_type) return .{ .optional_slice = Program.Result.fromSlice(try sliceInfo(result.optional_pointer_type)).slice };
         if (result == .reflected_pointer) {
             const ptr = result.reflected_pointer;
-            if (ptr.child.is(.void_type) and ptr.sentinel == null) return .{ .slice = try reflectedSliceType(ptr) };
+            if (ptr.child.is(.void_type) and ptr.sentinel == null) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             if (ptr.attrs.is_volatile and ptr.bit_range == null and ptr.sentinel == null) {
                 if (ptr.size == .one and ptr.child == .array and ptr.child.array.sentinel == null and ptr.child.array.ty.elem == .integer) {
                     var single = Program.Result.arrayPointer(ptr.child.array.ty, if (ptr.attrs.is_const) .read_only else .writable);
@@ -28765,7 +28765,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
             }
             if (binding == .optional_union_type) return s.optionalUnionCast(binding.optional_union_type, cast.operand, depth + 1);
             if (binding == .error_union_type) return AddressJoin.cast(s, binding.error_union_type, cast.operand, depth + 1);
-            if (binding == .reflected_pointer) return .{ .sequence = try s.sequenceAs(cast.operand, try reflectedSliceType(binding.reflected_pointer), depth + 1) };
+            if (binding == .reflected_pointer) return .{ .sequence = try s.sequenceAs(cast.operand, try s.reflectedSliceType(binding.reflected_pointer), depth + 1) };
             if (binding == .struct_type and binding.struct_type == .anonymous) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value != .anonymous or !try binding.struct_type.anonymous.sameType(value.anonymous.ty)) return error.TypeMismatch;
@@ -35861,7 +35861,16 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
         if (p.zir.getStructDecl(owner).captures.len == 0)
             return .{ .tuple_record = .{ .file = s.file.path, .inst = owner, .layout = null } };
     }
-    const child = try query.resolveType(operand, 0);
+    const child = child: {
+        if (ref.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call) {
+            const result = try s.typeBinding(operand);
+            if (result == .type_value) break :child result.type_value;
+            const ty = s.nominalIdentity(result) orelse return error.TypeMismatch;
+            const decl = ty.structDeclaration() orelse return error.TypeMismatch;
+            break :child Program.TypeValue{ .tuple_record = .{ .file = decl.file.path, .inst = decl.inst, .layout = null } };
+        };
+        break :child try query.resolveType(operand, 0);
+    };
     if (child == .ref and literalType(p, child.ref) == null) return error.UnsupportedSignature;
     return child;
 }
@@ -35908,10 +35917,15 @@ fn pointerTypeValue(ptr: pointer.Reflection) Local {
     return .{ .reflected_pointer = ptr };
 }
 
-fn reflectedSliceType(ptr: pointer.Reflection) !Program.Result.Slice {
+fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
     if (ptr.size != .slice or ptr.attrs.is_volatile) return error.UnsupportedSignature;
+    const elem: Program.Element = if (ptr.child == .tuple_record) blk: {
+        if (ptr.sentinel != null) return error.UnsupportedSignature;
+        const ty = NominalType.fromTuple(s.files, ptr.child).?;
+        break :blk .{ .record = try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature };
+    } else .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() };
     return .{
-        .elem = .{ .scalar = if (ptr.child.is(.void_type)) .void_value else try ptr.child.scalar() },
+        .elem = elem,
         .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, ptr.sentinel != null).qualified(ptr.attrs.allow_zero),
         .alignment = ptr.attrs.alignment,
         .sentinel_bits = ptr.sentinel,
@@ -78123,7 +78137,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         instance[index] = try named.inlineLocal(index, value);
                         continue;
                     }
-                    const seq = try s.sequenceAs(arg, try reflectedSliceType(binding.reflected_pointer), depth + 1);
+                    const seq = try s.sequenceAs(arg, try s.reflectedSliceType(binding.reflected_pointer), depth + 1);
                     try s.includeSequence(&frame, arg, seq);
                     instance[index] = try named.inlineLocal(index, .{ .sequence = seq });
                     continue;
@@ -78131,7 +78145,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (binding == .optional_pointer_type) {
                     const info = binding.optional_pointer_type;
                     if (info.size == .slice) {
-                        const seq = try s.optionalSliceValue(try reflectedSliceType(info), arg, depth + 1);
+                        const seq = try s.optionalSliceValue(try s.reflectedSliceType(info), arg, depth + 1);
                         try s.includeSequence(&frame, arg, seq);
                         instance[index] = try named.inlineLocal(index, .{ .optional_slice = seq });
                     } else {

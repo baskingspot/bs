@@ -11629,6 +11629,22 @@ test "anytype forwards a record array parameter by address" {
     , "start", 42);
 }
 
+test "a reflected record array element forms a slice type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\fn Elem(comptime T: type) type {
+        \\    switch (@typeInfo(T)) { .array => |a| return a.child, else => unreachable }
+        \\}
+        \\fn read(p: anytype) u32 {
+        \\    const Slice = []const Elem(@typeInfo(@TypeOf(p)).pointer.child);
+        \\    return @as(Slice, p)[1].n;
+        \\}
+        \\export fn start() u32 { return read(&[_]Item{ .{ .n = 13 }, .{ .n = 42 } }); }
+    , "start", 42);
+}
+
 test "anytype specializes array pointers by type, not by address or bytes" {
     const body =
         \\fn pick(x: anytype) usize { return x.len + x[0]; }
