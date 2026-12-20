@@ -3167,8 +3167,14 @@ test "a C pointer callback accepts an optional terminated many pointer parameter
     inline for (.{ "?[*:0]const u8", "?[*]const u8" }) |ty| {
         try tests.checkSource(&s, prefix ++ ty ++ suffix, "start", 42);
     }
-    inline for (.{ "?[*:0]u8", "?[*:0]const u16", "?[*]allowzero const u8", "?[*c]const u8" }) |ty| {
+    inline for (.{ "?[*:0]u8", "?[*:0]const u16" }) |ty| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+    inline for (.{ "?[*]allowzero const u8", "?[*c]const u8" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ ty ++ suffix, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("parameter of type '" ++ ty ++ "' not allowed in function with calling convention 'x86_64_sysv'", d.reason.lowering);
+        try testing.expectEqualStrings("non-pointer optionals have no guaranteed in-memory representation", d.notes[0].message);
     }
 }
 

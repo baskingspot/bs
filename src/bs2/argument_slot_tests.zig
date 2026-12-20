@@ -6,6 +6,44 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const repeat = tests.repeat;
 
+test "C signatures diagnose the first incompatible slot at the declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const Case = struct { source: [:0]const u8, column: u32, message: []const u8, note: ?[]const u8 = null };
+    const suffix = " not allowed in function with calling convention 'x86_64_sysv'";
+    for ([_]Case{
+        .{ .source = "export fn start(_: u8, comptime x: anytype) void { _ = x; }", .column = 24, .message = "comptime parameters" },
+        .{ .source = "export fn start(x: anytype) void { _ = x; }", .column = 17, .message = "generic parameters" },
+        .{ .source = "export fn start() [3]u8 { return undefined; }", .column = 19, .message = "return type '[3]u8'", .note = "arrays are not allowed as a return type" },
+        .{ .source = "extern fn f(x: []const u8) void; export fn start() void { f(undefined); }", .column = 13, .message = "parameter of type '[]const u8'", .note = "slices have no guaranteed in-memory representation" },
+        .{ .source = "export fn start(x: u3) u3 { return x; }", .column = 17, .message = "parameter of type 'u3'", .note = "only integers with 0 or power of two bits are extern compatible" },
+        .{ .source = "export fn start() !void {}", .column = 20, .message = "return type '!void'" },
+    }) |case| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedSignature, s.supply(case.source));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(case.column, d.location.column);
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case.message, std.mem.cutSuffix(u8, d.reason.lowering, suffix).?);
+        try testing.expectEqual(@as(usize, @intFromBool(case.note != null)), d.notes.len);
+        if (case.note) |note| try testing.expectEqualStrings(note, d.notes[0].message);
+    }
+}
+
+test "C signatures check function values on demand and leave Zig slots alone" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn bad(_: []u8) callconv(.c) void {}
+        \\fn bytes(comptime T: type, x: []const T) [1]T { return .{x[0]}; }
+        \\fn pass(x: u8) callconv(.c) u8 { return x; }
+        \\export fn start() u8 { return pass(bytes(u8, "*")[0]); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(source ++ "\ncomptime { _ = bad; }", "start"));
+    try testing.expectEqualStrings("parameter of type '[]u8' not allowed in function with calling convention 'x86_64_sysv'", s.diagnostic.?.reason.lowering);
+}
+
 test "C slots preserve a sibling packed carrier and a sentinel pointer result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

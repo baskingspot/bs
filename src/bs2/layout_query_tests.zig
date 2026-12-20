@@ -5,6 +5,68 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern layout diagnoses the field type before computing its storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "struct", "union" }) |kind| {
+        const head = "const T = extern " ++ kind ++ " {\n    x: ";
+        const tail = ",\n};\nexport fn start() usize { return @sizeOf(T); }";
+        inline for (.{
+            .{ "struct { u32 }", "tuples have no guaranteed in-memory representation" },
+            .{ "?[*c]u8", "non-pointer optionals have no guaranteed in-memory representation" },
+            .{ "[2]u31", "only integers with 0 or power of two bits are extern compatible" },
+            .{ "[]const u8", "slices have no guaranteed in-memory representation" },
+            .{ "*const fn () void", "extern function must specify calling convention" },
+            .{ "fn () callconv(.c) void", "type has no guaranteed in-memory representation" },
+        }) |case| {
+            try testing.expectError(error.UnsupportedUnionType, s.begin(head ++ case[0] ++ tail, "start"));
+            const d = s.diagnostic.?;
+            try testing.expectEqualStrings("extern " ++ kind ++ "s cannot contain fields of type '" ++ case[0] ++ "'", d.reason.lowering);
+            try testing.expectEqual(2, d.location.line);
+            try testing.expectEqual(8, d.location.column);
+            try testing.expectEqual(d.location, d.notes[0].location);
+            try testing.expectEqualStrings(case[1], d.notes[0].message);
+            if (case[0][0] == 'f') try testing.expectEqualStrings("use '*const ' to make a function pointer type", d.notes[1].message);
+        }
+        const failure = if (std.mem.eql(u8, kind, "struct")) error.TypeMismatch else error.UnsupportedUnionType;
+        try testing.expectError(failure, s.begin(head ++ "extern struct { a: u8 }, y: struct {}" ++ tail, "start"));
+        const anon = s.diagnostic.?;
+        try testing.expectEqualStrings("extern " ++ kind ++ "s cannot contain fields of type 'root.T__struct_1'", anon.reason.lowering);
+        try testing.expectEqualStrings("struct declared here", anon.notes[1].message);
+        try tests.checkSource(&s, head ++ "[2]u32" ++ tail, "start", 8);
+        try tests.checkSource(&s, head ++ "?[*]u8" ++ tail, "start", 8);
+        try tests.checkSource(&s, head ++ "*const fn () callconv(.c) void" ++ tail, "start", 8);
+    }
+}
+
+test "extern layout distinguishes the field site from its backing type declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail = "\nconst T = extern struct {\n    x: E,\n};\ncomptime { _ = @as(T, undefined); }\nexport fn start() u8 { return 0; }";
+    try testing.expectError(error.UnsupportedUnionType, s.begin("const E = packed union { bits: u32 };" ++ tail, "start"));
+    const packed_diag = s.diagnostic.?;
+    try testing.expectEqualStrings("extern structs cannot contain fields of type 'root.E'", packed_diag.reason.lowering);
+    try testing.expectEqual(3, packed_diag.location.line);
+    try testing.expectEqual(packed_diag.location, packed_diag.notes[0].location);
+    try testing.expectEqualStrings("inferred backing integer of packed union has unspecified signedness", packed_diag.notes[0].message);
+    try testing.expectEqualStrings("union declared here", packed_diag.notes[1].message);
+    try testing.expectEqual(1, packed_diag.notes[1].location.line);
+    try testing.expectEqual(18, packed_diag.notes[1].location.column);
+
+    const layout = "\nconst T = extern union { x: E };\nexport fn start() usize { return @sizeOf(T); }";
+    try testing.expectError(error.UnsupportedUnionType, s.begin("const E = enum(u31) { a, b };" ++ layout, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("enum tag type 'u31' is not extern compatible", d.notes[0].message);
+    try testing.expectEqualStrings("only integers with 0 or power of two bits are extern compatible", d.notes[1].message);
+    try testing.expectEqualStrings("enum declared here", d.notes[2].message);
+    for (d.notes) |note| {
+        try testing.expectEqual(1, note.location.line);
+        try testing.expectEqual(11, note.location.column);
+    }
+    try tests.checkSource(&s, "const E = enum(u8) { a, b };" ++ layout, "start", 1);
+    try tests.checkSource(&s, "const E = packed struct(u32) { bits: u32 };" ++ layout, "start", 4);
+}
+
 test "an anonymous packed field resolves its enclosing enum during comptime layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

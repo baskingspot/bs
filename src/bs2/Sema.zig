@@ -49,6 +49,7 @@ const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
+const extern_type = @import("extern_type");
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
@@ -4619,9 +4620,9 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
 }
 
 fn localFunction(s: *Sema, ordinal: usize, decl: Program.Decl) !Local {
-    try s.checkFunctionConvention(s.file, decl);
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = try s.localScope(ordinal);
+    try s.checkFunctionConvention(s.file, decl, scope.*);
     const key = try s.symbols.create(Program.Argument.Callback);
     key.* = .{ .file = s.file.path, .name = s.file.program.zir.nullTerminatedString(decl.name), .factory_args = null, .local = scope };
     return .{ .function = .{ .returned = key } };
@@ -6440,6 +6441,7 @@ fn observeElement(s: *Sema, elem: Program.Element) !void {
 
 fn observeRecord(s: *Sema, record: *const Program.Record) !u32 {
     for (s.reads.items, 0..) |read, i| if (read.fact == .record and read.fact.record == record) return @intCast(i);
+    if (record.kind == .@"extern" and record.reified == null) try s.validateExternFields(s.files.by_path.get(record.file).?, record.inst);
     try s.reads.append(s.arena, .layout(record, s.caller.decl));
     return @intCast(s.reads.items.len - 1);
 }
@@ -9228,7 +9230,7 @@ const LayoutQuery = struct {
         if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
             const name = try p.declName(child);
             const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) orelse
-                try names.findMember(&p.zir, .file, p.zir.typeDecls(q.scalar.?.walk.owner() orelse return false), name) orelse return false;
+                try names.findMember(&p.zir, .file, p.zir.typeDecls((q.scalar orelse return false).walk.owner() orelse return false), name) orelse return false;
             const alias = p.zir.getDeclaration(member);
             try p.checkDecl(alias);
             if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return false;
@@ -9244,14 +9246,27 @@ const LayoutQuery = struct {
     fn externUnionField(q: LayoutQuery, owner: Inst.Index, ty: Inst.Ref, depth: u32) !?Shape {
         const p = &q.file.program;
         if (ty.toIndex()) |i| switch (p.tag(i)) {
-            .decl_val, .field_ptr_load => {
+            .decl_val, .field_ptr_load, .extended => |tag| named: {
+                // Local union payload lookup has already followed the declaration.
+                if (tag == .extended) {
+                    if (p.data(i).extended.opcode == .enum_decl) {
+                        if (p.zir.getEnumDecl(i).tag_type_body == null) return error.UnsupportedUnionType;
+                        const e = try q.sema.fileEnum(q.file, i, null);
+                        try checkExternInt(e.tag);
+                        return q.integerShape(e.tag.bits());
+                    }
+                    if (!isPacked(p, ty)) break :named;
+                }
                 var walk: ScalarWalk = .{};
                 const active = if (q.scalar) |ctx| ctx.walk else &walk;
-                const layout = try PointerLayout.externNamed(q, ty, active, null, depth);
+                const layout = if (tag == .extended)
+                    try PointerLayout.externPacked(q.sema, q.file, i, active, null, depth)
+                else
+                    try PointerLayout.externNamed(q, ty, active, null, depth);
                 if (q.scalar == null) try q.sema.visit(walk.reached.items);
                 return .{ .layout = layout, .bits = null };
             },
-            .optional_type => if (q.scalar != null and try q.optionalPointer(owner, i, depth)) return try pointerShape(false, true),
+            .optional_type => if (try q.optionalPointer(owner, i, depth)) return try pointerShape(false, true),
             else => {},
         };
         try checkExternField(p, ty);
@@ -9300,6 +9315,7 @@ const LayoutQuery = struct {
     fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes, variants: ?[]Program.Record.Tagged.Variant) anyerror!UnionShape {
         const p = &q.file.program;
         const decl = p.zir.getUnionDecl(owner);
+        if (decl.kind == .@"extern") try q.sema.validateExternFields(q.file, owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
             if (q.file != q.sema.file or q.scalar != null) return error.UnsupportedUnionTag;
             break :blk (try q.sema.unionType(q.file, owner)).union_type.tag.?;
@@ -9687,6 +9703,7 @@ const LayoutQuery = struct {
             return .{ .layout = info.layout, .bits = null };
         }
         try shapes.put(arena, inst, null);
+        if (decl.layout == .@"extern") try q.sema.validateExternFields(q.file, inst);
         if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_align_body_lens != null or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
         var fields = decl.iterateFields();
         const info: Shape = switch (decl.layout) {
@@ -12853,7 +12870,7 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
         .bind => switch (alias) {
             .ns => false,
             .function => |f| blk: {
-                try s.checkFunctionConvention(f.file, f.file.program.decls.values()[f.index]);
+                try s.checkFunctionConvention(f.file, f.file.program.decls.values()[f.index], null);
                 break :blk true;
             },
         },
@@ -13138,10 +13155,16 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and s.caller.decl.kind == .@"comptime") {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-        if (cast.operand == .undef) if (s.caller.context(s.symbols)) |c| {
+        if (cast.operand == .undef) {
             const ty = try p.typeOperand(cast.dest_type);
-            if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and try c.factory.memberRecord(s.symbols, p, try p.declName(ty), null) != null) return;
-        };
+            if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+                if (s.caller.context(s.symbols)) |c| {
+                    if (try c.factory.memberRecord(s.symbols, p, try p.declName(ty), null) != null) return;
+                } else if (try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty)) |owner| {
+                    try s.validateExternFields(s.file, owner);
+                }
+            };
+        }
     };
     try s.bindLocalUse(ref, .discard);
     if (s.locals.get(ref)) |value| {
@@ -14805,6 +14828,66 @@ const NamedParams = struct {
         ref: Inst.Ref,
         reached: std.ArrayList(Files.Namespace),
     } = null,
+
+    // Check source types before lowering erases the distinction between a
+    // C-incompatible type and a valid type without a bs2 argument codec.
+    pub fn checkCSignature(params: *const NamedParams, decl: Program.Decl, info: frontend.Zir.FnInfo) !void {
+        const p = &params.file.program;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = p.tree.fullFnProto(&buf, decl.src_node) orelse return;
+        var it = proto.iterate(&p.tree);
+        for (info.param_body) |i| {
+            const message: ?[]const u8 = switch (p.tag(i)) {
+                .param_comptime, .param_anytype_comptime => "comptime parameters not allowed in function with calling convention 'x86_64_sysv'",
+                .param_anytype => "generic parameters not allowed in function with calling convention 'x86_64_sysv'",
+                .param => null,
+                else => continue,
+            };
+            const param = it.next() orelse return;
+            const token = param.comptime_noalias orelse param.name_token orelse param.anytype_ellipsis3 orelse p.tree.firstToken(param.type_expr.?);
+            const span = p.tree.tokenToSpan(token);
+            if (message) |msg| {
+                params.sema.report(params.file, span, .{ .lowering = msg });
+                return error.UnsupportedSignature;
+            }
+            const extra = p.zir.extraData(Inst.Param, p.data(i).pl_tok.payload_index);
+            const ref = p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)) catch continue;
+            try params.checkCSlot(ref, param.type_expr.?, span, .parameter);
+        }
+        const node = proto.ast.return_type.unwrap() orelse return;
+        if (info.ret_ty_is_generic or info.inferred_error_set) {
+            const msg = if (info.ret_ty_is_generic) "generic return type not allowed in function with calling convention 'x86_64_sysv'" else try params.sema.evaluation.scratch.print("return type '!{s}' not allowed in function with calling convention 'x86_64_sysv'", .{p.tree.getNodeSource(node)});
+            params.sema.report(params.file, p.tree.nodeToSpan(node), .{ .lowering = msg });
+            return error.UnsupportedSignature;
+        }
+        const ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else p.result(info.ret_ty_body) catch return;
+        try params.checkCSlot(ref, node, p.tree.nodeToSpan(node), .result);
+    }
+
+    fn checkCSlot(params: *const NamedParams, operand: Inst.Ref, source: Ast.Node.Index, span: Ast.Span, position: extern_type.Position) !void {
+        const s = params.sema;
+        const file = params.file;
+        const p = &file.program;
+        var ref = operand;
+        var node = source;
+        var remaining = p.decls.count();
+        while (ref.toIndex()) |i| {
+            if (p.tag(i) != .decl_val) break;
+            if (remaining == 0 or params.enclosing != null) return;
+            remaining -= 1;
+            const alias = p.decls.get(try p.declName(ref)) orelse return;
+            if (alias.kind != .@"const" or alias.type_body != null) return;
+            const variable = p.tree.fullVarDecl(alias.src_node) orelse return;
+            node = variable.ast.init_node.unwrap() orelse return;
+            ref = p.result(alias.value_body orelse return) catch return;
+        }
+        const issue = externIssue(p, null, ref, position) orelse return;
+        const name = if (issue.decl) |decl| try s.containerName(file, decl.index) else p.tree.getNodeSource(node);
+        const prefix: []const u8 = if (position == .result) "return type" else "parameter of type";
+        const msg = try s.evaluation.symbols.print("{s} '{s}' not allowed in function with calling convention 'x86_64_sysv'", .{ prefix, name });
+        try s.reportExternIssue(file, span, msg, issue);
+        return error.UnsupportedSignature;
+    }
 
     fn comptimeRecord(params: *NamedParams, index: usize, obj: RecordValue) !Program.Argument {
         if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
@@ -17818,6 +17901,237 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
     return error.ExpressionTooDeep;
 }
 
+// Check known field types before storage lowering. An unresolved type still
+// needs its normal lookup; unsupported storage alone is not an ABI error.
+fn validateExternFields(s: *Sema, file: *const Files.File, owner: Inst.Index) !void {
+    const p = &file.program;
+    switch (p.data(owner).extended.opcode) {
+        .struct_decl => {
+            const decl = p.zir.getStructDecl(owner);
+            if (decl.layout != .@"extern") return;
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| try s.validateExternField(file, owner, decl.src_node, "struct", field.idx, field.type_body);
+        },
+        .union_decl => {
+            const decl = p.zir.getUnionDecl(owner);
+            if (decl.kind != .@"extern") return;
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| try s.validateExternField(file, owner, decl.src_node, "union", field.idx, field.type_body orelse continue);
+        },
+        else => {},
+    }
+}
+
+const ExternIssue = struct {
+    reason: extern_type.Issue,
+    decl: ?Declaration = null,
+
+    const Declaration = struct { index: Inst.Index, node: Ast.Node.Index, kind: []const u8, is_enum: bool };
+};
+
+fn declaredContainer(p: *const Program, scope: ?names.Container, ref: Inst.Ref) !?Inst.Index {
+    const decl = switch (try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref))) {
+        .file => |idx| p.decls.values()[idx],
+        .sibling => |member| p.zir.getDeclaration(member),
+        .missing => return null,
+    };
+    return namespace.container(&p.zir, decl);
+}
+
+fn externIntBits(p: *const Program, ref: Inst.Ref) ?u16 {
+    const value = p.typeValue(ref);
+    const int = if (value == .layout_int) value.layout_int else value.integer() catch return null;
+    return int.bits();
+}
+
+fn externContainer(p: *const Program, target: Inst.Index, decl: *?ExternIssue.Declaration) ?extern_type.Type {
+    switch (p.data(target).extended.opcode) {
+        inline .enum_decl, .struct_decl, .union_decl => |op| {
+            const t = switch (op) {
+                .enum_decl => p.zir.getEnumDecl(target),
+                .struct_decl => p.zir.getStructDecl(target),
+                .union_decl => p.zir.getUnionDecl(target),
+                else => unreachable,
+            };
+            const kind = comptime std.mem.cutSuffix(u8, @tagName(op), "_decl").?;
+            decl.* = .{ .index = target, .node = t.src_node, .kind = kind, .is_enum = op == .enum_decl };
+            if (op != .enum_decl) {
+                const layout = if (op == .struct_decl) t.layout else t.kind.layout();
+                if (layout == .@"extern") return null;
+                if (layout == .auto) return .automatic;
+            }
+            const backing = switch (op) {
+                .enum_decl => t.tag_type_body,
+                .struct_decl => t.backing_int_type_body,
+                .union_decl => t.arg_type_body,
+                else => unreachable,
+            };
+            const bits = if (backing) |body| externIntBits(p, p.result(body) catch return null) orelse return null else null;
+            return if (op == .enum_decl) .{ .enumeration = bits } else .{ .packed_record = bits };
+        },
+        else => return null,
+    }
+}
+
+fn externSourceType(p: *const Program, owner: ?Inst.Index, ref: Inst.Ref, decl: *?ExternIssue.Declaration) ?extern_type.Type {
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .array_type, .array_type_sentinel => return .array,
+        .optional_type => {
+            const child = p.data(i).un_node.operand;
+            if (child.toIndex()) |idx| switch (p.tag(idx)) {
+                .ptr_type => {
+                    const ptr = p.data(idx).ptr_type;
+                    return .{ .optional = switch (ptr.size) {
+                        .slice => .slice,
+                        .c => .c_pointer,
+                        else => if (ptr.flags.is_allowzero) .allow_zero else .pointer,
+                    } };
+                },
+                .optional_type, .int_type, .array_type, .array_type_sentinel, .vector_type => {},
+                else => return null,
+            } else switch (child) {
+                .ptr_usize_type, .ptr_const_comptime_int_type, .manyptr_u8_type, .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type, .manyptr_const_slice_const_u8_type, .manyptr_const_type_type => return .{ .optional = .pointer },
+                else => {},
+            }
+            return .{ .optional = .other };
+        },
+        .ptr_type, .block_inline => |tag| {
+            const block = if (tag == .ptr_type) blk: {
+                const ptr = p.data(i).ptr_type;
+                if (ptr.size == .slice) return .slice;
+                const elem = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type.toIndex() orelse return null;
+                if (p.tag(elem) != .block_inline) return null;
+                break :blk elem;
+            } else i;
+            const func = (p.result(p.blockBody(block)) catch return null).toIndex() orelse return null;
+            if (p.tag(func) != .func and p.tag(func) != .func_fancy) return null;
+            if (tag == .block_inline) return .function;
+            const explicit = if (p.tag(func) == .func_fancy) blk: {
+                const bits = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index).data.bits;
+                break :blk bits.has_cc_body or bits.has_cc_ref;
+            } else false;
+            return .{ .callback = .{ .is_const = !p.data(i).ptr_type.flags.is_mutable, .explicit_convention = explicit } };
+        },
+        .vector_type => return .vector,
+        .error_union_type => return .error_type,
+        .decl_val => {
+            const scope: names.Container = .{ .owner = owner orelse return null, .scope = .file };
+            const target = (declaredContainer(p, scope, ref) catch return null) orelse return null;
+            return externContainer(p, target, decl);
+        },
+        .extended => {
+            if (isTupleDecl(p, i)) return .tuple;
+            if (Program.generic.captureSlot(p.zir, i)) |slot| {
+                const cap = namespace.captures(&p.zir, owner orelse return null)[slot].unwrap();
+                if (cap != .instruction) return null;
+                return externContainer(p, namespace.containerIndex(&p.zir, cap.instruction.toRef()) orelse return null, decl);
+            }
+            return externContainer(p, i, decl);
+        },
+        else => {},
+    };
+    return switch (ref) {
+        .void_type => .void,
+        .noreturn_type => .noreturn,
+        .type_type, .comptime_int_type, .comptime_float_type, .null_type, .undefined_type, .enum_literal_type => .comptime_only,
+        .anyerror_type => .error_type,
+        .slice_const_u8_type, .slice_const_u8_sentinel_0_type, .slice_const_slice_const_u8_type, .slice_const_type_type => .slice,
+        else => .{ .integer = externIntBits(p, ref) orelse return null },
+    };
+}
+
+fn externIssue(p: *const Program, owner: ?Inst.Index, ref: Inst.Ref, position: extern_type.Position) ?ExternIssue {
+    var current = ref;
+    for (0..64) |_| {
+        var decl: ?ExternIssue.Declaration = null;
+        const ty = externSourceType(p, owner, current, &decl) orelse return null;
+        if (extern_type.check(position, ty)) |reason| return .{ .reason = reason, .decl = decl };
+        if (ty != .array) return null;
+        current = (p.arrayType(current) catch return null).elem_type;
+    }
+    return null;
+}
+
+fn validateExternField(s: *Sema, file: *const Files.File, inst: Inst.Index, owner: Ast.Node.Index, kind: []const u8, index: usize, body: []const Inst.Index) !void {
+    const p = &file.program;
+    const ref = p.result(body) catch return;
+    const issue = externIssue(p, inst, ref, .field) orelse return;
+    var buf: [2]Ast.Node.Index = undefined;
+    const container = p.tree.fullContainerDecl(&buf, owner) orelse return;
+    var n: usize = 0;
+    var anonymous: usize = 0;
+    for (container.ast.members) |member| {
+        const field = p.tree.fullContainerField(member) orelse continue;
+        defer n += 1;
+        const node = field.ast.type_expr.unwrap() orelse return;
+        if (n != index) {
+            var child_buf: [2]Ast.Node.Index = undefined;
+            if (p.tree.fullContainerDecl(&child_buf, node) != null) anonymous += 1;
+            continue;
+        }
+        // A comptime graph releases its scratch arena before Session clones the diagnostic.
+        const arena = s.evaluation.symbols;
+        const direct = issue.decl != null and issue.decl.?.index.toRef() == ref;
+        const name = if (issue.decl) |decl| blk: {
+            const base = s.containerName(file, if (direct) inst else decl.index) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => break :blk p.tree.getNodeSource(node),
+            };
+            break :blk if (direct) try arena.print("{s}__{s}_{d}", .{ base, decl.kind, anonymous }) else base;
+        } else p.tree.getNodeSource(node);
+        const message = try arena.print("extern {s}s cannot contain fields of type '{s}'", .{ kind, name });
+        try s.reportExternIssue(file, p.tree.nodeToSpan(node), message, issue);
+        if (direct and p.data(inst).extended.opcode == .struct_decl) return error.TypeMismatch;
+        return error.UnsupportedUnionType;
+    }
+}
+
+fn reportExternIssue(s: *Sema, file: *const Files.File, span: Ast.Span, message: []const u8, issue: ExternIssue) !void {
+    const arena = s.evaluation.symbols;
+    const tree = &file.program.tree;
+    var d = sourceDiagnostic(file, span, .{ .lowering = message });
+    const site = if (issue.decl) |decl| sourceDiagnostic(file, tree.nodeToSpan(decl.node), d.reason) else d;
+    const reason = if (issue.decl != null and issue.decl.?.is_enum) site else d;
+    var why: ?[]const u8 = switch (issue.reason) {
+        .zero_bit => "'void' is a zero bit type",
+        .return_only => "'noreturn' is only allowed as a return type",
+        .non_power_of_two => "only integers with 0 or power of two bits are extern compatible",
+        .width => "only integers with 0, 8, 16, 32, 64 and 128 bits are extern compatible",
+        .array_parameter => "arrays are not allowed as a parameter type",
+        .array_result => "arrays are not allowed as a return type",
+        .vector => "vectors have no guaranteed in-memory representation",
+        .slice => "slices have no guaranteed in-memory representation",
+        .optional => "non-pointer optionals have no guaranteed in-memory representation",
+        .function => "type has no guaranteed in-memory representation",
+        .mutable_callback => "pointer to extern function must be 'const'",
+        .missing_convention => "extern function must specify calling convention",
+        .tuple => "tuples have no guaranteed in-memory representation",
+        .automatic => try arena.print("{s} with automatic layout has no guaranteed in-memory representation", .{issue.decl.?.kind}),
+        .inferred_backing => try arena.print("inferred backing integer of packed {s} has unspecified signedness", .{issue.decl.?.kind}),
+        .inferred_tag => "integer tag type of enum is inferred",
+        .incompatible => null,
+    };
+    var hint: ?[]const u8 = switch (issue.reason) {
+        .function => "use '*const ' to make a function pointer type",
+        .inferred_tag => "consider explicitly specifying the integer tag type",
+        else => null,
+    };
+    if (issue.decl) |decl| if (issue.reason == .width or issue.reason == .non_power_of_two) {
+        var buf: [2]Ast.Node.Index = undefined;
+        const arg = tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
+        const label = if (decl.is_enum) "enum tag" else try arena.print("packed {s} backing integer", .{decl.kind});
+        hint = why;
+        why = try arena.print("{s} type '{s}' is not extern compatible", .{ label, tree.getNodeSource(arg) });
+    };
+    var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    for ([_]?[]const u8{ why, hint }) |text| if (text) |msg| {
+        try notes.append(arena, .{ .file = null, .location = reason.location, .span = reason.span, .message = msg });
+    };
+    if (issue.decl) |decl| try notes.append(arena, .{ .file = null, .location = site.location, .span = site.span, .message = try arena.print("{s} declared here", .{decl.kind}) });
+    d.notes = notes.items;
+    s.diagnostic = d;
+}
+
 // Reject non-ABI fields before an extern union can expose their bytes.
 fn checkExternField(p: *const Program, field: Inst.Ref) !void {
     var ty = field;
@@ -17847,10 +18161,7 @@ fn checkExternField(p: *const Program, field: Inst.Ref) !void {
 }
 
 fn checkExternInt(int: Int) !void {
-    switch (int.bits()) {
-        0, 8, 16, 32, 64, 128 => {},
-        else => return error.UnsupportedUnionType,
-    }
+    if (extern_type.check(.field, .{ .integer = int.bits() }) != null) return error.UnsupportedUnionType;
 }
 
 // Intern named declarations across expansions, never local captures.
@@ -17896,6 +18207,7 @@ fn bindPayloadCaptures(s: *Sema, owner: Inst.Index, call: Inst.Index, depth: u32
 
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
+    if (p.zir.getUnionDecl(i).kind == .@"extern") try s.validateExternFields(file, i);
     const ty = try s.arena.create(UnionType);
     if (isPacked(p, i.toRef())) {
         var walk: ScalarWalk = .{};
@@ -41859,6 +42171,7 @@ const PointerLayout = struct {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const decl = p.zir.getStructDecl(ns.container);
+        if (decl.layout == .@"extern") try s.validateExternFields(file, ns.container);
         const order: Layout.Order = switch (decl.layout) {
             .auto => .auto,
             .@"extern" => .@"extern",
@@ -41986,13 +42299,6 @@ const PointerLayout = struct {
                     }
                 }
                 if (order == .@"extern") {
-                    if (namespace.structIndex(&p.zir, f.ty)) |idx| {
-                        const child = p.zir.getStructDecl(idx);
-                        if (child.layout == .auto) {
-                            s.report(file, p.tree.nodeToSpan(child.src_node), .{ .lowering = "extern structs cannot contain a struct with automatic layout" });
-                            return error.TypeMismatch;
-                        }
-                    }
                     if (f.type_body.len != 1 and f.ty == original and field.value != .callback) return error.UnsupportedDeclaration;
                     try checkExternField(p, f.ty);
                 }
@@ -56386,14 +56692,13 @@ fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.S
 
 // A function value needs a legal convention even when no call ever
 // specializes its parameters or lowers its body.
-fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl, enclosing: ?Program.Enclosing) !void {
     if (decl.linkage != .normal) return;
     const p = &file.program;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (p.tag(func) != .func_fancy) return;
     const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
     const bits = extra.data.bits;
-    if (!bits.is_var_args and !bits.is_noinline) return;
 
     const cc: FunctionType.Convention = if (bits.has_cc_body or bits.has_cc_ref) blk: {
         const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
@@ -56401,7 +56706,11 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
         const literal = if (p.tag(value) == .block) p.conventionLiteral(value) catch return else value;
         break :blk convention(p, literal.toRef()) catch return;
     } else .auto;
-    if (cc == .c or (!bits.is_var_args and cc != .@"inline")) return;
+    if (cc == .c) {
+        const named: NamedParams = .{ .sema = s, .file = file, .enclosing = enclosing };
+        return named.checkCSignature(decl, p.zir.getFnInfo(func));
+    }
+    if (!bits.is_var_args and (!bits.is_noinline or cc != .@"inline")) return;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
     if (bits.is_var_args) {
@@ -56421,7 +56730,7 @@ fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl
 
 fn fileCallback(s: *Sema, decl: Files.Decl) !*const Program.Argument.Callback {
     if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
-    try s.checkFunctionConvention(decl.file, decl.decl);
+    try s.checkFunctionConvention(decl.file, decl.decl, decl.enclosing);
     const key = try s.symbols.create(Program.Argument.Callback);
     key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name), .factory_args = null, .local = null };
     if (decl.enclosing) |scope| {

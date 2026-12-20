@@ -8280,6 +8280,7 @@ pub fn resolveFunction(p: *const Program, columns: Allocator, decl: Decl, instan
         break :blk info;
     };
     if (info.total_params_len > max_parameters) return error.UnsupportedSignature;
+    if (c_convention and @TypeOf(resolver) != @TypeOf(null)) try resolver.checkCSignature(decl, info);
     const params = info.param_body[0..info.total_params_len];
     if (instance.len != 0) {
         const scratch = if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.arena;

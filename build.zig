@@ -175,6 +175,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
+    bs2.addImport("extern_type", domains.add("compiler/extern_type"));
     bs2.addImport("module_asm", domains.add("compiler/module_asm"));
     bs2.addImport("value_flow", domains.add("compiler/value_flow"));
     const error_sets = domains.add("compiler/error_sets");
