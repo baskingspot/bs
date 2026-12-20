@@ -50006,8 +50006,11 @@ const PointerLayout = struct {
                         break :blk (try LayoutQuery.pointerShape(false, false)).layout;
                     }
                     if (ptr.passing != .slice) return error.UnsupportedSignature;
-                    const elem = try ctx.scalarArgument(ptr.elem) orelse try Program.Scalar.fromRef(ptr.elem);
-                    field.value = .{ .slice = .{ .elem = .{ .scalar = elem }, .writable = false } };
+                    const elem: Program.Element = if (ptr.elem.toIndex() != null and p.tag(ptr.elem.toIndex().?) == .decl_val)
+                        try ctx.resolver.mutableSliceElement(ptr.elem)
+                    else
+                        .{ .scalar = try ctx.scalarArgument(ptr.elem) orelse try Program.Scalar.fromRef(ptr.elem) };
+                    field.value = .{ .slice = .{ .elem = elem, .writable = false } };
                     break :blk (try LayoutQuery.pointerShape(true, false)).layout;
                 };
                 if (params) |ctx| if (item.ty.toIndex()) |opt| if (p.tag(opt) == .optional_type) {
@@ -69377,12 +69380,14 @@ fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argumen
         return if (result == .function) s.callbackKey(result.function) else error.TypeMismatch;
     };
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const key = if (try s.findLocal(arg)) |local| blk: {
-        if (local != .function) return error.TypeMismatch;
-        break :blk try s.callbackKey(local.function);
-    } else blk: {
+    const key = blk: {
+        const ref = if (try s.findLocal(arg)) |local| switch (local) {
+            .function => |f| break :blk try s.callbackKey(f),
+            .function_ref => |ref| ref,
+            else => return error.TypeMismatch,
+        } else arg;
         var fields: [names.max_fields][]const u8 = undefined;
-        const target = try names.read(&s.file.program.zir, arg, null, &fields);
+        const target = try names.read(&p.zir, ref, null, &fields);
         var origin: Files.Origin = .empty;
         const decl = try s.resolve(target, .lexical, &reached, &origin, null);
         break :blk try s.fileCallback(decl);

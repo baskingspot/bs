@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime enum selects a callback passed alongside a named tuple of slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Word = u64;
+        \\const Row = struct { usize, []const Word, []const Word };
+        \\fn first(out: []Word, data: []const Word, index: usize) usize { out[0] = data[index]; return 1; }
+        \\fn last(out: []Word, data: []const Word, index: usize) usize { out[0] = data[data.len - 1 - index]; return 1; }
+        \\fn apply(f: fn ([]Word, []const Word, usize) usize, row: Row) u64 {
+        \\    var out: [1]Word = undefined;
+        \\    return out[f(&out, row[1], row[0]) - 1] + row[2][0];
+        \\}
+        \\fn read(comptime which: enum { a, b }, row: Row) u64 {
+        \\    const f = if (which == .a) first else last;
+        \\    return apply(f, row);
+        \\}
+        \\export fn start() u64 {
+        \\    return read(.a, .{1, &.{3, 7}, &.{9, 11}}) + read(.b, .{0, &.{2, 5}, &.{13}});
+        \\}
+    , "start", 34);
+}
+
 test "reflected optional union fields forward through nested generic calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

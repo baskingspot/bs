@@ -1206,7 +1206,8 @@ pub fn isTupleDecl(p: *const Program, i: Inst.Index) bool {
     return op == .tuple_decl or op == .reify_tuple;
 }
 
-fn tupleParameter(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?*const Record {
+fn tupleParameter(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Record {
+    const enclosing: ?Enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     var i = ref.toIndex() orelse return null;
     if (generic.captureSlot(p.zir, i)) |slot| {
         const scope = enclosing orelse return null;
@@ -1223,6 +1224,14 @@ fn tupleParameter(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?*co
         if (!p.isTupleDecl(i) or !aggregate.Tuple.validPrefix(&p.zir, body[0 .. body.len - 2], .local)) return null;
         try p.checkDecl(decl);
         if (try p.result(body) != i.toRef()) return null;
+        // A named slice child can depend on imports. Resolve it with the
+        // signature rather than caching its layout in the declaring file.
+        if (@TypeOf(resolver) != @TypeOf(null)) for (body[0 .. body.len - 2]) |inst| {
+            if (p.tag(inst) != .ptr_type) continue;
+            const ptr = try pointer.decode(&p.zir, inst.toRef()) orelse continue;
+            if (ptr.passing == .slice and p.tag(ptr.elem.toIndex() orelse continue) == .decl_val)
+                return try resolver.tupleResult(i, &.{}, &.{});
+        };
     }
     if (!p.isTupleDecl(i)) return null;
     const cache = p.local_records;
@@ -8128,6 +8137,8 @@ pub const Signature = struct {
                 if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
+                if (!param.optional) if (try p.tupleParameter(param.ty.ref, resolver)) |tuple|
+                    return sig.setElement(index, .{ .record = tuple });
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or names.isThis(&p.zir, param.ty.ref) or generic.captureSlot(p.zir, i) != null) {
                     if (!param.optional and try sig.siblingArrayParameter(index, p, param.ty.ref, .value, resolver)) return;
                     if (index == 0) if (try resolver.selfType(param.ty.ref, true)) |record| {
@@ -10681,8 +10692,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         var passing: pointer.Passing = .value;
         var nested: ?Element = null;
         if ((decl.linkage == .normal and !c_abi) or decl.linkage == .@"export") {
-            const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
-            if (!c_abi) if (try p.tupleParameter(ref, enclosing)) |tuple| {
+            if (!c_abi) if (try p.tupleParameter(ref, resolver)) |tuple| {
                 nested = .{ .record = tuple };
             };
             const optional = if (ref.toIndex()) |i| p.tag(i) == .optional_type else false;
