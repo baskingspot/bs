@@ -80908,7 +80908,9 @@ const CallArguments = struct {
         if (result.recordPayload()) |record| {
             if (record.publishesBorrow()) return false;
         } else if (result.taggedPayload()) |u| {
-            if (u.has_slice or u.mayBorrowPointer()) return false;
+            // Storage-only unions count byte views as pointers. Keep the
+            // snapshot's local borrow just as for a direct slice result.
+            if (!u.read_only_bytes and (u.has_slice or u.mayBorrowPointer())) return false;
         } else if (result.slicePayload()) |slice| {
             if (slice.elem != .scalar or !slice.passing.isSlice()) return false;
         } else return false;

@@ -2549,6 +2549,34 @@ test "scoped errdefer discards a checked optional call only on failure" {
     try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
 }
 
+test "a fallible union borrows bytes from a snapshot with a writable context" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Options = struct { context: *anyopaque, source: []const u8 };
+        \\const Value = union { text: []const u8 };
+        \\fn read(T: type, options: Options) error{Empty}!T {
+        \\    if (options.source.len == 0) return error.Empty;
+        \\    return .{ .text = options.source };
+        \\}
+    ;
+    const body =
+        \\    var n: u8 = 1;
+        \\    var bytes = [_]u8{ 3, 42 };
+        \\    const value = try read(Value, .{ .context = &n, .source = &bytes });
+    ;
+    try tests.checkSource(&s, head ++ "fn run() !u8 {" ++ body ++
+        \\    return value.text[1];
+        \\}
+        \\export fn start() u8 { return run() catch 0; }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn run() ![]const u8 {" ++ body ++
+        \\    return value.text;
+        \\}
+        \\export fn start() u8 { return (run() catch return 0)[1]; }
+    , "start"));
+}
+
 test "a generic fallible named union keeps errors, null and a present slice distinct" {
     var s = Session.init(gpa);
     defer s.deinit();
