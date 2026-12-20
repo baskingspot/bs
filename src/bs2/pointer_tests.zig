@@ -12909,6 +12909,31 @@ test "a fallible constructor lends a projected byte slice beside a handle" {
     try tests.checkSource(&s, source ++ "_ = bytes; return \"B\"; }", "start", 85);
 }
 
+test "a fallible constructor lends a local subslice beside a handle" {
+    const source =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Result = struct { bytes: []const u8, count: u8 };
+        \\fn init(h: Handle, bytes: []const u8) !Result {
+        \\    if (h.ptr != null) return error.Busy;
+        \\    return .{ .bytes = view(bytes), .count = bytes[0] };
+        \\}
+        \\fn wrap(h: Handle, end: usize) error{Busy}!Result {
+        \\    var buf = [_]u8{ 7, 19, 31 };
+        \\    const bytes = buf[1..end];
+        \\    if (init(h, bytes)) |r| return r else |err| return err;
+        \\}
+        \\export fn start() u8 {
+        \\    const r = wrap(.{ .ptr = null }, 3) catch return 1;
+        \\    return r.bytes[0] + r.count;
+        \\}
+        \\fn view(bytes: []const u8) []const u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "_ = bytes; return \"A\"; }", "start", 84);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return bytes; }", "start"));
+}
+
 test "an expanded constructor lends a local byte slice until a helper returns it" {
     const source =
         \\const Handle = struct { ptr: ?*anyopaque };

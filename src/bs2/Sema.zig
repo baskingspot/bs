@@ -77062,7 +77062,7 @@ const CallArguments = struct {
     // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
-    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded }) bool {
+    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded }) !bool {
         if (s.in_loop or a.local.table or a.local.writable_table or a.local_scalar) return false;
         var accounted = a.records.items.len + @as(usize, @intFromBool(sig.result.indirectLayout() != null));
         var storage = false;
@@ -77077,9 +77077,12 @@ const CallArguments = struct {
             var bytes = a.local_bytes.iterator(.{});
             while (bytes.next()) |slot| {
                 const ptr = s.values.items[a.inputs[slot]].kind;
-                if (ptr != .alloc) {
-                    if (ptr != .call or ptr.call.target != null) return false;
+                if (ptr == .call) {
+                    if (ptr.call.target != null) return false;
                     if (!a.read_only_bytes.isSet(slot) or sig.result.recordPayload() == null) return false;
+                } else {
+                    const addr = try ir.baseAddress(s.values.items, a.inputs[slot]) orelse return false;
+                    if (s.values.items[addr.base].kind != .alloc) return false;
                 }
                 accounted += 2;
                 storage = true;
@@ -78786,7 +78789,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 s.retention.lent_inputs = .full;
                 checked_storage = snapshots == .values;
             } else if ((scalar or sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
-                result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, sig, .expanded))
+                result_borrow.recovered_inputs.count() == 0 and try frame.lendsInlineStorage(s, sig, .expanded))
             {
                 // An owned record can point outside this frame. Keep its
                 // borrow on the result and check incoming addresses too.
@@ -82385,7 +82388,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Both an expanded constructor and a separate call can fill the same
     // indirect result. Defer the lifetime decision to the caller's frame
     // analysis, which follows stores through helpers on every revision.
-    if (can_lend and sig.result == .error_record and frame.lendsInlineStorage(s, &sig, .direct)) {
+    if (can_lend and sig.result == .error_record and try frame.lendsInlineStorage(s, &sig, .direct)) {
         // Only the records supplied to this constructor can lend their
         // inline arrays. An unrelated local can escape in the same frame.
         try frame.lendRecordStorage(s);
