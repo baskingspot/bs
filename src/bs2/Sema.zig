@@ -100527,13 +100527,13 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
 const AggregateJoin = struct {
     peer: Program.AggregatePeer,
 
-    // Check calls, concatenations and field loads on their own edges rather than
+    // Check calls, concatenations and declaration or field loads on their own edges rather than
     // evaluating operands early or duplicating their typing in boundPeer.
     fn deferredArray(s: *const Sema, ref: Inst.Ref) bool {
         const p = &s.file.program;
         var i = ref.toIndex() orelse return false;
         if (p.tag(i) == .as_node) i = p.storeOperands(i).rhs.toIndex() orelse return false;
-        return error_flow.isCall(p.tag(i)) or p.tag(i) == .array_cat or p.tag(i) == .field_ptr_load or p.tag(i) == .block;
+        return error_flow.isCall(p.tag(i)) or p.tag(i) == .array_cat or p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load or p.tag(i) == .block;
     }
 
     fn checkedArm(j: *AggregateJoin, s: *Sema, ref: Inst.Ref, value: Local) !ir.Ref {

@@ -107,6 +107,25 @@ test "orelse return initializes sentinel and qualified many pointer fields" {
     , "start"));
 }
 
+test "optional array capture peers a call with a declared fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Options = struct { data: ?[3]u8 = null };
+        \\fn pair(data: [3]u8) [2]u32 { return .{ data[2], data[0] }; }
+        \\fn read(options: Options) u32 {
+        \\    const words = if (options.data) |data| pair(data) else fallback;
+        \\    return words[0] * 10 + words[1];
+        \\}
+        \\export fn start() u32 {
+        \\    if (read(.{ .data = .{ 1, 2, 3 } }) != 31) return 0;
+        \\    return read(.{});
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const fallback = [2]u32{ 4, 2 };", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "const fallback = [3]u32{ 4, 2, 7 };", "start"));
+}
+
 test "optional factory parameter carries null and array payloads" {
     var s = Session.init(gpa);
     defer s.deinit();
