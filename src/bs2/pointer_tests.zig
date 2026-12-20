@@ -1157,6 +1157,34 @@ test "publishing a nested counter does not publish the neighboring slice" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "@intFromPtr(w.input.bytes.ptr); }", "start"));
 }
 
+test "aggregate assignment through a pointer checks which argument the result borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const View = struct { bytes: []const u8 };
+        \\const Box = struct { view: View };
+    ;
+    const body =
+        \\fn write(out: *Box, input: []const u8) void {
+        \\    var scratch = [_]u8{ 7, 9 };
+        \\    out.* = .{ .view = choose(&scratch, input) };
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box = undefined;
+        \\    write(&box, "a*");
+        \\    return box.view.bytes[1];
+        \\}
+    ;
+    inline for (.{ "", "inline " }) |prefix| {
+        const source = types ++ prefix ++ body;
+        const safe = source ++ "fn choose(_: []const u8, input: []const u8) View { return .{ .bytes = input }; }";
+        const escape = source ++ "fn choose(tmp: []const u8, _: []const u8) View { return .{ .bytes = tmp }; }";
+        try tests.checkSource(&s, safe, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+        try tests.checkSource(&s, safe, "start", 42);
+    }
+}
+
 test "a slice stored through a pointer field belongs to the pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -988,7 +988,7 @@ fn insert(a: Allocator, list: *Set, value: Address) Error!bool {
     return true;
 }
 
-pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: Ref, expanded_slice: Ref };
+pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: Ref, expanded_slice: Ref, expanded_store: Ref };
 
 pub const Node = struct {
     body: ?*const Frame,
@@ -1907,20 +1907,17 @@ const Scan = struct {
             if (!s.progress) {
                 // A non-inline expansion ends before its caller does. A stack
                 // address in its result escapes even if the caller discards it.
-                for (node.loan_roots) |root| if (root == .expanded_result or root == .expanded_slice) {
-                    const slot = if (root == .expanded_slice) root.expanded_slice else root.expanded_result;
-                    if (slot >= s.memory.len) return error.TooComplex;
-                    for (s.memory[slot].items) |entry| if (entry.from.base >= local) {
-                        const allocation = entry.from.allocation();
-                        // The caller retains the slice loan. Only allocations before
-                        // the fresh result slot belong to the enclosing frame.
-                        if (root == .expanded_slice and allocation < slot) continue;
-                        if (root == .expanded_slice) s.summary.loan_escapes = true;
-                        s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
-                        s.summary.escape_destination = std.math.maxInt(Ref);
-                        s.summary.escapes = true;
-                        s.allocations[allocation].reach = .escaped;
-                    };
+                for (node.loan_roots) |root| switch (root) {
+                    .expanded_result, .expanded_slice => |slot| try s.checkExpansion(slot, root == .expanded_slice),
+                    // An output pointer can alias a caller slot in this frame.
+                    // External stores already count as escapes in store().
+                    .expanded_store => |ptr| {
+                        if (ptr >= s.values.len or s.values[ptr].items.len == 0) return error.TooComplex;
+                        for (s.values[ptr].items) |dest| if (dest.base >= local) {
+                            try s.checkExpansion(dest.allocation(), false);
+                        };
+                    },
+                    .descriptor, .storage => {},
                 };
                 s.summary.sole_escape = null;
                 if (node.loan_roots.len != 0 and s.summary.escapes and try s.loanEscapes(node.loan_roots)) {
@@ -1931,6 +1928,21 @@ const Scan = struct {
             }
         }
         return error.TooComplex;
+    }
+
+    fn checkExpansion(s: *Scan, slot: Ref, slice: bool) !void {
+        if (slot >= s.memory.len) return error.TooComplex;
+        for (s.memory[slot].items) |entry| if (entry.from.base >= local) {
+            const allocation = entry.from.allocation();
+            // The caller retains the slice loan. Only allocations before
+            // the fresh result slot belong to the enclosing frame.
+            if (slice and allocation < slot) continue;
+            if (slice) s.summary.loan_escapes = true;
+            s.summary.first_escaped_alloc = @min(s.summary.first_escaped_alloc, allocation);
+            s.summary.escape_destination = std.math.maxInt(Ref);
+            s.summary.escapes = true;
+            s.allocations[allocation].reach = .escaped;
+        };
     }
 
     fn soleEscape(s: *const Scan) ?Ref {

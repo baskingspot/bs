@@ -61232,6 +61232,13 @@ fn initRecordAt(s: *Sema, dest: RecordValue, inst: Inst.Index, components: *aggr
                 if (try ir.baseAddress(s.values.items, ptr.binary.lhs)) |addr| if (s.values.items[addr.base].kind == .alloc) return;
             }
         }
+        // A helper can read a local argument but return caller-owned data.
+        // Check the stores through the borrowed destination on the resolved IR.
+        if (dest.borrow == .writable and !dest.local_projection and s.evaluation.depth == 0 and s.query_depth == 0) {
+            if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite() orelse return error.UnsupportedBody;
+            if (s.inline_depth != 0) try s.retention.loan_roots.append(s.symbols, .{ .expanded_store = dest.ptr });
+            return;
+        }
         const base = dest.writer orelse return error.UnsupportedBody;
         const owner = s.locals.getPtr(base) orelse return error.UnsupportedBody;
         if (owner.* != .record or owner.record.ptr != dest.ptr) return error.UnsupportedBody;
