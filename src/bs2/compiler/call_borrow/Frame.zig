@@ -869,6 +869,8 @@ pub const Loan = union(enum) { descriptor: Ref, storage: Ref, expanded_result: R
 
 pub const Node = struct {
     body: ?*const Frame,
+    // Solve roots and their transitive callees. Other summaries stay unknown.
+    root: bool = true,
     allocator_wrapper: ?u8 = null,
     allocator_input: bool = false,
     arena_allocator: bool = false,
@@ -1704,9 +1706,21 @@ pub fn solve(a: Allocator, gpa: Allocator, nodes: []const Node) ![]const Summary
     const known_slots = try a.alloc(borrow.Inputs, nodes.len);
     @memset(known_slots, .empty);
     const pending = try a.alloc(bool, nodes.len);
-    @memset(pending, false);
     var work: std.ArrayList(usize) = try .initCapacity(a, nodes.len);
+    for (nodes, pending, 0..) |node, *needed, i| {
+        needed.* = node.root;
+        if (node.root) work.appendAssumeCapacity(i);
+    }
+    while (work.pop()) |i| for (nodes[i].targets) |targets| for (targets) |target| {
+        if (pending[target]) continue;
+        pending[target] = true;
+        work.appendAssumeCapacity(target);
+    };
+    // Keep even unrequested callers in guard discovery and DFS ordering.
+    // Only skip their scans: no needed summary can depend on their effects.
     for (nodes, 0..) |node, i| {
+        summaries[i].unknown = !pending[i];
+        pending[i] = false;
         const body = node.body orelse {
             summaries[i].unknown = true;
             continue;

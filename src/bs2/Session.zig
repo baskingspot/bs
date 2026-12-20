@@ -1824,6 +1824,10 @@ const Snapshot = struct {
         for (units, nodes, s.units.keys()) |*u, *node, key| {
             node.* = .{
                 .body = u.frame,
+                // Only expanded borrows consult the erased callback proof.
+                .root = indirect == .resolved or for (u.bindings()) |*dep| {
+                    if (dep.expanded_borrow != null) break true;
+                } else false,
                 .arena_allocator = std.mem.eql(u8, key, import_path.std_prefix ++ "heap/ArenaAllocator.zig:allocator"),
                 .allocator_wrapper = u.retention.allocator_wrapper,
                 .allocator_input = u.retention.allocator_input,
