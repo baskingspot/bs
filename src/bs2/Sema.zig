@@ -70006,12 +70006,13 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         if (edge != .known) return error.RuntimeArgument;
         const arm = if (edge.known) cond.yes else cond.no;
         if (try p.breakTarget(arm[arm.len - 1]) != inst) return error.UnsupportedBody;
-        operand = try p.scalarBody(arm);
+        operand = try p.result(arm);
         if (operand.toIndex()) |cast| if (p.tag(cast) == .as_node) {
             const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
             if (as.dest_type != .type_type) return error.TypeMismatch;
             operand = as.operand;
         };
+        _ = try p.scalarResult(arm, operand);
     };
     if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
     if (kind == .inline_optional or kind == .inline_tuple or kind == .comptime_record or kind == .null_value or kind == .undefined_value) {

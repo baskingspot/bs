@@ -200,6 +200,29 @@ test "a nested extern factory copy preserves a nominal tag" {
     }, "start", 42);
 }
 
+test "a factory method computes a slice with a captured element and a nonzero sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Alignment = enum(u8) { four = 4 };
+        \\fn Buffer(comptime T: type, comptime alignment: ?Alignment) type {
+        \\    return struct {
+        \\        fn Slice(comptime end: T) type {
+        \\            return if (alignment) |a| ([:end]align(@intFromEnum(a)) T) else [:end]T;
+        \\        }
+        \\        fn view(data: []T, comptime end: T) Slice(end) {
+        \\            return data[0 .. data.len - 1 :end];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    var buf = [_]u16{ 1, 2, 513 };
+        \\    const got = Buffer(u16, null).view(&buf, 513);
+        \\    return got[got.len];
+        \\}
+    , "start", 513);
+}
+
 test "factory result keeps a file enum alongside a captured slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

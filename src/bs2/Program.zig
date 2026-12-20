@@ -7601,9 +7601,16 @@ pub const Signature = struct {
             return resolver.computedParameter(sig, index, decl, param);
         sig.scalars[index] = if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
-            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
-                const child = try p.resolveType(.{ .ref = p.data(i).un_node.operand }, sig);
-                break :blk .{ .optional = try Payload.fromScalar(child) };
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| {
+                if (p.tag(i) == .optional_type) {
+                    const child = try p.resolveType(.{ .ref = p.data(i).un_node.operand }, sig);
+                    break :blk .{ .optional = try Payload.fromScalar(child) };
+                }
+                if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, i)) |slot| {
+                    const elem = try resolver.capturedSliceElement(slot);
+                    if (elem != .scalar) return error.UnsupportedSignature;
+                    break :blk elem.scalar;
+                };
             };
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type or param.ty == .reify_int) blk: {
@@ -10578,6 +10585,16 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .from_backing_int_arg_ty, .from_backing_int, .backing_int => {},
         .float, .float128, .bitcast, .int_cast, .truncate, .float_cast, .float_from_int, .int_from_float, .abs => {},
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .is_non_null => if (result_ref != i.toRef()) return error.UnsupportedExpression,
+        .block_comptime => {
+            const ptr = try pointer.terminated(&p.zir, result_ref) orelse return error.UnsupportedExpression;
+            const cast = ptr.sentinel.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(cast) != .as_node) return error.UnsupportedExpression;
+            const sentinel = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+            if (sentinel.dest_type != ptr.elem or (ptr.elem != i.toRef() and sentinel.operand != i.toRef())) return error.UnsupportedExpression;
+            const inner = p.comptimeBody(i.toRef()).?;
+            if (inner.len != 1 and !(inner.len == 2 and generic.captureSlot(p.zir, inner[0]) != null and try p.result(inner) == inner[0].toRef())) return error.UnsupportedExpression;
+        },
         .bit_not, .clz, .ctz, .pop_count, .typeof_builtin => {},
         .shl, .shr, .shl_sat, .shl_exact, .shr_exact, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
