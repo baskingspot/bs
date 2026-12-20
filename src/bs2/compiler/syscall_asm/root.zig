@@ -34,6 +34,21 @@ pub fn decode(tree: Ast, node: Ast.full.Asm) ![max_inputs]usize {
     return slots;
 }
 
+pub fn cpuid(tree: Ast, node: Ast.full.Asm) !struct { outputs: [4]usize, inputs: [2]usize } {
+    if (node.volatile_token == null or node.ast.clobbers != .none or node.outputs.len != 4 or node.inputs.len != 2 or
+        !std.mem.eql(u8, try literal(tree, tree.nodeMainToken(node.ast.template)), "cpuid")) return error.UnsupportedAssembly;
+    var outputs: [4]usize = undefined;
+    for (node.outputs, 0..) |item, i| {
+        const index = try slot(&.{ "={eax}", "={ebx}", "={ecx}", "={edx}" }, try literal(tree, tree.nodeMainToken(item) + 2));
+        if (std.mem.findScalar(usize, outputs[0..i], index) != null) return error.UnsupportedAssembly;
+        outputs[i] = index;
+    }
+    var inputs: [2]usize = undefined;
+    for (node.inputs, &inputs) |item, *index| index.* = try slot(&.{ "{eax}", "{ecx}" }, try literal(tree, tree.nodeMainToken(item) + 2));
+    if (inputs[0] == inputs[1]) return error.UnsupportedAssembly;
+    return .{ .outputs = outputs, .inputs = inputs };
+}
+
 fn immediateEax(line: []const u8) !u32 {
     const args = std.mem.cutPrefix(u8, line, "movl $") orelse return error.UnsupportedAssembly;
     const n = std.mem.cutSuffix(u8, args, ", %%eax") orelse return error.UnsupportedAssembly;

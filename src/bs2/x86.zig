@@ -206,6 +206,11 @@ const Frame = struct {
                         try f.use(b.index, false);
                         try f.reserve(b.len);
                     },
+                    .cpuid => |refs| {
+                        try f.use(refs[0], false);
+                        try f.reserve(refs[1]);
+                        for (0..4) |j| try f.reserve(@intCast(i + j));
+                    },
                     .register_stores => |stores| {
                         try f.reserve(stores.ptr);
                         f.args_intact = false;
@@ -1792,6 +1797,22 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.cmp_rax_rcx);
                     try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
+                },
+                .cpuid => |refs| {
+                    try e.load(refs[0]);
+                    try e.loadRcx(refs[1]);
+                    try e.put(.push_rbx);
+                    try e.put(.cpuid);
+                    try e.store(i);
+                    try e.put(.mov_eax_ebx);
+                    try e.put(.pop_rbx);
+                    try e.store(i + 1);
+                    try e.put(.mov_eax_ecx);
+                    try e.store(i + 2);
+                    try e.put(.mov_eax_edx);
+                    try e.store(i + 3);
+                    if (v.line) |line| try e.record(offset_before, line);
+                    continue;
                 },
                 .register_stores => |stores| {
                     // Load the input directly: the template can observe RAX before clobbering it.

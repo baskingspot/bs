@@ -764,6 +764,8 @@ pub const Value = struct {
         /// Volatile Valgrind client request: RAX points to the request,
         /// RDX carries the default and result. May read and write memory.
         client_request: struct { ptr: Ref, default: Ref },
+        /// Volatile EAX, ECX query. EAX is followed by EBX, ECX, EDX packed lanes.
+        cpuid: [2]Ref,
         /// Volatile stores through one fixed register. No spills between ops.
         register_stores: struct { ptr: Ref, base: Naked.Reg, ops: []const Naked },
         alloc: struct { size: u32, alignment: u32, scalar: bool = false },
@@ -1301,6 +1303,14 @@ pub const Function = struct {
         if (ptr == .and_bytes and ptr.and_bytes.mask_width != mask_width) return error.WidthMismatch;
     }
 
+    fn validateLanes(f: Function, index: usize, i: usize, count: usize) !void {
+        if (f.blocks[index].end - i < count) return error.InvalidRef;
+        for (1..count) |j| {
+            const lane = f.values[i + j];
+            if (lane.kind != .packed_lane or lane.kind.packed_lane != j or lane.width != f.values[i].width) return error.InvalidRef;
+        }
+    }
+
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
         var parameters: u8 = 0;
         var merged: usize = 0;
@@ -1397,12 +1407,14 @@ pub const Function = struct {
                     const count = if (cast) r.op.lanes() else PackedFloat.lanes(v.width);
                     const inputs = if (cast or r.op.unary()) count else 2 * count;
                     const width = if (cast) r.op.input() else v.width;
-                    if (r.start > f.arguments.len or f.arguments.len - r.start < inputs or f.blocks[index].end - i < count) return error.InvalidRef;
+                    if (r.start > f.arguments.len or f.arguments.len - r.start < inputs) return error.InvalidRef;
+                    try f.validateLanes(index, i, count);
                     for (f.arguments[r.start..][0..inputs]) |ref| if (try f.widthOf(chain, index, i, ref) != width) return error.WidthMismatch;
-                    for (1..count) |j| {
-                        const lane = f.values[i + j];
-                        if (lane.kind != .packed_lane or lane.kind.packed_lane != j or lane.width != v.width) return error.InvalidRef;
-                    }
+                },
+                .cpuid => |inputs| {
+                    if (v.width != .dword) return error.WidthMismatch;
+                    for (inputs) |ref| if (try f.widthOf(chain, index, i, ref) != .dword) return error.WidthMismatch;
+                    try f.validateLanes(index, i, 4);
                 },
                 .packed_lane => |j| {
                     if (j == 0 or j > i - f.start(index)) return error.InvalidRef;
@@ -1410,6 +1422,7 @@ pub const Function = struct {
                     const count = switch (head) {
                         .cast_vector => |r| r.op.lanes(),
                         .float_chunk => PackedFloat.lanes(v.width),
+                        .cpuid => 4,
                         else => return error.InvalidRef,
                     };
                     if (j >= count) return error.InvalidRef;
@@ -1903,7 +1916,7 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .pause => 0,
-                    .syscall, .client_request, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
+                    .syscall, .client_request, .cpuid, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
                     .comptime_branch => |nested| blk: {
                         if (budget.branches) |counter| {
                             if (nested >= counter.left) return error.BranchQuotaExceeded;

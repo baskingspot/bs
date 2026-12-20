@@ -91111,6 +91111,35 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, syntax: Ast.
             else => return error.UnsupportedAssembly,
         }
     }
+    if (node.outputs.len == 4) {
+        const slots = try syscall_asm.cpuid(p.tree, node);
+        var at = extra.end;
+        var outputs: [4]Inst.Ref = undefined;
+        for (&outputs) |*dest_ref| {
+            const out = p.zir.extraData(Inst.Asm.Output, at);
+            at = out.end;
+            dest_ref.* = out.data.operand;
+            const v = s.variables.get(dest_ref.*) orelse return error.UnsupportedAssembly;
+            if (!v.plainInteger() or v.ty.integer.bits() != 32 or v.comptime_depth != null) return error.UnsupportedAssembly;
+        }
+        var inputs: [2]ir.Ref = undefined;
+        for (slots.inputs) |reg| {
+            const arg = p.zir.extraData(Inst.Asm.Input, at);
+            at = arg.end;
+            const src = try s.assemblyInput(arg.data.operand, depth + 1) orelse return error.UnsupportedAssembly;
+            if (src.ty.bits() != 32) return error.UnsupportedAssembly;
+            inputs[reg] = try s.runtimeValue(src.ref);
+        }
+        const first = try s.add(.{ .width = .dword, .kind = .{ .cpuid = inputs } });
+        for (1..4) |j| _ = try s.add(.{ .width = .dword, .kind = .{ .packed_lane = @intCast(j) } });
+        for (outputs, slots.outputs) |output, reg| {
+            const v = s.variables.getPtr(output).?;
+            v.ref = first + @as(ir.Ref, @intCast(reg));
+            if (v.loop_scratch) |slot| try s.writeScratch(slot, v.ty, v.ref);
+            if (v.uninitialized_slot) |slot| _ = try s.add(.{ .width = .dword, .kind = .{ .store = .{ .ptr = slot, .offset = 0, .value = v.ref.? } } });
+        }
+        return;
+    }
     if (node.inputs.len == 2) {
         const pair = try syscall_asm.pair(p.tree, node);
         _ = try s.emitSyscall(extra.end, &pair.slots, .{ pair.first, pair.second }, depth);

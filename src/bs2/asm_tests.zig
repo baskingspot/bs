@@ -976,6 +976,53 @@ test "only blocking wait success proves a private status read across revisions" 
     if (tests.native) try tests.execute(success, .{ .exited = 37 });
 }
 
+test "asm cpuid selects inputs and assigns all four outputs by constraint" {
+    const source =
+        \\export fn query(out: *[4]u32, leaf: u32, sub: u32, live: u32) void {
+        \\    var a: u32 = undefined;
+        \\    var b: u32 = undefined;
+        \\    var c: u32 = undefined;
+        \\    var d: u32 = undefined;
+        \\    asm volatile ("cpuid"
+        \\        : [_] "={edx}" (d), [_] "={ebx}" (b), [_] "={eax}" (a), [_] "={ecx}" (c),
+        \\        : [_] "{ecx}" (sub), [_] "{eax}" (leaf),
+        \\    );
+        \\    out.* = .{ a, b, c, d +% live };
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][2][]const u8{ .{ "={ebx}", "={eax}" }, .{ "{ecx}\" (sub)", "{eax}\" (sub)" }, .{ "cpuid", "nop" }, .{ "sub: u32", "sub: u16" } }) |edit| {
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", edit[0], edit[1]);
+        defer testing.allocator.free(bad);
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedAssembly, s.supply(bad[0 .. bad.len - 1 :0]));
+    }
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    try testing.expectError(error.UnsupportedExecution, f.execute(&.{ 0, 1, 2, 3 }, &.{}, scratch, 10));
+    if (!tests.native) return;
+    const code = try x86.emit(arena.allocator(), f);
+    try testing.expectEqual(0, code.rel32.len);
+    const at = std.mem.find(u8, code.bytes, "\x0f\xa2") orelse return error.MissingCpuid;
+    // Echo EAX and ECX and supply deterministic EBX and EDX instead of host features.
+    const probe = "\xbb\x12\x34\x56\x78\xba\xab\xcd\xef\xff";
+    const page = try std.posix.mmap(null, code.bytes.len - 2 + probe.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(page);
+    @memcpy(page[0..at], code.bytes[0..at]);
+    @memcpy(page[at..][0..probe.len], probe);
+    @memcpy(page[at + probe.len ..], code.bytes[at + 2 ..]);
+    try std.process.protectMemory(page, .{ .read = true, .execute = true });
+    const run: *const fn (*[4]u32, u32, u32, u32) callconv(.c) void = @ptrCast(page.ptr);
+    var out: [4]u32 = undefined;
+    run(&out, 0xabcdef12, 0x98765432, 5);
+    try testing.expectEqualSlices(u32, &.{ 0xabcdef12, 0x78563412, 0x98765432, 0xffefcdb0 }, &out);
+}
+
 test "volatile syscall places independent words by constraint and preserves live inputs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
