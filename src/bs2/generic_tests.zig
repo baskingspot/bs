@@ -37,6 +37,87 @@ test "generic pointer receivers resolve the nested declaration before the file" 
     try tests.checkSource(&s, other ++ head ++ "@This()" ++ tail, "start", 42);
 }
 
+test "generic mutable pointer preserves byte widths in packed records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn units(n: usize) usize { return n; }
+        \\fn alignment(comptime T: type) usize { return comptime units(@alignOf(T)); }
+        \\fn update(comptime T: type, p: *T) void {
+        \\    if (alignment(T) != 4) return;
+        \\    p.* = @bitCast(@byteSwap(@as(u24, @bitCast(p.*))));
+        \\}
+        \\export fn start() u8 {
+        \\    const R = packed struct(u24) { b: u8, n: u16 };
+        \\    var r = R{ .b = 0x12, .n = 0x2a34 };
+        \\    update(R, &r);
+        \\    if (r.n != 0x1234) return 1;
+        \\    return r.b;
+        \\}
+    , "start", 42);
+}
+
+test "generic value parameters accept projected extern unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inner(comptime T: type, a: T, b: T) u16 {
+        \\    const info = @typeInfo(T).@"union";
+        \\    return @field(a, info.field_names[0]) + @field(b, info.field_names[1]);
+        \\}
+        \\inline fn sum(a: anytype, b: anytype) u16 { return inner(@TypeOf(a, b), a, b); }
+        \\export fn start() u16 {
+        \\    const R = extern struct { pad: u16, u: extern union { x: u16, y: u16 } };
+        \\    const a = R{ .pad = 8, .u = .{ .x = 17 } };
+        \\    const b = R{ .pad = 9, .u = .{ .y = 25 } };
+        \\    return sum(a.u, b.u);
+        \\}
+    , "start", 42);
+}
+
+test "bitCast reads a float through a generic pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn reverse(comptime T: type, p: *T) void {
+        \\    const bits: u32 = @bitCast(p.*);
+        \\    p.* = @bitCast(@byteSwap(bits));
+        \\}
+        \\export fn start() u32 {
+        \\    var x: f32 = @bitCast(@as(u32, 0x41234567));
+        \\    reverse(f32, &x);
+        \\    return @bitCast(x);
+        \\}
+    , "start", 0x67452341);
+}
+
+test "reflected nested record and union addresses write through to their parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn update(comptime T: type, p: *T) void {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| inline for (info.field_types, info.field_names) |F, name| {
+        \\            if (F != u16) update(F, &@field(p, name));
+        \\        },
+        \\        .@"union" => |info| {
+        \\            const q = &@field(p, info.field_names[1]);
+        \\            q.* = @byteSwap(q.*);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u16 {
+        \\    const Inner = extern struct { u: extern union { a: u16, b: u16 } };
+        \\    const Outer = extern struct { guard: u16, inner: Inner };
+        \\    var r = Outer{ .guard = 9, .inner = .{ .u = .{ .b = 0x1234 } } };
+        \\    update(Outer, &r);
+        \\    if (r.guard != 9) return 0;
+        \\    return r.inner.u.b;
+        \\}
+    , "start", 0x3412);
+}
+
 test "record factory result joins runtime field types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

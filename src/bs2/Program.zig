@@ -6957,6 +6957,7 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         if (body[body.len - 2] != name) return error.UnsupportedExpression;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
             .ref, .int, .dbg_stmt, .str, .array_cat => {},
+            .field_ptr => if (p.tag(name) != .elem_ptr_load or p.storeOperands(name).lhs != inst.toRef()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
     }
@@ -8076,8 +8077,9 @@ pub const Signature = struct {
                 }
                 if (arg_type == .record_type and !ptr.many) return sig.setElement(index, .{ .record = arg_type.record_type.record });
                 if (arg_type == .inline_struct and !ptr.many and @TypeOf(resolver) != @TypeOf(null))
-                    return sig.setElement(index, .{ .record = try resolver.runtimeStruct(arg_type.inline_struct) });
+                    return sig.setElement(index, try resolver.structPointee(index, ptr.child.parameter, sig.instance, param.optional));
                 if (arg_type == .inline_local and !ptr.many and @TypeOf(resolver) != @TypeOf(null)) {
+                    if (!param.optional) if (try resolver.unionPointee(index, ptr.child.parameter)) |elem| return sig.setElement(index, elem);
                     var child_slice = try Element.Slice.fromInfo(try resolver.optionalSliceInfo(ptr.child.parameter));
                     child_slice.optional = true;
                     return sig.nestedSlice(index, child_slice);
