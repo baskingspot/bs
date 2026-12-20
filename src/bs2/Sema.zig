@@ -48050,7 +48050,11 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 initialized += 1;
                 continue;
             }
-            const child = info.factory orelse info.default_factory orelse return error.UnsupportedBody;
+            const child = info.factory orelse info.default_factory orelse blk: {
+                const alias = info.sibling_factory orelse return error.UnsupportedBody;
+                if (info.underaligned) return error.UnsupportedSignature;
+                break :blk try alias.receiver(s, record.factory);
+            };
             const value = try s.factoryDefault(owner, field, child, depth);
             if (overridden) continue;
             try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
@@ -54545,7 +54549,14 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 continue;
             };
             const view = member.array_view orelse if (!member.underaligned) member.default_factory orelse member.factory else null;
-            field.ty = if (view) |child| .{ .record = child } else try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
+            // A default can be opaque at signature time even though the
+            // initialized field has a known record layout.
+            field.ty = if (!member.underaligned and member.value == .record and !member.value.record.publishesBorrow())
+                member.value
+            else if (view) |child|
+                .{ .record = child }
+            else
+                try member.recordSlice(s, record.ty) orelse return error.UnsupportedSignature;
         }
         if (field.ty == .array_storage or field.ty == .array or field.ty == .optional_records) {
             // A partially filled array can be copied without reading its tail.

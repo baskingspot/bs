@@ -5,6 +5,59 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned record copies an imported field with a named default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = @import("item.zig").Item;
+        \\const initial: Item = .{ .n = 3 };
+        \\const Box = struct { item: Item = initial };
+        \\const Owner = struct { box: Box };
+        \\const Result = struct { copy: Box };
+        \\fn obtain(owner: *Owner) Result { return .{ .copy = owner.box }; }
+        \\export fn start() u8 {
+        \\    var owner: Owner = .{ .box = .{} };
+        \\    const result = obtain(&owner);
+        \\    return result.copy.item.n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "item.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    }, "start", 3);
+}
+
+test "a returned record initializes a sibling factory alias with a declaration literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const Key = enum { a, b };
+        \\const Result = struct {
+        \\    const Table = lib.Map(Key, void, false);
+        \\    table: Table = .empty,
+        \\    id: u8,
+        \\};
+        \\fn obtain(id: u8) Result { return .{ .id = id }; }
+        \\export fn start() u8 { const r = obtain(5); return r.table.len + r.id; }
+    ;
+    const lib =
+        \\pub fn Map(comptime K: type, comptime V: type, comptime flag: bool) type { return struct {
+        \\    const Self = @This();
+        \\    pub const enabled = flag;
+        \\    pub const Entry = struct { key: K, value: V };
+        \\    len: u8,
+    ;
+    const tail = "const empty: Self = .{ .len = 37 }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "lib.zig", .bytes = lib ++ "pub " ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ tail;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "a switch initializes an untagged field from optional imported records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
