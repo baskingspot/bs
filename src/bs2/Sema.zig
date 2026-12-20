@@ -13698,6 +13698,11 @@ const LayoutQuery = struct {
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
                 if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val) {
                     if (try q.conditionalShape(ref, depth)) |info| return info;
+                    var walk: ScalarWalk = .lexical(q.sema);
+                    if (try q.sema.siblingRecordAlias(q.file, ref, &walk)) |bound| {
+                        try q.sema.visit(walk.reached.items);
+                        return q.recordLayout(bound.elem.record);
+                    }
                     if (p.decls.contains(try p.declName(ref))) if (try q.sema.nominalLocal(ref)) |local| {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
