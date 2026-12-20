@@ -1245,6 +1245,32 @@ test "large copies through a pointer and its descendants retain both destination
     }
 }
 
+test "three wide input copies publish the last word but not the source address" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = 192 * 8;
+    const helper = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .parameter = 2 } },
+        .{ .width = .qword, .kind = .{ .data = 0 } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 0, .dst = 3, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 1, .dst = 3, .bytes = bytes } } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .src = 2, .dst = 3, .bytes = bytes } } },
+    }, &.{}, 3);
+    for ([_]ir.Ref{ 0, 1 }) |saved| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .data = 1 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = bytes, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = bytes - 8, .value = saved } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 3 } } },
+        }, &.{ 0, 0, 1 }, 3);
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(helper, &.{}), .init(caller, &.{&.{0}}) });
+        try testing.expectEqual(saved == 0, actual[1].closed());
+    }
+}
+
 test "two adjacent input snapshots distinguish their last words" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
