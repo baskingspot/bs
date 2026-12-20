@@ -4348,6 +4348,23 @@ test "a non-exhaustive enum still gives its union a closed set of payloads" {
     try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { a, c, _ };" ++ body, "start"));
 }
 
+test "generic union arguments retain declarations and fields" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union(enum) { a: u8, b, pub fn read() void {} };
+        \\inline fn check(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    if (@typeInfo(@TypeOf(@field(T, name))) != .@"fn") return false;
+        \\    return @hasField(T, "a") and !@hasField(T, name);
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(U, "a")) return 1;
+        \\    return if (check(U, "read")) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "generated union tags have their own namespace" {
     var session = Session.init(gpa);
     defer session.deinit();

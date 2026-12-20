@@ -8500,6 +8500,7 @@ fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
 fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
     return switch (local) {
         .nominal_type => |t| t,
+        .union_type => |u| if (!u.reified() and namespace.captures(&u.file.program.zir, u.owner).len == 0) .{ .file = u.file, .index = u.owner } else null,
         .enum_type => |e| if (e.key.capture == null and e.key.file.program.data(e.key.index).extended.opcode == .enum_decl) .{ .file = e.key.file, .index = e.key.index } else null,
         .record_type => |t| if (t.record.factory == null) .{ .file = s.files.by_path.get(t.record.file).?, .index = t.record.inst } else null,
         .struct_type => |t| if (t.declaration()) |d| .{ .file = d.file, .index = d.inst } else null,
@@ -37190,6 +37191,19 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (try s.enumTarget(field.object)) |tag| if (tag.fields.contains(name))
             return s.enumValue(i, tag, .{ .enum_literal = name });
         return s.rootMember(i, field.object, name);
+    };
+    if (p.tag(i) == .field_ptr_named_load) if (s.nominalIdentity(obj)) |ty| {
+        const zir = &ty.file.program.zir;
+        if (ty.pointer_mutable == null) if (try names.findMember(zir, .file, zir.typeDecls(ty.index), name)) |member| {
+            if (namespace.method(zir, member) != null) {
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                var origin: Files.Origin = .empty;
+                const scope = try s.containerMethodScope(ty.file.path, ty.index);
+                const method = try s.resolve(.decl(name), scope, &reached, &origin, null);
+                try s.visit(reached.items);
+                return .{ .function = .{ .returned = try s.fileCallback(method) } };
+            }
+        };
     };
     // A different record may declare the same fields in another order.
     if (p.tag(i) == .field_ptr_named and obj == .record) {
