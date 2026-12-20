@@ -58452,6 +58452,9 @@ fn callInitializer(s: *Sema, root: Files.Decl) !?Local {
     if (p.tag(value) != .call and p.tag(value) != .field_call) return null;
     try p.checkDecl(root.decl);
     _ = try p.scalarResult(body, value.toRef());
+    if (root.enclosing == null and root.decl.type_body == null) {
+        if (try s.fileTypeCall(root, value)) |ty| return ty;
+    }
     const record = try s.constructedRecord(root, value);
     return record;
 }

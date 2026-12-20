@@ -59,6 +59,32 @@ test "factory methods distinguish type fields in captured comptime records" {
     }, "start", 303);
 }
 
+test "nested factory methods retain the file alias specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\const Options = struct { Item: type, offset: u16 };
+        \\fn Wrap(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const Reader = struct {
+        \\            pub fn read() u16 { return opts.Item.size + opts.offset; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Wrap(.{ .Item = rows.Large, .offset = 4 });
+        \\const B = Wrap(.{ .Item = rows.Small, .offset = 4 });
+        \\export fn start() u16 { return A.Reader.read() + B.Reader.read(); }
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\fn Row(comptime n: u16) type { return struct { pub const size = n; }; }
+        \\pub const Large = Row(256);
+        \\pub const Small = Row(15);
+        },
+    }, "start", 279);
+}
+
 test "an imported factory alias forwards a narrow integer across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
