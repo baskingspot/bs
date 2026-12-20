@@ -1342,6 +1342,16 @@ const TupleStorage = struct {
             return .typed(.{ .integer = Program.zero_bit }, try s.coerce(.{ .literal = 0 }, byte));
         }
         if (field.ty == .tuple_record) return s.recordCopy(.{ .ty = try s.tupleFieldRecord(field.ty), .ptr = try s.fieldPtr(t.ptr, t.offsets[index]) });
+        if (t.parameter) |record| if (record.fields[index].ty == .single) {
+            const one = record.fields[index].ty.single;
+            return s.loadCursor(.none, &.{
+                .slot = try s.fieldPtr(t.ptr, t.offsets[index]),
+                .elem = .{ .scalar = one.child },
+                .passing = one.passing,
+                .optional = false,
+                .local_storage = true,
+            });
+        };
         if (field.ty == .tuple_pointer) {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
             const ty = field.ty.tuple_pointer;
@@ -6772,6 +6782,7 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .tag => .{ .tuple_enum = try s.fieldEnum(record, member.ty) },
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
+            .single => |one| Program.Result.Single.scalar(one.child, one.passing).typeValue(),
             .tuple_enum_pointer => |ptr| .{ .tuple_pointer = ptr },
             .slice => |slice| if (!slice.optional and !slice.writable and slice.elem == .scalar and slice.elem.scalar == .integer)
                 .{ .pointer = try pointer.Info.fromPassing(slice.elem.scalar.integer, .slice, slice.alignment) }
@@ -7356,7 +7367,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .inline_union => |u| .{ .tagged_type = u.storage orelse return error.UnsupportedSignature },
-            .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void => unreachable, // Only factory captures.
+            .vector_array_arg, .enum_table, .captured_enum, .tuple_layout, .inferred_error_void, .explicit_error_void => unreachable, // Only factory captures.
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_optional => |opt| try s.wrapWide(opt.child, if (opt.value) |v| switch (v) {
                 .integer => |n| try s.integerResult(opt.child, null, n),
@@ -14047,7 +14058,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .extended, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
+        .wide, .extended, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .error_void_storage, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .record_many, .sentinel_slice, .void_value, .callback, .bare_error, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -19821,7 +19832,11 @@ const NamedParams = struct {
                 .captured = try s.tupleFieldRecord(item.ty),
                 .writable = item.ty.tuple_pointer.mutable,
                 .alignment = item.ty.tuple_pointer.alignment,
-            } } else if (item.ty == .pointer) blk: {
+            } } else if (item.ty == .single_pointer and !item.ty.single_pointer.optional) blk: {
+                const ptr = item.ty.single_pointer;
+                if (ptr.allow_zero or ptr.alignment != null or ptr.child != .scalar or ptr.child.scalar != .integer) return error.UnsupportedSignature;
+                break :blk .{ .single = .{ .child = ptr.child.scalar, .passing = .forSingle(ptr.writable, ptr.is_volatile) } };
+            } else if (item.ty == .pointer) blk: {
                 const ptr = item.ty.pointer;
                 if (ptr.size != .slice or !ptr.attrs.is_const or ptr.attrs.allow_zero) return error.UnsupportedSignature;
                 if (ptr.sentinel == null) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .writable = false, .alignment = ptr.attrs.alignment } };
@@ -41250,6 +41265,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset + member.offset), value);
                 }
             },
+            .error_void_storage => return error.UnsupportedBody,
             .layout_only => {
                 if (record.factory != null or record.reified != null) return error.UnsupportedBody;
                 const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name));
@@ -47112,6 +47128,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             // A value receiver can inspect the length without reading an
             // undefined data pointer. Preserve its initialization state.
             try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
+            continue;
+        }
+        if (field.ty == .error_void_storage or (field.ty == .error_union and field.ty.error_union.layout.size == Program.ErrorSet.layout.size)) {
+            try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), Program.ErrorSet.layout);
             continue;
         }
         if (field.ty == .optional_storage) {
@@ -60134,7 +60154,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             };
             return err;
         };
-        if (record.borrows_local) {
+        if (record.borrows_local and s.inline_depth != 0 and s.evaluation.depth == 0 and s.query_depth == 0) {
+            // Carry the borrow to callResult, which checks whether this
+            // expansion shares the caller's frame and has a fresh slot.
+            s.inline_borrows_local = true;
+        } else if (record.borrows_local) {
             // A local array owns the descriptors, not necessarily their data.
             // Check every write reaching the caller's result slot on each revision.
             if (s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0 or
@@ -67903,6 +67927,12 @@ const CallOperand = struct {
                 if (literal.operands.len != fields.len) return error.ArrayLengthMismatch;
                 const values = try s.arena.alloc(Local, fields.len);
                 for (fields, record.fields, literal.operands, values) |field, member, arg, *value| {
+                    if (member.ty == .single) {
+                        const one = member.ty.single;
+                        const ptr = try s.coerceSingle(arg, depth, .scalar(one.child, one.passing));
+                        value.* = .typed(.{ .integer = usize_type }, ptr.pointer.ptr);
+                        continue;
+                    }
                     if (field.ty != .tuple_pointer) {
                         value.* = try s.tupleOperand(field.ty, arg, depth);
                         continue;
@@ -72482,7 +72512,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             // here, without instantiating a persistent linkage symbol.
             for (instance, 0..) |*arg, n| switch (arg.*) {
                 .type_arg, .record_type, .inline_enum, .function => {},
-                .inline_local => arg.* = try factoryUnionArg(named.inline_locals[n].*),
+                .inline_local => arg.* = try s.factoryUnionArg(named.inline_locals[n].*),
                 else => return error.UnsupportedSignature,
             };
             // A method on an uncaptured union specialization can be queued
@@ -73199,10 +73229,14 @@ fn factoryOptions(s: *Sema, record: RecordValue) !Program.Argument {
     return .{ .options = .{ .schema = record.ty.literal, .fields = fields } };
 }
 
-fn factoryUnionArg(local: Local) !Program.Argument {
+fn factoryUnionArg(s: *Sema, local: Local) !Program.Argument {
     if (local == .error_union_type) {
         const eu = local.error_union_type;
-        if (eu.set != .inferred or eu.payload.* != .type_value or !eu.payload.type_value.is(.void_type)) return error.UnsupportedSignature;
+        if (eu.payload.* != .type_value or !eu.payload.type_value.is(.void_type)) return error.UnsupportedSignature;
+        if (eu.set == .explicit) {
+            const set = try eu.set.explicit.sorted(s.symbols);
+            return .{ .explicit_error_void = .{ .members = set.members orelse return error.UnsupportedSignature, .owners = &.{} } };
+        }
         const source = eu.set.inferred;
         return .{ .inferred_error_void = .{ .file = source.file, .func = source.func } };
     }
@@ -73219,7 +73253,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             if (fields != .declared) return error.UnsupportedSignature;
             if (fields.declared.schema().captures.len != 0) return error.UnsupportedCapture;
         },
-        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void => {},
+        .record_type, .function, .options, .value_arg, .vector_arg, .literal, .enum_arg, .union_arg, .null_enum, .string, .record_slice, .source_location, .inferred_error_void, .explicit_error_void => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small, .array, .vector => {},
@@ -73753,7 +73787,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
                 }
                 if (arg == .inline_local) {
                     const local = named.inline_locals[index].*;
-                    frozen[index] = if (local == .record) try child.factoryOptions(local.record) else try factoryUnionArg(local);
+                    frozen[index] = if (local == .record) try child.factoryOptions(local.record) else try child.factoryUnionArg(local);
                     continue;
                 }
                 try checkFactoryArgs(&.{arg});
@@ -77981,7 +78015,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             } };
             break :blk .{ .constant_pointer = value };
         },
-        .record_storage => return error.UnsupportedBody,
+        .record_storage, .error_void_storage => return error.UnsupportedBody,
         .layout_only => blk: {
             if (record.ty.factory != null or record.frozen != null) return error.UnsupportedBody;
             const index = try record.ty.fieldIndex(f.name);

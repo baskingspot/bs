@@ -2950,6 +2950,30 @@ test "reflection distinguishes tuples reified from type arrays from named struct
     , "start", 42);
 }
 
+test "reflected argument tuples preserve integer pointers and their mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn add(n: usize, dest: *usize) void { dest.* += n; }
+        \\fn run(f: anytype, args: Args(@TypeOf(f))) void { f(args[0], args[1]); }
+        \\export fn start() usize {
+    ;
+    const tail =
+        \\ a = [_]usize{ 7, 11 };
+        \\    run(add, .{ 24, &a[1] });
+        \\    return 2 * a[0] + a[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "var" ++ tail, "start", 49);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const" ++ tail, "start"));
+}
+
 test "a factory freezes tuples built from function parameters across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

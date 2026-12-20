@@ -7750,6 +7750,72 @@ test "fallible records borrow caller bytes across try, forwarding and edits" {
     try tests.checkSource(&s, narrow ++ edited ++ body, "main", 69);
 }
 
+test "a factory captures explicit error void by set and copies its status slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(T: type) type { return struct { result: T, tag: u8 }; }
+        \\fn work() error{Stopped, Busy}!void { return error.Stopped; }
+        \\fn make(tag: u8) Box(error{Stopped}!void) {
+        \\    var b: Box(error{Stopped}!void) = undefined;
+        \\    b.tag = tag;
+        \\    return b;
+        \\}
+        \\export fn start() usize {
+        \\    const A = Box(@typeInfo(@TypeOf(work)).@"fn".return_type.?);
+        \\    if (A != Box(error{Busy, Stopped}!void)) return 1;
+        \\    if (A == Box(error{Stopped}!void)) return 2;
+        \\    const b = make(38);
+        \\    return @sizeOf(A) + b.tag;
+        \\}
+    , "start", 42);
+}
+
+test "a factory copies an inferred error status without resolving the body" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(T: type) type { return struct { result: T, tag: u8 }; }
+        \\fn work() !void { return error.Stopped; }
+        \\fn make(tag: u8) Box(@typeInfo(@TypeOf(work)).@"fn".return_type.?) {
+        \\    var b: Box(@typeInfo(@TypeOf(work)).@"fn".return_type.?) = undefined;
+        \\    b.tag = tag;
+        \\    return b;
+        \\}
+        \\export fn start() u8 { const b = make(42); return b.tag; }
+    , "start", 42);
+}
+
+test "a borrowed inline result remains local after catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Box = struct { data: ?*anyopaque };
+        \\inline fn pack(ptr: *u8) error{Oops}!Box {
+        \\    var b: Box = undefined;
+        \\    b.data = ptr;
+        \\    return b;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    var x: u8 = 23;
+        \\    const b = pack(&x) catch return 1;
+        \\    const p: *u8 = @ptrCast(b.data.?);
+        \\    p.* += 19;
+        \\    return x;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\fn leak() Box {
+        \\    var x: u8 = 23;
+        \\    const b = pack(&x) catch unreachable;
+        \\    return b;
+        \\}
+        \\export fn start() u8 { return @intFromBool(leak().data != null); }
+    , "start"));
+}
+
 test "fallible record forwarding preserves nominal identity and local borrows" {
     var s = Session.init(gpa);
     defer s.deinit();

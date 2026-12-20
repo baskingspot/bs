@@ -294,6 +294,10 @@ pub const Decl = struct {
             },
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .inferred_error_void => |u| try name.writer.print("!{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.func) }),
+            .explicit_error_void => |set| {
+                try name.writer.print("!e{d}:", .{set.members.len});
+                for (set.members) |member| try name.writer.print("{d}:{s}", .{ member.len, member });
+            },
             .union_arg => |u| {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
                 switch (u.payload) {

@@ -1412,13 +1412,21 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const direct_auto = container.layout == .auto and
             (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));
         const padded = if (direct_auto) p.countType(f.ty) else null;
-        // The status slot of !void is independent of the inferred names.
-        // Leave operations unavailable until the function body supplies them.
+        // A captured !void only needs a status slot. Inferred sets lack
+        // field operations until the function body supplies the names.
         if (context != null and direct_auto and f.type_body.len == 2 and f.default_body == null) {
-            if (generic.captureSlot(p.zir, f.type_body[0])) |slot| inferred: {
-                const arg = context.?.capture(p, slot) catch break :inferred;
-                if (arg != .inferred_error_void) break :inferred;
-                field.* = .{ .name = f.name, .ty = .layout_only, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+            if (generic.captureSlot(p.zir, f.type_body[0])) |slot| status: {
+                const arg = context.?.capture(p, slot) catch break :status;
+                const status_ty: Record.FieldType = switch (arg) {
+                    .inferred_error_void => .error_void_storage,
+                    .explicit_error_void => |set| .{ .error_union = .{
+                        .codes = try set.fieldCodes(arena),
+                        .layout = ErrorSet.layout,
+                        .error_offset = 0,
+                    } },
+                    else => break :status,
+                };
+                field.* = .{ .name = f.name, .ty = status_ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
                 layout.* = ErrorSet.layout;
                 continue;
             }
@@ -1635,7 +1643,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .optional_tag => |backing| try (Payload{ .integer = backing.ty }).optionalLayout(),
             .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
             .optional_storage => |storage| storage.layout,
-            .bare_error, .optional_error, .empty_error_record => ErrorSet.layout,
+            .bare_error, .optional_error, .empty_error_record, .error_void_storage => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice, .sentinel_slice => .{ .size = 16, .alignment = 8 },
@@ -2050,6 +2058,7 @@ pub const Record = struct {
         optional_records: struct { layout: Layout, payload: *const Record, wrapped: bool = false },
         // A copy layout without the factory captures needed for a typed projection.
         record_storage: *const Record,
+        error_void_storage,
         void_value,
         layout_only,
 
@@ -2176,7 +2185,7 @@ pub const Record = struct {
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .tuple_enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
-                .bare_error, .optional_error, .empty_error_record => .word,
+                .bare_error, .optional_error, .empty_error_record, .error_void_storage => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
                 .wide, .extended, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
@@ -5098,6 +5107,7 @@ pub const Argument = union(enum) {
     // element type also need the payload layout resolved by that factory.
     inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
     inferred_error_void: struct { file: *const Files.File, func: Inst.Index },
+    explicit_error_void: ErrorSet,
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
@@ -5208,6 +5218,7 @@ pub const Argument = union(enum) {
 
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
+            .explicit_error_void => |set| b == .explicit_error_void and set.explicit().eql(b.explicit_error_void.explicit()),
             .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
             .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .many_payload => |ptr| b == .many_payload and switch (ptr) {
@@ -5330,6 +5341,11 @@ pub const Argument = union(enum) {
                 arg.captured_enum.member = try arena.dupe(u8, arg.captured_enum.member);
             }
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
+            if (arg.* == .explicit_error_void) {
+                const members = try arena.dupe([]const u8, arg.explicit_error_void.members);
+                for (members) |*member| member.* = try arena.dupe(u8, member.*);
+                arg.explicit_error_void.members = members;
+            }
             if (arg.* == .union_arg) {
                 arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
                 if (arg.union_arg.payload == .string) {
@@ -6592,7 +6608,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .record_pointer_type, .inferred_error_void => error.UnsupportedSignature,
+            .record_pointer_type, .inferred_error_void, .explicit_error_void => error.UnsupportedSignature,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             .many_payload => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
@@ -8354,7 +8370,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void => false,
+            .vector_array_arg, .enum_table, .captured_enum, .record_slice, .record_pointer_type, .many_payload, .tuple_layout, .inferred_error_void, .explicit_error_void => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .type_address, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
