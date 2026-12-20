@@ -10099,6 +10099,31 @@ test "a generic receiver binds returned methods to its captured key and @This()"
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a returned method checks its captured array parameter against the prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Context(comptime K: type) type {
+        \\    return struct { pub const read = make(K, @This()); };
+        \\}
+        \\fn make(comptime K: type, comptime C: type) fn(C, K) u8 {
+        \\    return struct { fn read(_: C, key:
+    ;
+    const suffix =
+        \\) u8 { return @intCast(key[1]); } }.read;
+        \\}
+        \\fn apply(ctx: anytype, key: anytype) u8 { return ctx.read(key); }
+        \\export fn start() u8 {
+        \\    const ctx = Context([3]u8){};
+        \\    const key = [3]u8{ 1, 42, 5 };
+        \\    return apply(ctx, key);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " K" ++ suffix, "start", 42);
+    inline for (.{ " [2]u8", " [3]i8", " *const [3]u8" }) |ty|
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+}
+
 test "returned methods keep factory, file and captured type distinct across replay" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const a = @import("a.zig");

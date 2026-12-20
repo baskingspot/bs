@@ -6894,10 +6894,12 @@ pub const Signature = struct {
             }
             if (ty == .parameter) {
                 const arg = sig.instance[ty.parameter];
-                if (arg == .type_arg and arg.type_arg == .single_pointer) {
-                    const expected = try arg.type_arg.single_pointer.address();
+                if (arg == .type_arg and arg.type_arg == .array) {
+                    const expected = arg.type_arg.array;
+                    if (actual.passing[i] != .array_value) return error.TypeMismatch;
                     const got = actual.parameter(i);
-                    if (got.passing != expected.passing or got.alignment != null or !got.elem.same(expected.pointee())) return error.TypeMismatch;
+                    if (got.array_len != expected.ty.len or got.sentinel_bits != expected.sentinel or
+                        !got.elem.same(.{ .scalar = expected.ty.elem })) return error.TypeMismatch;
                     continue;
                 }
             }
