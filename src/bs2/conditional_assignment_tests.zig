@@ -29,6 +29,38 @@ test "a flag written under an error capture guards later iterations" {
     , "start", 2);
 }
 
+test "a labeled arm joins a guarded break and its fallback after shared statements" {
+    const source =
+        \\fn choose(a: u8, b: u8) u8 {
+        \\    var n: u8 = 1;
+        \\    const result = if (a >= 7) yes: {
+        \\        n += 8;
+        \\        if (b > 0) {
+        \\            n += 3;
+        \\            break :yes b == 2;
+        \\        } else { n += 6; }
+        \\        break :yes false;
+        \\    } else no: {
+        \\        n += 18;
+        \\        break :no false;
+        \\    };
+        \\    return if (result) n + 20 else n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(7, 2) != 32 or choose(7, 1) != 12) return 1;
+        \\    if (choose(7, 0) != 15 or choose(6, 2) != 19) return 2;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+    const bad = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", "break :yes false", "break :yes @as(u8, 3)");
+    defer testing.allocator.free(bad);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(bad[0 .. bad.len - 1 :0]));
+}
+
 test "a conditional slice arm runs stores and calls before the break" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

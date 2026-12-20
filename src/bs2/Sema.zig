@@ -8672,6 +8672,12 @@ fn guardedValueBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
     return if (arm.len != 0 and tree.nodeTag(arm[arm.len - 1]) == .@"break") branch_ast else null;
 }
 
+fn trailingValueGuard(tree: Ast, stmts: []const Ast.Node.Index) bool {
+    if (stmts.len <= 2) return false;
+    const branch_ast = guardedValueBreak(tree, stmts[stmts.len - 2 ..]) orelse return false;
+    return branch_ast.payload_token == null and branch_ast.ast.else_expr != .none;
+}
+
 fn singleBreak(tree: Ast, node: Ast.Node.Index) bool {
     var buf: [2]Ast.Node.Index = undefined;
     const arm = tree.blockStatements(&buf, node) orelse &.{node};
@@ -8727,6 +8733,19 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         try dest.finish(s);
         const joined = try value.loadResult(s, inst);
         return joined;
+    }
+    // A guard after a shared prefix can break out of the label or fall
+    // through its else arm to the final break. Run the prefix only once.
+    if (trailingValueGuard(p.tree, statements)) {
+        const n = statements.len - 2;
+        for (body, 0..) |block, pos| {
+            if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != statements[n]) continue;
+            if (valueTarget(p, (try p.conditional(block)).yes) != @backingInt(inst)) break;
+            const scope_base = s.deferred.items.len;
+            defer s.deferred.shrinkRetainingCapacity(scope_base);
+            if (try s.statementsBeforeReturn(statements[0..n], body[0..pos], result, depth + 1, null)) return s.locals.get(inst.toRef());
+            return s.valueBody(inst, statements[n..], body[pos..], result, depth + 1);
+        }
     }
     if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
@@ -96718,7 +96737,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         };
         const loop = p.tree.fullFor(effect) != null or p.tree.fullWhile(effect) != null;
         const discarded_try = p.tree.nodeTag(discardRhs(p.tree, effect) orelse effect) == .@"try";
-        if (binding or discarded_try or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or (arg_type != null and arg_type.? == .boolean))
+        if (binding or discarded_try or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or trailingValueGuard(p.tree, stmts) or (arg_type != null and arg_type.? == .boolean))
             return s.scopedValueBlock(i, all, depth);
         const prefix = stmts[0 .. stmts.len - 2];
         for (prefix) |stmt| {
