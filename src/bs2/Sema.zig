@@ -57354,12 +57354,6 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         }
     }
     if (use == .statement and call.ty.hasErrorPayload()) return s.ignoredPayload(node, call);
-    if (use == .payload and call.ty == .error_record and call.ty.error_record.wrapper == .optional and result != null and result.? == .error_record) {
-        try checkStoredPayload(result.?, s.return_enum, call);
-        try s.copyPresentPayload(s.return_ptr.?, call, .shared);
-        try s.endReturn(call.value);
-        return true;
-    }
     if (use == .payload or use == .nested) try s.bindPayload(inst.toRef(), call);
     return false;
 }
@@ -65427,6 +65421,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (result == .optional_record and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
         const fallible_optional = result == .error_record and result.error_record.wrapper == .optional;
         const optional = result == .optional_record or fallible_optional;
+        if (fallible_optional) if (s.locals.get(ref)) |value| if (value == .optional_union) {
+            const inner = value.optional_union;
+            try checkStoredPayload(result, s.return_enum, inner);
+            try s.copyPresentPayload(s.return_ptr.?, inner, .shared);
+            return s.endReturn(try s.packPayload(inner.value));
+        };
         if (optional and !s.locals.contains(ref)) if (ref.toIndex()) |idx| {
             if (p.tag(idx) == .elem_ptr_load) try s.bindConst(ref, try s.lowerSubscript(idx, depth + 1));
             if (p.tag(idx) == .load) if (s.locals.get(s.recordSource(ref))) |slot| {

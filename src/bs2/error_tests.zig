@@ -53,6 +53,33 @@ test "a nested union method returns its own name as an error payload" {
     , "start", 42);
 }
 
+test "forwarded fallible optional records run the presence branch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\fn make(n: u32) error{Bad}!?Item {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Bad;
+        \\    return Item{ .n = n };
+        \\}
+        \\fn forward(n: u32, out: *u8) !?Item {
+        \\    const item = try make(n);
+        \\    if (item != null) out.* = 42;
+        \\    return item;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    if ((forward(0, &out) catch unreachable) != null) return 2;
+        \\    if (forward(1, &out) != error.Bad) return 3;
+        \\    if (out != 0) return 4;
+        \\    const item = forward(5, &out) catch unreachable;
+        \\    if (item.?.n != 5) return 1;
+        \\    return out;
+        \\}
+    , "start", 42);
+}
+
 test "a captured catch return leaves the destination untouched on error" {
     var s = Session.init(gpa);
     defer s.deinit();
