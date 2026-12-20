@@ -34101,11 +34101,6 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         try s.initCursor(slot, store);
         return null;
     }
-    if (store.rhs == .undef) if (try s.tupleType(operand)) |fields| {
-        const slots = try s.storeFields(fields, &.{}, .tuple);
-        try s.locals.put(s.arena, store.lhs, .{ .tuple_storage = slots });
-        return null;
-    };
     // A struct that undefinedAggregate couldn't lay out has no scalar fallback.
     if (store.rhs == .undef and namespace.structIndex(&p.zir, operand) != null) return error.UnsupportedSignature;
     if (store.rhs == .undef) if (namespace.projection(&p.zir, operand)) |projection| {
@@ -34208,6 +34203,12 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
     } else blk: {
         const local = try s.typeBinding(target);
         if ((local == .factory or local == .struct_type) and store.rhs == .undef) {
+            if (local == .struct_type and local.struct_type == .tuple) {
+                const fields = local.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+                const slots = try s.storeFields(fields, &.{}, .tuple);
+                try s.locals.put(s.arena, store.lhs, .{ .tuple_storage = slots });
+                return null;
+            }
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             const record = if (local == .factory) try s.factoryLayout(local.factory) else try params.runtimeStruct(local.struct_type);
             try s.bindMutableAggregate(store.lhs, .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });

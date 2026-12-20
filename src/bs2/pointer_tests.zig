@@ -15750,6 +15750,16 @@ test "union field addresses and parent pointers follow inactive field layout edi
         \\    return @intCast(@intFromPtr(f) - @intFromPtr(&u));
         \\}
     , "start", 1);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u0, b: void };
+        \\    const u: U = .{ .b = {} };
+        \\    var f: @TypeOf(&u.b) = undefined;
+        \\    f = &u.b;
+        \\    const p: *const U = @alignCast(@fieldParentPtr("b", f));
+        \\    return @intFromBool(p == &u);
+        \\}
+    , "start", 1);
 }
 
 test "captured links keep the original address while both neighbours are rewired" {
