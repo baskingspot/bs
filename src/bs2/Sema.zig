@@ -15310,6 +15310,8 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
             const call = try names.setCall(&p.zir, i);
             const arg = call.argument;
             if (arg.len != 2 or try Program.generic.operand(p.zir, i, arg[1]) != arg[0].toRef()) return null;
+            if (Program.generic.captureSlot(p.zir, arg[0]) != null)
+                break .{ Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], ref) catch return null, decl };
             if (p.tag(arg[0]) != .decl_val) return null;
             const member = try outer.signatureMember(p, arg[0].toRef()) orelse return null;
             const init_ref = try Program.Factory.memberInitializer(p, member) orelse return null;
@@ -15334,6 +15336,12 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
     if (try Program.generic.operand(p.zir, call.inst, body[1]) != body[0].toRef()) return null;
     const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
     const arg = try outer.capture(p, slot);
+    if (arg == .value_arg or arg == .literal or p.tag(call.inst) == .field_call) {
+        const owner = try s.factoryMethodScope(file, outer.*, call.inst);
+        const result = try s.scopedTypeCall(file, owner, alias_decl, call.inst, depth) orelse return null;
+        if (result != .factory) return null;
+        return .{ .file = result.factory.factory_file.?, .factory = result.factory.factory.?.* };
+    }
     if (arg != .type_arg and arg != .inline_enum) return error.TypeMismatch;
     var origin: Files.Origin = .empty;
     const target = try s.files.bindScoped(.factory, s.arena, file, walk.container, .decl(call.name), &walk.reached, &origin);

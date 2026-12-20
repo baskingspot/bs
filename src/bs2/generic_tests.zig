@@ -96,6 +96,36 @@ test "a factory method calls a sibling alias selected by labeled breaks" {
     try tests.checkSource(&s, source ++ "false).read(); }", "start", 40);
 }
 
+test "nested factory constants forward captured integers across imports" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const data = @import("rows.zig");
+        \\fn Table(comptime n: u7) type {
+        \\    return struct {
+        \\        const Entry = data.Row(n);
+        \\        const alignment = Entry.unit;
+        \\    };
+        \\}
+        \\fn Store(comptime n: u7) type {
+        \\    return struct {
+        \\        const Inner = Table(n);
+        \\        const alignment = Inner.alignment;
+        \\        fn size() u32 { return alignment; }
+        \\    };
+        \\}
+        \\export fn start() u32 { return Store(3).size() * 10 + Store(2).size(); }
+    };
+    var rows: Session.Source = .{ .path = "rows.zig", .bytes =
+        \\pub fn Row(comptime count: comptime_int) type { return struct { pub const unit = count * 4; }; }
+    };
+    try tests.checkFiles(&s, &.{ root, rows }, "start", 128);
+    rows.bytes =
+        \\pub fn Row(comptime count: comptime_int) type { return struct { pub const unit = count * 2; }; }
+    ;
+    try tests.checkFiles(&s, &.{ root, rows }, "start", 64);
+}
+
 test "a dependent return type follows a field type parameter across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
