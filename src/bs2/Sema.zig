@@ -91970,7 +91970,10 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .bare_error => |codes| .{ .captured_error = try s.loadFieldError(record.ptr, f.offset, codes) },
         .optional_error => |codes| .{ .optional_error = try s.loadFieldError(record.ptr, f.offset, codes) },
         .anyerror_value, .optional_anyerror => s.loadAnyerror(record.ptr, f.offset, f.ty == .optional_anyerror),
-        .scalar => |ty| s.loadScalarField(record.ptr, f.offset, ty),
+        .scalar => |ty| blk: {
+            if (s.comptime_argument) if (try s.constantFieldLanes(record, f.offset, ty, 1)) |refs| break :blk .typed(ty, refs[0]);
+            break :blk s.loadScalarField(record.ptr, f.offset, ty);
+        },
         .slice_string, .slice, .sentinel_slice => blk: {
             if (optionalSentinelBytes(f.ty)) return s.loadOptionalSentinelBytes(record.ptr, f.offset, record.borrows_local);
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });

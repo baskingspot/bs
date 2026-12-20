@@ -4242,12 +4242,20 @@ test "comptime slice of anonymous tagged unions keeps each payload" {
         \\}
     , "start", 42);
     try tests.checkSource(&s, source ++
-        \\const S = struct { pad: u64 = 8, v: @Vector(3, u8) = .{ 22, 44, 99 } };
+        \\const S = struct { pad: u64 = 8, b: bool = true, v: @Vector(3, u8) = .{ 22, 44, 99 } };
         \\export fn start() u8 {
         \\    const s: S = .{};
-        \\    return read(&.{ .{ .n = 7 }, .{ .text = &@as([3]u8, s.v) } });
+        \\    return read(&.{ .{ .n = @intFromBool(s.b) }, .{ .text = &@as([3]u8, s.v) } });
         \\}
-    , "start", 51);
+    , "start", 45);
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++
+        \\const S = struct { b: bool, v: @Vector(3, u8) = .{ 22, 44, 99 } };
+        \\fn run(b: bool) u8 {
+        \\    const s: S = .{ .b = b };
+        \\    return read(&.{ .{ .n = @intFromBool(s.b) }, .{ .text = "ab" } });
+        \\}
+        \\export fn start() u8 { return run(true); }
+    , "start"));
     try testing.expectError(error.UnsupportedUnionType, s.compile(source ++
         \\fn run(v: @Vector(3, u8)) u8 {
         \\    return read(&.{ .{ .n = 7 }, .{ .text = &@as([3]u8, v) } });
