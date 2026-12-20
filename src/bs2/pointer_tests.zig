@@ -1369,6 +1369,37 @@ test "array pointer diagnostics preserve child notes and check exports after com
     try testing.expect(s.diagnosticAt(4) == null);
 }
 
+test "a method parameter supplies the array type for an addressed splat" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Reader = struct {
+        \\    bias: u8,
+        \\    fn read(self: Reader, out: *u8, bytes: *const [16]u8) void {
+        \\        out.* = self.bias + bytes[0] + bytes[15];
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const reader = Reader{ .bias = 6 };
+        \\    var a: u8 = 1;
+        \\    var b: u8 = 2;
+        \\    reader.read(&a, &@splat(0));
+        \\    reader.read(&b, &@splat(15));
+        \\    return a + b;
+        \\}
+    , "start", 42);
+}
+
+test "an addressed splat checks constness and lane range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn read(p: *";
+    const middle = "[3]u8) u8 { return p[2]; } export fn start() u8 { return read(&@splat(";
+    const tail = ")); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ middle ++ "0" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "const " ++ middle ++ "256" ++ tail, "start"));
+}
+
 test "a sentinel splat preserves its endpoint through a slice and can shed it through an array pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

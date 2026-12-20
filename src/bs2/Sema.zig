@@ -80898,6 +80898,20 @@ const CallOperand = struct {
         return (try s.coerceTuple(fields, input)).tuple.values;
     }
 
+    fn addressedSplat(op: *const CallOperand, s: *Sema, ty: Program.Parameter, depth: u32) !?Sequence {
+        if (!ty.passing.isArray()) return null;
+        const p = &s.file.program;
+        if (p.tag(op.ref.toIndex() orelse return null) != .ref or s.locals.contains(op.ref)) return null;
+        const base = referenceBase(p, op.ref);
+        const i = base.toIndex() orelse return null;
+        if (p.tag(i) != .splat or s.locals.contains(base)) return null;
+        const elem = p.storeOperands(i).lhs.toIndex() orelse return null;
+        if (p.tag(elem) != .elem_type or p.data(elem).un_node.operand != op.call.toRef()) return null;
+        // The parameter still has the extent here; the slice descriptor loses it.
+        const array = try s.arraySource(op.call, base, ty.elem, ty.array_len, ty.sentinel_bits, depth);
+        return arrayAddress(array).sequence;
+    }
+
     fn vectorInput(op: *const CallOperand, s: *Sema, ty: Program.Vector, depth: u32) !Local {
         if (op.value) |value| return value.*;
         const p = &s.file.program;
@@ -81951,6 +81965,8 @@ const CallArguments = struct {
                 try s.coerceSequence(arg, if (v.* == .sequence) v.sequence else return error.TypeMismatch, target)
             else if (ty.passing == .array_value)
                 try s.arraySource(op.call, arg, ty.elem, ty.array_len, ty.sentinel_bits, depth + 1)
+            else if (try op.addressedSplat(s, ty, depth + 1)) |source|
+                try s.coerceSequence(arg, source, target)
             else
                 s.sequenceAs(arg, target, depth + 1) catch |err| {
                     if (err == error.TypeMismatch and ty.passing.isSlice() and s.diagnostic == null) {
