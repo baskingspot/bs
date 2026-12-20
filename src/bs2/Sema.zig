@@ -5333,24 +5333,36 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
     unreachable;
 }
 
+fn constantFactoryRecord(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?*const Program.Record {
+    const p = &file.program;
+    const alias = p.decls.get(try p.declName(ref)) orelse return null;
+    if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return null;
+    const body = alias.value_body orelse return null;
+    const call = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(call) != .field_call and p.tag(call) != .call) return null;
+    try p.checkDecl(alias);
+    const record = try PointerLayout.directFactoryRecord(s, file, body, call, reached);
+    return record;
+}
+
 pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Comptime.Initializer, outputs: *Comptime.Outputs) !ir.Function {
     const p = &s.file.program;
     const expected = initializer.ty;
     s.outer = if (initializer.local) parent else null;
     s.baseline = if (initializer.local) parent.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
-    if (initializer.factory_receiver) |receiver| {
+    const factory_receiver = initializer.factory_receiver orelse receiver: {
+        if (initializer.local or expected == null or expected.?.factory == null or p.tag(value) != .field_call) break :receiver null;
+        const annotation = try p.scalarBody(s.caller.decl.type_body orelse break :receiver null);
+        const obj = p.zir.extraData(Inst.FieldCall, p.data(value).pl_node.payload_index).data.obj_ptr;
+        if (!std.mem.eql(u8, p.declName(annotation) catch break :receiver null, p.declName(obj) catch break :receiver null)) break :receiver null;
+        break :receiver obj;
+    };
+    if (factory_receiver) |receiver| {
         // The alias names a type, not a value returned by a constructor.
         // Rebind its captures here, in the constant's own evaluation graph.
-        const name = try p.declName(receiver);
-        const alias = p.decls.get(name) orelse return error.UnknownNamespace;
-        try p.checkDecl(alias);
-        if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
-        const body = alias.value_body orelse return error.UnsupportedSignature;
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        const call = (try p.result(body)).toIndex() orelse return error.TypeMismatch;
-        if (p.tag(call) != .field_call and p.tag(call) != .call) return error.TypeMismatch;
-        const record = try PointerLayout.directFactoryRecord(s, s.file, body, call, &reached);
+        const record = try s.constantFactoryRecord(s.file, receiver, &reached) orelse return error.TypeMismatch;
         try s.visit(reached.items);
         if (!expected.?.sameType(record)) return error.TypeMismatch;
         const scope = try s.constantMethodScope(record);
@@ -16260,7 +16272,12 @@ fn readRecordConstant(s: *Sema, initial: Files.ScalarDecl, original: *ScalarWalk
         break :blk Files.Decl{ .file = bound.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
     };
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
-    const record = try params.nestedRecord(type_ref) orelse try params.fileRecord(type_ref, .value) orelse {
+    const record = try params.nestedRecord(type_ref) orelse try params.fileRecord(type_ref, .value) orelse factory: {
+        if (bound.index == null or decl.type_body == null or p.tag(ty) != .decl_val) break :factory null;
+        const initializer = (try p.result(decl.value_body orelse return null)).toIndex() orelse break :factory null;
+        if (p.tag(initializer) != .field_call) break :factory null;
+        break :factory try s.constantFactoryRecord(bound.file, type_ref, &walk.reached);
+    } orelse {
         if (bound.field != null or symbol != null) return null;
         const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
         if (p.tag(i) != .bitcast and p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty_result and p.tag(i) != .struct_init_empty) return null;
@@ -45412,14 +45429,26 @@ fn unionSwitchInto(s: *Sema, slot: UnionSlot, i: Inst.Index, depth: u32, input: 
     if (sw.select(s.knownInt(key))) |selected| return s.unionSwitchArm(slot, key, sw, selected);
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    const jumps = try s.arena.alloc(struct { split: ir.Ref, yes: ir.Ref }, sw.cases.len);
-    for (sw.cases, jumps) |case, *jump| {
+    // A trapping default has no value to merge. Guard the last live arm
+    // instead, so only paths that initialized the slot reach the join.
+    const trap = switch_cases.directExit(s.file.program.zir, sw.fallback.body, .@"unreachable");
+    if (trap != null and sw.cases.len == 0) return error.UnsupportedUnionValue;
+    const cases = if (trap != null) sw.cases[0 .. sw.cases.len - 1] else sw.cases;
+    const jumps = try s.arena.alloc(struct { split: ir.Ref, yes: ir.Ref }, cases.len);
+    for (cases, jumps) |case, *jump| {
         const split = try s.switchBranch(key.value, case.ranges);
         try s.unionSwitchArm(slot, key, sw, case.arm);
         jump.* = .{ .split = split, .yes = try s.endArm(slot.ptr) };
         try s.beginElse(split);
     }
-    try s.unionSwitchArm(slot, key, sw, sw.fallback);
+    if (trap) |exit| {
+        const last = sw.cases[cases.len];
+        const split = try s.switchBranch(key.value, last.ranges);
+        s.invertBranch(split);
+        try s.blockFailure(exit);
+        try s.afterGuard(split);
+        try s.unionSwitchArm(slot, key, sw, last.arm);
+    } else try s.unionSwitchArm(slot, key, sw, sw.fallback);
     var it = std.mem.reverseIterator(jumps);
     while (it.next()) |jump| _ = try s.merge(jump.split, jump.yes, try s.endArm(slot.ptr), .qword);
 }
@@ -54277,7 +54306,7 @@ const PointerLayout = struct {
             }
             return integerLayout(s, e.tag);
         }
-        if (def.ref.toIndex() != null) return error.UnsupportedSignature;
+        if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) != .int_type) return error.UnsupportedSignature;
         return storage(s, def.file, null, def.ref, field, depth, reached);
     }
 
@@ -64482,6 +64511,10 @@ const SwitchDestination = struct {
                     const inner = p.blockBody(i);
                     if (!singleBreak(p.tree, node) or try p.breakTarget(inner[inner.len - 1]) != i) return error.UnsupportedBody;
                     rhs = try p.result(inner);
+                };
+                if (rhs.toIndex()) |idx| if (p.tag(idx) == .switch_block) {
+                    const input = try s.infer(p.zir.getSwitchBlock(idx).main_operand, depth + 1, null);
+                    return s.unionSwitchInto(d.slot.tagged, idx, depth + 1, input);
                 };
                 break :val try s.unionFromTag(d.slot.tagged.ty, .{ .enum_literal = try literalName(p, rhs) }, depth, null);
             },
@@ -83330,9 +83363,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         const operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
         const value = try child.infer(operand, 0, null);
-        if (value == .union_slot and (ty.kind == .@"extern" or result_type == .named)) {
+        const copy_slot = result_type == .named or ty.kind == .tagged;
+        if (value == .union_slot and (ty.kind == .@"extern" or copy_slot)) {
             if (value.union_slot.ty != ty) return error.TypeMismatch;
-            if (result_type == .named and value.union_slot.borrows_local) return error.UnsupportedBody;
+            if (copy_slot and value.union_slot.borrows_local) return error.UnsupportedBody;
             return .{ .union_slot = (try child.unionCopy(value.union_slot)).union_slot };
         }
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;

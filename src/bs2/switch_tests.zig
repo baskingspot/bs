@@ -28,6 +28,40 @@ test "switch on a reflected error union payload type" {
     , "start", 42);
 }
 
+test "nested switch selects a void tag alongside a record payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Outer = struct { key: struct {
+        \\    a: enum(u8) { zero, _ },
+        \\    b: enum(u8) { zero, one, _ },
+        \\    pub const Value = union(enum) { none, ready, pair: Pair };
+        \\    pub const Pair = struct { a: u8, b: u8 };
+        \\    pub fn pick(k: @This()) Value {
+        \\        return switch (k.a) {
+        \\            .zero => switch (k.b) {
+        \\                .zero => .none,
+        \\                .one => .ready,
+        \\                _ => unreachable,
+        \\            },
+        \\            _ => .{ .pair = .{ .a = @backingInt(k.a), .b = @backingInt(k.b) } },
+        \\        };
+        \\    }
+        \\    pub fn get(k: @This()) u8 {
+        \\        return switch (k.pick()) { .none => 1, .ready => 2, .pair => |p| p.a + p.b };
+        \\    }
+        \\} };
+        \\fn pick(a: u8, b: u8) u8 {
+        \\    const v: Outer = .{ .key = .{ .a = @fromBackingInt(a), .b = @fromBackingInt(b) } };
+        \\    return v.key.get();
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(0, 0) != 1 or pick(0, 1) != 2) return 0;
+        \\    return pick(11, 31);
+        \\}
+    , "start", 42);
+}
+
 test "runtime switch selects sentinel arrays for a returned record field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

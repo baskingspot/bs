@@ -6,6 +6,30 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a typed constant calls a constructor on a factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Pair = lib.Make(2, 3);
+        \\const initial: Pair = Pair.init(7);
+        \\export fn start() u8 {
+        \\    const p = initial;
+        \\    return p.a + p.b;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Make(comptime x: usize, comptime y: usize) type {
+        \\    return struct {
+        \\        a: u8, b: u8,
+        \\        pub fn init(n: u8) @This() { return .{ .a = n * x, .b = n * (y + 1) }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "pointer capture of an optional factory field on a global" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

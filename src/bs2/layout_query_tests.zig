@@ -5,6 +5,19 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union payload record uses its narrow integer alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Index = u6;
+        \\const Path = struct { prefix: Index, bytes: []const u8 };
+        \\const Choice = union(enum) { empty, path: Path };
+        \\const Options = struct { choice: Choice, code: u8 };
+        \\fn read(o: Options) u8 { return if (o.choice == .empty) o.code else 0; }
+        \\export fn start() u8 { return read(.{ .choice = .empty, .code = 42 }); }
+    , "start", 42);
+}
+
 test "extern aggregate arrays resolve named elements in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
