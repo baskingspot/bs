@@ -929,6 +929,13 @@ const UnionValue = struct {
     runtime_parameter: bool = false,
     local_snapshot: ?ir.Ref = null,
 
+    fn destination(v: UnionValue, s: *Sema, tagged: *const Program.Record.Tagged, ptr: ir.Ref) !UnionSlot {
+        if (!tagged.declaredBy(v.ty.file.path, v.ty.owner)) return error.TypeMismatch;
+        const slot = try s.unionSlot(v.ty, ptr);
+        if (!std.meta.eql(slot.storage.layout, tagged.layout) or slot.storage.tag_offset != tagged.tag_offset or slot.storage.payload_offset != tagged.payloadOffset()) return error.UnsupportedUnionLayout;
+        return slot;
+    }
+
     fn borrow(v: *UnionValue, s: *Sema, writable: bool) anyerror!void {
         if (v.ty.comptime_payload or v.payload.* == .type_value or v.payload.* == .function or v.payload.* == .union_slice) return;
         // Keep the local borrow on the payload instead of erasing it in storage.
@@ -37155,14 +37162,12 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         // snapshot precedes the store, so clearing padding cannot erase it.
         if (value == .union_value and value.union_value.payload.* == .record) {
             const u = value.union_value;
-            if (!tagged.declaredBy(u.ty.file.path, u.ty.owner)) return error.TypeMismatch;
+            const slot = try u.destination(s, tagged, try s.fieldPtr(ptr, offset));
             if (p.tag(i) != .param or u.address != null) return error.UnsupportedUnionType;
             const src = u.payload.record;
             const member = try s.variantType(tagged, u.active);
             if (member != .record or src.ty.inst != member.record.inst or !src.ty.same(member.record)) return error.TypeMismatch;
             if (src.borrows_local and !tagged.has_slice) return error.UnsupportedUnionType;
-            const slot = try s.unionSlot(u.ty, try s.fieldPtr(ptr, offset));
-            if (!std.meta.eql(slot.storage.layout, tagged.layout) or slot.storage.tag_offset != tagged.tag_offset or slot.storage.payload_offset != tagged.payloadOffset()) return error.UnsupportedUnionLayout;
             try s.clearVariant(slot.ptr, 0, tagged.layout);
             try s.copyRecordFields(try s.fieldPtr(slot.ptr, slot.storage.payload_offset), src);
             try s.storeUnionTag(slot, u.active);
@@ -46598,9 +46603,16 @@ fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
 }
 
 fn storeCapturedUnion(s: *Sema, ptr: ir.Ref, tagged: *const Program.Record.Tagged, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
-    if (tagged.mayBorrowPointer()) return error.UnsupportedBody;
-    if (try s.initVariant(ptr, 0, tagged, rhs, stores, 0, null)) return error.UnsupportedBody;
-    if (tagged.has_slice) s.retention.stores_descriptor = true;
+    if (tagged.mayBorrowPointer()) {
+        // Expansion already checked and copied the active record. Only its
+        // borrows can escape, even when other alternatives contain pointers.
+        const value = s.locals.get(rhs) orelse return error.UnsupportedBody;
+        if (value != .union_value or tagged.factory != null or tagged.captured) return error.UnsupportedBody;
+        const u = value.union_value;
+        if (!u.runtime_parameter or u.address != null or u.payload.* != .record or u.payload.record.borrows_local) return error.UnsupportedBody;
+        try s.storeUnion(try u.destination(s, tagged, ptr), value);
+    } else if (try s.initVariant(ptr, 0, tagged, rhs, stores, 0, null)) return error.UnsupportedBody;
+    if (tagged.has_slice or tagged.mayBorrowPointer()) s.retention.stores_descriptor = true;
 }
 
 fn assignMemory(s: *Sema, store: Inst.Bin) !void {
