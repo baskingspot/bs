@@ -5,6 +5,21 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous type arguments keep methods and captures distinct" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn apply(comptime f: fn (u8) u8, n: u8) u8 { return f(n); }
+        \\fn invoke(n: u8, S: type) u8 { return apply(S.run, n); }
+        \\export fn start() u8 {
+        \\    const offset: u8 = 4 + 5;
+        \\    const a = invoke(3, struct { fn run(n: u8) u8 { return n + offset; } });
+        \\    const factor: u8 = 6;
+        \\    return a + invoke(5, struct { fn run(n: u8) u8 { return n * factor; } });
+        \\}
+    , "start", 42);
+}
+
 test "nested value methods call a helper in their declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

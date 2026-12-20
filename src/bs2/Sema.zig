@@ -39918,9 +39918,13 @@ fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
     return s.containerMethodScope(ty.key.file.path, ty.key.index);
 }
 
+fn typeMethodScope(s: *Sema, ty: Program.Argument.RecordType) !CallScope {
+    if (ty.record.fileOwned() or ty.record.factory != null) return s.constantMethodScope(ty.record);
+    return s.argumentMethodScope(s.files.by_path.get(ty.record.file).?, ty);
+}
+
 fn argumentMethodScope(s: *Sema, file: *const Files.File, ty: Program.Argument.RecordType) !CallScope {
     const decl = file.program.zir.getStructDecl(ty.record.inst);
-    assert(decl.captures.len == 0);
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = .{
         .source = file.program.tree.getNodeSource(decl.src_node),
@@ -52260,7 +52264,7 @@ const PointerLayout = struct {
                 }
                 if (p.tag(call) != .field_call) break :factory_alias;
                 try p.checkDecl(alias);
-                return try specializedLayout(s, file, scope, body, call, .{ .sibling = output }, reached) orelse error.UnsupportedSignature;
+                return try specializedLayout(s, file, scope, alias.src_node, body, call, .{ .sibling = output }, reached) orelse error.UnsupportedSignature;
             }
             // A conditional container needs memberType to select its owner
             // and record the reads that can change the selected arm.
@@ -52366,7 +52370,7 @@ const PointerLayout = struct {
                 if (p.tag(call) != .field_call) break :alias;
                 try p.checkDecl(decl);
                 var record: *const Program.Record = undefined;
-                _ = try specializedLayout(s, file, null, body, call, .{ .member = .{ .name = path.fields[0], .record = &record } }, reached) orelse return error.UnsupportedSignature;
+                _ = try specializedLayout(s, file, null, decl.src_node, body, call, .{ .member = .{ .name = path.fields[0], .record = &record } }, reached) orelse return error.UnsupportedSignature;
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
@@ -52389,7 +52393,7 @@ const PointerLayout = struct {
                 if (field) |f| f.value = .{ .record = record };
                 return record.layout;
             }
-            if (argc > 2) return try specializedLayout(s, file, null, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
+            if (argc > 2) return try specializedLayout(s, file, null, decl.src_node, body, call, .{ .direct = field }, reached) orelse error.UnsupportedSignature;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const record = try factoryCallRecord(s, s.evaluation.symbols, file, null, call, reached);
             if (field) |f| f.factory_alias = record;
@@ -52410,7 +52414,7 @@ const PointerLayout = struct {
                 {
                     try source.checkDecl(bound.decl);
                     const alias_scope: ?names.Container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
-                    if (try specializedLayout(s, bound.file, alias_scope, body, body[body.len - 2], .{ .direct = dest }, reached)) |layout| return layout;
+                    if (try specializedLayout(s, bound.file, alias_scope, bound.decl.src_node, body, body[body.len - 2], .{ .direct = dest }, reached)) |layout| return layout;
                 }
             };
             return try reflectedTag(s, bound, false, field) orelse return err;
@@ -53256,7 +53260,7 @@ const PointerLayout = struct {
             .sibling => .{ .sibling = &alias },
             .member => |name| .{ .member = .{ .name = name, .record = &record } },
         };
-        _ = try specializedLayout(s, bound.file, enclosing, body, call, output, &reached) orelse {
+        _ = try specializedLayout(s, bound.file, enclosing, decl.src_node, body, call, output, &reached) orelse {
             if (enclosing != null or mode == .member) return null;
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
             const forwarded_record = try s.forwardedFactoryRecord(bound.file, call, &reached) orelse return null;
@@ -53269,7 +53273,7 @@ const PointerLayout = struct {
 
     const ForwardedType = struct { param: Inst.Ref, value: Program.Argument };
 
-    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
+    fn mixedArguments(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, call: Program.generic.Call, target: Files.Decl, forwarded_type: ?ForwardedType, outer: ?*const Program.Factory, reached: *std.ArrayList(Files.Namespace)) ![]const Program.Argument {
         const p = &file.program;
         const callee = &target.file.program;
         var site: Program.generic.Site = .declaration;
@@ -53285,7 +53289,7 @@ const PointerLayout = struct {
                 const ty = try callee.typeValue(param.ty.ref).scalar();
                 if (ty != .boolean and (ty != .integer or ty.integer.bits() > 64)) return error.UnsupportedSignature;
                 var walk: ScalarWalk = if (outer) |f| .specialization(file, f) else .{ .container = scope };
-                const value = try s.scalarExpr(file, try p.scalarResult(argument, ref), &walk, 0, .root);
+                const value = try s.scalarExpr(file, try p.scalarResult(argument, ref), &walk, 0, baseline);
                 try reached.appendSlice(s.arena, walk.reached.items);
                 arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = try s.scalarBits(value, ty) } } };
                 continue;
@@ -53352,7 +53356,7 @@ const PointerLayout = struct {
         const target = try s.files.bind(.factory, s.arena, wrapper.file, path, reached, &origin);
         // Only the forwarded type belongs to the caller. Resolve the fixed
         // arguments in the wrapper, and the fields in the returned struct.
-        const args = try mixedArguments(s, wrapper.file, null, inner, target.file.declaration(target.index), .{
+        const args = try mixedArguments(s, wrapper.file, null, wrapper.decl.src_node, inner, target.file.declaration(target.index), .{
             .param = info.param_body[0].toRef(),
             .value = arg,
         }, null, reached);
@@ -53402,7 +53406,7 @@ const PointerLayout = struct {
         member: struct { name: []const u8, record: **const Program.Record },
     };
 
-    fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn specializedLayout(s: *Sema, file: *const Files.File, scope: ?names.Container, baseline: Ast.Node.Index, body: []const Inst.Index, i: Inst.Index, output: Destination, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const destination = if (output == .direct) output.direct else null;
         const p = &file.program;
         const c = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
@@ -53445,7 +53449,7 @@ const PointerLayout = struct {
         if (element != null or c.data.flags.args_len > 2) {
             const instance = if (element) |arg| try typeInstance(s, target.file, target.index, &.{arg}) else mixed: {
                 const call: Program.generic.Call = .{ .name = name, .inst = i, .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
-                break :mixed try mixedArguments(s, file, scope, call, target.file.declaration(target.index), null, null, reached);
+                break :mixed try mixedArguments(s, file, scope, baseline, call, target.file.declaration(target.index), null, null, reached);
             };
             var factory = if (element == null) blk: {
                 const mark = s.values.items.len;
@@ -54060,7 +54064,7 @@ const PointerLayout = struct {
                 if (access.lhs != base.toRef() or p.data(base).un_tok.operand != call.toRef()) break :projection null;
                 const name = p.zir.nullTerminatedString(access.field_name_start);
                 var record: *const Program.Record = undefined;
-                _ = try specializedLayout(s, file, walk.container, body, call, .{ .member = .{ .name = name, .record = &record } }, &reached) orelse return error.UnsupportedSignature;
+                _ = try specializedLayout(s, file, walk.container, decl.fields_baseline_src_node, body, call, .{ .member = .{ .name = name, .record = &record } }, &reached) orelse return error.UnsupportedSignature;
                 break :projection record;
             } else null;
             const integer = if (factory != null and order == .auto and (tag == .decl_val or tag == .field_ptr_load)) try factoryInteger(q, f.ty, depth) else null;
@@ -54072,7 +54076,7 @@ const PointerLayout = struct {
                 layout.* = record.layout;
             } else if (tag == .field_call or tag == .call) {
                 const specialized = if (order != .auto) null else if (tag == .field_call)
-                    try specializedLayout(s, file, walk.container, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
+                    try specializedLayout(s, file, walk.container, decl.fields_baseline_src_node, f.type_body, f.ty.toIndex().?, .{ .direct = field }, &reached)
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
@@ -54764,7 +54768,7 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     try reached.appendSlice(s.arena, probe.items);
     try p.checkDecl(decl);
     const outer = if (enclosing != null and enclosing.?.owner == container.owner) enclosing else null;
-    const args = try PointerLayout.mixedArguments(s, source, container, call, wrapper, null, outer, reached);
+    const args = try PointerLayout.mixedArguments(s, source, container, decl.src_node, call, wrapper, null, outer, reached);
     if (try callee.returnedStruct(target.index, args)) |factory| {
         const scope = try s.factoryAliasScope(target.file, factory);
         return scope;
@@ -69292,12 +69296,11 @@ fn armAlias(s: *Sema, file: *const Files.File, scope: Program.Enclosing, decl: P
     return value;
 }
 
-fn localRecordArgument(s: *Sema, owner: Inst.Index, ordinal: usize) !Program.Argument {
-    const scope = try s.localScope(ordinal);
+fn localRecordArgument(s: *Sema, scope: Program.Enclosing) !Program.Argument {
     const record = if (scope.factory != null)
         try s.factoryLayout(&scope)
     else
-        try s.bodyRecord(owner) orelse return error.UnsupportedSignature;
+        try s.bodyRecord(scope.owner) orelse return error.UnsupportedSignature;
     return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
 }
 
@@ -69353,16 +69356,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         const decl = p.zir.getStructDecl(owner);
         // Empty records have no packed fields and use zeroStorage like other records.
         if (decl.layout == .@"packed" and decl.field_names.len != 0) return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
-        const ordinal = s.localOrdinal(owner) catch {
+        const scope = if (s.localOrdinal(owner)) |ordinal| try s.localScope(ordinal) else |_| blk: {
             // An anonymous argument has no binding ordinal. Keep it out of
             // the namespace list so later bindings replay at the same slots.
-            if (decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
-            return .{ .record_type = .{
-                .record = try s.bodyRecord(owner) orelse return error.UnsupportedSignature,
-                .symbol = try s.anonymousSymbol(decl.src_node),
-            } };
+            break :blk try s.localContainerScope(owner, try s.anonymousSymbol(decl.src_node), decl.captures);
         };
-        return s.localRecordArgument(owner, ordinal);
+        return s.localRecordArgument(scope);
     }
     if (namespace.projection(&p.zir, ref)) |field| {
         const scope = try s.localScope(try s.localOrdinal(field.owner));
@@ -72288,6 +72287,14 @@ fn externFunction(s: *Sema, bound: Files.Decl) !FunctionPointer {
 
 fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argument.Callback {
     const p = &s.file.program;
+    if (arg.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (s.locals.get(referenceBase(p, field.lhs))) |obj| if (obj == .record_type) {
+            const scope = try s.typeMethodScope(obj.record_type);
+            const method = try s.nominalMethod(scope, p.zir.nullTerminatedString(field.field_name_start));
+            return s.callbackKey(method.function);
+        };
+    };
     if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) or p.tag(i) == .field_ptr_named_load or
         (p.tag(i) == .field_ptr_load and s.namespaceOwner(p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs) != null))
     {
@@ -76387,21 +76394,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (obj == .record_type or obj == .type_address) {
                 const ty = if (obj == .record_type) obj.record_type else obj.type_address;
-                const record = ty.record;
-                if (record.fileOwned() or record.factory != null) {
-                    scope = try s.constantMethodScope(record);
-                } else {
-                    const file = s.files.by_path.get(record.file).?;
-                    const e = try s.symbols.create(Program.Enclosing);
-                    e.* = .{
-                        .source = file.program.tree.getNodeSource(file.program.zir.getStructDecl(record.inst).src_node),
-                        .prefix = ty.symbol,
-                        .owner = record.inst,
-                        .factory = null,
-                        .factory_file = file,
-                    };
-                    scope = .{ .factory = e };
-                }
+                scope = try s.typeMethodScope(ty);
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
@@ -76984,7 +76977,7 @@ const ArgumentBinding = struct {
                 // Reflection can use a declaration alone, but a runtime result
                 // needs the local record's layout even with comptime fields.
                 if (t.file == s.file and t.schema().layout == .auto and t.schema().field_comptime_bits != null and !comptimeField(p, t.inst.toRef()))
-                    if (s.localOrdinal(t.inst)) |ordinal| break :blk try s.localRecordArgument(t.inst, ordinal) else |_| {};
+                    if (s.localOrdinal(t.inst)) |ordinal| break :blk try s.localRecordArgument(try s.localScope(ordinal)) else |_| {};
                 // A reflected declaration has no symbol of its own. Reuse the
                 // destination's specialization only for that exact declaration.
                 const record = call_context.record orelse break :blk ty;

@@ -2377,6 +2377,10 @@ test "mixed factory fields check imported scalar arguments before computing layo
         .{ .path = "lib.zig", .bytes = lib ++ " 80;" },
     };
     try tests.checkFiles(&s, &files, "start", 42);
+    const field = comptime std.mem.find(u8, root, "table: Index").?;
+    files[0].bytes = root[0..field] ++ "table: lib.Table(Key, void, struct {}, lib.limit)" ++ root[field + "table: Index".len ..];
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root;
     files[1].bytes = lib ++ " true;";
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     files[1].bytes = lib ++ " 256;";

@@ -1451,7 +1451,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;
         if (item != .instruction or namespace.ownerIndex(&p.zir, item.instruction.toRef()) == null) break false;
     } else true;
-    const captures = context != null or local_decl or local_types or (@TypeOf(resolver) != @TypeOf(null) and query_fields and resolver.sema.query_depth != 0);
+    // In a fieldless namespace only the methods can demand captures.
+    const captures = context != null or local_decl or local_types or (@TypeOf(resolver) != @TypeOf(null) and query_fields and (count == 0 or resolver.sema.query_depth != 0));
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), captures) catch return null;
     if (container.layout == .@"packed" and context == null and count != 0) {
         var carrier = false;
