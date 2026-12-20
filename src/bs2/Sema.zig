@@ -56334,6 +56334,11 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     const p = &s.file.program;
     const last = body[body.len - 1];
     if (p.tag(last) == .compile_error) return s.endCompileError(last);
+    if (p.tag(last) == .panic) {
+        // returnExpr already saved the catch arm's error trace.
+        const arm = if (p.tag(body[0]) == .save_err_ret_index) body[1..] else body;
+        if (directTrap(p, arm)) return s.endPanic(last);
+    }
     if (switch_cases.directExit(p.zir, body, .@"unreachable")) |exit| return s.blockFailure(exit);
     if (s.evaluation.depth != 0) {
         if (switch_cases.directExit(p.zir, body, .trap)) |exit| return s.blockFailure(exit);
@@ -56724,6 +56729,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
                 }
                 if (try s.lowerTry(node, i, result, .payload)) return;
+            } else if ((result == .slice or result == .optional_slice) and error_flow.isCall(p.tag(i)) and !s.comptime_argument) {
+                // An expanded noreturn call has closed this block. There is
+                // no descriptor to coerce or copy into the result slot.
+                const returned = try s.callResult(i, depth, .{});
+                if (returned == .terminated) return;
+                try s.bindConst(ref, try s.callLocal(i, .{}, returned));
             } else if (result.hasErrorPayload() and (error_flow.isCall(p.tag(i)) or p.tag(i) == .block_comptime)) {
                 const returned = if (p.tag(i) == .block_comptime) try s.comptimeResult(i) else try s.callResult(i, depth, .{
                     .payload = s.return_ptr,
@@ -61220,7 +61231,11 @@ fn wideResult(s: *Sema, call: Emitted) !Local {
 
 fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) anyerror!Local {
     if (s.comptime_argument) return s.comptimeValue(i);
-    const result = try s.callResult(i, depth, context);
+    return s.callLocal(i, context, try s.callResult(i, depth, context));
+}
+
+fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) !Local {
+    if (result == .terminated) return error.UnsupportedBody;
     if (result == .descriptor_symbol) return .{ .descriptor_symbol = result.descriptor_symbol };
     if (result == .packed_value) return .{ .packed_value = result.packed_value };
     if (result == .null_value) return .null_value;

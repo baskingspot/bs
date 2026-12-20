@@ -7823,6 +7823,33 @@ test "fallible pointer table edits preserve optional entries, constness and sent
     , "start", 42);
 }
 
+test "a slice return panics only on the failing catch arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read(ok: bool) error{Bad}![]const u8 { if (!ok) return error.Bad; return "*"; }
+        \\fn text(ok: bool) []const u8 { return read(ok) catch @panic("missing"); }
+        \\export fn start() u8 { return text(enabled)[0]; }
+    ;
+    try tests.checkSource(&s, "const enabled = true;" ++ body, "start", 42);
+    try tests.checkSource(&s, "const enabled = false;" ++ body, "start", error.ReachedUnreachable);
+}
+
+test "a noreturn expansion ends an optional slice return without a payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\inline fn stop() noreturn { @panic("bad"); }
+        \\fn text(ok: bool) ?[]const u8 {
+        \\    if (ok) return "*";
+        \\    return stop();
+        \\}
+        \\export fn start() u8 { return text(enabled).?[0]; }
+    ;
+    try tests.checkSource(&s, "const enabled = true;" ++ body, "start", 42);
+    try tests.checkSource(&s, "const enabled = false;" ++ body, "start", error.ReachedUnreachable);
+}
+
 test "fallible slice replay checks both the payload and the declared errors" {
     var s = Session.init(gpa);
     defer s.deinit();
