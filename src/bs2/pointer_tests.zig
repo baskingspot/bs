@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "for break returns a writable element pointer or exits on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(a: *[2]u8) ?usize {
+        \\    var i: usize = 0;
+        \\    const p = for (a) |*v| {
+        \\        if (v.* != 0) break v;
+        \\        i += 1;
+        \\    } else return null;
+        \\    p.* = 0;
+        \\    return i;
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_]u8{ 0, 9 };
+        \\    const i = take(&a) orelse return 3;
+        \\    if (take(&a) != null) return 4;
+        \\    return i;
+        \\}
+    , "start", 1);
+}
+
 test "pointer captures update both words of wide array elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -50458,14 +50458,14 @@ const LoopValue = struct {
             return capture.ref;
         }
         if (v.optional_errors != null) return error.TypeMismatch;
-        if ((local == .incomplete_pointer or local == .optional_single) and v.allow_descriptor) {
+        if ((local == .pointer or local == .incomplete_pointer or local == .optional_single) and v.allow_descriptor) {
             if (local == .incomplete_pointer) {
                 const ptr = local.incomplete_pointer;
                 if (ptr.optional or ptr.captured != null) return error.UnsupportedExpression;
                 if (ptr.union_slot != null and v.outer != null) return error.UnsupportedExpression;
                 if (v.address != null and v.union_slot != ptr.union_slot) return error.UnsupportedExpression;
                 v.union_slot = ptr.union_slot;
-            } else if (v.outer == null or local.optional_single.ty.tagged()) return error.UnsupportedExpression;
+            } else if (local == .optional_single and (v.outer == null or local.optional_single.ty.tagged())) return error.UnsupportedExpression;
             const addr = try OptionalSingle.fromLocal(local);
             if (v.address) |*prior| {
                 if (!std.meta.eql(prior.ty, addr.ty) or v.optional_address != (local == .optional_single)) return error.TypeMismatch;
