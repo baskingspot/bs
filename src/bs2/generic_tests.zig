@@ -2335,6 +2335,89 @@ test "copying reflected tuple fields preserves the caller's anonymous parameter 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a reflected pointer tuple parameter follows callback edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Item = struct { n: u32 };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u32 {
+        \\    return args[0].n + @sizeOf(@TypeOf(args[1]));
+        \\}
+        \\export fn start() u32 {
+        \\    var item = Item{ .n = 38 };
+        \\    return run(callback, .{&item, 7});
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "fn callback(_: *Item, _: u32) void {}", "start", 42);
+    try tests.checkSource(&s, body ++ "fn callback(_: *const Item, _: u16) void {}", "start", 40);
+    const other = "const Other = struct { n: u32 }; fn callback(_: *const Other, _: u16) void {}";
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ other, "start"));
+}
+
+test "a computed tuple lends a handle and a pointer only while the callback consumes them" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\var saved: usize = 0;
+        \\const Item = struct { n: u32 };
+        \\const Handle = struct { ctx: *anyopaque };
+        \\fn callback(_: *Item, _: Handle) void {}
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u32 {
+        \\    var x = Item{ .n = 19 };
+        \\    var y = Item{ .n = 23 };
+        \\    const handle = Handle{ .ctx = &y };
+        \\    return run(callback, .{&x, handle});
+        \\}
+        \\fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u32 {
+        \\    const p: *Item = @ptrCast(@alignCast(args[1].ctx));
+    ;
+    const end = "return args[0].n + p.n; }";
+    try tests.checkSource(&s, body ++ end, "start", 42);
+    inline for (.{ "args[0]", "args[1].ctx" }) |source| {
+        const leak = body ++ "saved = @intFromPtr(" ++ source ++ ");" ++ end;
+        try testing.expectError(error.UnsupportedBody, s.begin(leak, "start"));
+        try testing.expectEqual(15, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(leak, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, body ++ end, "start", 42);
+    }
+}
+
+test "a reified argument tuple preserves nominal pointer qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\fn callback(_: *Item, _: *const Item) void {}
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    const fields = @typeInfo(Args(@TypeOf(callback))).@"struct".field_types;
+        \\    if (fields[0] != *Item or fields[1] != *const Item) return 1;
+        \\    if (fields[0] == fields[1]) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "reflected field types compare with a reexported file type in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

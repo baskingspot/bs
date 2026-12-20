@@ -1117,13 +1117,13 @@ const TupleStorage = struct {
         if (t.read_only) return error.TypeMismatch;
         if ((try t.fields[index].layout()).size == 0) return;
         const offset = t.offsets[index];
-        if (value == .record) return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), value.record);
         if (borrowsLocal(value)) {
             // An earlier load can see this store on the next iteration.
             if (s.in_loop and !t.local_slices[index]) return error.UnsupportedBody;
             t.local_slices[index] = true;
         }
         const scalar, const ref = switch (value) {
+            .record => |r| if (t.fields[index].ty == .tuple_pointer) .{ Program.Scalar{ .integer = usize_type }, r.ptr } else return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), r),
             .sequence => |seq| if (seq.array_ptr) .{ Program.Scalar{ .integer = usize_type }, seq.ptr } else return s.storePair(t.ptr, offset, seq.ptr, seq.len),
             .slice_ptr => |many| .{ Program.Scalar{ .integer = usize_type }, many.ptr },
             else => try s.localWord(value),
@@ -1146,6 +1146,11 @@ const TupleStorage = struct {
             return .typed(.{ .integer = Program.zero_bit }, try s.coerce(.{ .literal = 0 }, byte));
         }
         if (field.ty == .tuple_record) return s.recordCopy(.{ .ty = try s.tupleFieldRecord(field.ty), .ptr = try s.fieldPtr(t.ptr, t.offsets[index]) });
+        if (field.ty == .tuple_pointer) {
+            const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
+            const ty = field.ty.tuple_pointer;
+            return (FieldAddress{ .elem = .{ .record = try s.tupleFieldRecord(field.ty) }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
+        }
         if (field.ty == .pointer or field.ty == .array_pointer) {
             if (t.initial.len == 0) return error.UnsupportedExpression;
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
@@ -5847,6 +5852,10 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
             .scalar => |scalar| try scalarTypeValue(scalar),
             .vector => |v| .{ .vector = v },
             .record => |r| .tupleRecord(r),
+            .record_pointer => |ptr| blk: {
+                const r = ptr.captured orelse return error.UnsupportedSignature;
+                break :blk .{ .tuple_pointer = .{ .file = r.file, .inst = r.inst, .mutable = ptr.writable, .alignment = ptr.alignment } };
+            },
             else => return error.UnsupportedSignature,
         } };
     }
@@ -8288,6 +8297,19 @@ const NominalType = struct {
     alignment: ?std.mem.Alignment = null,
     reflected_layout: ?Layout = null,
 
+    fn tupleField(t: NominalType) !Program.TypeValue {
+        if (t.pointer_mutable) |mutable| return .{ .tuple_pointer = .{ .file = t.file.path, .inst = t.index, .mutable = mutable, .alignment = t.alignment } };
+        return .tupleRecord(try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature);
+    }
+
+    fn fromTuple(files: *const Files, ty: Program.TypeValue) ?NominalType {
+        return switch (ty) {
+            .tuple_pointer => |ptr| .{ .file = files.by_path.get(ptr.file).?, .index = ptr.inst, .pointer_mutable = ptr.mutable, .alignment = ptr.alignment },
+            .tuple_record => |r| .{ .file = files.by_path.get(r.file).?, .index = r.inst },
+            else => null,
+        };
+    }
+
     fn isOpaque(t: NominalType) bool {
         return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
     }
@@ -8765,10 +8787,7 @@ const LayoutQuery = struct {
                     const idx = try query.tupleIndex(t.count) orelse return .{ .present = false };
                     if (query.kind == .field) return .{ .present = true };
                     const field = (t.fields orelse return error.UnsupportedExpression)[idx];
-                    if (field.ty == .tuple_record) {
-                        const r = field.ty.tuple_record;
-                        return .{ .nominal = .{ .file = s.files.by_path.get(r.file).?, .index = r.inst } };
-                    }
+                    if (NominalType.fromTuple(s.files, field.ty)) |nominal| return .{ .nominal = nominal };
                     return .{ .ty = field.ty };
                 },
                 .anonymous => |a| return .{ .present = try query.anonymous(a.labels) },
@@ -16760,11 +16779,14 @@ const NamedParams = struct {
         const fields = try s.symbols.alloc(Program.Record.Field, schema.len);
         for (fields, schema, 0..) |*field, item, index| {
             if (item.fixed != null) return error.UnsupportedSignature;
-            const ty: Program.Record.FieldType = if (item.ty == .tuple_record) blk: {
-                const record = try s.tupleFieldRecord(item.ty);
-                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
-                break :blk .{ .record = record };
-            } else .{ .scalar = try item.ty.scalar() };
+            const ty: Program.Record.FieldType = if (item.ty == .tuple_record) .{
+                .record = try s.tupleFieldRecord(item.ty),
+            } else if (item.ty == .tuple_pointer) .{ .record_pointer = .{
+                .target = null,
+                .captured = try s.tupleFieldRecord(item.ty),
+                .writable = item.ty.tuple_pointer.mutable,
+                .alignment = item.ty.tuple_pointer.alignment,
+            } } else .{ .scalar = try item.ty.scalar() };
             field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
         }
         const shape = try s.fieldLayout(schema, .tuple);
@@ -44677,7 +44699,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .optional_record_type => |r| .{ .optional_record = r },
-                        .nominal_type => |ty| if (ty.pointer_mutable == null) .{ .value = .tupleRecord(try ty.file.program.recordType(ty.index) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
+                        .nominal_type => |ty| .{ .value = try ty.tupleField() },
                         .struct_type => |ty| if (ty == .declared) .{ .value = .tupleRecord(try ty.declared.file.program.recordType(ty.declared.inst) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
                         else => return error.TypeMismatch,
                     };
@@ -55744,9 +55766,8 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
 }
 
 fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
-    const r = ty.tuple_record;
-    const file = s.files.by_path.get(r.file).?;
-    return try file.program.recordType(r.inst) orelse error.UnsupportedSignature;
+    const r = NominalType.fromTuple(s.files, ty).?;
+    return try r.file.program.recordType(r.index) orelse error.UnsupportedSignature;
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
@@ -56086,8 +56107,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
                     .concat => r.ty.hasBorrow(.context),
                     .argument => r.context_owner == null and try s.tupleSliceRecord(r.ty),
                 }) {
-                    if (s.retention.check_tuple == null) s.retention.check_tuple = .{ .line = s.debugLine().?, .column = s.location.column };
-                    try s.retention.tuple_loans.append(s.symbols, r.ptr);
+                    try s.lendTuple(r.ptr);
                     continue;
                 }
                 // Expansion shares the IR address and nominal type, never the
@@ -56119,6 +56139,11 @@ fn resolveSelfLink(s: *Sema, value: *Local) void {
     const ty = &value.optional_single.ty;
     if (ty.child != .incomplete or ty.passing != .read_only or ty.nested or ty.alignment != null) return;
     if (s.forwardedRecord(ty.child)) |r| ty.child = .{ .record = r.record };
+}
+
+fn lendTuple(s: *Sema, ptr: ir.Ref) !void {
+    if (s.retention.check_tuple == null) s.retention.check_tuple = .{ .line = s.debugLine().?, .column = s.location.column };
+    try s.retention.tuple_loans.append(s.symbols, ptr);
 }
 
 // A slice of scalars can share its data without sharing a writer for the
@@ -58289,15 +58314,30 @@ const CallOperand = struct {
         if (try s.statementsBeforeReturn(&.{stmt}, body[0 .. body.len - 1], .plain_void, depth + 1, null)) return error.UnsupportedBody;
     }
 
-    fn tupleValues(op: *const CallOperand, s: *Sema, record: *const Program.Record, fields: []const TupleField, depth: u32) ![]const Local {
+    fn tupleValues(op: *const CallOperand, s: *Sema, frame: *CallArguments, record: *const Program.Record, fields: []const TupleField, depth: u32) ![]const Local {
         const p = &s.file.program;
         // Nested record literals need the formal's field types before inference.
-        // Keep borrowed inputs on the ordinary tuple lifetime checks.
         if (op.value == null) if (op.ref.toIndex()) |i| if (p.tag(i) == .array_init and !s.locals.contains(op.ref)) {
             const literal = try aggregate.arrayInit(&p.zir, i);
+            // Resolve addresses before tuple inference discards the caller's bindings.
+            if (literal.ty == op.call.toRef() and record.hasBorrow(.any)) {
+                if (literal.operands.len != fields.len) return error.ArrayLengthMismatch;
+                const values = try s.arena.alloc(Local, fields.len);
+                for (fields, record.fields, literal.operands, values) |field, member, arg, *value| {
+                    if (field.ty != .tuple_pointer) {
+                        value.* = try s.tupleOperand(field.ty, arg, depth);
+                        continue;
+                    }
+                    const ty = field.ty.tuple_pointer;
+                    const child = member.ty.record_pointer.captured.?;
+                    const addr = try s.recordAddress(arg, .{ .record = child }, ty.mutable, false, ty.alignment, depth);
+                    try frame.rememberRecord(s.arena, .{ .base = addr.base, .ty = child, .writable = ty.mutable, .local = addr.local, .local_address = addr.local });
+                    value.* = recordBorrow(.{ .record = child }, addr.ptr, ty.mutable, addr.local);
+                }
+                return values;
+            }
             if (literal.ty == op.call.toRef()) for (fields) |field| {
                 if (field.ty != .tuple_record) continue;
-                if (record.hasBorrow(.any)) break;
                 return s.initFields(fields, null, .{ .positional = .{ .owner = i, .items = literal.operands } }, depth);
             };
         };
@@ -58672,8 +58712,13 @@ const CallArguments = struct {
         const ty = sig.parameter(index);
         if (ty.passing == .value and ty.elem == .record and ty.elem.record.kind == .tuple) {
             const fields = try s.parameterFields(ty.elem.record);
-            const values = try op.tupleValues(s, ty.elem.record, fields, depth + 1);
-            if (span.len != 0) a.inputs[slot] = (try s.storeFields(fields, values, .tuple)).ptr;
+            const values = try op.tupleValues(s, a, ty.elem.record, fields, depth + 1);
+            if (span.len != 0) {
+                a.inputs[slot] = (try s.storeFields(fields, values, .tuple)).ptr;
+                // All fields share one ABI slot. Follow the snapshot through the
+                // resolved call graph, including after edits to a reused callee.
+                if (ty.elem.record.hasBorrow(.any) and s.evaluation.depth == 0 and s.query_depth == 0) try s.lendTuple(a.inputs[slot]);
+            }
             return null;
         }
         // Only these parameter forms consume a saved value. Never interpret
@@ -65296,10 +65341,7 @@ const ReflectedList = union(enum) {
             .tuple_fields => |t| {
                 const field = t.fields[index];
                 if (t.attrs) return .{ .tuple_attrs = field };
-                if (field.ty == .tuple_record) {
-                    const r = field.ty.tuple_record;
-                    return .{ .nominal_type = .{ .file = s.files.by_path.get(r.file).?, .index = r.inst } };
-                }
+                if (NominalType.fromTuple(s.files, field.ty)) |nominal| return .{ .nominal_type = nominal };
                 return .{ .type_value = field.ty };
             },
         }

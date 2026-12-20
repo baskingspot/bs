@@ -417,7 +417,7 @@ pub const Decl = struct {
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
-            .tuple_enum, .tuple_record, .record_array, .packed_pointer => return error.UnsupportedSignature,
+            .tuple_enum, .tuple_record, .tuple_pointer, .record_array, .packed_pointer => return error.UnsupportedSignature,
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
