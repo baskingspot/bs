@@ -9048,6 +9048,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try s.bindWideOptional(ref, ty.optional, init_store.rhs);
                         continue;
                     }
+                    if (try s.returningIf(init_store.rhs)) |cond| {
+                        const value = try s.conditionalArms(init_store.rhs.toIndex().?, result, cond, depth, ty, null) orelse return true;
+                        try s.bindConst(init_store.rhs, value);
+                    }
                     break :blk .{ .ty = ty, .ref = try s.initialScalar(ty, init_store.rhs) };
                 },
                 .resolve_inferred_alloc => blk: {
@@ -83947,6 +83951,7 @@ fn returningIf(s: *Sema, ref: Inst.Ref) !?iteration.Branch {
     const cond = try p.conditional(i);
     for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| switch (p.tag(arm[arm.len - 1])) {
         .ret_node, .ret_err_value, .ret_load => return cond,
+        .@"unreachable" => if (s.evaluation.depth == 0 and directTrap(p, arm)) return cond,
         else => {},
     };
     return null;
@@ -83965,6 +83970,10 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
             // A selected trap has a type but no value to evaluate in @TypeOf.
             if (s.query_depth != 0 and result == null and directTrap(p, body))
                 return .{ .undef = .{ .ref = .noreturn_type } };
+            if (result != null and s.evaluation.depth == 0 and directTrap(p, body)) {
+                try s.endPanic(body[body.len - 1]);
+                return null;
+            }
             _ = try s.errorArm(edge, body, edge.known);
             // A selected return ends the statement list before the binding has a type.
             const ty = result orelse return error.UnsupportedExpression;

@@ -7,6 +7,23 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime-selected trap in a typed initializer terminates only the path reaching it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn choose(comptime invalid: bool, ok: bool) u8 {
+        \\    if (ok) return 42;
+        \\    var x: u8 = if (invalid) unreachable else 3;
+        \\    x += 1;
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return choose(
+    ;
+    try tests.checkSource(&s, head ++ "true, true); }", "start", 42);
+    try tests.checkSource(&s, head ++ "true, false); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "false, false); }", "start", 4);
+}
+
 test "an inline return can skip the first store without defining the continuing edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
