@@ -76,15 +76,19 @@ test "const record pointers in arguments borrow a mutable local without copying 
 test "forwarded slices of const pointers preserve the qualified pointee even when empty" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const head =
+    const types =
         \\const Cpu = struct { const Model = struct { n: u8 }; };
         \\const Other = struct { n: u8 };
-        \\fn items(comptime T: type) []const *const Cpu.Model { _ = T; return &.{}; }
-        \\fn forward() []const *const
     ;
-    const tail = " { return items(u8); } export fn answer() usize { return forward().len + 42; }";
-    try tests.checkSource(&s, head ++ " Cpu.Model" ++ tail, "answer", 42);
-    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "answer"));
+    inline for (.{
+        .{ "fn items() []const *const Cpu.Model { return &.{}; }", "items()" },
+        .{ "fn items(comptime T: type) []const *const Cpu.Model { _ = T; return &.{}; }", "items(u8)" },
+    }) |case| {
+        const head = types ++ case[0] ++ "fn forward() []const *const ";
+        const tail = " { return " ++ case[1] ++ "; } export fn answer() usize { return forward().len + 42; }";
+        try tests.checkSource(&s, head ++ "Cpu.Model" ++ tail, "answer", 42);
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "answer"));
+    }
 }
 
 test "a local array of const pointers checks its nominal pointee on store and read" {
@@ -109,7 +113,7 @@ test "reflected addresses preserve the member's type, value and initializer quot
     defer s.deinit();
     const head =
         \\fn ident(n: usize) usize { return n; }
-        \\fn build(n: usize) u8 { var i: usize = 0; while (i < n) : (i = ident(i + 1)) {} return 42; }
+        \\fn build(n: usize) u8 { var i: usize = 0; while (i < n) : (i = ident(i + 1)) {} return @truncate(i); }
         \\const R = struct { n: u8 };
         \\const Other = struct { n: u8 };
         \\fn run(comptime T: type) u8 {
@@ -122,7 +126,7 @@ test "reflected addresses preserve the member's type, value and initializer quot
         \\const Items = struct { pub const a: R = .{ .n = build(
     ;
     const tail = " = .{ .n = build(350) }; pub const c: R = .{ .n = build(351) }; };";
-    try tests.checkSource(&s, head ++ "499) }; pub const b: R" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "499) }; pub const b: R" ++ tail, "start", 244);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "499) }; pub const b: Other" ++ tail, "start"));
     try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "500) }; pub const b: R" ++ tail, "start"));
 }
