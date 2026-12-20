@@ -16161,6 +16161,36 @@ test "qualified field factories forward the enclosing record argument" {
     }, "start", 4);
 }
 
+test "factory captures compare imported file structs by declaration across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct {
+        \\        field: T,
+        \\        fn get(self: *@This()) u8 {
+        \\            if (T == Selected) return self.field.value;
+        \\            return 2;
+        \\        }
+        \\    };
+        \\}
+        \\fn wrap(x: anytype) Wrap(@TypeOf(x)) { return .{ .field = x }; }
+        \\export fn start() u8 {
+        \\    var a = wrap(@import("a.zig"){ .value = 40 });
+        \\    var b = wrap(@import("b.zig"){ .value = 13 });
+        \\    return a.get() + b.get();
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Selected = @import(\"a.zig\");" ++ body },
+        .{ .path = "a.zig", .bytes = "value: u8," },
+        .{ .path = "b.zig", .bytes = "value: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = "const Selected = @import(\"b.zig\");" ++ body;
+    try tests.checkFiles(&s, &files, "start", 15);
+}
+
 test "anytype nested slices preserve their child through computed optional results" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

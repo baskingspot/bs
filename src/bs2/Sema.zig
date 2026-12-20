@@ -64209,7 +64209,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (peer == .void_type or peer == .noreturn_type or s.fieldTypePeer(peer)) {
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
-    if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
+    if (peer.toIndex()) |i| if (isTypeQuery(p, i) or Program.generic.captureSlot(p.zir, i) != null) {
         // Only commit the walk for a struct. Other types have their own
         // replayable observations in the ordinary operand path below.
         var walk: ScalarWalk = .lexical(s);
