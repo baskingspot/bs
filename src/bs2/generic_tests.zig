@@ -52,6 +52,31 @@ test "a namespace reexports a guarded root type call through its own import" {
     try testing.expectError(error.ArgumentOutOfRange, s.compileFiles(&files, "start"));
 }
 
+test "factory result retains a named array and both words of a wide default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = [2]u64;
+        \\fn Box(comptime pair: Pair) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        values: Pair,
+        \\        total: u128 = (1 << 80) | 23,
+        \\        pub fn init() Self {
+        \\            return .{ .values = pair };
+        \\        }
+        \\    };
+        \\}
+        \\const seed = Pair{ 4, 7 };
+        \\const A = Box(seed);
+        \\export fn start() u8 {
+        \\    const a = A.init();
+        \\    if (a.total != 0x100000000000000000017) return 0;
+        \\    return @intCast(a.values[0] + 2 * a.values[1]);
+        \\}
+    , "start", 18);
+}
+
 test "a returned array type retains its row and length across files and edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

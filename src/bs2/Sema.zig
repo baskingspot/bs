@@ -21552,6 +21552,14 @@ pub const NamedParams = struct {
             }
             return .{ .scalar = try Program.Scalar.fromRef(def.ref) };
         }
+        if (def.ref.toIndex()) |i| if (def.file.program.tag(i) == .array_type) {
+            var walk: ScalarWalk = .{ .reached = reached };
+            const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+            const sequence = try query.sequenceType(i, 0);
+            if (sequence != .array) return error.UnsupportedSignature;
+            if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+            return sequence.array.asField();
+        };
         if (def.union_name) |name| {
             if (field.default_body != null) return error.UnsupportedSignature;
             return .{ .tagged = try params.taggedStorage(def.file, def.extended().?, name, &reached) };

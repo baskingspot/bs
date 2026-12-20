@@ -1854,7 +1854,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         {
             const body = f.default_body.?;
             if (body.len != 1 or try p.result(body) != .null_value) return null;
-        } else if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
+        } else if (context != null and f.default_body != null and ty != .scalar and ty != .wide and ty != .array and ty != .void_value and ty != .optional_many and ty != .record) {
             if (ty != .many and (ty != .record_pointer or ty.record_pointer.target == null)) return null;
             const body = f.default_body.?;
             if (ty != .many or !try p.undefinedDefault(body)) {
