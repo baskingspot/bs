@@ -5,6 +5,33 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested method returns an iterator pointing back to its declaring record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { const Index = enum(u8) { x = 42, y = 7 }; };
+        \\const Group = struct {
+        \\    const Proto = struct {
+        \\        value: u8,
+        \\        const Item = struct { value: ?Node.Index };
+        \\        const Iterator = struct {
+        \\            proto: *const Proto,
+        \\            fn next(self: @This()) ?Item {
+        \\                const v: Node.Index = if (self.proto.value == 42) .x else .y;
+        \\                return Item{ .value = v };
+        \\            }
+        \\        };
+        \\        fn iterate(self: *const Proto) Iterator { return .{ .proto = self }; }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const p = Group.Proto{ .value = 42 };
+        \\    const it = p.iterate();
+        \\    return @intFromEnum(it.next().?.value.?);
+        \\}
+    , "start", 42);
+}
+
 test "a projected constant capture preserves the local layout through a reflected argument tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -788,7 +788,17 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     };
                     return error.UnsupportedSignature;
                 };
-                return p.namedPointerField(p.local_records.arena, container, ptr);
+                return p.namedPointerField(p.local_records.arena, container, ptr) catch |err| {
+                    if (err != error.UnsupportedSignature or p.tag(elem) != .decl_val) return err;
+                    // A nested record can point back to its declaring type.
+                    // Keep the qualified path so resolving the pointer needn't
+                    // materialize an in-progress parent layout.
+                    var parts: [64][]const u8 = undefined;
+                    const chain = namespace.containerPath(&p.zir, container, &parts) catch return err;
+                    if (chain.names.len < 3 or !std.mem.eql(u8, chain.names[chain.names.len - 2], try p.declName(ptr.elem))) return err;
+                    const path: names.Path = .init(.{ .decl = parts[0] }, try p.local_records.arena.dupe([]const u8, chain.names[1 .. chain.names.len - 1]));
+                    return .{ .record_pointer = .{ .target = path, .writable = ptr.passing == .writable } };
+                };
             };
             return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable } };
         }

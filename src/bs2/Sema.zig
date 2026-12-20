@@ -37615,12 +37615,12 @@ fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
         if (p.tag(ref.toIndex() orelse return err) != .decl_val) return err;
         const name = try p.declName(ref);
         const binding = try s.caller.lookup(name);
-        if (binding != .sibling) return err;
-        if (try p.isThisAlias(binding.sibling)) {
+        if (binding == .file) return err;
+        if (binding == .missing or try p.isThisAlias(binding.sibling)) {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-            const self = try params.siblingResult(ref) orelse return err;
-            if (self != .record) return err;
-            return .{ .record = self.record };
+            const resolved = try params.siblingResult(ref) orelse return err;
+            if (resolved != .record) return err;
+            return .{ .record = resolved.record };
         }
         const owner = s.methodOwnerName() catch return err;
         const path = try names.Path.init(.{ .decl = owner }, &.{name}).clone(s.arena);
