@@ -30891,7 +30891,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
             if (s.pointerLocal(operand)) |v| switch (v) {
                 .immutable_ptr => |ptr| if (ptr.child.indirectInt()) |ty| return .{ .packed_words = .{ .ptr = ptr.ptr, .ty = .{ .integer = ty } } },
-                .comptime_element => |elem| if (elem.array.slots == .records or elem.array.slots == .numbers) return elem.array.read(s, elem.index),
+                .comptime_element => |elem| if (elem.array.slots == .records or elem.array.slots == .numbers or elem.array.slots == .scalars) return elem.array.read(s, elem.index),
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
                 .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.readPointer(ptr, i),
@@ -31017,6 +31017,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             };
             if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
             if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
+            if (try s.inlineElement(ptr)) |elem| if (elem.array.slots == .scalars) return elem.array.read(s, elem.index);
             if (s.pointerLocal(ptr)) |local| {
                 if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
                 if (local == .vector_ptr and !local.vector_ptr.is_volatile) return s.loadVector(local.vector_ptr.slots);
@@ -52814,7 +52815,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
-    if (base == .comptime_array and base.comptime_array.slots == .tuples and (op == .elem_ptr_load or op == .elem_ptr_node))
+    if (base == .comptime_array and (base.comptime_array.slots == .tuples or base.comptime_array.slots == .scalars) and (op == .elem_ptr_load or op == .elem_ptr_node))
         return base.comptime_array.read(s, try s.tupleIndex(start_ref, depth, base.comptime_array.len()));
     if (base == .comptime_array and (base.comptime_array.slots == .numbers or base.comptime_array.slots == .records)) {
         var view = base.comptime_array;
@@ -54167,6 +54168,7 @@ const InlineArray = struct {
 
     fn read(a: InlineArray, s: *Sema, index: usize) !Local {
         return switch (a.slots) {
+            .scalars => |items| .typed(items.lane, try s.add(.{ .width = items.lane.storage(), .kind = .{ .constant = items.values[index] orelse return error.Uninitialized } })),
             .records => |rows| rows.read(s, index),
             .tuples => |rows| rows.values[index] orelse error.Uninitialized,
             .numbers => |items| numberLocal(items[index]),
@@ -54837,7 +54839,29 @@ fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?s
     const rhs = result.toIndex() orelse return false;
     const addr: ComptimeAddress = switch (p.tag(rhs)) {
         .decl_val => {
-            if (s.evaluation.depth == 0 or alignment != null or body.len != 2) return false;
+            if (alignment != null or body.len != 2) return false;
+            if (s.evaluation.depth == 0) {
+                // In a runtime body, inline stores must update comptime slots,
+                // not emit writes to the function's stack.
+                const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+                const init_value = try s.evaluate(s.caller, rhs, node);
+                if (init_value.result != .array) return false;
+                const a = init_value.result.array;
+                if (a.sentinel != null or a.elem != .scalar or a.elem.scalar != .integer) return false;
+                const stride = a.elem.layout().size;
+                if (stride == 0 or stride > 8) return error.UnsupportedSignature;
+                const values = try s.arena.alloc(?u64, a.len);
+                for (values, 0..) |*v, j| {
+                    var bytes: [8]u8 = undefined;
+                    for (bytes[0..stride], a.bytes[j * stride ..][0..stride]) |*b, cell| b.* = cell orelse return error.Uninitialized;
+                    v.* = std.mem.readVarInt(u64, bytes[0..stride], .little);
+                }
+                try s.locals.put(s.arena, ref, .{ .comptime_array = .{
+                    .runtime_depth = s.runtime_depth,
+                    .slots = .{ .scalars = .{ .lane = a.elem.scalar, .values = values } },
+                } });
+                return true;
+            }
             const value = try s.infer(result, 0, null);
             if (!value.arrayValue()) return false;
             try s.bindMutableAggregate(ref, try s.arrayCopy(value.sequence));
@@ -77241,8 +77265,8 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
         if (cursor.passing.isMany()) return .{ .integer = usize_type };
     };
     if (try s.resultField(ptr, 0)) |field| return fieldResultType(field.ty);
+    if (try s.inlineElement(ptr)) |elem| if (elem.array.slots == .scalars) return elem.array.slots.scalars.lane;
     if (s.pointerLocal(ptr)) |v| switch (v) {
-        .comptime_element => |elem| if (elem.array.slots == .scalars) return elem.array.slots.scalars.lane,
         .scalar_ptr => |addr| return addr.ty,
         .lane_ptr => |addr| return addr.slot.ty,
         else => {},
@@ -85591,8 +85615,17 @@ const ArgumentBinding = struct {
             if (!param.optional and expected == .array and g.result == .ref and g.result.ref == .type_type) {
                 const root = arg.toIndex() orelse return error.TypeMismatch;
                 if (p.tag(root) == .load) {
-                    if (s.evaluation.depth == 0 or s.query_depth != 0) return error.RuntimeArgument;
                     const value = s.locals.get(p.data(root).un_node.operand) orelse return error.RuntimeArgument;
+                    if (value == .comptime_array and value.comptime_array.slots == .scalars) {
+                        const items = value.comptime_array.slots.scalars;
+                        const ty = expected.array;
+                        if (value.comptime_array.slice or items.values.len != ty.len or !std.meta.eql(items.lane, ty.elem)) return error.TypeMismatch;
+                        const stride = ty.elem.layout().size;
+                        const bytes = try s.symbols.alloc(u8, stride * ty.len);
+                        for (items.values, 0..) |bits, j| constant_data.writeBits(bytes[j * stride ..][0..stride], bits orelse return error.Uninitialized);
+                        break :blk .{ .array_arg = .{ .ty = ty, .bytes = bytes } };
+                    }
+                    if (s.evaluation.depth == 0 or s.query_depth != 0) return error.RuntimeArgument;
                     if (!value.arrayValue()) return error.TypeMismatch;
                     const seq = value.sequence;
                     const ty = expected.array;

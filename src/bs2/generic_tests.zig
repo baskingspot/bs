@@ -3734,7 +3734,7 @@ test "local type factory call captures a named array constant" {
 test "factory snapshots a mutated comptime array at each call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\const Row = [2]u64;
         \\const initial = Row{ 7, 26 };
         \\fn Table(comptime row: Row) type {
@@ -3751,16 +3751,20 @@ test "factory snapshots a mutated comptime array at each call" {
         \\    return Row{ A.read(), B.read() };
         \\}
         \\export fn start() u8 {
-        \\    const a = comptime rows();
+    ;
+    const tail =
+        \\rows();
         \\    return @intCast(a[0] + a[1]);
         \\}
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, source ++ "const a = comptime " ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "const a = " ++ tail, "start", 42);
 }
 
 test "comptime variable copies a named array initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\const Row = [2]u64;
         \\const initial = Row{ 7, 26 };
         \\fn total() u8 {
@@ -3769,8 +3773,9 @@ test "comptime variable copies a named array initializer" {
         \\    if (initial[1] != 26) return 0;
         \\    return @intCast(row[1] + initial[0]);
         \\}
-        \\export fn start() u8 { return comptime total(); }
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return comptime total(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return total(); }", "start", 42);
 }
 
 test "factory captures a computed fixed array by value" {
