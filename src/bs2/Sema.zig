@@ -19072,6 +19072,14 @@ const NamedParams = struct {
             ptr.alignment = a.alignment;
             return .{ .single = ptr };
         }
+        if (result.type_value == .single_pointer) {
+            const p = result.type_value.single_pointer;
+            if (p.optional or p.child != .scalar) return error.UnsupportedSignature;
+            var ptr = Program.Result.Single.scalar(p.child.scalar, .forSingle(p.writable, p.is_volatile));
+            ptr.alignment = p.alignment;
+            ptr.allow_zero = p.allow_zero;
+            return .{ .single = ptr };
+        }
         if (result.type_value != .pointer) return valueResult(result.type_value);
         if (result.type_value.pointer.size != .slice) return error.UnsupportedSignature;
         return .fromSlice(result.type_value.pointer);
@@ -23606,8 +23614,10 @@ fn inferTypeOrBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Sc
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
         const child = try p.typeOperand(p.data(i).un_node.operand);
-        if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .slice)
-            return .{ .optional_pointer_type = try s.pointerReflection(p.data(idx).ptr_type) };
+        if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type) {
+            const ptr = p.data(idx).ptr_type;
+            if (ptr.size == .slice or ptr.size == .c) return .{ .optional_pointer_type = try s.pointerReflection(ptr) };
+        };
         if (try s.optionalType(i)) |ty| return ty;
     };
     const types: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -61018,7 +61028,7 @@ fn optionalType(s: *Sema, i: Inst.Index) !?Local {
         .type_value => |ty| ty,
         else => return null,
     } else p.typeValue(child);
-    if (ty == .pointer and ty.pointer.size == .slice) {
+    if (ty == .pointer and (ty.pointer.size == .slice or ty.pointer.size == .c)) {
         const ptr = ty.pointer;
         return .{ .optional_pointer_type = try .init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel) };
     }
@@ -72652,6 +72662,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .nominal_type and binding.nominal_type.pointer_mutable != null) return binding;
     if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type or binding == .indirect_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
+    if (binding == .optional_pointer_type) return .{ .optional_info = binding.optional_pointer_type.runtimeType() orelse return error.UnsupportedExpression };
     if (binding == .struct_type) return .{ .struct_info = try s.structSchema(binding.struct_type) };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {

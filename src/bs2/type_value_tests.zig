@@ -3098,6 +3098,42 @@ test "integer slice and many pointer peers retain only a common sentinel" {
     try tests.checkFiles(&s, &files, "start", 2741);
 }
 
+test "computed single pointer results preserve alignment and alias the argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn View(comptime T: type, comptime B: type) type {
+        \\    var attrs = @typeInfo(B).pointer.attrs;
+        \\    attrs.@"align" = 1;
+        \\    return @Pointer(.one, attrs, T, null);
+        \\}
+        \\fn view(comptime T: type, bytes: anytype) View(T, @TypeOf(bytes)) {
+        \\    return @ptrCast(bytes);
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 1, 2 };
+        \\    const p = view(u16, &data);
+        \\    if (@TypeOf(p) != *align(1) u16) return 0;
+        \\    p.* = view(u16, "AB").*;
+        \\    return data[1];
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 'B');
+}
+
+test "optional C pointer type exposes its child in generic reflection" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn Child(comptime T: type) type { return @typeInfo(T).optional.child; }
+        \\export fn start() u8 {
+        \\    if (Child(?[*c]const u16) != [*c]const u16) return 1;
+        \\    return 42;
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a reflected optional child supplies a generic slice sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();
