@@ -85207,7 +85207,31 @@ fn immutableArrayCast(s: *Sema, cast: Inst.As, temporary: *?Inst.Ref) !?Local {
     if (p.tag(op) != .splat) return null;
     const lane = p.splatOperand(p.storeOperands(op).rhs);
     const i = lane.toIndex() orelse return null;
-    if (p.tag(i) != .deref or s.locals.contains(lane)) return null;
+    if (s.locals.contains(lane) or (p.tag(i) != .deref and p.tag(i) != .array_init)) return null;
+    const ty = try p.typeOperand(cast.dest_type);
+    if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const a = try q.arraySpec(ty);
+    if (a.elem != .row or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte)) return null;
+    const layout = try a.elem.layout().array(a.len);
+    if (layout.size == 0 or layout.size > Comptime.max_values * @sizeOf(u64)) return null;
+    const row = try s.immutableByteRow(i, temporary) orelse return null;
+    if (row.len != a.elem.row.len()) return error.TypeMismatch;
+    const bytes = try s.arena.alloc(u8, layout.size);
+    for (0..a.len) |j| @memcpy(bytes[j * row.len ..][0..row.len], row);
+    const ptr = try s.frozenArrayAddress(a.elem, bytes);
+    return .{ .sequence = .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true } };
+}
+
+fn immutableByteRow(s: *Sema, i: Inst.Index, temporary: *?Inst.Ref) !?[]const u8 {
+    const p = &s.file.program;
+    if (p.tag(i) == .array_init) {
+        const literal = try p.arrayInit(i);
+        if (p.tag(literal.ty.toIndex() orelse return null) != .splat_op_result_ty) return null;
+        const row = try s.arena.alloc(u8, literal.operands.len);
+        for (literal.operands, row) |operand, *b| b.* = @intCast(try s.immutableInteger(operand, byte, 0) orelse return null);
+        return row;
+    }
     const source = p.data(i).un_node.operand;
     const value = s.locals.get(source) orelse blk: {
         const sub = source.toIndex() orelse return null;
@@ -85222,22 +85246,10 @@ fn immutableArrayCast(s: *Sema, cast: Inst.As, temporary: *?Inst.Ref) !?Local {
         break :blk view;
     };
     if (value != .sequence or !value.sequence.array_ptr or !value.sequence.elem.same(.byte)) return null;
-    const ty = try p.typeOperand(cast.dest_type);
-    if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
-    const q: LayoutQuery = .{ .sema = s, .file = s.file };
-    const a = try q.arraySpec(ty);
-    if (a.elem != .row or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte)) return null;
-    const row = s.knownBytes(value.sequence) catch |err| switch (err) {
+    return s.knownBytes(value.sequence) catch |err| switch (err) {
         error.RuntimeArgument, error.TypeMismatch => return null,
         else => return err,
     };
-    if (row.len != a.elem.row.len()) return error.TypeMismatch;
-    const layout = try a.elem.layout().array(a.len);
-    if (layout.size == 0 or layout.size > Comptime.max_values * @sizeOf(u64)) return null;
-    const bytes = try s.arena.alloc(u8, layout.size);
-    for (0..a.len) |j| @memcpy(bytes[j * row.len ..][0..row.len], row);
-    const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
-    return .{ .sequence = .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true } };
 }
 
 // A reference to a constant splat can use immutable storage, just like an
@@ -86059,7 +86071,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         .array_init => blk: {
             const array = try aggregate.arrayInit(&p.zir, i);
             if (if (call) |c| argumentType(p, c, array.ty) else switch (p.tag(array.ty.toIndex() orelse return error.TypeMismatch)) {
-                .array_init_elem_type, .struct_init_field_type => true,
+                .array_init_elem_type, .struct_init_field_type, .splat_op_result_ty => true,
                 else => false,
             })
                 break :blk try s.initArray(.literal(elem, array.operands, sentinel), null, depth);

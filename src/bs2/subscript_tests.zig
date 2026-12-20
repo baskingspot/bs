@@ -6966,6 +6966,38 @@ test "array splats own their elements before copying and concatenation" {
     , "main", 10 + 5 + 5 + 192 + 0 + 3);
 }
 
+test "splat row literals retain both array dimensions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(n: u16) usize {
+        \\    const rows: [3][2]u16 = @splat(.{ 17, n });
+        \\    return rows.len * 100 + rows[1].len * 10 + rows[2][1];
+        \\}
+        \\export fn start() usize { return score(513); }
+    , "start", 833);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() usize {
+        \\    const rows: [3][2]u8 = @splat(.{ 1, 2, 3 });
+        \\    return rows.len;
+        \\}
+    , "start"));
+}
+
+test "constant splat row literals concatenate in byte order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const rows: [2][3]u8 = @splat(.{ 'a', '.', 'Z' });
+        \\    const bytes: []const u8 = @ptrCast(&rows);
+        \\    const text = bytes ++ "!";
+        \\    for ("a.Za.Z!", 0..) |c, i| if (text[i] != c) return i;
+        \\    return text.len;
+        \\}
+    , "start", 7);
+}
+
 test "a labeled slice argument concatenates a byte view of constant splat rows" {
     var s = Session.init(gpa);
     defer s.deinit();
