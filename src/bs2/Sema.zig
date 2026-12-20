@@ -35490,6 +35490,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 }
                 if (member.ty == .tagged) {
                     if (member.ty.tagged.captured) return try s.recordField(obj.record, member, field.lhs, base);
+                    if (s.comptime_argument) if (try s.constantVariant(obj.record, member)) |v| return v;
                     var value = taggedField(obj.record, member);
                     if (p.tag(inst) == .field_ptr and !member.fixed and member.alignment == null and obj.record.field_alignment == null and obj.record.writable(field.lhs)) {
                         value.tagged_field.writable = true;
@@ -44534,7 +44535,8 @@ fn packedProjection(s: *Sema, carrier: Int, ref: ir.Ref, slot: PackedInit.Slot) 
     var shifted = ref;
     if (offset != 0 and lane.bits() != 0) {
         const count = try s.add(try s.constant(offset, byte));
-        shifted = try s.add(.{ .width = Program.storageWidth(carrier), .kind = .{ .shift = .{ .op = .right, .operand = ref, .count = count } } });
+        const word: Typed = .{ .ty = Program.storageWidth(carrier).integer(), .ref = ref };
+        shifted = (try integer_ir.shift(s.emitter(), .right, word, count)).value.ref;
     }
     const raw = try s.intCast(.typed(carrier, shifted), try Int.init(.unsigned, lane.bits()), false);
     const bits = if (lane.signedness() == .signed) try s.restorePadding(lane, raw, .low) else raw;
@@ -51189,6 +51191,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const seq = if (base == .enum_array) base.enum_array.storage else base.vector_storage;
         const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
         try s.checkBound(index, .lt, seq.len);
+        if (base == .vector_storage) if (try s.constantFieldElement(lhs, index)) |item| return item;
         const ptr = try s.elementPtr(seq, index);
         if (base == .enum_array) return s.loadTag(ptr, 0, base.enum_array.ty);
         return s.loadScalar(ptr, seq.elem.scalar);
@@ -51322,6 +51325,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const seq = base.sequence;
         try s.checkBound(start, if (seq.sentinel != null) .lte else .lt, seq.len);
         if (op == .elem_ptr_load) try seq.checkAccess(s, node, start);
+        if (op == .elem_ptr_load) if (try s.constantFieldElement(lhs, start)) |item| return item;
         // Specializations and local namespaces include the literal in the
         // unit key. Keep external data loads relocatable across byte edits.
         const ptr = s.values.items[seq.ptr].kind;
@@ -54806,7 +54810,9 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         }
         if (field.ty == .void_value or field.ty == .type_fields or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
         if (field.ty == .tag and field.ty.tag.ty.bits() == 0) continue;
-        if (field.ty == .wide or field.ty == .extended or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
+        if (field.ty == .wide or field.ty == .extended or (field.ty == .tag and field.ty.tag.ty.isWordPair()) or
+            field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice)
+        {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
         }
@@ -92031,20 +92037,79 @@ fn opaqueFactoryField(s: *Sema, record: *const Program.Record, name: []const u8)
     return NamedParams.opaqueOptionalPointer(factory.capture(p, slot) catch return null);
 }
 
-// A mixed record need not have a frozen layout. Only lift a complete run of
-// scalar stores from its own straight-line initializer, never a later write.
-fn constantFieldLanes(s: *Sema, record: RecordValue, offset: u32, lane: Program.Scalar, len: u32) !?[]const ir.Ref {
-    if (record.writer != null or record.borrow != .none or record.ptr >= record.init_end) return null;
-    if (lane == .optional or lane.zeroBit() or len == 0 or len >= record.init_end - record.ptr) return null;
+fn constantFieldElement(s: *Sema, lhs: Inst.Ref, index: ir.Ref) !?Local {
+    if (!s.comptime_argument) return null;
+    const i = s.knownInt(.typed(usize_type, index)) orelse return null;
+    const projection = s.localProjection(lhs) orelse return null;
+    if (projection.obj != .record) return null;
+    const r = projection.obj.record;
+    const field = r.ty.fields[try r.ty.fieldIndex(projection.name)];
+    if (field.fixed) return null;
+    const lane = switch (field.ty) {
+        .vector => |v| try v.storageLane(),
+        .array => |a| if (a.elem == .scalar and i < a.len) a.elem.scalar else return null,
+        else => return null,
+    };
+    const offset = field.offset + @as(u32, @intCast(i)) * lane.layout().size;
+    const refs = try s.constantFieldLanes(r, offset, lane, 1) orelse return null;
+    return .typed(lane, refs[0]);
+}
+
+// A mixed record need not have a frozen layout. Only inspect the original
+// straight-line initializer, never a later write through an alias.
+fn constantInitializer(s: *Sema, record: RecordValue) !?ir.BaseAddress {
+    if (record.writer != null or record.init_end == 0) return null;
+    if (record.borrow != .none and (record.borrow != .read_only or !record.local_projection)) return null;
+    const addr = try ir.baseAddress(s.values.items, record.ptr) orelse return null;
+    for (s.values.items[addr.base + 1 .. record.init_end]) |v| {
+        if (v.kind == .constant) continue;
+        if (v.kind != .store or v.kind.store.ptr != addr.base or s.values.items[v.kind.store.value].kind != .constant) return null;
+    }
+    return addr;
+}
+
+fn constantVariant(s: *Sema, record: RecordValue, field: Program.Record.Field) !?Local {
+    const t = field.ty.tagged;
+    const tag = t.tag_offset orelse return null;
+    const addr = try s.constantInitializer(record) orelse return null;
+    const offset = addr.offset + field.offset;
+    // storeVariantTag clears the entire slot first. Require a separate
+    // payload store after the tag so padding never supplies a value.
+    var active: ?usize = null;
+    var payload: ?ir.Ref = null;
+    for (s.values.items[addr.base + 1 .. record.init_end]) |v| {
+        if (v.kind != .store) continue;
+        const store = v.kind.store;
+        if (store.offset < offset or store.offset >= offset + t.layout.size) continue;
+        if (store.offset == offset + tag and v.width == .byte) {
+            active = s.values.items[store.value].kind.constant;
+            payload = null;
+        } else if (store.offset == offset + t.payloadOffset()) {
+            payload = store.value;
+        } else active = null;
+    }
+    const index = active orelse return null;
+    const ref = payload orelse return null;
+    if (index >= t.variants.len) return null;
+    const member = t.payload(index) catch return null;
+    if (member != .scalar or member.scalar.zeroBit() or member.scalar.layout().size != @backingInt(s.values.items[ref].width) / 8) return null;
+    if (member.scalar != .integer and member.scalar != .boolean and member.scalar != .float) return null;
+    const ty = if (t.captured) try s.localUnionDecl(t.inst) else try s.namedUnion(s.files.by_path.get(t.file).?, t.inst);
+    const value = try s.arena.create(Local);
+    value.* = .typed(member.scalar, ref);
+    return .{ .union_value = .{ .ty = ty, .active = index, .payload = value } };
+}
+
+fn constantFieldLanes(s: *Sema, record: RecordValue, field_offset: u32, lane: Program.Scalar, len: u32) !?[]const ir.Ref {
+    const addr = try s.constantInitializer(record) orelse return null;
+    const offset = addr.offset + field_offset;
+    if (lane == .optional or lane.zeroBit() or len == 0 or len >= record.init_end - addr.base) return null;
     const size = lane.layout().size;
     const refs = try s.arena.alloc(ir.Ref, len);
     var written: usize = 0;
-    for (s.values.items[record.ptr + 1 .. record.init_end]) |v| {
-        if (v.kind == .constant) continue;
-        if (v.kind != .store or v.kind.store.ptr != record.ptr) return null;
+    for (s.values.items[addr.base + 1 .. record.init_end]) |v| {
+        if (v.kind != .store) continue;
         const store = v.kind.store;
-        const value = s.values.items[store.value].kind;
-        if (value != .constant) return null;
         const width = @backingInt(v.width) / 8;
         if (store.offset + width <= offset or store.offset >= offset + size * len) continue;
         if (store.offset != offset + written * size or width != size) return null;
@@ -92052,6 +92117,12 @@ fn constantFieldLanes(s: *Sema, record: RecordValue, offset: u32, lane: Program.
         written += 1;
     }
     return if (written == len) refs else null;
+}
+
+fn constantFieldPair(s: *Sema, record: RecordValue, offset: u32, ty: Int) !?Wide {
+    const refs = try s.constantFieldLanes(record, offset, .{ .integer = usize_type }, 2) orelse return null;
+    const pair = try s.maskPair(ty, refs[0], refs[1]);
+    return pair;
 }
 
 fn frozenLanes(s: *Sema, elem: Program.Element, refs: []const ir.Ref) !Local {
@@ -92226,8 +92297,13 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const view: IndirectVector = .{ .ptr = ptr, .ty = v };
             break :blk .{ .indirect_vector = try view.snapshot(s) };
         },
-        .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
+        .packed_record => |r| blk: {
+            if (s.comptime_argument) if (try s.constantFieldLanes(record, f.offset, .{ .integer = r.int }, 1)) |refs|
+                break :blk .{ .packed_value = .{ .ty = try s.packedChild(r), .ref = refs[0] } };
+            break :blk s.loadPackedField(record.ptr, f.offset, r);
+        },
         .tagged => |ty| blk: {
+            if (s.comptime_argument) if (try s.constantVariant(record, f)) |v| break :blk v;
             if (ty.captured) {
                 const slot = try s.unionSlot(try s.localUnionDecl(ty.inst), try s.fieldPtr(record.ptr, f.offset));
                 if (record.writer != null or record.borrow != .none) break :blk try s.unionCopy(slot);
@@ -92353,6 +92429,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .record = .{
                 .ty = child,
                 .ptr = try s.memberPtr(record.ptr, f.offset, f.name, record.ty.kind == .auto),
+                .init_end = record.init_end,
                 .field_alignment = record.ty.fieldPointer(record.field_alignment, f),
                 .writer = record.writer,
                 .borrow = if (record.writable(base)) .writable else .read_only,
@@ -92373,10 +92450,22 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .incoming_descriptors = a.elem == .address and record.whole_parameter and !record.borrows_local,
             .columns = if (a.elem == .address) s.receiverColumns(record, base, a.len) else null,
         } },
-        .tag => try s.readTag(try s.fieldEnum(record.ty, f.ty), .{ .ptr = record.ptr, .offset = f.offset, .numeric_field = true }),
+        .tag => blk: {
+            const e = try s.fieldEnum(record.ty, f.ty);
+            if (e.tag.isWordPair()) {
+                if (try s.constantFieldPair(record, f.offset, e.tag)) |bits| break :blk .{ .wide_enum = .{ .ty = e, .bits = bits } };
+            } else if (s.comptime_argument) {
+                if (try s.constantFieldLanes(record, f.offset, .{ .integer = e.tag }, 1)) |refs| break :blk .{ .enum_value = .{ .ty = e, .ref = refs[0] } };
+            }
+            break :blk s.readTag(e, .{ .ptr = record.ptr, .offset = f.offset, .numeric_field = true });
+        },
         .optional_tag => |tag| s.loadOptionalTag(record.ptr, f.offset, record.ty, tag),
-        .extended => |target| s.loadExtended(try s.fieldPtr(record.ptr, f.offset), target),
+        .extended => |target| blk: {
+            if (try s.constantFieldPair(record, f.offset, extendedCarrier(target))) |bits| break :blk .{ .extended_pair = .{ .ty = target, .bits = bits } };
+            break :blk s.loadExtended(try s.fieldPtr(record.ptr, f.offset), target);
+        },
         .wide => |int| blk: {
+            if (try s.constantFieldPair(record, f.offset, int)) |bits| break :blk .{ .wide = bits };
             // Borrowed storage need not contain the register pair's sign or zero extension.
             const pair = (try s.loadWide(try s.fieldPtr(record.ptr, f.offset), int)).wide;
             break :blk .{ .wide = try s.maskPair(int, pair.lo, pair.hi) };

@@ -1395,8 +1395,9 @@ test "wide field defaults preserve both words" {
         \\    const S = struct { tag: enum(u128) { a, b = 1 << 90, _ } = .b };
         \\    var s: S = .{};
         \\    if (@backingInt(s.tag) != 1 << 90) return 0;
+        \\    const copy = s;
         \\    s.tag = .a;
-        \\    return if (@backingInt(s.tag) == 0) 42 else 1;
+        \\    return if (@backingInt(s.tag) == 0 and @backingInt(copy.tag) == 1 << 90) 42 else 1;
         \\}
     , "start", 42);
     try tests.checkSource(&s,
@@ -1413,6 +1414,49 @@ test "wide field defaults preserve both words" {
         \\    return if (s.n == 0x100000000000000000017) 42 else 0;
         \\}
     , "start", 42);
+    const read =
+        \\fn read(comptime xs: []const union(enum) { n: u64, bytes: []const u8 }) u64 {
+        \\    return xs[0].n + 2 * xs[1].n;
+        \\}
+    ;
+    try tests.checkSource(&s, read ++
+        \\export fn start() u64 {
+        \\    const S = struct { n: u128 = (17 << 64) | 8 };
+        \\    const s: S = .{};
+        \\    return read(&.{ .{ .n = @truncate(s.n) }, .{ .n = @intCast(s.n >> 64) } });
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(read ++
+        \\fn run(n: u64) u64 {
+        \\    const S = struct { n: u128 };
+        \\    const s: S = .{ .n = n };
+        \\    return read(&.{ .{ .n = @truncate(s.n) }, .{ .n = 1 } });
+        \\}
+        \\export fn start() u64 { return run(40); }
+    , "start"));
+}
+
+test "comptime projections of mixed record defaults keep the active union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime xs: []const union(enum) { n: u64, bytes: []const u8 }) u64 {
+        \\    return xs[0].n + xs[1].n + xs[2].n + xs[3].n + xs[4].n + xs[5].n;
+        \\}
+        \\export fn start() u64 {
+        \\    const S = struct {
+        \\        a: [2]u32 = .{ 99, 3 },
+        \\        v: @Vector(2, u32) = .{ 5, 88 },
+        \\        r: struct { q: u64 } = .{ .q = 7 },
+        \\        p: packed struct(u8) { x: u5, y: u3 } = .{ .x = 17, .y = 6 },
+        \\        u: union(enum(u2)) { a: u64, b: u64, c: noreturn } = .{ .b = 20 },
+        \\    };
+        \\    const s: S = .{};
+        \\    return read(&.{ .{ .n = s.a[1] }, .{ .n = s.v[0] }, .{ .n = s.r.q },
+        \\        .{ .n = s.p.y }, .{ .n = @backingInt(s.u) }, .{ .n = s.u.
+    ;
+    try tests.checkSource(&s, source ++ "b } }); }", "start", 42);
+    try testing.expectError(error.InactiveUnionField, s.compile(source ++ "a } }); }", "start"));
 }
 
 test "integer bit casts require equal logical widths and abs returns unsigned" {
