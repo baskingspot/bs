@@ -193,6 +193,89 @@ test "a factory method borrows an optional pointer array slot or a field" {
     }
 }
 
+test "an optional pointer fallback in a loop rechecks both links" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Tree(comptime Key: type) type {
+        \\    return struct {
+        \\        const Node = struct { key: Key, links: [2]?*Node };
+        \\        fn drain(node: *Node) u8 {
+        \\            var result: u8 = 0;
+        \\            while (node.links[0] orelse node.links[1]) |child| {
+        \\                result = result * 10 + child.key;
+        \\                node.links[@intFromBool(node.links[0] == null)] = null;
+        \\            }
+        \\            return result;
+        \\        }
+        \\    };
+        \\}
+        \\const T = Tree(u8);
+        \\const Item = T.Node;
+        \\export fn start() u8 {
+        \\    var items: [3]Item = undefined;
+        \\    items[1].key = 4;
+        \\    items[2].key = 2;
+        \\    items[0].links[0] = &items[1];
+        \\    items[0].links[1] = &items[2];
+        \\    return T.drain(&items[0]);
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a labeled argument can exit through consecutive orelse bindings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(right: bool) u8 { return if (right) 10 else 1; }
+        \\fn pick(a: ?u8, b: ?u8) u8 {
+        \\    return choose(side: {
+        \\        const left = a orelse break :side true;
+        \\        const right = b orelse break :side false;
+        \\        break :side left < right;
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(null, null) * 3 + pick(4, null) + pick(2, 4) + pick(4, 2);
+        \\}
+    , "start", 42);
+}
+
+test "copying an incoming array of optional record links snapshots the slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Tree(comptime Key: type) type {
+        \\    return struct {
+        \\        const Node = struct { key: Key, links: [2]?*Node };
+        \\        fn copy(dst: *Node, src: *Node) void {
+        \\            dst.links = src.links;
+        \\            src.links[1] = null;
+        \\        }
+        \\    };
+        \\}
+        \\const T = Tree(u8);
+        \\const Item = T.Node;
+        \\export fn start() u8 {
+        \\    var items: [3]Item = undefined;
+        \\    items[0].links[0] = null;
+        \\    items[0].links[1] = &items[2];
+        \\    T.copy(&items[1], &items[0]);
+        \\    items[2].key = 42;
+        \\    if (items[1].links[0] != null or items[0].links[1] != null) return 1;
+        \\    return items[1].links[1].?.key;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "factory method writes an optional record pointer through a reference" {
     var s = Session.init(gpa);
     defer s.deinit();

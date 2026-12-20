@@ -50617,9 +50617,10 @@ fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, sentinel:
     }
     const count = try Program.Array.storageCount(len, sentinel);
     if (elem == .optional_record_address) {
-        // Only a fresh literal still has its initializer's borrow facts.
+        // Only a fresh literal or field snapshot still has its initial borrow facts.
         const i = operand.toIndex() orelse return error.UnsupportedBody;
-        if (s.file.program.tag(i) != .array_init or !src.nonlocal_children) return error.UnsupportedBody;
+        const tag = s.file.program.tag(i);
+        if ((tag != .array_init and tag != .field_ptr_load) or !src.nonlocal_children) return error.UnsupportedBody;
         s.retention.stores_descriptor = true;
         return s.snapshotStorage(dst, src.ptr, try elem.layout().array(count));
     }
@@ -84818,7 +84819,12 @@ fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref,
     }
     if (member.fixed) return value;
     if (member.ty == .record) return s.recordCopy(value.record);
-    if (value == .sequence and value.sequence.array) return s.arrayCopy(value.sequence);
+    if (value == .sequence and value.sequence.array) {
+        var copy = try s.arrayCopy(value.sequence);
+        if (value.sequence.elem == .optional_record_address)
+            copy.sequence.nonlocal_children = !value.sequence.local_storage and !record.borrows_local;
+        return copy;
+    }
     return value;
 }
 
@@ -91124,18 +91130,13 @@ fn breakGuards(tree: Ast, stmts: []const Ast.Node.Index) ?[]const Ast.Node.Index
     var guards = stmts[0 .. stmts.len - 1];
     while (guards.len != 0 and tree.nodeTag(guards[0]) == .@"defer") guards = guards[1..];
     if (guards.len == 0) return null;
-    var guarded = false;
     for (guards, 0..) |stmt, index| {
-        if (iteration.guardedExit(tree, stmt)) {
-            guarded = true;
-            continue;
-        }
+        if (iteration.guardedExit(tree, stmt)) continue;
         if (tree.fullIf(stmt)) |branch_ast| {
             if (branch_ast.payload_token != null or !singleBreak(tree, branch_ast.ast.then_expr)) return null;
             var buf: [2]Ast.Node.Index = undefined;
             const tail = tree.blockStatements(&buf, branch_ast.ast.else_expr.unwrap() orelse return null) orelse return null;
             for (tail) |nested| if (!iteration.guardedExit(tree, nested)) return null;
-            guarded = true;
             continue;
         }
         if (tree.nodeTag(stmt) != .simple_var_decl or tree.tokenTag(tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return null;
@@ -91144,7 +91145,7 @@ fn breakGuards(tree: Ast, stmts: []const Ast.Node.Index) ?[]const Ast.Node.Index
             if (tree.nodeTag(initializer) != .@"orelse" or fallbackTag(tree, initializer) != .@"break") return null;
         }
     }
-    return if (guarded) guards else null;
+    return guards;
 }
 
 // Each false edge owns the remaining guards. Lower it first so a later
@@ -92253,8 +92254,15 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const yes = try s.endArm(try peers.arm(s, arm_value));
         try second.beginElse(s, split);
         const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
-        const no = try s.endArm(try peers.arm(s, other));
-        return peers.finish(try s.merge(split, yes, no, .qword));
+        // An optional fallback can still be null. Its address word carries
+        // that possibility through the same join as a non-null pointer.
+        const optional = other == .optional_single and !other.optional_single.ty.tagged() and other.optional_single.ty.passing.isSingle();
+        const no = try s.endArm(try peers.arm(s, if (optional) other.optional_single.payload() else other));
+        const joined = try peers.finish(try s.merge(split, yes, no, .qword));
+        if (!optional) return joined;
+        var value = try OptionalSingle.fromLocal(joined);
+        value.local_storage = value.local_storage or joined.record.borrows_local;
+        return .{ .optional_single = value };
     }
     if (arm_value == .record or arm_value == .optional_record) {
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;
