@@ -5295,6 +5295,28 @@ test "an allocation header pointer keeps the factory member's captures" {
     , "start", 42);
 }
 
+test "a generic method returns the captured optional enum including tag zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum(u32) { a, b };
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        size: u32 = 2,
+        \\        fn get(self: @This(), k: anytype) ?T {
+        \\            if (self.size == k) return .a;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const t: Table(Key) = .{};
+        \\    if (t.get(@as(u32, 1)) != null) return 1;
+        \\    return if (t.get(@as(u32, 2)).? == .a) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "a packed member method uses integer aliases from both lexical scopes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
