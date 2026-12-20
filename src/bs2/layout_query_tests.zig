@@ -517,6 +517,31 @@ test "inline union layout follows a qualified enum's backing type locally and th
     try tests.checkSource(&s, head ++ "u16" ++ tail ++ "export fn start() usize { return @sizeOf(Entry); }", "start", 8);
 }
 
+test "mutable record copy follows the slice element alias in its defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Buffer = @import("buffer.zig").Buffer;
+        \\export fn start() usize {
+        \\    var buf = Buffer.init();
+        \\    buf.offset += 7;
+        \\    return buf.offset;
+        \\}
+        },
+        .{ .path = "buffer.zig", .bytes =
+        \\const Word = @import("word.zig").Word;
+        \\pub const Buffer = struct {
+        \\    data: []Word,
+        \\    offset: usize,
+        \\    pub fn init() Buffer { return .{ .data = undefined, .offset = 35 }; }
+        \\};
+        },
+        .{ .path = "word.zig", .bytes = "pub const Word = usize;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "mutable copy of an imported file record defers the slice element layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

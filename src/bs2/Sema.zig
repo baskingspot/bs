@@ -45868,7 +45868,19 @@ const PointerLayout = struct {
                     if (try namespace.siblingDecl(&p.zir, scope, path) != null) break :descriptor;
                     if (path.fields.len == 0) {
                         if (path.start != .decl) break :descriptor;
-                        _ = p.recordDecl(p.decls.get(path.start.decl) orelse break :descriptor) catch break :descriptor;
+                        const decl = p.decls.get(path.start.decl) orelse break :descriptor;
+                        _ = p.recordDecl(decl) catch {
+                            // An integer alias has no record identity. Keep its actual
+                            // element type so value copies retain the descriptor borrow.
+                            var origin: Files.Origin = .empty;
+                            const member = s.files.memberType(s.arena, file, scope, path, reached, &origin) catch |err| switch (err) {
+                                error.OutOfMemory, error.MissingFile => return err,
+                                else => break :descriptor,
+                            };
+                            const int = Program.intType(member.ref) catch break :descriptor;
+                            field.?.value = .{ .slice = .{ .elem = .{ .scalar = .{ .integer = int } }, .writable = ptr.passing == .mutable_slice } };
+                            break :descriptor;
+                        };
                     }
                     field.?.value = .{ .record_slice = .{ .target = try path.clone(s.evaluation.symbols), .writable = ptr.passing == .mutable_slice } };
                 }
