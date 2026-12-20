@@ -915,7 +915,7 @@ const UnionType = struct {
     fn optionalRecord(ty: *const UnionType, s: *Sema, field: Inst.Ref) !?Program.Result.OptionalSingle {
         const p = &ty.file.program;
         const i = field.toIndex() orelse return null;
-        if (ty.kind != .ordinary or p.tag(i) != .optional_type) return null;
+        if ((ty.kind != .ordinary and ty.kind != .@"extern") or p.tag(i) != .optional_type) return null;
         const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
         if (ptr.passing != .writable and ptr.passing != .read_only) return null;
         if (ptr.elem.toIndex() == null) return null;
@@ -19788,7 +19788,7 @@ fn checkExternField(p: *const Program, field: Inst.Ref) !void {
             },
             else => {},
         };
-        if (try pointer.decode(&p.zir, ty)) |ptr| {
+        if (try variantPointerType(p, ty)) |ptr| {
             if (ptr.passing.isSlice()) return error.UnsupportedUnionType;
             return;
         }
@@ -34718,10 +34718,13 @@ fn structLiteral(s: *Sema, site: Inst.Index, literal: aggregate.StructInit, decl
             if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.packedTypeOperand(dest), &walk))) return error.TypeMismatch;
             if (def.extended()) |owner| if (!isPacked(&def.file.program, def.ref)) {
                 const program = &def.file.program;
-                if (program.data(owner).extended.opcode == .union_decl and program.zir.getUnionDecl(owner).kind == .tagged_enum) {
-                    try s.visit(walk.reached.items);
-                    return s.unionLiteral(site, try s.namedUnion(def.file, owner), literal.fields, stores, depth);
-                }
+                if (program.data(owner).extended.opcode == .union_decl) switch (program.zir.getUnionDecl(owner).kind) {
+                    .tagged_enum, .@"extern" => {
+                        try s.visit(walk.reached.items);
+                        return s.unionLiteral(site, try s.namedUnion(def.file, owner), literal.fields, stores, depth);
+                    },
+                    else => {},
+                };
                 if (namespace.structIndex(&program.zir, owner.toRef()) != null) {
                     const value = try s.typeRecord(program, owner, literal.fields, depth);
                     try s.visit(walk.reached.items);
@@ -72044,6 +72047,17 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8, site: ?Inst.Index) anyerr
             if (value.address) |slot| return s.loadVariant(.{ .union_slot = slot }, name, site);
         }
         // Extern unions reinterpret the initialized bytes without a tag.
+        // Keep a full address word constant for @intFromPtr. A load from
+        // interpreter storage would lose its distinction from a host borrow.
+        if (s.evaluation.depth != 0 and site != null and s.address_bits == site.?.toRef() and
+            (value.address == null or !value.address.?.writable) and value.payload.* == .integer)
+        {
+            const bits = value.payload.integer;
+            if (bits == .value and bits.value.ty.bits() == 64) {
+                if (try value.ty.optionalRecord(s, value.ty.fields.values()[index])) |opt|
+                    return .{ .optional_single = .{ .ty = opt, .ptr = bits.value.ref } };
+            }
+        }
         const slot = try s.unionSlot(value.ty, null);
         try s.storeUnion(slot, obj);
         return s.loadVariant(.{ .union_slot = slot }, name, site);

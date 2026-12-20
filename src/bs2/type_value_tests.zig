@@ -4338,6 +4338,43 @@ test "extern union field stores leave the rest of the shared bytes intact" {
     , "start", 'b');
 }
 
+test "qualified extern union literals follow imported member edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 {
+        \\    const u = api.U{ .word = 0x12345678 };
+        \\    return u.low;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const U = extern union { word: u32, low: u8 };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 0x78);
+    files[1].bytes = "pub const U = extern union { word: u32, low: u16 };";
+    try tests.checkFiles(&session, &files, "start", 0x5678);
+}
+
+test "extern union integer bits expose nullable record addresses at comptime" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const R = extern struct { n: usize };
+        \\const U = extern union { ptr: ?*const R, bits: usize };
+        \\comptime {
+        \\    const u = U{ .bits =
+    ;
+    const tail =
+        \\    };
+        \\    if (@intFromPtr(u.ptr) != 0xaabbcc) @compileError("address changed");
+        \\}
+        \\export fn start() u8 { return 42; }
+    ;
+    try tests.checkSource(&session, head ++ "0xaabbcc" ++ tail, "start", 42);
+    try testing.expectError(error.ComptimeError, session.compile(head ++ "0" ++ tail, "start"));
+}
+
 test "extern union checks all payloads even when the initializer selects an ABI field" {
     var session = Session.init(gpa);
     defer session.deinit();
