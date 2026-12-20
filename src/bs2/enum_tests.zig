@@ -3325,6 +3325,25 @@ test "a record field selects its imported enum method before lexical lookup" {
     try tests.checkFiles(&s, &files, "start", 0o623);
 }
 
+test "generic enum method takes an @This() receiver and returns an optional integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum {
+        \\    never, always,
+        \\    fn select(self: @This(), val: anytype) ?u21 {
+        \\        return switch (self) { .never => null, .always => val };
+        \\    }
+        \\};
+        \\const Options = struct { mode: Mode };
+        \\fn use(o: Options, value: u16) u32 {
+        \\    if (o.mode.select(value)) |c| return c;
+        \\    return 3;
+        \\}
+        \\export fn start() u32 { return use(.{ .mode = .never }, 9) + use(.{ .mode = .always }, 71); }
+    , "start", 74);
+}
+
 test "enum method @This() follows the declaring enum across same-width tag edits" {
     var s = Session.init(gpa);
     defer s.deinit();

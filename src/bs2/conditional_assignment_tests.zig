@@ -1789,6 +1789,109 @@ test "returning an error capture leaves only the success tuple live" {
     , "start", 31);
 }
 
+test "reflected anonymous defaults preserve nested tuple values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const info = @typeInfo(@TypeOf(.{ .x = .{ 5, 7, 13 } })).@"struct";
+        \\    var sum: usize = 0;
+        \\    inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\        if (attr.default_value_ptr) |ptr| {
+        \\            const default: *const T = @ptrCast(@alignCast(ptr));
+        \\            inline for (default.*) |n| sum += n;
+        \\        }
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 25);
+}
+
+test "reflected anonymous defaults preserve string length and sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const info = @typeInfo(@TypeOf(.{ .x = "abc" })).@"struct";
+        \\    inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\        if (attr.default_value_ptr) |ptr| {
+        \\            const default: *const T = @ptrCast(@alignCast(ptr));
+        \\            const str = default.*;
+        \\            return str.len + str[1] + str[str.len];
+        \\        }
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 101);
+}
+
+test "reflected anonymous defaults keep comptime values through a pointer cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(@TypeOf(.{ .x = -500, .y = 513 })).@"struct";
+        \\    var sum: i16 = 0;
+        \\    inline for (info.field_types, info.field_attrs) |T, attr| {
+        \\        if (attr.default_value_ptr) |ptr| {
+        \\            const default: *const T = @ptrCast(@alignCast(ptr));
+        \\            sum += default.*;
+        \\        }
+        \\    }
+        \\    return @intCast(sum);
+        \\}
+    , "start", 13);
+}
+
+test "conditional destructure joins reflected fields with defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { a: u8, b: u16 = 37, c: u8 };
+        \\fn read(all: bool) usize {
+        \\    const info = @typeInfo(S).@"struct";
+        \\    const count, const flags: [info.field_names.len]bool = if (all) b: {
+        \\        break :b .{ info.field_names.len, @splat(false) };
+        \\    } else b: {
+        \\        var n = info.field_names.len;
+        \\        var mask: [info.field_names.len]bool = @splat(false);
+        \\        inline for (info.field_types, info.field_attrs, &mask) |T, attr, *flag| {
+        \\            if (attr.default_value_ptr) |ptr| {
+        \\                const default: *const T = @ptrCast(@alignCast(ptr));
+        \\                flag.* = default.* == 37;
+        \\                n -= 1;
+        \\            }
+        \\        }
+        \\        break :b .{ n, mask };
+        \\    };
+        \\    return count * 3 + @as(usize, @intFromBool(flags[1]));
+        \\}
+        \\export fn start() usize { return read(true) * 10 + read(false); }
+    , "start", 97);
+}
+
+test "conditional destructure joins an inferred count and a fixed array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(all: bool) usize {
+        \\    const names = @typeInfo(struct { a: u8, b: u8, c: u8 }).@"struct".field_names;
+        \\    const count, const flags: [names.len]bool = if (all) b: {
+        \\        break :b .{ names.len, @splat(false) };
+        \\    } else b: {
+        \\        var n = names.len;
+        \\        var mask: [names.len]bool = @splat(false);
+        \\        mask[2] = true;
+        \\        n -= 1;
+        \\        break :b .{ n, mask };
+        \\    };
+        \\    const len = comptime flags.len;
+        \\    return count * len + @as(usize, @intFromBool(flags[2]));
+        \\}
+        \\export fn start() usize { return read(true) * 10 + read(false); }
+    , "start", 97);
+}
+
 test "typed if destructure joins both fields and propagates errors only from the selected arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
