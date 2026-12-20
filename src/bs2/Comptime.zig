@@ -475,7 +475,7 @@ pub const Outputs = struct {
     pub fn setArray(out: *Outputs, elem: Program.Element, len: usize) !void {
         switch (elem) {
             .vector => {},
-            .scalar => if (elem.scalar != .integer) return error.UnsupportedExpression,
+            .scalar => if (elem.scalar != .integer and elem.scalar != .boolean) return error.UnsupportedExpression,
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }

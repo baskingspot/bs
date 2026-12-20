@@ -9,6 +9,130 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+const builder =
+    \\fn Fields(comptime E: type, comptime T: type, comptime fallback: ?T) type {
+    \\    const ptr: ?*const anyopaque = if (fallback) |v| @ptrCast(&v) else null;
+    \\    const labels = @typeInfo(E).@"enum".field_names;
+    \\    return @Struct(.auto, null, labels, &@splat(T), &@splat(.{ .default_value_ptr = ptr }));
+    \\}
+    \\fn size(comptime E: type, comptime holes: comptime_int) comptime_int {
+    \\    var last: comptime_int = -1;
+    \\    const info = @typeInfo(E).@"enum";
+    \\    for (info.field_names, info.field_values) |_, value| {
+    \\        if (value > last) last = value;
+    \\    }
+    \\    if (last + 1 - info.field_names.len > holes) @compileError("too sparse");
+    \\    return last + 1;
+    \\}
+    \\pub fn build(comptime E: type, comptime T: type, comptime fallback: ?T, comptime holes: comptime_int, items: Fields(E, T, fallback)) [size(E, holes)]T {
+    \\    const n = comptime size(E, holes);
+    \\    var out: [n]T = @splat(fallback orelse undefined);
+    \\    inline for (@typeInfo(@TypeOf(items)).@"struct".field_names) |name| {
+    \\        const key = @field(E, name);
+    \\        const i = @as(usize, @intCast(@backingInt(key)));
+    \\        out[i] = @field(items, name);
+    \\    }
+    \\    return out;
+    \\}
+    \\
+;
+
+test "direct enum array uses tag values, fills gaps and checks its extent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = builder ++
+        \\const Key = enum(i4) { a = 4, b = 6, c = 2 };
+        \\const Data = i8;
+        \\const table = build(Key, Data, -1,
+    ;
+    const tail =
+        \\, .{ .b = 43, .a = 9 });
+        \\fn get(i: usize) i32 { return table[i]; }
+        \\export fn start() i32 {
+        \\    if (get(4) != 9 or get(2) != -1 or get(0) != -1) return 1;
+        \\    return get(5) + get(
+    ;
+    try tests.checkSource(&s, head ++ "4" ++ tail ++ "6); }", "start", 42);
+    try tests.checkSource(&s, head ++ "4" ++ tail ++ "7); }", "start", error.OutOfBounds);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "3" ++ tail ++ "6); }", "start"));
+}
+
+test "direct enum array keeps sparse record holes and padding undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, builder ++
+        \\const Key = enum(u8) { a = 1, b = 3 };
+        \\const Row = struct { code: u32, flag: u8 };
+        \\const rows = build(Key, Row, null, 2, .{
+        \\    .a = .{ .code = 40, .flag = 7 },
+        \\    .b = .{ .code = 13, .flag = 2 },
+        \\});
+        \\export fn start() u32 { return rows[1].code + rows[3].flag; }
+    , "start", 42);
+}
+
+test "direct enum array with runtime boolean override" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, builder ++
+        \\export fn start() i32 {
+        \\    const E = enum(i4) { a = 4, b = 6, c = 2 };
+        \\    var value: bool = false;
+        \\    _ = &value;
+        \\    const array = build(E, bool, true, 4, .{ .a = true, .b = value });
+        \\    return if (array[4] and !array[6] and array[2] and array[0]) 42 else 1;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, builder ++
+        \\fn required(comptime E: type, comptime T: type, comptime holes: comptime_int, items: Fields(E, T, null)) [size(E, holes)]T {
+        \\    return build(E, T, null, holes, items);
+        \\}
+        \\export fn start() i32 {
+        \\    const E = enum(i4) { a = 4, b = 6, c = 2 };
+        \\    var value: bool = false;
+        \\    _ = &value;
+        \\    const array = required(E, bool, 4, .{ .a = true, .b = value, .c = true });
+        \\    return if (array[4] and !array[6] and array[2]) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "direct enum array record defaults and overrides follow edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Key = enum { a, b, c };
+        \\const Tag = enum { root, add };
+        \\const Info = struct { prec: i8, tag: Tag, assoc: enum { left, none } = .left };
+        \\const table = lib.build(Key, Info, .{ .prec = -1, .tag = .root }, 0, .{
+        \\    .b = .{ .prec = 43, .tag = .add,
+    ;
+    const tail =
+        \\    },
+        \\});
+        \\fn read(key: Key) i32 {
+        \\    const info = table[@as(usize, @intCast(@backingInt(key)))];
+        \\    if (info.tag == .root) return info.prec;
+        \\    if (info.assoc == .none) return 10;
+        \\    return info.prec;
+        \\}
+        \\export fn start() i32 { return read(.a) + read(.b); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "lib.zig", .bytes = builder },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ ".assoc = .none" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 9);
+    const end = comptime std.mem.find(u8, builder, "return out;").?;
+    files[1].bytes = builder[0..end] ++ "out[0] = out[1]; return out; }";
+    try tests.checkFiles(&s, &files, "start", 20);
+    files[1].bytes = builder;
+    try tests.checkFiles(&s, &files, "start", 9);
+}
+
 test "reflected sibling enum fields select qualified type labels by declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

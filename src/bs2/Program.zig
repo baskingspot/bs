@@ -3611,6 +3611,15 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     return null;
 }
 
+pub fn returnsArray(p: *const Program, target: Decl) bool {
+    const func = (p.result(target.value_body orelse return false) catch return false).toIndex() orelse return false;
+    if (p.tag(func) != .func and p.tag(func) != .func_fancy) return false;
+    const info = p.zir.getFnInfo(func);
+    if (info.inferred_error_set or info.ret_ty_body.len == 0) return false;
+    const ty = (p.result(info.ret_ty_body) catch return false).toIndex() orelse return false;
+    return p.tag(ty) == .array_type;
+}
+
 // Recognize array initializers without executing scalar blocks or calls
 // speculatively. Sema checks the statements and the actual result type.
 pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
@@ -3623,12 +3632,7 @@ pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
         const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
         if (callee != init_body[0].toRef()) return null;
         const target = p.decls.get(p.declName(callee) catch return null) orelse return null;
-        const func = (p.result(target.value_body orelse return null) catch return null).toIndex() orelse return null;
-        if (p.tag(func) != .func and p.tag(func) != .func_fancy) return null;
-        const info = p.zir.getFnInfo(func);
-        if (info.inferred_error_set or info.ret_ty_body.len == 0) return null;
-        const ty = (p.result(info.ret_ty_body) catch return null).toIndex() orelse return null;
-        return if (p.tag(ty) == .array_type) call else null;
+        return if (p.returnsArray(target)) call else null;
     }
     if (init_body.len != 2 or p.tag(init_body[0]) != .block) return null;
     const root = init_body[0];
@@ -4879,6 +4883,7 @@ pub const StructFields = union(enum) {
             ty: union(enum) { scalar: TypeValue, record: *const Record, type_fields: *const Anonymous },
             alignment: ?std.mem.Alignment = null,
             default: ?Int.Literal = null,
+            record_default: ?[]const u8 = null,
         };
 
         pub fn sameType(a: *const Reified, b: *const Reified) bool {
@@ -4886,6 +4891,9 @@ pub const StructFields = union(enum) {
             if (!std.meta.eql(a.site, b.site) or a.fields.len != b.fields.len) return false;
             for (a.fields, b.fields) |x, y| {
                 if (!std.mem.eql(u8, x.name, y.name) or x.alignment != y.alignment or x.default != y.default) return false;
+                if (x.record_default) |bytes| {
+                    if (!std.mem.eql(u8, bytes, y.record_default orelse return false)) return false;
+                } else if (y.record_default != null) return false;
                 if (x.ty == .type_fields) {
                     if (y.ty != .type_fields or !(x.ty.type_fields.sameType(y.ty.type_fields.*) catch false)) return false;
                 } else if (!std.meta.eql(x.ty, y.ty)) return false;
@@ -7295,8 +7303,16 @@ pub const Signature = struct {
     }
 
     fn arrayResult(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !Result.ArrayPayload {
+        if (array.elem.toIndex()) |i| if (std.mem.findScalar(Inst.Index, array.params, i)) |index| {
+            if (instance[index] == .record_type) {
+                const record = instance[index].record_type.record;
+                _ = try record.layout.array(len);
+                return .{ .elem = .{ .record = record }, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+            }
+        };
         const elem = try arrayElement(instance, p, array.params, array.elem, resolver);
         if (elem == .vector) return .vectors(elem.vector, std.math.cast(u32, len) orelse return error.UnsupportedSignature);
+        if (elem.is(.bool_type)) return .fixed(.{ .elem = .boolean, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature });
         if (elem == .ref) if (floatWidth(elem.ref)) |width| {
             const scalar: Scalar = .{ .float = width };
             _ = try scalar.layout().array(len);
