@@ -11286,6 +11286,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal, .decl_literal_no_coerce => {},
         .optional_payload_safe => if (result_ref != i.toRef()) return error.UnsupportedExpression,
+        .@"try" => if (result_ref != i.toRef()) {
+            const cast = result_ref.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(cast) != .as_node or p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
+        },
         .optional_payload_safe_ptr => {
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();

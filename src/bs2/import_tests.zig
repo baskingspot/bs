@@ -2233,7 +2233,11 @@ test "reused nested calls track a sibling, a redirect and edits after the old fi
 
 test "test discovery keeps the namespace of a member read through a type pointer" {
     const source =
-        \\const Table = struct { const T = u64; test "nested" {} };
+        \\const Table = struct {
+        \\    const T = u64;
+        \\    fn verify(comptime n: u8) !void { if (n != 17) return error.Wrong; }
+        \\    test "nested" { try verify(17); }
+        \\};
         \\fn check(comptime A: anytype) bool { return if (A.T == u64) ok() else false; }
         \\fn ok() bool { return true; }
         \\test "single" { if (!check(&Table)) return error.Bad; }

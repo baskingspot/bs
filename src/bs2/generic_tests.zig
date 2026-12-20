@@ -6209,6 +6209,27 @@ test "an unqualified array parameter bound follows the callee's imported constan
     try tests.checkFiles(&s, &files, "start", 13);
 }
 
+test "named comptime record arguments retain string descriptors and the active payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct {
+        \\    parts: []const []const u8,
+        \\    result: union(enum) { none, amount: usize },
+        \\};
+        \\fn read(comptime c: Config) usize {
+        \\    switch (c.result) {
+        \\        .amount => |n| return n + c.parts[1][0],
+        \\        .none => return c.parts[0].len,
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    return read(.{ .parts = &.{ "", "xy" }, .result = .{ .amount = 7 } }) +
+        \\        read(.{ .parts = &.{"abc"}, .result = .none });
+        \\}
+    , "start", 130);
+}
+
 test "named comptime record arguments select contextual literals across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

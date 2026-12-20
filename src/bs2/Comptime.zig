@@ -200,6 +200,26 @@ const FrozenStorage = struct {
         std.mem.writeInt(u64, f.bytes.items[offset + 8 ..][0..8], len, .little);
     }
 
+    fn stringSlice(f: *FrozenStorage, g: *Graph, ptr: u64, len: usize) !u32 {
+        if (f.forwarded != null) return error.UnsupportedBody;
+        const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), 8);
+        if (len > (max_values -| base) / 16) return error.NoSpaceLeft;
+        f.alignment = @max(f.alignment, 8);
+        try f.bytes.appendNTimes(g.arena, 0, base + len * 16 - f.bytes.items.len);
+        for (0..len) |index| {
+            const offset: u32 = @intCast(index * 16);
+            const src = try std.math.add(u64, ptr, offset);
+            const address = try g.mem.load(src, 8);
+            if (g.interiors.get(address)) |bytes| {
+                const size = try g.mem.load(src + 8, 8);
+                if (size > bytes.len) return error.OutOfBounds;
+                try g.strings.put(g.arena, address, bytes[0..size]);
+            }
+            try f.string(g, src, base + offset, false);
+        }
+        return base;
+    }
+
     fn add(f: *FrozenStorage, g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType) !u32 {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
@@ -311,7 +331,7 @@ pub const RecordOutput = struct {
     }
 
     // Extract initialized words only, never padding or virtual addresses.
-    fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64) !void {
+    fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64) !void {
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining);
@@ -325,7 +345,7 @@ pub const RecordOutput = struct {
         };
     }
 
-    fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize) !void {
+    fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize) !void {
         const mem = &graph.mem;
         for (record.fields, 0..) |field, field_index| {
             if (field.fixed or field.ty == .void_value) continue;
@@ -446,6 +466,15 @@ pub const RecordOutput = struct {
             }
             if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
             if (ty == .slice) {
+                if (field.ty == .slice and !ty.slice.writable and !ty.slice.optional and ty.slice.elem.same(Sema.string_element) and graph.outputs.result == .record) {
+                    const ptr = try mem.load(address + base, 8);
+                    const len = try mem.load(address + base + 8, 8);
+                    var word = Word.scalar(base, .qword, if (len == 0) Sema.zeroSizeAddress(8) else 0);
+                    if (len != 0) word.interior = try storage.stringSlice(graph, ptr, len);
+                    try out.words.append(arena, word);
+                    try out.words.append(arena, .scalar(base + 8, .qword, len));
+                    continue;
+                }
                 if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (graph.outputs.result == .records) {
                     try storage.string(graph, address + base, base, sentinel);
@@ -1092,20 +1121,8 @@ const Graph = struct {
     const table_base = global_base + (1 << 62);
 
     fn freezeStrings(g: *Graph, parent: *Sema, ptr: u64, len: usize) !constant_data.Table {
-        if (len > max_values / 16) return error.NoSpaceLeft;
         var storage: FrozenStorage = .{};
-        try storage.bytes.appendNTimes(g.arena, 0, len * 16);
-        for (0..len) |index| {
-            const offset: u32 = @intCast(index * 16);
-            const src = try std.math.add(u64, ptr, offset);
-            const address = try g.mem.load(src, 8);
-            if (g.interiors.get(address)) |bytes| {
-                const size = try g.mem.load(src + 8, 8);
-                if (size > bytes.len) return error.OutOfBounds;
-                try g.strings.put(g.arena, address, bytes[0..size]);
-            }
-            try storage.string(g, src, offset, false);
-        }
+        _ = try storage.stringSlice(g, ptr, len);
         return .{
             .alignment = 8,
             .bytes = try parent.arena.dupe(u8, storage.bytes.items),

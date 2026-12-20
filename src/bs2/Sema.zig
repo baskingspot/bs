@@ -9761,8 +9761,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 };
                 const operand = if (rhs.toIndex()) |i| blk: {
                     if (p.tag(i) != .block or s.locals.contains(rhs)) break :blk rhs;
-                    const target = s.locals.get(try p.typeOperand(ty)) orelse break :blk rhs;
-                    if (target != .record_type) break :blk rhs;
+                    const target = try p.typeOperand(ty);
+                    const owner = target.toIndex() orelse break :blk rhs;
+                    if (s.locals.get(target)) |local_ty| {
+                        if (local_ty != .record_type) break :blk rhs;
+                    } else {
+                        if (p.tag(owner) != .decl_val or p.tree.fullIf(init_node) == null) break :blk rhs;
+                        _ = try s.contextRecordType(target) orelse try s.tryImportRecord(target) orelse break :blk rhs;
+                    }
                     const selected, _ = try s.comptimeIfOperand(rhs, depth);
                     break :blk aggregate.initializerOperand(&p.zir, alloc.toRef(), selected);
                 } else rhs;
@@ -75863,6 +75869,14 @@ const ArgumentBinding = struct {
             if (!param.optional and (expected == .record or expected == .file_record)) {
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                 const operand, const level = try s.comptimeIfOperand(arg, depth + 1);
+                // Counting stores can't distinguish a union's active payload from
+                // padding clears, or relocate a nested string table.
+                for (ty.fields) |field| if (field.ty == .tagged or (field.ty == .slice and field.ty.slice.elem.same(string_element))) {
+                    if (operand == .undef or try s.argumentFields(i, operand) == null) break;
+                    const result = try s.evaluation.evaluate(s, s.caller, operand.toIndex().?, .{ .record = .{ .ty = ty, .local = true } });
+                    const output = result.result.record;
+                    break :blk try named.comptimeRecord(index, .{ .ty = ty, .ptr = try s.materializeRecord(output), .frozen = output });
+                };
                 break :blk try named.comptimeRecord(index, try s.recordInput(i, operand, .{ .record = ty }, level));
             }
             if (expected != .enum_type and callee.tag(param.ty.ref.toIndex().?) == .field_ptr_load) return error.UnsupportedSignature;

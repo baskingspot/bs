@@ -1319,8 +1319,9 @@ const Reader = struct {
             if (inst.tag == .as_node) {
                 const cast = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
                 source = cast.operand;
-                if (source.toIndex()) |operand| if (r.zir.instructions.items(.tag)[@backingInt(operand)] == .field_ptr) {
-                    destination = cast.dest_type;
+                if (source.toIndex()) |operand| switch (r.zir.instructions.items(.tag)[@backingInt(operand)]) {
+                    .field_ptr, .alloc_mut => destination = cast.dest_type,
+                    else => {},
                 };
             }
         }

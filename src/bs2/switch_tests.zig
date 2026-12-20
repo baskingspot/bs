@@ -8,6 +8,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime switch takes the address of a field or a conditional record local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn bump(p: *Item) void { p.n += 2; }
+        \\};
+        \\const Box = struct { item: Item };
+        \\fn make() !Item { return .{ .n = 23 }; }
+        \\fn choose(comptime side: enum { left, right }) !u8 {
+        \\    var box: Box = .{ .item = .{ .n = 9 } };
+        \\    var item: Item = if (side == .right) try make() else undefined;
+        \\    var p: *Item = switch (side) { .left => &box.item, .right => &item };
+        \\    p.bump();
+        \\    return if (side == .right) item.n else box.item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    return (choose(.left) catch return 1) + (choose(.right) catch return 2);
+        \\}
+    , "start", 36);
+}
+
 test "a runtime for expression in a switch arm yields the break or exhaustion tag" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

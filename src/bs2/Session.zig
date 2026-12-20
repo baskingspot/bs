@@ -431,7 +431,11 @@ const Snapshot = struct {
                 try q.symbols.append(a, symbol);
                 try q.roots.append(q.scratch, q.work.count());
                 var target: Files.Decl = .init(file, zir.getDeclaration(t.decl), symbol);
-                if (ns.test_scope) |scope| target.enclosing = scope.*;
+                if (ns.test_scope) |scope| {
+                    target.enclosing = scope.*;
+                } else if (owner) |name| {
+                    target.enclosing = .{ .owner = container, .prefix = try q.scratch.print("{s}:{s}", .{ file.path, name }), .source = null, .factory = null };
+                }
                 try q.work.put(q.gpa, symbol, .{ .test_root = .{ .decl = target, .name = t.name[t.function_start..] } });
             }
             try q.tests.appendSlice(a, tests);
