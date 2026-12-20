@@ -8,6 +8,7 @@ const Location = @import("source").Location;
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
 pub const Reason = union(enum) {
+    non_power_alignment: u29,
     // Numeric names are static primitive names. Unnamed integers use bits and signedness.
     out_of_range: struct { value: i130, bits: u16, signed: bool = false, name: ?[]const u8 = null },
     wide_out_of_range: struct { bits: u16, signed: bool },
@@ -179,6 +180,7 @@ pub const Diagnostic = struct {
 
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
+            .non_power_alignment => |n| try w.print("alignment value '{d}' is not a power of two\n", .{n}),
             inline .out_of_range, .overflow => |r, tag| {
                 try w.writeAll(if (tag == .overflow) "overflow of integer type '" else "type '");
                 if (r.name) |name| try w.writeAll(name) else try w.print("{s}{d}", .{ if (r.signed) "i" else "u", r.bits });

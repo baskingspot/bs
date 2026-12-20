@@ -4243,6 +4243,7 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first:
         const scope = if (binding == .sibling) e.container() else null;
         binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(body[0].toRef()));
     } else return error.NameTooDeep;
+    try s.checkAlignmentDecl(file, method.decl);
     try p.checkDecl(method.decl);
     return .{
         .file = file,
@@ -4543,6 +4544,10 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         };
     }
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
+        error.UnsupportedDeclaration, error.OutOfRange => {
+            try s.checkFailedAlignment(origin.*);
+            return err;
+        },
         error.UnsupportedExpression, error.ExpectedNamespace => {
             if (target.fields.len == 0 or s.replaying) return err;
             // A sibling constant may hold a constructed receiver, not a namespace.
@@ -4671,7 +4676,10 @@ fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Name
     var origin: Files.Origin = .empty;
     return s.files.bindScoped(.scalar, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
-        else => return null,
+        else => {
+            try s.checkFailedAlignment(origin);
+            return null;
+        },
     };
 }
 
@@ -4721,8 +4729,20 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             break :blk member;
         },
     };
+    try s.checkAlignmentDecl(s.file, bound.decl);
     try s.file.program.checkDecl(bound.decl);
     return s.dataBinding(target, .lexical, order, bound, .empty, null);
+}
+
+fn checkFailedAlignment(s: *Sema, origin: Files.Origin) !void {
+    const d = origin.failed_decl orelse return;
+    try s.checkAlignmentDecl(d.file, d.file.program.decls.values()[d.index]);
+}
+
+fn checkAlignmentDecl(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    const issue = try file.program.alignmentIssue(decl) orelse return;
+    s.report(file, file.program.tree.nodeToSpan(issue.node), issue.reason);
+    return error.OutOfRange;
 }
 
 fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
@@ -5422,6 +5442,7 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
         for (0..spec.len) |index| constant_data.writeBits(bytes[index * layout.size ..][0..layout.size], @intCast(value & Program.storageWidth(int).mask()));
         const alignment = if (decl.align_body) |body| blk: {
             if (s.replaying) return error.UnsupportedExpression;
+            if (try p.closedAlignment(body)) |a| break :blk try a.get();
             break :blk try s.explicitAlignment(try p.scalarBody(body));
         } else null;
         return .{ .elem = spec.elem, .storage = .{ .evaluated = bytes }, .sentinel = null, .alignment = alignment };
@@ -5677,6 +5698,29 @@ fn registerLocal(s: *Sema, ns: namespace.Namespace) !void {
         };
     }
     try s.checkLocal(ns.owner);
+}
+
+fn checkFieldAlignments(s: *Sema, file: *const Files.File, decl: anytype) !void {
+    if (decl.field_align_body_lens == null) return;
+    const p = &file.program;
+    var fields = decl.iterateFields();
+    while (fields.next()) |field| {
+        const body = field.align_body orelse continue;
+        const a = try p.closedAlignment(body) orelse continue;
+        if (a == .valid) continue;
+        var buf: [2]Ast.Node.Index = undefined;
+        const container = p.tree.fullContainerDecl(&buf, decl.src_node) orelse return error.OutOfRange;
+        var index: usize = 0;
+        for (container.ast.members) |member| {
+            const f = p.tree.fullContainerField(member) orelse continue;
+            defer index += 1;
+            if (index != field.idx) continue;
+            const node = f.ast.align_expr.unwrap() orelse return error.OutOfRange;
+            s.report(file, p.tree.nodeToSpan(node), a.invalid);
+            return error.OutOfRange;
+        }
+        return error.OutOfRange;
+    }
 }
 
 fn checkFieldTypes(s: *Sema, decl: frontend.Zir.UnwrappedStructDecl) !void {
@@ -8696,6 +8740,10 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             walk.named_type = true;
             var origin: Files.Origin = .empty;
             break :blk s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin) catch |err| switch (err) {
+                error.UnsupportedDeclaration, error.OutOfRange => {
+                    try s.checkFailedAlignment(origin);
+                    return err;
+                },
                 // Let ordinary scalar binding report the offending name at
                 // the field type's own source site, not the outer query.
                 error.UnsupportedSignature, error.ExpectedNamespace, error.PrivateFunction, error.MissingMember, error.UnknownFunction => return null,
@@ -9661,6 +9709,7 @@ const LayoutQuery = struct {
     fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes, variants: ?[]Program.Record.Tagged.Variant) anyerror!UnionShape {
         const p = &q.file.program;
         const decl = p.zir.getUnionDecl(owner);
+        try q.sema.checkFieldAlignments(q.file, decl);
         if (decl.kind == .@"extern") try q.sema.validateExternFields(q.file, owner);
         const explicit_tag = if (decl.kind == .tagged_explicit or decl.kind == .tagged_enum_explicit) blk: {
             if (q.file != q.sema.file or q.scalar != null) return error.UnsupportedUnionTag;
@@ -10018,6 +10067,7 @@ const LayoutQuery = struct {
         }
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         const decl = p.zir.getStructDecl(inst);
+        try q.sema.checkFieldAlignments(q.file, decl);
         if (q.file == q.sema.file) try q.sema.checkFieldTypes(decl);
         if (decl.layout == .auto) {
             if (p.tag(i) == .decl_val or q.scalar != null or q.file != q.sema.file) return null;
@@ -13906,6 +13956,10 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         return .{ .undef = target };
     }
     if (cast.operand == .undef) {
+        if ((try p.typeOperand(cast.dest_type)).toIndex()) |dest| {
+            if (p.tag(dest) == .extended and p.data(dest).extended.opcode == .struct_decl)
+                try s.checkFieldAlignments(s.file, p.zir.getStructDecl(dest));
+        }
         if (try s.unionTarget(cast.dest_type)) |target| return .{ .undef_union = target.ty };
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         if (try query.singlePointer(cast.dest_type, depth)) |one| {
@@ -19033,6 +19087,7 @@ fn bindPayloadCaptures(s: *Sema, owner: Inst.Index, call: Inst.Index, depth: u32
 
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
+    try s.checkFieldAlignments(file, p.zir.getUnionDecl(i));
     if (p.zir.getUnionDecl(i).kind == .@"extern") try s.validateExternFields(file, i);
     const ty = try s.arena.create(UnionType);
     if (isPacked(p, i.toRef())) {
@@ -25927,6 +25982,7 @@ fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     const p = &s.file.program;
     const decl = p.decls.values()[index];
     if (decl.linkage != .@"extern" or p.isFunctionDecl(decl)) return null;
+    try s.checkAlignmentDecl(s.file, decl);
     if (decl.lib_name != .empty or decl.is_threadlocal or decl.align_body != null or decl.linksection_body != null or decl.addrspace_body != null) return error.UnsupportedDeclaration;
     if (s.evaluation.depth != 0) return error.ComptimeExtern;
     const body = decl.type_body orelse return error.UnsupportedDeclaration;
@@ -29418,10 +29474,14 @@ fn alignedPointerType(s: *Sema, ty: @FieldType(Inst.Data, "ptr_type")) anyerror!
 }
 
 fn explicitAlignment(s: *Sema, ref: Inst.Ref) !std.mem.Alignment {
+    return (try s.alignmentValue(ref)).get();
+}
+
+fn alignmentValue(s: *Sema, ref: Inst.Ref) !Program.Alignment {
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
-    return s.pointerAlignment(try s.file.program.typeOperand(ref), 0);
+    return s.pointerAlignment(try s.file.program.typeOperand(ref));
 }
 
 fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
@@ -29512,9 +29572,9 @@ fn pointerSentinel(s: *Sema, ref: Inst.Ref, child: Program.TypeValue, depth: u32
     return s.optionalBits(try s.optionalValue(payload, sentinel, depth));
 }
 
-fn pointerAlignment(s: *Sema, ref: Inst.Ref, depth: u32) !std.mem.Alignment {
-    const n = s.knownInt(try s.expression(ref, depth, usize_type)) orelse return error.RuntimeArgument;
-    return pointer.byteAlignment(n);
+fn pointerAlignment(s: *Sema, ref: Inst.Ref) !Program.Alignment {
+    const n = s.knownInt(try s.expression(ref, 0, usize_type)) orelse return error.RuntimeArgument;
+    return .resolve(n);
 }
 
 fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
@@ -30419,9 +30479,16 @@ fn alignedLocal(s: *Sema, alloc: Inst.Index, in_comptime: bool) !AlignedLocal {
     if (!flags.has_align or flags.is_comptime != in_comptime) return error.UnsupportedBody;
     const extra = p.zir.extraData(Inst.AllocExtended, ext.operand);
     const refs = p.zir.refSlice(extra.end, if (flags.has_type) 2 else 1);
+    const a = try s.alignmentValue(refs[refs.len - 1]);
+    if (a == .invalid) {
+        const local = p.tree.fullVarDecl(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.OutOfRange;
+        const node = local.ast.align_node.unwrap() orelse return error.OutOfRange;
+        s.report(s.file, p.tree.nodeToSpan(node), a.invalid);
+        return error.OutOfRange;
+    }
     return .{
         .ty = if (flags.has_type) refs[0] else null,
-        .alignment = try s.explicitAlignment(refs[refs.len - 1]),
+        .alignment = a.valid,
         .is_const = flags.is_const,
     };
 }
@@ -30980,6 +31047,7 @@ fn bodyRecord(s: *Sema, owner: Inst.Index) anyerror!?*const Program.Record {
     if (try p.recordType(owner)) |record| return record;
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl) return null;
     const decl = p.zir.getStructDecl(owner);
+    try s.checkFieldAlignments(s.file, decl);
     if (decl.field_align_body_lens == null and decl.captures.len == 0 and decl.name_strategy != .anon) {
         // A named local can still need the body's resolver for file aliases.
         // A method replays its signature without the outer body's bindings.
@@ -45144,8 +45212,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 return;
             }
             if (!std.mem.eql(u8, name, "align")) return error.UnsupportedBody;
-            const alignment = try s.pointerAlignment(store.rhs, 0);
-            s.locals.getPtr(field.lhs).?.pointer_attrs.alignment = alignment;
+            const alignment = try s.pointerAlignment(store.rhs);
+            s.locals.getPtr(field.lhs).?.pointer_attrs.alignment = try alignment.get();
             return;
         };
     };

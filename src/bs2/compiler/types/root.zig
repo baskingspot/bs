@@ -11,6 +11,24 @@ test {
     _ = Extrema;
 }
 
+pub fn declaredAlignment(n: Int.Literal) !std.mem.Alignment {
+    const bytes = std.math.cast(u29, n) orelse return error.OutOfRange;
+    if (bytes == 0) return error.ZeroAlignment;
+    if (!std.math.isPowerOfTwo(bytes)) return error.NonPowerOfTwo;
+    return .fromByteUnits(bytes);
+}
+
+test "declared alignment coerces to u29 before checking the byte count" {
+    try testing.expectError(error.OutOfRange, declaredAlignment(-1));
+    try testing.expectError(error.ZeroAlignment, declaredAlignment(0));
+    try testing.expectError(error.NonPowerOfTwo, declaredAlignment(3));
+    try testing.expectError(error.OutOfRange, declaredAlignment(1 << 29));
+    for (0..29) |shift| {
+        const n = @as(u32, 1) << @intCast(shift);
+        try testing.expectEqual(n, (try declaredAlignment(n)).toByteUnits());
+    }
+}
+
 pub const Layout = struct {
     size: u32,
     alignment: u32,

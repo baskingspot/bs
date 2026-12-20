@@ -253,23 +253,23 @@ const Snapshot = struct {
             slot.value_ptr.* = .{ .function = .{ .decl = root } };
         }
 
+        fn checkDecl(q: *Queue, file: *const Files.File, decl: Program.Decl) !void {
+            file.program.checkDecl(decl) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const issue = try file.program.alignmentIssue(decl);
+                const span = file.program.tree.nodeToSpan(if (issue) |a| a.node else decl.src_node);
+                const d = Sema.sourceDiagnostic(file, span, if (issue) |a| a.reason else .{ .declaration_failure = err });
+                q.failure.* = try d.clone(q.gpa);
+                return err;
+            };
+        }
+
         fn exports(q: *Queue, s: *Snapshot, file: *const Files.File) !void {
             if (file.export_count == 0) return;
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.gpa, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
-                file.program.checkDecl(decl) catch |err| {
-                    const span = file.program.tree.nodeToSpan(decl.src_node);
-                    q.failure.* = .{
-                        .file = try q.gpa.dupe(u8, file.path),
-                        .location = file.program.lines.location(span.main).?,
-                        .span = .{ .start = span.start, .main = span.main, .end = span.end },
-                        .file_only = false,
-                        .notes = &.{},
-                        .reason = .{ .declaration_failure = err },
-                    };
-                    return err;
-                };
+                try q.checkDecl(file, decl);
                 try q.addExport(s, file.declaration(index));
             }
         }
@@ -300,7 +300,7 @@ const Snapshot = struct {
                     if (decl.kind == .@"comptime") {
                         try q.checks.append(q.scratch, .{ .file = file, .index = i, .enclosing = enclosing });
                     } else {
-                        try file.program.checkDecl(decl);
+                        try q.checkDecl(file, decl);
                         const method = namespace.method(zir, i) orelse return error.UnsupportedDeclaration;
                         if (std.mem.findScalar(u8, method.name, ':') != null) return error.UnsupportedName;
                         var function: Files.Decl = .init(file, method.decl, method.name);
@@ -504,7 +504,7 @@ const Snapshot = struct {
         if (!main.decl.is_pub or main.decl.linkage != .normal) return false;
         if (root.program.decls.get("_start")) |start| if (start.is_pub) return false;
         if (queue.work.contains("_start")) return error.DuplicateSymbol;
-        try root.program.checkDecl(main.decl);
+        try queue.checkDecl(root, main.decl);
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {

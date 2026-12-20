@@ -492,6 +492,7 @@ pub const Decl = struct {
 pub const Origin = struct {
     alias: ?Alias,
     trailing: usize,
+    failed_decl: ?struct { file: *const File, index: usize } = null,
 
     pub const empty: Origin = .{ .alias = null, .trailing = 0 };
     const Alias = struct { file: *const File, node: Ast.Node.Index };
@@ -965,7 +966,10 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 };
                 const user = if (origin.alias) |a| a.file else caller;
                 if (qualified and file != user and !decl.is_pub) return error.PrivateFunction;
-                try p.checkDecl(decl);
+                p.checkDecl(decl) catch |err| {
+                    if (binding == .file) origin.failed_decl = .{ .file = file, .index = binding.file };
+                    return err;
+                };
                 if (decl.kind != .@"const" or decl.linkage != .normal) return error.ExpectedNamespace;
                 if (decl.type_body != null and !try explicitType(p, decl)) return error.ExpectedNamespace;
                 const value = try files.aliasValue(scratch, p, decl, decl.type_body != null, reached);
@@ -1109,7 +1113,10 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             const index = p.decls.getIndex(name) orelse return if (rest != fields.len) error.UnknownNamespace else if (kind == .scalar or kind == .projection) error.MissingMember else error.UnknownFunction;
             const decl = p.decls.values()[index];
             if (public and !decl.is_pub) return error.PrivateFunction;
-            try p.checkDecl(decl);
+            p.checkDecl(decl) catch |err| {
+                origin.failed_decl = .{ .file = file, .index = index };
+                return err;
+            };
             public = false;
             if (type_end) |end| if (rest > end) {
                 type_end = null;

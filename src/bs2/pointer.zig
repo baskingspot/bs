@@ -80,9 +80,7 @@ pub const Reflection = struct {
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn byteAlignment(n: Int.Literal) !std.mem.Alignment {
-    const bytes = std.math.cast(u29, n) orelse return error.OutOfRange;
-    if (bytes == 0 or !std.math.isPowerOfTwo(bytes)) return error.OutOfRange;
-    return .fromByteUnits(bytes);
+    return @import("types").declaredAlignment(n) catch error.OutOfRange;
 }
 
 pub const Aligned = struct {

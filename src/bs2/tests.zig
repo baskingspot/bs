@@ -2599,6 +2599,35 @@ test "frontend errors and notes match Zig Debug even after releasing the input" 
     }
 }
 
+test "alignment errors point at the declared expression even through calls and type queries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.OutOfRange, s.supply(
+        \\extern fn foo() align(3) void;
+        \\const data: [100]u8 align(5) = undefined;
+        \\export fn a() void { return foo(); }
+        \\export fn b() usize { return @sizeOf(@TypeOf(data)); }
+        \\export fn c() void { var l: u8 align(0) = 0; _ = &l; }
+        \\export fn d() void { _ = @as(struct { f: i32 align(0) }, undefined); }
+        \\export fn e() usize { return @sizeOf(union { x: u8, y: i32 align(7) }); }
+    ));
+    for ([_][]const u8{
+        "obj.zig:1:23: error: alignment value '3' is not a power of two\n",
+        "obj.zig:2:27: error: alignment value '5' is not a power of two\n",
+        "obj.zig:5:38: error: alignment must be >= 1\n",
+        "obj.zig:6:52: error: alignment must be >= 1\n",
+        "obj.zig:7:66: error: alignment value '7' is not a power of two\n",
+    }, 0..) |expected, i| {
+        var buf: [128]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try s.diagnosticAt(i).?.write(&w);
+        try testing.expectEqualStrings(expected, w.buffered());
+    }
+    try testing.expect(s.diagnosticAt(5) == null);
+}
+
 test "object diagnostics follow export order across a failed edit and revert" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

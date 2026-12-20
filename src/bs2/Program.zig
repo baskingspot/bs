@@ -64,6 +64,7 @@ const LocalRecords = struct {
     const SignatureMember = struct { owner: Inst.Index, scope: names.Scope, ref: Inst.Ref };
 
     arena: Allocator,
+    alignments: std.AutoHashMapUnmanaged(Inst.Index, Alignment) = .empty,
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
@@ -797,7 +798,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             const ty = try p.result(body);
             var layout = (try Scalar.fromElementRef(ty)).layout();
             if (field.align_body) |alignment| {
-                const a = try pointer.byteAlignment(try p.integer(try p.scalarBody(alignment)));
+                const a = try p.fieldAlignment(inst, alignment, null);
                 layout.alignment = @intCast(a.toByteUnits());
             }
             return p.singleVariant(arena, inst, p.zir.nullTerminatedString(field.name), ty, layout);
@@ -1209,6 +1210,7 @@ pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, base
 }
 
 pub fn fieldAlignment(p: *const Program, owner: Inst.Index, body: []const Inst.Index, resolver: anytype) !std.mem.Alignment {
+    if (try p.closedAlignment(body)) |a| return a.get();
     const ref = try p.scalarBody(body);
     return pointer.byteAlignment(try p.fieldDimension(owner, ref, resolver) orelse return error.UnsupportedExpression);
 }
@@ -1547,6 +1549,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const body = f.align_body orelse continue;
         const alignment = p.fieldAlignment(value, body, resolver) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.OutOfRange => return null,
             else => if (@TypeOf(resolver) != @TypeOf(null) and context == null)
                 try resolver.fieldAlignment(body, container.fields_baseline_src_node)
             else
@@ -6336,22 +6339,66 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
     return .{ .object = field.lhs, .name = name };
 }
 
-pub fn declAlignment(p: *const Program, decl: Decl) !?std.mem.Alignment {
-    const body = decl.align_body orelse return null;
-    const alignment = try p.codeAlignment(body[0 .. body.len - 1], try p.result(body));
-    return alignment;
+pub const Alignment = union(enum) {
+    valid: std.mem.Alignment,
+    invalid: @import("diagnostic").Reason,
+
+    pub fn resolve(n: Int.Literal) Alignment {
+        const a = @import("types").declaredAlignment(n) catch |err| return .{ .invalid = switch (err) {
+            error.ZeroAlignment => .{ .lowering = "alignment must be >= 1" },
+            error.NonPowerOfTwo => .{ .non_power_alignment = @intCast(n) },
+            error.OutOfRange => .{ .out_of_range = .{ .value = n, .bits = 29 } },
+        } };
+        return .{ .valid = a };
+    }
+
+    pub fn get(a: Alignment) !std.mem.Alignment {
+        return if (a == .valid) a.valid else error.OutOfRange;
+    }
+};
+
+// The terminating break identifies the body even for shared refs like zero.
+// Only closed expressions can be shared across generic instantiations.
+pub fn closedAlignment(p: *const Program, body: []const Inst.Index) !?Alignment {
+    const key = body[body.len - 1];
+    const cache = p.local_records;
+    if (cache.alignments.get(key)) |a| return a;
+    const a = p.codeAlignment(body[0 .. body.len - 1], try p.result(body)) catch return null;
+    try cache.alignments.put(cache.arena, key, a);
+    return a;
 }
 
-fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !std.mem.Alignment {
+pub const AlignmentIssue = struct { node: Ast.Node.Index, reason: @import("diagnostic").Reason };
+
+pub fn alignmentIssue(p: *const Program, decl: Decl) !?AlignmentIssue {
+    const body = decl.align_body orelse return null;
+    const a = try p.closedAlignment(body) orelse return null;
+    if (a == .valid) return null;
+    var buf: [1]Ast.Node.Index = undefined;
+    const node = if (p.tree.fullFnProto(&buf, decl.src_node)) |proto|
+        proto.ast.align_expr
+    else
+        p.tree.fullVarDecl(decl.src_node).?.ast.align_node;
+    return .{ .node = node.unwrap().?, .reason = a.invalid };
+}
+
+pub fn declAlignment(p: *const Program, decl: Decl) !?std.mem.Alignment {
+    const body = decl.align_body orelse return null;
+    const a = try p.closedAlignment(body) orelse return error.UnsupportedAlignment;
+    return try a.get();
+}
+
+fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Alignment {
     const inner = p.comptimeBody(ref);
     if (inner != null and body.len > 1) return error.UnsupportedAlignment;
     const steps = if (inner) |b| b[0 .. b.len - 1] else body;
     for (steps) |i| switch (p.tag(i)) {
-        .int, .size_of, .bit_size_of, .mul, .add, .div_exact => {},
+        .int, .negate, .size_of, .bit_size_of, .mul, .add, .div_exact => {},
         else => return error.UnsupportedAlignment,
     };
     const value = if (inner) |b| try p.result(b) else ref;
-    return pointer.byteAlignment(try Signature.dimension(&.{}, p, &.{}, value, 0));
+    if (value.toIndex() == null or p.tag(value.toIndex().?) == .negate) return .resolve(try p.integer(value));
+    return .resolve(try Signature.dimension(&.{}, p, &.{}, value, 0));
 }
 
 pub const Signature = struct {
@@ -9334,7 +9381,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     var sig: Signature = try .init(arena, proto.params.len, result_type, &.{});
     if (named_result) |named| sig.named_result = try Signature.Named.create(arena, named);
     if (proto.c_convention) sig.useCConvention();
-    if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
+    if (proto.alignment) |ref| sig.code_alignment = try (try p.codeAlignment(proto.alignment_body, ref)).get();
     var layout: CallLayout = .empty;
     for (proto.params, 0..) |param, i| {
         if (param == .callback) {
