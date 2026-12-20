@@ -757,6 +757,45 @@ test "an inferred factory global keeps its writable receiver across initializer 
     try tests.checkSource(&s, source ++ "17);", "start", 42);
 }
 
+test "a typed local static resolves its inferred constructor on the factory result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\fn next() u8 {
+        \\    const State = struct { var count: lib.Cell(u8) =
+    ;
+    const tail =
+        \\; };
+        \\    const old = State.count.read();
+        \\    State.count.write(old + 2);
+        \\    return old;
+        \\}
+        \\export fn start() u8 { return next() + next(); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ ".make(20)" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn make(n: T) Self { return .{ .raw = n }; }
+        \\        pub inline fn read(self: *const Self) T { return @atomicLoad(T, &self.raw, .unordered); }
+        \\        pub inline fn write(self: *Self, n: T) void { @atomicStore(T, &self.raw, n, .unordered); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ ".make(256)" ++ tail;
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ "lib.Cell(u16).make(1)" ++ tail;
+    try testing.expectError(error.UnsupportedDeclaration, s.compileFiles(&files, "start"));
+    files[0].bytes = head ++ ".make(0)" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 2);
+}
+
 test "declared storage identity keeps a record initializer separate from its mutable copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

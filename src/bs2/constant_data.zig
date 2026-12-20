@@ -320,7 +320,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     if (record.factory != null) {
         const i = global.operand.toIndex() orelse return error.UnsupportedDeclaration;
         const call = try names.setCall(&p.zir, i);
-        const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
+        const name = call.field orelse blk: {
+            const callee = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
+            if (p.tag(callee) != .decl_literal_no_coerce) return error.UnsupportedDeclaration;
+            const literal = p.zir.extraData(Inst.Field, p.data(callee).pl_node.payload_index).data;
+            break :blk p.zir.nullTerminatedString(literal.field_name_start);
+        };
+        const method = try writer.member(defaults, record, name);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
     } else if (global.operand.toIndex() != null and p.tag(global.operand.toIndex().?) == .field_call) {
         const i = global.operand.toIndex().?;

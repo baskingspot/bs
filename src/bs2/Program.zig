@@ -3529,9 +3529,17 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             if (record.layout.size == 0) return error.UnsupportedSignature;
             return .{ .ty = .{ .record = record }, .storage = .optional_record, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
         }
-        if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and declared == last.toRef() and p.tag(last) == .field_ptr_load) {
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var" and declared == last.toRef() and
+            (p.tag(last) == .field_ptr_load or p.tag(last) == .call or p.tag(last) == .field_call))
+        {
             if ((try names.setPrefix(&p.zir, annotation, declared)).len != 1) return error.UnsupportedDeclaration;
-            break :blk declared;
+            if (p.tag(last) == .field_ptr_load) break :blk declared;
+            // Only an inferred constructor takes its receiver from the annotation.
+            if (p.tag(operand.toIndex() orelse return error.UnsupportedDeclaration) != .call) return error.UnsupportedDeclaration;
+            const record = try resolver.globalFactory(last, owner);
+            var cell = try p.recordGlobal(record, body, null, owner, false, resolver);
+            cell.alignment = try p.declAlignment(decl);
+            return cell;
         }
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         if (p.countType(declared) != null) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
