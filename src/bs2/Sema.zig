@@ -58329,9 +58329,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
         try s.locals.put(s.arena, body[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
-        // A break back to this catch supplies a peer of the payload. A
-        // break to an enclosing label instead skips the binding and tail.
-        if (use == .binding and valueTarget(p, body) == @backingInt(block)) {
+        // A value break supplies a peer of the payload. A handler whose
+        // statements all exit can still end with a synthetic void break.
+        if (use == .binding and valueTarget(p, body) == @backingInt(block) and try p.result(body) != .void_value) {
             if (try p.result(cond.yes) != unwrap.payload or call.ty != .error_scalar or call.nominalPayload()) return error.UnsupportedBody;
             const handler = p.tree.nodeData(node).node_and_node[1];
             const recovery = (try p.result(body)).toIndex() orelse return error.UnsupportedBody;

@@ -53,6 +53,33 @@ test "a nested union method returns its own name as an error payload" {
     , "start", 42);
 }
 
+test "mutable record catch block forwards residual errors before initialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn make(n: u8) error{Bad,Missing}!Item {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return error.Missing;
+        \\    return .{ .n = n };
+        \\}
+        \\fn use(n: u8) error{Missing}!u8 {
+        \\    var item = make(n) catch |err| {
+        \\        switch (err) {
+        \\            error.Bad => unreachable,
+        \\            else => |e| return e,
+        \\        }
+        \\    };
+        \\    item.n += 2;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (use(1) != error.Missing) return 1;
+        \\    return use(40) catch unreachable;
+        \\}
+    , "start", 42);
+}
+
 test "forwarded fallible optional records run the presence branch" {
     var s = Session.init(gpa);
     defer s.deinit();
