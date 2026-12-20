@@ -43,6 +43,33 @@ test "returned catch switch checks a scratch loan inside the expanded call" {
     try testing.expectEqual(12, s.diagnostic.?.location.column);
 }
 
+test "an optional sibling union pointer forwards an error diagnostic through an options record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Errors = struct { const E = error{ Bad, Other }; };
+        \\const Owner = struct {
+        \\    const Diagnostic = union(enum) { none, fail: Errors.E };
+        \\    const Options = struct { out: ?*Diagnostic = null };
+        \\    fn write(opt: ?*
+    ;
+    const body = "Diagnostic) void { if (opt) |p| p.* = .{ .fail = error.";
+    const tail =
+        \\ }; }
+        \\    fn forward(opts: Options) void { write(opts.out); }
+        \\};
+        \\export fn start() u8 {
+        \\    var d: Owner.Diagnostic = undefined;
+        \\    Owner.forward(.{});
+        \\    Owner.forward(.{ .out = &d });
+        \\    return if (d.fail == error.Other) 42 else 1;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body ++ "Other" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const " ++ body ++ "Other" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ body ++ "Missing" ++ tail, "start"));
+}
+
 test "an inferred error union returns an aliased narrow integer" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -10390,6 +10390,7 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
         if (p.tag(i) == .decl_val) {
             if (try resolver.siblingResult(ref)) |ty| return switch (ty) {
                 .record => .{ .record = ty.record },
+                .union_type => resolver.pointerIdentity(ref),
                 .packed_type => try resolver.nestedSelfPointer(ref) orelse error.UnsupportedSignature,
                 else => error.UnsupportedSignature,
             };

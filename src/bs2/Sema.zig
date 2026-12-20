@@ -46814,6 +46814,11 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
         }
         if (field.ty == .optional_storage and init_field.operand != .null_value) {
             const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name));
+            if (field.ty.optional_storage.presence == null) {
+                const ty = try info.optionalPointee(s, record);
+                if (try s.storePointerField(ptr, offset + field.offset, record, .{ .optional_single = ty }, init_field.operand, depth)) borrows_local = true;
+                continue;
+            }
             if (try info.optionalSlices(&s.files.by_path.get(record.file).?.program)) |array| {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
@@ -54433,6 +54438,21 @@ const PointerLayout = struct {
             return .{ .elem = elem, .len = @divExact(f.value.optional_storage.presence.?, elem.layout().size) };
         }
 
+        // The shallow layout knows only the nullable address. Resolve its
+        // child in the field's lexical scope when reading or writing it.
+        fn optionalPointee(f: Field, s: *Sema, record: *const Program.Record) !Program.Result.OptionalSingle {
+            const file = s.files.by_path.get(record.file).?;
+            const p = &file.program;
+            const opt = f.raw.ty.toIndex() orelse return error.UnsupportedBody;
+            if (f.underaligned or p.tag(opt) != .optional_type) return error.UnsupportedBody;
+            const ptr = try pointer.decode(&p.zir, p.data(opt).un_node.operand) orelse return error.UnsupportedBody;
+            if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
+            var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+            const elem = try params.scopedPointerIdentity(ptr.elem, .{ .owner = record.inst, .scope = .file });
+            if (elem != .incomplete) return error.UnsupportedBody;
+            return .{ .child = elem, .passing = ptr.passing, .nested = false };
+        }
+
         fn optionalLayout(f: Field, s: *Sema) !*const Program.Record {
             const ns = f.optional_child orelse return error.UnsupportedBody;
             const owner = s.files.by_path.values()[ns.file];
@@ -58650,6 +58670,7 @@ fn initUnionElement(s: *Sema, slot: UnionSlot, inst: Inst.Index, components: *ag
         }
     }
     const member = try s.unionMemberType(slot.ty, field.name);
+    if (member == .bare_error) return s.storeField(slot.ptr, slot.storage.payload_offset, null, member, field.operand, 0);
     if (member == .scalar and member.scalar == .integer) return s.storeScalar(slot.ptr, slot.storage.payload_offset, member.scalar, field.operand, 0);
     if (member != .record) return error.UnsupportedUnionType;
     const scratch = try s.arena.alloc(aggregate.InitField, member.record.fields.len);
@@ -58716,8 +58737,8 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
     if (base.toIndex()) |i| if (p.tag(i) == .ref_deref) {
         const operand = p.data(i).un_node.operand;
         const obj = s.locals.get(operand) orelse blk: {
-            const call = operand.toIndex() orelse break :blk null;
-            if (p.tag(call) != .call and p.tag(call) != .field_call) break :blk null;
+            const source = operand.toIndex() orelse break :blk null;
+            if (p.tag(source) != .call and p.tag(source) != .field_call and p.tag(source) != .optional_payload_unsafe) break :blk null;
             break :blk try s.infer(operand, 0, null);
         };
         if (obj != null and obj.? == .incomplete_pointer) {
@@ -91085,6 +91106,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         },
         .optional_storage => blk: {
             const info = try PointerLayout.recordMember(s, record.ty, try record.ty.fieldIndex(f.name));
+            if (f.ty.optional_storage.presence == null) break :blk s.loadOptionalSingle(.{
+                .ptr = try s.fieldPtr(record.ptr, f.offset),
+                .ty = try info.optionalPointee(s, record.ty),
+                .local_storage = record.borrows_local,
+            });
             if (info.tagged_union) |u| {
                 if (record.field_alignment != null or info.underaligned) return error.UnsupportedUnionAlignment;
                 break :blk s.loadOptionalUnion(try s.fieldPtr(record.ptr, f.offset), u, record.borrows_local);
