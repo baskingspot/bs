@@ -20030,8 +20030,10 @@ pub const NamedParams = struct {
         const def: TypeDefinition = if (sibling) |index| blk: {
             const decl = p.zir.getDeclaration(index);
             try p.checkDecl(decl);
-            if (enclosing.?.factory != null) if (try s.factoryEnum(params.file, enclosing.?, decl)) |ty|
-                return .{ .value = .{ .enum_type = ty } };
+            if (enclosing.?.factory) |factory| {
+                if (try factory.memberType(p, index)) |ty| return .{ .value = .{ .integer = try ty.integer() } };
+                if (try s.factoryEnum(params.file, enclosing.?, decl)) |ty| return .{ .value = .{ .enum_type = ty } };
+            }
             const child = namespace.container(&p.zir, decl) orelse return error.UnsupportedSignature;
             break :blk .{ .file = params.file, .ref = child.toRef() };
         } else try s.typeDefinition(params.file, path, &reached);
@@ -20980,7 +20982,23 @@ pub const NamedParams = struct {
             if (decl.kind != .@"const" or decl.type_body != null or (e.source != null and e.factory == null)) break :factory;
             const body = decl.value_body orelse break :factory;
             const result = (try p.result(body)).toIndex() orelse break :factory;
+            if (e.factory != null) if (try projectedFactoryCall(p, body)) |projection| {
+                try p.checkDecl(decl);
+                const s = params.sema;
+                const value = try s.scopedTypeCall(params.file, e, decl, projection.call, 0) orelse break :factory;
+                if (value != .factory) break :factory;
+                const file = value.factory.factory_file.?;
+                const f = value.factory.factory.?;
+                const idx = try names.findMember(&file.program.zir, f.scope, file.program.zir.typeDecls(f.owner), projection.name) orelse return error.MissingMember;
+                if (file != params.file and !file.program.zir.getDeclaration(idx).is_pub) return error.PrivateFunction;
+                var resolver: NamedParams = .{ .sema = s, .file = file, .enclosing = value.factory.*, .call = params.call };
+                const record = try f.memberRecord(s.symbols, &file.program, projection.name, &resolver) orelse break :factory;
+                return .{ .record = record };
+            };
             if (e.factory) |outer| if (body.len == 3 and result == body[1] and p.tag(result) == .field_ptr_load) {
+                if (borrowsEnum(outer.args)) if (try params.projectedArgument(outer, decl)) |arg| {
+                    if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+                };
                 try p.checkDecl(decl);
                 const s = params.sema;
                 var walk: ScalarWalk = .specialization(params.file, outer);
@@ -69582,6 +69600,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     }
     if (local.isC() and s.isDataAddress(local.slice_ptr.ptr)) return .{ .known = op == .neq };
     if (local == .optional_single and local.optional_single.present == null and s.isDataAddress(local.optional_single.ptr)) return .{ .known = op == .neq };
+    if (local == .optional_slice and local.optional_slice.present == null and s.isDataAddress(local.optional_slice.ptr)) return .{ .known = op == .neq };
     if (local == .default_ptr or local == .optional_present) return .{ .known = op == .neq };
     if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
     if (local == .reflected_type) return .{ .known = (local.reflected_type == null) == (op == .eq) };
@@ -78469,11 +78488,7 @@ fn borrowedMethod(s: *Sema, file: *const Files.File, factory: *Program.Factory, 
     return .{ .factory = scope };
 }
 
-fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !?Files.Decl {
-    const p = &file.program;
-    const alias = file.declaration(index);
-    if (alias.decl.type_body != null or alias.decl.kind != .@"const" or alias.decl.linkage != .normal) return null;
-    const body = alias.decl.value_body orelse return null;
+fn projectedFactoryCall(p: *const Program, body: []const Inst.Index) !?struct { call: Inst.Index, name: []const u8 } {
     if (body.len < 6) return null;
     const call = body[body.len - 4];
     const ptr = body[body.len - 3];
@@ -78481,6 +78496,14 @@ fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reach
     if (p.tag(load) != .field_ptr_load or p.tag(ptr) != .ref or (p.tag(call) != .field_call and p.tag(call) != .call)) return null;
     const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
     if (field.lhs != ptr.toRef() or p.data(ptr).un_tok.operand != call.toRef() or try p.scalarBody(body) != load.toRef()) return null;
+    return .{ .call = call, .name = p.zir.nullTerminatedString(field.field_name_start) };
+}
+
+fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reached: *std.ArrayList(Files.Namespace)) !?Files.Decl {
+    const p = &file.program;
+    const alias = file.declaration(index);
+    if (alias.decl.type_body != null or alias.decl.kind != .@"const" or alias.decl.linkage != .normal) return null;
+    const projection = try projectedFactoryCall(p, alias.decl.value_body orelse return null) orelse return null;
     const key = &p.decls.values()[index];
     if (s.projected_methods.get(key)) |method| return method.*;
     if (s.inline_depth >= 16) return error.DepthExceeded;
@@ -78493,7 +78516,7 @@ fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reach
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
     const saved = s.evaluation.budget.beginDeclaration(Comptime.default_quota);
-    const value = child.lowerCall(call, 0) catch |err| {
+    const value = child.lowerCall(projection.call, 0) catch |err| {
         s.diagnostic = child.diagnostic;
         return err;
     };
@@ -78501,7 +78524,7 @@ fn projectedFactoryMethod(s: *Sema, file: *const Files.File, index: usize, reach
     if (value != .factory) return error.ExpectedNamespace;
     var origin: Files.Origin = .empty;
     const method = try s.arena.create(Files.Decl);
-    method.* = try child.resolve(.decl(p.zir.nullTerminatedString(field.field_name_start)), .{ .factory = value.factory }, reached, &origin, null);
+    method.* = try child.resolve(.decl(projection.name), .{ .factory = value.factory }, reached, &origin, null);
     try s.projected_methods.put(s.arena, key, method);
     return method.*;
 }
@@ -80032,6 +80055,12 @@ const ArgumentBinding = struct {
                 break :blk .{ .source_location = value.source_location };
             }
             const expected = resolved.value;
+            if (param.optional and expected == .integer) {
+                const payload = try Program.Payload.fromScalar(.{ .integer = expected.integer });
+                const value = try s.optionalValue(payload, arg, depth + 1);
+                _ = try s.optionalBits(value);
+                break :blk try named.inlineLocal(index, .{ .optional = value });
+            }
             if (!param.optional and expected == .union_type) break :blk try s.comptimeUnion(i, arg, expected.union_type, depth + 1);
             if (!param.optional and (expected == .record or expected == .file_record)) {
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;

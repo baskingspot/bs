@@ -10578,6 +10578,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or qualified or (body.len == 2 and ptr.elem == .anyopaque_type))) {
                     if (qualified) _ = try names.setPrefix(&p.zir, body, ptr.elem);
                     if (named) if (context) |c| {
+                        if (try c.factory.signatureMember(p, ptr.elem)) |idx| {
+                            if (try c.factory.memberType(p, idx)) |ty| return .{ .single = .scalar(try ty.scalar(), ptr.passing) };
+                        }
                         // A namespace alone cannot distinguish two specializations.
                         const name = try p.declName(ptr.elem);
                         if (try c.factory.memberStruct(p, name)) |inst| {

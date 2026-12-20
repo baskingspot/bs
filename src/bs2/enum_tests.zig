@@ -33,6 +33,95 @@ test "nested enum method returns a cousin enum" {
     , "start", 42);
 }
 
+test "factory aliases preserve the enum in a slice parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Index(comptime E: type) type { return struct { pub const Key = E; }; }
+        \\fn Set(comptime E: type) type {
+        \\    return struct {
+        \\        const I = Index(E);
+        \\        const Key = I.Key;
+        \\        pub fn sum(keys: []const Key) u8 {
+        \\            var n: u8 = 0;
+        \\            for (keys) |k| n += @backingInt(k);
+        \\            return n;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = enum(u8) { x = 13, y = 29 };
+        \\    const B = enum(u8) { x = 13, y = 29 };
+        \\    if (A == B) return 0;
+    ;
+    try tests.checkSource(&s, source ++ "return Set(A).sum(&[_]A{ .x, .y }); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "return Set(A).sum(&[_]B{ .x, .y }); }", "start"));
+}
+
+test "factory aliases type optional comptime integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        pub fn get(comptime x: ?Value) u8 { return x orelse 5; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Box(u8).get(37) + Box(u8).get(null); }
+    , "start", 42);
+}
+
+test "computed parameter forwards a comptime optional slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Width(comptime T: type, comptime x: ?T) type {
+        \\    return if (x != null) u8 else u16;
+        \\}
+        \\fn read(comptime T: type, comptime x: ?T, n: Width(T, x)) u8 { return @intCast(@sizeOf(@TypeOf(n)) * n); }
+        \\export fn start() u8 { return read([]const u8, "", 12) + read([]const u8, null, 15); }
+    , "start", 42);
+}
+
+test "factory aliases retain pointer result mutability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Slots(comptime T: type) type {
+        \\    return struct {
+        \\        const Value = T;
+        \\        const Self = @This();
+        \\        items: [2]Value,
+        \\        fn at(self: *Self, i: usize) *Value { return &self.items[i]; }
+        \\        fn view(self: *const Self, i: usize) *const Value { return &self.items[i]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var s: Slots(u8) = .{ .items = .{ 12, 7 } };
+        \\    s.at(1).* = 30;
+        \\    return s.view(0).* + s.view(1).*;
+        \\}
+    , "start", 42);
+}
+
+test "factory aliases project a nested result from a type call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct { pub const Entry = struct { n: T }; };
+        \\}
+        \\fn Map(comptime T: type) type {
+        \\    return struct {
+        \\        const Entry = Table(T).Entry;
+        \\        pub fn get(n: T) Entry { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Map(u8).get(42).n; }
+    , "start", 42);
+}
+
 test "assignment through a mutable pointer supplies the enum to both branches" {
     var s = Session.init(gpa);
     defer s.deinit();
