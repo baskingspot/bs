@@ -310,6 +310,44 @@ test "a nested method returns an iterator pointing back to its declaring record"
     , "start", 42);
 }
 
+test "an erased callback captures slice parameter types across equal layout edits" {
+    const head =
+        \\fn ArgsTuple(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn run(comptime f: anytype, args: ArgsTuple(@TypeOf(f))) u8 {
+        \\    const Args = @TypeOf(args);
+        \\    const Handler = struct {
+        \\        fn invoke(ctx: *const anyopaque) u8 {
+        \\            const ptr: *const Args = @ptrCast(@alignCast(ctx));
+        \\            return @call(.auto, f, ptr.*);
+        \\        }
+        \\    };
+        \\    return Handler.invoke(&args);
+        \\}
+        \\fn read(a: []const
+    ;
+    const bytes = head ++
+        \\ u8, b: []const u8) u8 { return a[1] + b[0]; }
+        \\export fn start() u8 { return run(read, .{ "AB", "!" }); }
+    ;
+    const words = head ++
+        \\ u16, b: []const u8) u8 { return @as(u8, @intCast(a[1])) + b[0]; }
+        \\export fn start() u8 {
+        \\    const a = [_]u16{ 7, 9 };
+        \\    return run(read, .{ &a, "!" });
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, bytes, "start", 99);
+    try tests.checkSource(&s, words, "start", 42);
+    try tests.checkSource(&s, bytes, "start", 99);
+}
+
 test "a projected constant capture preserves the local layout through a reflected argument tuple" {
     var s = Session.init(gpa);
     defer s.deinit();
