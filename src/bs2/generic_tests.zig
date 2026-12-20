@@ -3676,6 +3676,23 @@ test "factory captures the selected local struct across edits" {
     try tests.checkSource(&s, head ++ "true); const shelf: S = .{}; return @intFromEnum(shelf.state.mode); }", "start", 1);
 }
 
+test "local type factory call captures a named array constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = [2]u64;
+        \\fn Table(comptime values: Row, index: comptime_int) type {
+        \\    return struct {
+        \\        fn get() u8 { return @intCast(values[index]); }
+        \\    };
+        \\}
+        \\export fn start() u8 { const T = Table(prices, 1); return T.get(); }
+    ;
+    try tests.checkSource(&s, source ++ "const prices = Row{ 5, 42 };", "start", 42);
+    try tests.checkSource(&s, source ++ "const prices = Row{ 5, 19 };", "start", 19);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Small = [2]u32; const prices = Small{ 5, 19 };", "start"));
+}
+
 test "factory snapshots a mutated comptime array at each call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
