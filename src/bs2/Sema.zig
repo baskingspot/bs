@@ -21310,15 +21310,9 @@ const NamedParams = struct {
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
-                if (UnionType.of(value) != null or value == .tagged_field)
+                if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (value == .sequence or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
-                if (value == .enum_slot) {
-                    const slot = value.enum_slot;
-                    const key = slot.ty.key;
-                    if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
-                    break :blk .{ .nominal_type = .{ .file = key.file, .index = key.index, .pointer_mutable = slot.writable, .alignment = slot.alignment } };
-                }
                 if (value == .wide_constant_ptr) break :blk .{ .reflected_pointer = .{ .child = value.wide_constant_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
                 if (value == .scalar_ptr) {
                     const addr = value.scalar_ptr;
@@ -67862,6 +67856,12 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (IndirectType.of(s, local)) |ty| return .{ .indirect_type = ty };
     if (local == .optional_union_slot) return .{ .optional_tagged_type = local.optional_union_slot.ty };
     if (try s.unionShapeOf(local)) |ty| return .{ .union_type = ty };
+    if (local == .enum_slot) {
+        const slot = local.enum_slot;
+        const key = slot.ty.key;
+        if (key.capture != null or key.file.program.tag(key.index) != .extended or key.file.program.data(key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+        return .{ .nominal_type = .{ .file = key.file, .index = key.index, .pointer_mutable = slot.writable, .alignment = slot.alignment } };
+    }
     if (local.literalPointer())
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
@@ -70008,6 +70008,13 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
         if (element.* == .sequence) {
             const seq = element.sequence;
             if (seq.array and seq.elem == .scalar) {
+                // Immutable literal data already is a snapshot. Copying it to
+                // the frame would turn a static argument into a stack loan.
+                const ptr = s.values.items[seq.ptr].kind;
+                if (seq.writer == .none and ptr == .data) switch (s.bindings.items[ptr.data].dependency.kind) {
+                    .string, .literal_aggregate => continue,
+                    else => {},
+                };
                 if (seq.writer != .none or seq.initializer == null) element.* = try s.arrayCopy(seq);
                 continue;
             }
@@ -70033,7 +70040,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32, use: enum { store
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
-            .scalar_ptr, .slice_ptr, .optional_single, .optional => {},
+            .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| {
                 if (r.borrow == .none and !r.ty.hasBorrow(.any)) continue;
@@ -70192,7 +70199,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             needs_expansion = true;
             _ = try s.checkTuple(tuple.values, is_comptime, frame, remaining, depth + 1);
         },
-        inline .pointer, .scalar_ptr, .slice_ptr, .optional_single, .optional_slice, .incomplete_pointer => |ptr, tag| {
+        inline .pointer, .scalar_ptr, .enum_slot, .slice_ptr, .optional_single, .optional_slice, .incomplete_pointer => |ptr, tag| {
             if (is_comptime) return error.RuntimeArgument;
             const local = if (tag == .incomplete_pointer) ptr.local else ptr.local_storage;
             if (local) frame.local.data = true;

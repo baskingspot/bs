@@ -3755,6 +3755,20 @@ test "comptime anytype accepts a named array copied from a string" {
     , "start"));
 }
 
+test "an inferred tuple forwards an immutable array to a comptime parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime bytes: anytype, i: usize) u8 { return bytes[i]; }
+        \\fn read(args: anytype, i: usize) u8 { return pick(args[0], i); }
+        \\fn forward(comptime a: anytype, i: usize) u8 { return read(.{a}, i); }
+        \\export fn start() u8 {
+        \\    const a: [3]u8 = "abc".*;
+        \\    return forward(a, 1);
+        \\}
+    , "start", 'b');
+}
+
 test "comptime arrays keep distinct storage across calls and pointer offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inferred tuple forwards a constant enum pointer through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn load(p: anytype) u8 {
+        \\    const T = @TypeOf(p);
+        \\    if (!@typeInfo(T).pointer.attrs.@"const") return 1;
+        \\    if (@typeInfo(@typeInfo(T).pointer.child) != .@"enum") return 2;
+        \\    return @backingInt(p.*);
+        \\}
+        \\fn read(args: anytype) u8 { return load(args[0]); }
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { first, second = 42 };
+        \\    const value = E.second;
+        \\    return read(.{&value});
+        \\}
+    , "start", 42);
+}
+
 test "factory method accepts an explicitly typed enum alias through a nested factory" {
     var s = Session.init(gpa);
     defer s.deinit();
