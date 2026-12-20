@@ -15005,10 +15005,21 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
         lhs = step.lhs;
     }
-    if (first != selectors.len) if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
+    if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
         const alias = p.data(ptr).str_tok.get(p.zir);
         const index = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), alias) orelse return null;
-        return s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth);
+        if (first != selectors.len) return s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth);
+        // An alias of T.Child has one more selector than the use site.
+        const decl = p.zir.getDeclaration(index);
+        if (try Program.Factory.canAliasType(p, decl)) if (decl.value_body) |body| {
+            if (try Program.Factory.capturedProjection(p, body)) |projection| {
+                try p.checkDecl(decl);
+                const arg = try outer.capture(p, projection.slot);
+                const member = try s.capturedTypeMember(file, arg, &.{projection.name}, p.zir.nullTerminatedString(field.field_name_start), &walk.reached);
+                const value = try s.resolveScalar(member, walk, depth + 1);
+                return value;
+            }
+        };
     };
     // A sibling type is captured by reference in the nested declaration.
     // Resolve it in the parent specialization, even when neither type needs layout.
@@ -22348,13 +22359,10 @@ pub const NamedParams = struct {
 
     fn capturedAlias(params: *NamedParams, f: *const Program.Factory, decl: Program.Decl, body: []const Inst.Index) !?Program.Argument {
         const p = &params.file.program;
-        if (body.len != 4 or p.tag(body[2]) != .field_ptr_load or p.tag(body[1]) != .ref or try p.result(body) != body[2].toRef()) return null;
-        const field = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
-        if (field.lhs != body[1].toRef() or p.data(body[1]).un_tok.operand != body[0].toRef()) return null;
-        const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
+        const projection = try Program.Factory.capturedProjection(p, body) orelse return null;
         try p.checkDecl(decl);
         var reached: std.ArrayList(Files.Namespace) = .empty;
-        const target = try params.sema.capturedTypeMember(params.file, try f.capture(p, slot), &.{}, p.zir.nullTerminatedString(field.field_name_start), &reached);
+        const target = try params.sema.capturedTypeMember(params.file, try f.capture(p, projection.slot), &.{}, projection.name, &reached);
         const q = &target.file.program;
         if (!try Program.Factory.canAliasType(q, target.decl)) return null;
         const init_body = target.decl.value_body orelse return null;
@@ -92495,12 +92503,10 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
 fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Program.Decl) !?Local {
     const p = &scope.factory_file.?.program;
     const body = decl.value_body orelse return null;
-    if (decl.kind != .@"const" or body.len != 4 or p.tag(body[1]) != .ref or p.tag(body[2]) != .field_ptr_load) return null;
-    const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
-    const access = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
-    const name = p.zir.nullTerminatedString(access.field_name_start);
-    if (p.data(body[1]).un_tok.operand != body[0].toRef() or access.lhs != body[1].toRef() or try p.result(body) != body[2].toRef()) return null;
-    const capture = scope.factory.?.capture(p, slot) catch |err| switch (err) {
+    if (decl.kind != .@"const") return null;
+    const projection = try Program.Factory.capturedProjection(p, body) orelse return null;
+    const name = projection.name;
+    const capture = scope.factory.?.capture(p, projection.slot) catch |err| switch (err) {
         error.UnsupportedCapture => return null,
         else => return err,
     };

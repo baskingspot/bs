@@ -7173,6 +7173,14 @@ pub const Factory = struct {
         return body[0];
     }
 
+    pub fn capturedProjection(p: *const Program, body: []const Inst.Index) !?struct { slot: u16, name: []const u8 } {
+        if (body.len != 4 or p.tag(body[1]) != .ref or p.tag(body[2]) != .field_ptr_load) return null;
+        const slot = generic.captureSlot(p.zir, body[0]) orelse return null;
+        const field = p.zir.extraData(Inst.Field, p.data(body[2]).pl_node.payload_index).data;
+        if (p.data(body[1]).un_tok.operand != body[0].toRef() or field.lhs != body[1].toRef() or try p.result(body) != body[2].toRef()) return null;
+        return .{ .slot = slot, .name = p.zir.nullTerminatedString(field.field_name_start) };
+    }
+
     pub fn boundFunction(f: *const Factory, p: *const Program, idx: Inst.Index) !?*const Argument.Callback {
         const value = try memberInitializer(p, idx) orelse return null;
         const slot = generic.captureSlot(p.zir, value) orelse return null;

@@ -32,6 +32,34 @@ test "a factory constant follows edits through a qualified type alias" {
     try tests.checkFiles(&s, &.{ root, format }, "start", 19);
 }
 
+test "a specialized argument reads an array dimension through a captured namespace member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Plan = @import("plan.zig");
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Item = T.Item;
+        \\        pub const width = Item.width;
+        \\        n: u8,
+        \\        fn init(n: u8) @This() { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\fn read(comptime T: type, ctx: T, data: [T.width]u8) u8 {
+        \\    return ctx.n + data[data.len - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    const ctx = Box(Plan).init(14);
+        \\    return read(@TypeOf(ctx), ctx, .{ 1, 2, 9 });
+        \\}
+    };
+    const plan = "pub const Item = Cell; const Cell = struct { pub const width = ";
+    var lib: Session.Source = .{ .path = "plan.zig", .bytes = plan ++ "3; };" };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 23);
+    lib.bytes = plan ++ "2; };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, lib }, "start"));
+}
+
 test "a nested method result uses a sibling record with an aliased type parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
