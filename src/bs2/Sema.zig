@@ -3136,7 +3136,8 @@ fn wrapValueBlock(s: *Sema, block: Inst.Index, plan: comptime_call.ValueBlock, d
     // A taken break binds the block. A trap also ends the path,
     // but the interpreter must run it to report the failure.
     if (try s.wrapStatements(plan.statements, plan.body, depth)) return s.locals.get(block.toRef());
-    return try s.infer(returnOperand(&s.file.program, plan.fallback), depth, null);
+    const value = try s.infer(returnOperand(&s.file.program, plan.fallback), depth, null);
+    return value;
 }
 
 // A failed try carries its ZIR reference above the low status byte.
@@ -13718,7 +13719,8 @@ fn inferredSetName(s: *Sema, call: Emitted) !?[]const u8 {
     if (!p.zir.getFnInfo(func).inferred_error_set) return null;
     if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
     const prefix = try decl.file.typePrefix(s.arena);
-    return try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
+    const name = try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
+    return name;
 }
 
 fn ignoredPayload(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
@@ -15884,7 +15886,8 @@ const NamedParams = struct {
         const p = &params.file.program;
         const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(parent.owner), name) orelse return null;
         if (!try p.isThisAlias(member)) return null;
-        return try params.sema.factoryLayout(parent);
+        const record = try params.sema.factoryLayout(parent);
+        return record;
     }
 
     pub fn namedComptimeType(params: *const NamedParams, ref: Inst.Ref) !union(enum) { source_location, value: NamedType } {
@@ -59701,14 +59704,14 @@ fn checkConventionArch(s: *Sema, file: *const Files.File, cc: Ast.Node.Index) !v
         if (options.ast.type_expr != .none or options.ast.fields.len != 0) return;
         break :blk tree.firstToken(payload) - 2;
     };
-    const CC = std.lang.CallingConvention;
-    const tag = std.meta.stringToEnum(CC.Tag, tree.tokenSlice(token)) orelse return;
+    const Convention = std.lang.CallingConvention;
+    const tag = std.meta.stringToEnum(Convention.Tag, tree.tokenSlice(token)) orelse return;
     switch (tag) {
         .auto, .async, .naked, .@"inline" => return,
         inline else => |t| {
-            const Payload = @FieldType(CC, @tagName(t));
+            const Payload = @FieldType(Convention, @tagName(t));
             if (bare != (Payload == void)) return;
-            if (Payload != void and Payload != CC.CommonOptions and Payload != CC.X86RegparmOptions) return;
+            if (Payload != void and Payload != Convention.CommonOptions and Payload != Convention.X86RegparmOptions) return;
             const message: ?[]const u8 = comptime blk: {
                 var text: []const u8 = "calling convention '" ++ @tagName(t) ++ "' only available on architectures ";
                 for (std.Target.Cpu.Arch.fromCallingConvention(t), 0..) |arch, i| {
@@ -69429,7 +69432,8 @@ fn sliceValueName(s: *Sema, obj: Local) !?[]const u8 {
         break :blk try s.arena.print("[:{d}]", .{decode(slice.elem.scalar.integer, bits)});
     } else "[]";
     const child = try s.typeSpelling(try scalarTypeValue(slice.elem.scalar));
-    return try s.sliceName(slice.passing, prefix, child);
+    const name = try s.sliceName(slice.passing, prefix, child);
+    return name;
 }
 
 fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void {

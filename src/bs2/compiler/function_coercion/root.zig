@@ -25,14 +25,22 @@ pub const Comparison = struct {
             "non-variadic function cannot cast into a variadic function"
         else
             "variadic function cannot cast into a non-variadic function";
-        if (!std.mem.eql(u8, convention(a), convention(w)))
-            return try arena.print("calling convention '{s}' cannot cast into calling convention '{s}'", .{ convention(a), convention(w) });
+        if (!std.mem.eql(u8, convention(a), convention(w))) {
+            const message = try arena.print("calling convention '{s}' cannot cast into calling convention '{s}'", .{ convention(a), convention(w) });
+            return message;
+        }
         if (c.wanted_generic != c.actual_generic) return if (c.wanted_generic)
             "non-generic function cannot cast into a generic function"
         else
             "generic function cannot cast into a non-generic function";
-        if (!c.result_ok) return try arena.print("return type '{s}' cannot cast into return type '{s}'", .{ a.result, w.result });
-        if (a.params.len != w.params.len) return try arena.print("function with {d} parameters cannot cast into a function with {d} parameters", .{ a.params.len, w.params.len });
+        if (!c.result_ok) {
+            const message = try arena.print("return type '{s}' cannot cast into return type '{s}'", .{ a.result, w.result });
+            return message;
+        }
+        if (a.params.len != w.params.len) {
+            const message = try arena.print("function with {d} parameters cannot cast into a function with {d} parameters", .{ a.params.len, w.params.len });
+            return message;
+        }
         for (a.params, w.params, 0..) |src, dst, i| {
             if (src.is_noalias != dst.is_noalias) return if (dst.is_noalias)
                 try arena.print("regular parameter {d} cannot cast into a noalias parameter", .{i})
@@ -44,7 +52,10 @@ pub const Comparison = struct {
                 try arena.print("non-comptime parameter {d} cannot cast into a comptime parameter", .{i})
             else
                 try arena.print("comptime parameter {d} cannot cast into a non-comptime parameter", .{i});
-            if (c.bad_param == i) return try arena.print("parameter {d} '{s}' cannot cast into '{s}'", .{ i, src.ty, dst.ty });
+            if (c.bad_param == i) {
+                const message = try arena.print("parameter {d} '{s}' cannot cast into '{s}'", .{ i, src.ty, dst.ty });
+                return message;
+            }
         }
         return null;
     }
