@@ -53,6 +53,77 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
 const union_head = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
 const union_note = "root.zig:1:11: note: union declared here\n";
 
+test "enum-to-union coercion checks only the selected field for a known sparse tag" {
+    try expectUnionDiagnostic(
+        \\const Tag = enum(u8) { idle = 9, count = 3, flag = 7 };
+        \\const Item = union(Tag) { idle, count: u16, flag: bool };
+        \\export fn start() void { var x: Item = Tag.count; _ = &x; }
+    , "root.zig:3:43: error: coercion from enum 'root.Tag' to union 'root.Item' must initialize 'u16' field 'count'\n" ++
+        "root.zig:2:33: note: field 'count' declared here\nroot.zig:2:14: note: union declared here\n");
+}
+
+test "enum-to-union coercion lists every required runtime payload in field order" {
+    try expectUnionDiagnostic(
+        \\const Tag = enum(u8) { idle = 9, count = 3, flag = 7 };
+        \\const Item = union(Tag) { idle, count: u16, flag: bool };
+        \\export fn start() void { read(Tag.idle); }
+        \\fn read(t: Tag) void { const x: Item = t; _ = x; }
+    , "root.zig:4:40: error: runtime coercion from enum 'root.Tag' to union 'root.Item' which has non-void fields\n" ++
+        "root.zig:2:33: note: field 'count' has type 'u16'\nroot.zig:2:45: note: field 'flag' has type 'bool'\nroot.zig:2:14: note: union declared here\n");
+}
+
+test "enum-to-union coercion rejects runtime non-exhaustive tags even with a named initializer" {
+    try expectUnionDiagnostic(
+        \\const E = enum(i8) { a = -4, b = 5, _ };
+        \\const U = union(E) { a, b };
+        \\export fn start() void {
+        \\    var t: E = E.a;
+        \\    var x: U = t;
+        \\    _ = .{ &t, &x };
+        \\}
+    , "root.zig:5:16: error: runtime coercion to union 'root.U' from non-exhaustive enum\nroot.zig:1:11: note: enum declared here\n");
+    try expectUnionDiagnostic(
+        \\const E = enum(i8) { a = -4, b = 5, _ };
+        \\const U = union(E) { a, b };
+        \\export fn start() void {
+        \\    var t: E = E.a;
+        \\    t = E.b;
+        \\    var x: U = undefined;
+        \\    x = t;
+        \\    _ = &x;
+        \\}
+    , "root.zig:7:9: error: runtime coercion to union 'root.U' from non-exhaustive enum\nroot.zig:1:11: note: enum declared here\n");
+}
+
+test "enum-to-union coercion diagnoses an unnamed signed tag at its use" {
+    try expectUnionDiagnostic(
+        \\const E = enum(i8) { a = -4, b = 5, _ };
+        \\const U = union(E) { a, b };
+        \\export fn start() void {
+        \\    const t: E = @enumFromInt(-2);
+        \\    var x: U = t;
+        \\    _ = &x;
+        \\}
+    , "root.zig:5:16: error: union 'root.U' has no tag with value '@fromBackingInt(-2)'\nroot.zig:2:11: note: union declared here\n");
+}
+
+test "enum-to-union coercion preserves known singleton and runtime exhaustive tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 3, b = 17 };
+        \\const U = union(E) { a, b };
+        \\const Open = enum(u8) { a = 3, b = 17, _ };
+        \\const V = union(Open) { a: u32, b };
+        \\fn read(t: E) u8 { const x: U = t; return @backingInt(x); }
+        \\export fn start() u8 {
+        \\    const tag: Open = @fromBackingInt(17);
+        \\    const v: V = tag;
+        \\    return read(E.a) + @backingInt(v);
+        \\}
+    , "start", 20);
+}
+
 test "union initializer diagnostics distinguish values from result locations" {
     try expectUnionDiagnostic(union_head ++ "const v: U = .{}; _ = v; }", "root.zig:4:19: error: union initializer must initialize one field\n");
     try expectUnionDiagnostic(union_head ++ "_ = U{ .a = 1, .b = 2 }; }", "root.zig:4:10: error: union initialization expects exactly one field\n");

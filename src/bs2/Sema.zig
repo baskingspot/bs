@@ -8276,7 +8276,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const selected, _ = try s.comptimeIfOperand(rhs, depth);
                     break :blk aggregate.initializerOperand(&p.zir, alloc.toRef(), selected);
                 } else rhs;
-                const initial_value = s.typedAggregate(ty, operand, &components) catch |err| return s.localTypeFailure(local, err);
+                const initial_value = s.typedAggregateAt(ty, operand, &components, init_node) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     var value = initial;
                     if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
@@ -8577,7 +8577,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
             }
-            const aggregate_value = s.typedAggregate(cast.dest_type, cast.operand, &components) catch |err| {
+            const aggregate_value = s.typedAggregateAt(cast.dest_type, cast.operand, &components, init_node) catch |err| {
                 // A named function type can fail the aggregate probe before
                 // typeBinding reaches the prototype itself.
                 if (err == error.UnsupportedExpression and s.diagnostic == null) {
@@ -19693,23 +19693,85 @@ fn checkVoidPayload(s: *Sema, operand: Inst.Ref, depth: u32) !void {
     if (try s.infer(operand, depth + 1, null) != .void_value) return error.TypeMismatch;
 }
 
-fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32) !Local {
+fn unionPayloadDiagnostic(s: *Sema, u: *const UnionType, site: Ast.Node.Index, selected: ?usize) !void {
+    if (u.reified()) return;
+    const arena = s.evaluation.scratch;
+    const p = &u.file.program;
+    const node = p.zir.getUnionDecl(u.owner).src_node;
+    const name = try s.containerName(u.file, u.owner);
+    const tag = u.tag.?;
+    const tag_name = if (tag.key.file == u.file and tag.key.index == u.owner)
+        try arena.print("@typeInfo({s}).@\"union\".tag_type.?", .{name})
+    else
+        try s.switchEnumName(tag);
+    if (selected == null) try s.enumDiagnostic(site, "runtime coercion from enum '{s}' to union '{s}' which has non-void fields", .{ tag_name, name });
+    var buf: [2]Ast.Node.Index = undefined;
+    var index: usize = 0;
+    var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    for (p.tree.fullContainerDecl(&buf, node).?.ast.members) |member| {
+        const field = p.tree.fullContainerField(member) orelse continue;
+        defer index += 1;
+        if (selected != null and selected.? != index) continue;
+        const payload = u.fields.values()[index];
+        if (u.singleValue(payload)) continue;
+        const label = u.fields.keys()[index];
+        const ty = s.typeSpelling(p.typeValue(payload)) catch |err| switch (err) {
+            error.UnsupportedExpression => p.tree.getNodeSource(field.ast.type_expr.unwrap().?),
+            else => return err,
+        };
+        const message = if (selected != null) blk: {
+            if (payload == .noreturn_type) {
+                try s.enumDiagnostic(site, "cannot initialize union field with uninstantiable type '{s}'", .{ty});
+            } else {
+                try s.enumDiagnostic(site, "coercion from enum '{s}' to union '{s}' must initialize '{s}' field '{s}'", .{ tag_name, name, ty, label });
+            }
+            break :blk try arena.print("field '{s}' declared here", .{label});
+        } else try arena.print("field '{s}' has {s}type '{s}'", .{ label, if (payload == .noreturn_type) "uninstantiable " else "", ty });
+        try notes.append(arena, sourceNote(&s.diagnostic.?, u.file, p.tree.tokenToSpan(field.ast.main_token), message));
+    }
+    s.diagnostic.?.notes = notes.items;
+    try u.note(s, &s.diagnostic.?);
+}
+
+fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32, site: ?Ast.Node.Index) !Local {
     const e = u.tag orelse return error.TypeMismatch;
     const index = switch (value) {
         .enum_literal => |name| u.fields.getIndex(name) orelse return error.MissingMember,
         .enum_value => |v| blk: {
             if (v.ty != e) return error.TypeMismatch;
-            // Expansion can hide a literal behind a runtime copy. Its bits
-            // still identify which singleton payload to construct.
-            const input = s.values.items[v.ref].kind;
-            const ref = if (input == .copy) input.copy else v.ref;
-            const n = s.knownInt(.typed(e.tag, ref)) orelse return error.UnsupportedUnionTag;
-            break :blk try union_decl.fromTag(e.fields.values(), n);
+            if (s.knownEnumTag(value)) |n| {
+                break :blk union_decl.fromTag(e.fields.values(), n) catch |err| {
+                    if (site) |node| {
+                        try s.enumDiagnostic(node, "union '{s}' has no tag with value '@fromBackingInt({d})'", .{ try s.containerName(u.file, u.owner), n });
+                        try u.note(s, &s.diagnostic.?);
+                    }
+                    return err;
+                };
+            }
+            // A mutable binding stays runtime even when its last store was a literal.
+            if (e.nonexhaustive) {
+                if (site) |node| {
+                    try s.enumDiagnostic(node, "runtime coercion to union '{s}' from non-exhaustive enum", .{try s.containerName(u.file, u.owner)});
+                    try s.enumDeclarationNote(e, "enum declared here");
+                }
+                return error.TypeMismatch;
+            }
+            if (u.tag_only) {
+                const slot = try s.unionSlot(u, null);
+                try s.storeUnion(slot, value);
+                return .{ .union_slot = slot };
+            }
+            if (u.fields.count() == 1 and u.singleValue(u.fields.values()[0])) break :blk 0;
+            if (site) |node| try s.unionPayloadDiagnostic(u, node, null);
+            return error.TypeMismatch;
         },
         else => return error.TypeMismatch,
     };
     const field = u.fields.values()[index];
-    if (!u.singleValue(field)) return error.TypeMismatch;
+    if (!u.singleValue(field)) {
+        if (site) |node| try s.unionPayloadDiagnostic(u, node, index);
+        return error.TypeMismatch;
+    }
     const payload = try s.arena.create(Local);
     payload.* = switch (field) {
         .void_type => .void_value,
@@ -19736,7 +19798,7 @@ fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const Union
         };
     };
     const value = try s.enumArgument(owner, ref, depth, null);
-    if (value == .enum_literal or value == .enum_value) return s.unionFromTag(fields, value, depth);
+    if (value == .enum_literal or value == .enum_value) return s.unionFromTag(fields, value, depth, expression_site.instruction(p.zir, s.baseline, ref));
     return value;
 }
 
@@ -20324,7 +20386,7 @@ fn unionSwitchAssignment(s: *Sema, inst: Inst.Index) !bool {
         .store_node => blk: {
             const store = p.storeOperands(last);
             if (store.lhs != dest) return false;
-            break :blk try s.unionFromTag(ty, .{ .enum_literal = try literalName(p, store.rhs) }, 0);
+            break :blk try s.unionFromTag(ty, .{ .enum_literal = try literalName(p, store.rhs) }, 0, null);
         },
         else => return false,
     };
@@ -20354,13 +20416,19 @@ fn assignUnion(s: *Sema, slot: UnionSlot, rhs: Inst.Ref) !void {
 fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return error.UnsupportedUnionValue;
-    return s.locals.get(s.recordSource(rhs)) orelse switch (p.tag(i)) {
+    const source = s.recordSource(rhs);
+    const value = if (s.locals.get(source)) |local| blk: {
+        if (source != rhs and local == .enum_slot) break :blk try s.infer(rhs, 0, null);
+        break :blk local;
+    } else switch (p.tag(i)) {
         .struct_init, .union_init => try s.aggregateInit(i, 0, null),
         .call, .field_call => try s.lowerCall(i, 0),
-        .deref, .elem_ptr_load => try s.infer(rhs, 0, null),
-        .field_ptr_load, .enum_literal, .load => if (ty.tag_only) try s.infer(rhs, 0, null) else try s.unionFromTag(ty, try s.infer(rhs, 0, null), 0),
+        .deref, .elem_ptr_load, .field_ptr_load, .enum_literal, .load => try s.infer(rhs, 0, null),
         else => return error.UnsupportedUnionValue,
     };
+    if (value != .enum_literal and value != .enum_value) return value;
+    if (ty.tag_only and !ty.tag.?.nonexhaustive) return value;
+    return s.unionFromTag(ty, value, 0, expression_site.instruction(p.zir, s.baseline, rhs));
 }
 
 // Reified containers live in the analysis arena. Run their initializer in
@@ -23847,7 +23915,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value == .union_value and value.union_value.ty == u) return value;
                 if (value == .tagged_field and value.tagged_field.ty.declaredBy(u.file.path, u.owner)) return value;
-                return s.unionFromTag(u, value, depth + 1);
+                return s.unionFromTag(u, value, depth + 1, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
             }
             if (try s.optionalEnumTarget(cast.dest_type)) |ty| return s.optionalEnum(i, ty, if (cast.operand == .null_value) null else try s.infer(cast.operand, depth + 1, null));
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .ptr_from_int) {
@@ -32395,7 +32463,7 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
         return .{ .fallible = .{ .ty = dest.ty, .payload_enum = e, .value = word, .result_ptr = ptr } };
     }
     if (try s.localUnion(ref)) |variants| {
-        const value = try s.unionFromTag(variants, .{ .enum_literal = name }, depth);
+        const value = try s.unionFromTag(variants, .{ .enum_literal = name }, depth, p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         return value;
     }
     var fields: [names.max_fields][]const u8 = undefined;
@@ -32917,6 +32985,22 @@ fn optionalAggregateValue(s: *Sema, ty: Local, rhs: Inst.Ref, stores: ?*aggregat
     };
 }
 
+// A local can reuse its initializer's ZIR instruction. The coercion belongs
+// to the new binding, not the expression that originally produced the tag.
+fn typedAggregateAt(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores, site: Ast.Node.Index) !?Local {
+    const source = s.recordSource(rhs);
+    const is_tag = if (s.locals.get(source)) |v|
+        v == .enum_value or (source != rhs and v == .enum_slot)
+    else if (s.variables.get(source)) |v|
+        v.enum_type != null
+    else
+        false;
+    if (is_tag) if (try s.localUnion(ty)) |u| {
+        return try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, castOperandNode(s.file.program.tree, site));
+    };
+    return s.typedAggregate(ty, rhs, stores);
+}
+
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
     const p = &s.file.program;
     const type_ref = try p.typeOperand(ty);
@@ -32966,8 +33050,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     const i = rhs.toIndex() orelse return null;
     if (p.tag(i) == .import and !s.locals.contains(rhs)) return s.zonValue(i, ty);
     if (p.tag(i) == .field_ptr_load) if (try s.localUnion(ty)) |u| {
-        const value = try s.unionFromTag(u, try s.infer(rhs, 0, null), 0);
-        return value;
+        return try s.unionFromTag(u, try s.infer(rhs, 0, null), 0, s.memberNode(i));
     };
     const local_rhs = s.locals.get(rhs);
     if (local_rhs) |v| {
@@ -41397,7 +41480,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
                 },
                 .decl_literal => blk: {
                     const field = p.zir.extraData(Inst.Field, p.data(item).pl_node.payload_index).data;
-                    break :blk try s.unionFromTag(array.first.ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) }, 0);
+                    break :blk try s.unionFromTag(array.first.ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) }, 0, null);
                 },
                 else => return error.UnsupportedUnionValue,
             };
@@ -51935,7 +52018,7 @@ const SwitchDestination = struct {
                     if (!singleBreak(p.tree, node) or try p.breakTarget(inner[inner.len - 1]) != i) return error.UnsupportedBody;
                     rhs = try p.result(inner);
                 };
-                break :val try s.unionFromTag(d.slot.tagged.ty, .{ .enum_literal = try literalName(p, rhs) }, depth);
+                break :val try s.unionFromTag(d.slot.tagged.ty, .{ .enum_literal = try literalName(p, rhs) }, depth, null);
             },
             .validate_ptr_struct_init => val: {
                 if (aggregate.Stores.destination(&p.zir, last) != d.dest) return error.UnsupportedBody;
@@ -65003,6 +65086,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
     var frame: CallArguments = .{};
+    var inline_tags: std.bit_set.Static(ir.max_arguments) = .empty;
     const tuples = try s.arena.alloc(TupleValue, instance.len);
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = named.union_result != null;
@@ -65612,6 +65696,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             frame.local.data = true;
         } else {
             op.enum_type = named.enums[index];
+            if (declared_inline and op.enum_type != null and sig.passing[index] == .value and span.len == 1) inline_tags.set(span.start);
             const table = (frame.lower(s, &sig, &op, span, depth, codes) catch |err| {
                 if (err != error.TypeMismatch or s.diagnostic != null or builtin_call or index < skip or op.value != null) return err;
                 const passing = sig.passing[index];
@@ -65990,7 +66075,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         // Inferred error sets belong to the function, even when a comptime
         // caller supplies a constant that selects only a successful prong.
         if (runtime_call or (codes != null and expansion.?.inferred_error_set and kind == .emitted)) {
-            for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
+            // An inline callee can forward a known tag into a union. Preserve
+            // the original operand, including any runtime copy from a var.
+            for (frame.words(), 0..) |*input, slot| {
+                if (!inline_tags.isSet(slot)) input.* = try s.runtimeValue(input.*);
+            }
         }
         const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
         // Expanded calls have no binding for checkPropagation to inspect.
@@ -76325,7 +76414,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             break :blk try s.fieldPtr(field.ptr, field.offset);
         } else blk: {
             const other_slot = try s.unionSlot(ty, null);
-            try s.storeUnion(other_slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth) else other);
+            try s.storeUnion(other_slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth, null) else other);
             break :blk other_slot.ptr;
         };
         if (pending == s.early_returns.items.len) {
