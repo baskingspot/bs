@@ -57582,7 +57582,7 @@ const PointerLayout = struct {
                     .sentinel_slice => if (!optionalSentinelBytes(ty) or !try nullDefault(p, f.raw.*, body)) {
                         ty = .layout_only;
                     },
-                    .record => {
+                    .record => if (!try p.undefinedDefault(body)) {
                         const rhs = try p.result(body);
                         if (body.len < 2 or rhs != body[body.len - 2].toRef()) {
                             ty = .layout_only;
@@ -60381,6 +60381,17 @@ const PointerLayout = struct {
                 else
                     try siblingFactoryLayout(s, ns, try p.scalarBody(f.type_body), field, .direct, &reached);
                 layout.* = specialized orelse blk: {
+                    // A size argument selects a specialization, not a type argument.
+                    // Keep its fields for copies and method calls on the result.
+                    if (tag == .call and order == .auto) {
+                        const i = f.ty.toIndex().?;
+                        const call = try names.setCall(&p.zir, i);
+                        if (p.integer(try p.result(call.argument))) |_| {
+                            const record = try directFactoryRecord(s, file, f.type_body, i, &reached);
+                            field.value = .{ .record = record };
+                            break :blk record.layout;
+                        } else |_| {}
+                    }
                     field.factory = try factoryRecord(s, s.evaluation.symbols, file, ns.container, f.*, &reached);
                     break :blk field.factory.?.layout;
                 };

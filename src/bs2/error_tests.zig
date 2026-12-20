@@ -46,6 +46,26 @@ test "inferred catch switch binds a slice only when the final if does not run" {
     , "start", 42);
 }
 
+test "fallible sibling result keeps a size-specialized record field with undefined default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Row(comptime n: usize) type { return struct { cells: [n]u8 }; }
+        \\const Table = struct {
+        \\    const Entry = struct { row: Row(3) = undefined };
+        \\    fn read(n: u8) error{Empty}!Entry {
+        \\        if (n == 0) return error.Empty;
+        \\        return .{ .row = .{ .cells = .{ 7, 9, n } } };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const entry = Table.read(35) catch return 1;
+        \\    _ = Table.read(0) catch return entry.row.cells[0] + entry.row.cells[2];
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "fallible methods resolve file error aliases and sibling payload aliases independently" {
     var s = Session.init(gpa);
     defer s.deinit();
