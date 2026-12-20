@@ -83,9 +83,12 @@ pub fn linkInput(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, inpu
     var out: Elf.ReusedOutput = .{ .dir = dir, .sub_path = sub_path, .writes = .pwrite, .executable = false };
     defer out.close(io);
     errdefer dir.deleteFile(io, sub_path) catch {};
-    const fd = (try out.target(io, obj.prefix.len + obj.tail.len)).file;
-    try Elf.pwriteAll(fd, obj.prefix, 0);
-    try Elf.pwriteAll(fd, obj.tail, obj.prefix.len);
+    const target = switch (try out.target(io, obj.prefix.len + obj.tail.len)) {
+        .memory => unreachable,
+        .file => |f| f,
+    };
+    target.file.writePositionalAll(target.io, obj.prefix, 0) catch |err| return Elf.writeError(err);
+    target.file.writePositionalAll(target.io, obj.tail, obj.prefix.len) catch |err| return Elf.writeError(err);
 }
 
 /// The bytes of the object of `atoms`, owned by the caller. `options` are

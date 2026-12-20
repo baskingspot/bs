@@ -378,11 +378,14 @@ pub const Error = Allocator.Error || Io.Cancelable || error{
 };
 
 /// Where `build` puts the output: a buffer holding all of it (in memory, or
-/// a mapping of the file), or a file it writes with pwrite, one contiguous
-/// range at a time.
+/// a mapping of the file), or a file it writes with positional writes, one
+/// contiguous range at a time.
 pub const Target = union(enum) {
     memory: []u8,
-    file: std.posix.fd_t,
+    file: File,
+
+    /// A file output, and the `Io` it is written through.
+    pub const File = struct { file: Io.File, io: Io };
 };
 
 /// Links `atoms` and writes the executable to `sub_path` in `dir`, each
@@ -524,7 +527,7 @@ pub const ReusedOutput = struct {
             .auto => .pwrite,
             else => |w| w,
         };
-        if (writes == .pwrite) return .{ .file = o.file.?.handle };
+        if (writes == .pwrite) return .{ .file = .{ .file = o.file.?, .io = io } };
         o.map = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, o.file.?.handle, 0);
         return .{ .memory = o.map };
     }
@@ -838,6 +841,7 @@ fn build(gpa: Allocator, io: Io, input: anytype, options: Options, out: anytype)
     for (options.local_symbols) |ls| if (ls.bind != .local and ls.offset == 0 and !ls.alias) try unlisted.put(gpa, ls.atom, {});
     var l: Link = .{
         .gpa = gpa,
+        .io = io,
         .input = input,
         .n_atoms = n_atoms,
         .n_debug = n_debug,
@@ -1676,6 +1680,7 @@ fn LinkOf(comptime Input: type) type {
         const Self = @This();
 
         gpa: Allocator,
+        io: Io,
         input: Input,
         n_atoms: usize,
         n_debug: usize,
@@ -1889,7 +1894,7 @@ fn LinkOf(comptime Input: type) type {
         fn put(l: *Self, offset: u64, bytes: []const u8) Error!void {
             switch (l.target) {
                 .memory => |buf| @memcpy(buf[offset..][0..bytes.len], bytes),
-                .file => |fd| try l.writeChanged(fd, bytes, offset),
+                .file => |f| try l.writeChanged(f.file, l.io, bytes, offset),
             }
         }
 
@@ -1897,10 +1902,12 @@ fn LinkOf(comptime Input: type) type {
         fn fill(l: *Self, offset: u64, len: u64) Error!void {
             switch (l.target) {
                 .memory => |buf| @memset(buf[offset..][0..len], 0),
-                .file => |fd| {
+                .file => |f| {
                     const zeroes: [4096]u8 = @splat(0);
                     var at: u64 = 0;
-                    while (at < len) : (at += zeroes.len) try pwriteAll(fd, zeroes[0..@min(zeroes.len, len - at)], offset + at);
+                    while (at < len) : (at += zeroes.len) {
+                        f.file.writePositionalAll(l.io, zeroes[0..@min(zeroes.len, len - at)], offset + at) catch |err| return writeError(err);
+                    }
                 },
             }
         }
@@ -1927,20 +1934,20 @@ fn LinkOf(comptime Input: type) type {
         }
 
         fn writeParts(l: *Self, task: usize, atom: usize, comptime n: usize, offsets: [n]u64, bufs: [n][]u8) void {
-            const fd = switch (l.target) {
+            const f = switch (l.target) {
                 .memory => return,
-                .file => |fd| fd,
+                .file => |f| f,
             };
-            for (offsets, bufs) |off, b| l.writeChanged(fd, b, off) catch return l.fail(task, atom, error.WriteFailed, .{});
+            for (offsets, bufs) |off, b| l.writeChanged(f.file, l.io, b, off) catch |err| return l.fail(task, atom, err, .{});
         }
 
         /// Writes `bytes` at `offset` of the file, skipping the pages the
         /// old output it overwrites already has the same: an edit's relink
         /// leaves most of them as they were, and pwrite dirties every page
         /// it writes under the inode lock, which serializes the threads.
-        /// The old bytes are read back with pread, which maps nothing that
-        /// would have to be torn down.
-        fn writeChanged(l: *const Self, fd: std.posix.fd_t, bytes: []const u8, offset: u64) Error!void {
+        /// The old bytes are read back with positional reads, which map
+        /// nothing that would have to be torn down.
+        fn writeChanged(l: *const Self, file: Io.File, io: Io, bytes: []const u8, offset: u64) Error!void {
             var old: [16 * page_size]u8 = undefined;
             var at: usize = 0;
             var run: ?usize = null;
@@ -1948,7 +1955,7 @@ fn LinkOf(comptime Input: type) type {
                 // A block of whole file pages, as far as the old output goes.
                 const off = offset + at;
                 const block_end: usize = @intCast(@min(bytes.len, l.old_len - offset, (off / page_size + 16) * page_size - offset));
-                const n = preadAll(fd, old[0 .. block_end - at], off) catch 0;
+                const n = file.readPositionalAll(io, old[0 .. block_end - at], off) catch 0;
                 var p = at;
                 while (p < block_end) {
                     const next: usize = @intCast(@min(block_end, ((offset + p) / page_size + 1) * page_size - offset));
@@ -1956,7 +1963,7 @@ fn LinkOf(comptime Input: type) type {
                     if (!same) {
                         if (run == null) run = p;
                     } else if (run) |r| {
-                        try pwriteAll(fd, bytes[r..p], offset + r);
+                        file.writePositionalAll(io, bytes[r..p], offset + r) catch |err| return writeError(err);
                         run = null;
                     }
                     p = next;
@@ -1964,7 +1971,7 @@ fn LinkOf(comptime Input: type) type {
                 at = block_end;
             }
             const r = run orelse at;
-            if (r < bytes.len) try pwriteAll(fd, bytes[r..], offset + r);
+            if (r < bytes.len) file.writePositionalAll(io, bytes[r..], offset + r) catch |err| return writeError(err);
         }
 
         fn gatherKeys(l: *Self, chunk: usize, _: usize) void {
@@ -2624,36 +2631,14 @@ fn nonAlloc(name: u32, ty: elf.SHT, offset: u64, size: u64) elf.Elf64.Shdr {
     return .{ .name = name, .type = ty, .flags = .{ .shf = .{} }, .addr = 0, .offset = offset, .size = size, .link = 0, .info = 0, .addralign = 1, .entsize = 0 };
 }
 
-/// Reads up to `buf.len` bytes at `offset` of `fd`; returns how many,
-/// fewer at the end of the file.
-fn preadAll(fd: std.posix.fd_t, buf: []u8, offset: u64) error{ReadFailed}!usize {
-    var at: usize = 0;
-    while (at < buf.len) {
-        const sys = std.posix.system;
-        const rc = sys.pread(fd, buf[at..].ptr, buf.len - at, @intCast(offset + at));
-        switch (sys.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) break;
-                at += @intCast(rc);
-            },
-            .INTR => {},
-            else => return error.ReadFailed,
-        }
-    }
-    return at;
-}
-
-pub fn pwriteAll(fd: std.posix.fd_t, bytes: []const u8, offset: u64) Error!void {
-    var at: usize = 0;
-    while (at < bytes.len) {
-        const sys = std.posix.system;
-        const rc = sys.pwrite(fd, bytes[at..].ptr, bytes.len - at, @intCast(offset + at));
-        switch (sys.errno(rc)) {
-            .SUCCESS => at += @intCast(rc),
-            .INTR => {},
-            else => return error.WriteFailed,
-        }
-    }
+/// Maps a positional write's error to the linker's: cancellation passes
+/// through, and every other failure is the write failing, as the raw
+/// `pwrite` loops reported it.
+pub fn writeError(err: Io.File.WritePositionalError) Error {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        else => error.WriteFailed,
+    };
 }
 
 pub fn writeStruct(dst: []u8, s: anytype) void {
