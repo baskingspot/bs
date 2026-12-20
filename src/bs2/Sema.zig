@@ -26514,6 +26514,17 @@ fn initializerUnion(s: *Sema, target: Inst.Ref) !?*const UnionType {
     return variants;
 }
 
+fn namedSelfRoot(p: *const Program, owner: Inst.Index, annotation: []const Inst.Index) !usize {
+    var parts: [64][]const u8 = undefined;
+    const path = try namespace.containerPath(&p.zir, owner, &parts);
+    if (!try p.isThisBody(annotation)) {
+        if (annotation.len != 2 or p.tag(annotation[0]) != .decl_val) return error.TypeMismatch;
+        const ty = try p.declName(try p.result(annotation));
+        if (!std.mem.eql(u8, ty, path.names[path.names.len - 1]) or try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), ty) != null) return error.TypeMismatch;
+    }
+    return p.decls.getIndex(path.names[0]) orelse error.UnknownNamespace;
+}
+
 fn unionMemberValue(s: *Sema, u: *const UnionType, name: []const u8, depth: u32, site: ?Ast.Node.Index) !Local {
     if (u.fields.contains(name)) return s.unionFromTag(u, .{ .enum_literal = name }, depth, site);
     if (u.reified()) return error.MissingMember;
@@ -26524,14 +26535,7 @@ fn unionMemberValue(s: *Sema, u: *const UnionType, name: []const u8, depth: u32,
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
     const annotation = decl.type_body orelse return error.UnsupportedExpression;
-    var parts: [64][]const u8 = undefined;
-    const path = try namespace.containerPath(&p.zir, u.owner, &parts);
-    if (!try p.isThisBody(annotation)) {
-        if (annotation.len != 2 or p.tag(annotation[0]) != .decl_val) return error.TypeMismatch;
-        const ty = try p.declName(try p.result(annotation));
-        if (!std.mem.eql(u8, ty, path.names[path.names.len - 1]) or try names.findMember(&p.zir, .file, p.zir.typeDecls(u.owner), ty) != null) return error.TypeMismatch;
-    }
-    const root = p.decls.getIndex(path.names[0]) orelse return error.UnknownNamespace;
+    const root = try namedSelfRoot(p, u.owner, annotation);
     if (u.file == s.file) try s.reads.append(s.arena, .declSource(p, root));
     const bound: Files.ScalarDecl = .{ .file = u.file, .decl = decl, .owner = u.owner, .index = root };
     var walk: ScalarWalk = .{};
@@ -45713,7 +45717,12 @@ fn localPackedLiteral(s: *Sema, record: PackedType, name: []const u8) !Local {
     const owner = record.def.ref.toIndex().?;
     const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse return error.MissingMember;
     const decl = try s.checkedMember(member);
-    if (decl.kind != .@"const" or !try p.isThisBody(decl.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
+    if (decl.kind != .@"const") return error.TypeMismatch;
+    const annotation = decl.type_body orelse return error.TypeMismatch;
+    if (!try p.isThisBody(annotation)) {
+        const root = try namedSelfRoot(p, owner, annotation);
+        try s.reads.append(s.arena, .declSource(p, root));
+    }
     const body = decl.value_body orelse return error.TypeMismatch;
     const literal = try s.readStruct(p, (try p.result(body)).toIndex() orelse return error.TypeMismatch);
     if (literal.ty != member.toRef()) return error.TypeMismatch;
@@ -65501,6 +65510,19 @@ fn loopInput(s: *Sema, ref: Inst.Ref, input: iteration.Input, unroll: bool) !Loc
                     }
                     return .{ .tuple = .{ .values = values } };
                 };
+                if (unroll) named: {
+                    for (literal.operands) |operand| {
+                        const index = operand.toIndex() orelse break :named;
+                        if (p.tag(index) != .decl_literal and p.tag(index) != .enum_literal) break :named;
+                    }
+                    const record = try s.localPackedType(array_type.elem_type) orelse break :named;
+                    try query.checkInit(node, .{ .array = try query.length(array_type.len, 0) }, literal.operands.len);
+                    const values = try s.arena.alloc(Local, literal.operands.len);
+                    for (values, literal.operands) |*value, operand| {
+                        value.* = try s.localPackedLiteral(record, try literalName(p, operand));
+                    }
+                    return .{ .tuple = .{ .values = values } };
+                }
             };
         };
     }
@@ -84745,6 +84767,13 @@ const ArgumentBinding = struct {
                 break :blk try named.inlineLocal(index, .{ .optional = value });
             }
             if (!param.optional and expected == .union_type) break :blk try s.comptimeUnion(i, arg, expected.union_type, depth + 1);
+            if (!param.optional and expected == .packed_type) {
+                const ty = expected.packed_type;
+                if (ty.carrier.bits() > 64) return error.UnsupportedSignature;
+                const bits = try s.packedArgument(i, arg, .{ .record = ty }, depth + 1);
+                _ = s.knownInt(.typed(ty.carrier, bits)) orelse return error.RuntimeArgument;
+                break :blk try named.inlineLocal(index, .{ .packed_value = .{ .ty = ty, .ref = bits } });
+            }
             if (!param.optional and (expected == .record or expected == .file_record)) {
                 const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                 const operand, const level = try s.comptimeIfOperand(arg, depth + 1);

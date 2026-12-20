@@ -8,6 +8,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for captures qualified packed array constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const menu =
+        \\const Menu = struct {
+        \\    pub const Drink = packed struct {
+        \\        hot: bool = false,
+        \\        sweet: bool = true,
+        \\        pub const tea: Drink = .{ .hot = true, .sweet = false };
+        \\        pub const milk: Drink = .{ .hot = false, .sweet = true };
+        \\    };
+        \\    pub fn price(comptime d: Drink) u8 { return if (d.hot) 2 else if (d.sweet) 4 else 0; }
+        \\};
+        \\
+    ;
+    try tests.checkSource(&s, menu ++
+        \\export fn start() u8 {
+        \\    var total: u8 = 0;
+        \\    inline for ([_]Menu.Drink{ .milk, .tea }) |d| {
+        \\        total = total * 10 + Menu.price(d);
+        \\    }
+        \\    return total;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(menu ++
+        \\fn read(d: Menu.Drink) u8 { return Menu.price(d); }
+        \\export fn start() u8 { return read(.milk); }
+    , "start"));
+}
+
 test "indexed record store preserves neighboring packed bits and the other element" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
