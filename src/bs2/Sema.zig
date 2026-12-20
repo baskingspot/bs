@@ -84181,7 +84181,7 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
         var walk: ScalarWalk = .{};
         const spec = try query.unionQuery(owner, &walk).arraySpec(ty);
         try s.visit(walk.reached.items);
-        if (spec.elem != .scalar) return error.UnsupportedUnionType;
+        if (spec.elem != .scalar and spec.elem != .slice) return error.UnsupportedUnionType;
         return .{ .array = .{ .elem = spec.elem, .len = std.math.cast(u32, spec.len) orelse return error.Overflow } };
     }
     if (ty.toIndex()) |i| if (isTupleDecl(p, i)) {

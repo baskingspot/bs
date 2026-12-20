@@ -4308,6 +4308,31 @@ test "a tagged array field supplies an indexed slice argument" {
     , "start", 169);
 }
 
+test "a switch captures an array of slices from a record parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union(enum) { one: []const u8, many: [2][]const u8 };
+        \\const Row = struct { data: Data, index: usize };
+        \\fn read(out: *u8, bytes: []const u8) !void {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    out.* += bytes[0];
+        \\}
+        \\fn pick(out: *u8, row: Row) !void {
+        \\    switch (row.data) {
+        \\        .one => |s| try read(out, s),
+        \\        .many => |a| try read(out, a[row.index]),
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    pick(&out, .{ .data = .{ .one = "!" }, .index = 0 }) catch return 1;
+        \\    pick(&out, .{ .data = .{ .many = .{ "", "\t" } }, .index = 1 }) catch return 2;
+        \\    return out;
+        \\}
+    , "start", 42);
+}
+
 test "nested slice arrays load each descriptor at runtime and comptime" {
     var s = Session.init(gpa);
     defer s.deinit();
