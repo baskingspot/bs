@@ -2581,6 +2581,23 @@ test "a forwarded layout factory borrows the enum through a conditional return" 
     try tests.checkFiles(&s, &files, "start", 4);
     files[0].bytes = head ++ "a, b, c" ++ tail;
     try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes =
+        \\pub fn Entry(comptime K: type, comptime V: type) type {
+        \\    return Bank(K, V);
+        \\}
+        \\fn Bank(comptime K: type, comptime V: type) type {
+        \\    if (V == void) @compileError("missing value");
+        \\    return struct {
+        \\        first: V,
+        \\        comptime {
+        \\            if (@typeInfo(K).@"enum".field_names.len != 3) @compileError("expected three keys");
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[0].bytes = head ++ "a, b" ++ tail;
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
 }
 
 test "a void factory argument contributes no storage to a nested record" {

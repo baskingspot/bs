@@ -45002,9 +45002,28 @@ const PointerLayout = struct {
 
     fn layoutFactory(named: NamedParams, index: usize, instance: []const Program.Argument) anyerror!Program.Factory {
         const callee = &named.file.program;
-        const factory = try callee.returnedStruct(index, instance) orelse (try expandFactory(named, index, instance, .layout_factory)).layout_factory.*;
+        var factory = try callee.returnedStruct(index, instance) orelse (try expandFactory(named, index, instance, .layout_factory)).layout_factory.*;
         // A forwarded call may already have run the returned namespace's comptime blocks.
-        if (factory.scope != .checked) try checkFactory(&callee.zir, factory.owner);
+        if (factory.scope == .checked) return factory;
+        for (callee.zir.typeDecls(factory.owner)) |member| {
+            const d = callee.zir.getDeclaration(member);
+            if (d.linkage == .@"export") return error.UnsupportedDeclaration;
+            if (d.kind != .@"comptime") continue;
+            // Key the check by the original specialization. A forwarded
+            // factory may capture temporaries that have no linkage name.
+            const s = named.sema;
+            var root = named.file.declaration(index);
+            try root.instantiate(s.arena, instance);
+            factory.scope = .checked;
+            try s.checkNamespace(named.file, .{
+                .source = named.file.declaration(factory.origin.file).source(),
+                .prefix = root.symbol,
+                .owner = factory.owner,
+                .factory = &factory,
+                .factory_file = named.file,
+            });
+            break;
+        }
         return factory;
     }
 
