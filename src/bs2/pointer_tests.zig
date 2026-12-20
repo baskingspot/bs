@@ -253,6 +253,28 @@ test "comptime parent recovery keeps nominal field identity through a pointer bi
     try testing.expectEqualStrings("struct declared here", d.notes[0].message);
 }
 
+test "comptime parent recovery inverts nested zero-byte projections one field at a time" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Root = struct { tag: u8, child: struct { a: void = {}, b: void = {} } = .{} };
+        \\fn read() u8 {
+        \\    const root = Root{ .tag = 43 };
+        \\    const leaf = &root.child.b;
+        \\    const child: @TypeOf(&root.child) = @fieldParentPtr(
+    ;
+    const tail =
+        \\ , leaf);
+        \\    const owner: *const Root = @fieldParentPtr("child", child);
+        \\    return owner.tag;
+        \\}
+        \\export fn start() u8 { return comptime read(); }
+    ;
+    try tests.checkSource(&s, head ++ "\"b\"" ++ tail, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "\"a\"" ++ tail, "start"));
+    try testing.expectStringStartsWith(s.diagnostic.?.reason.lowering, "field 'a' has index '0' but pointer value is index '1'");
+}
+
 test "reflecting a lazy pointer field requires a defined child type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

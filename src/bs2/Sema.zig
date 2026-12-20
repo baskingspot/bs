@@ -61979,6 +61979,46 @@ fn embeddedParent(s: *Sema, ty: Inst.Ref, name: []const u8, address: FieldAddres
     return error.MissingMember;
 }
 
+// Walk the original field path without evaluating it again. Each successful
+// @fieldParentPtr undoes one projection, even if all offsets are zero.
+fn parentProjection(s: *const Sema, start: Inst.Ref, depth: u32) !?struct { ty: *const Program.Record, index: usize } {
+    const p = &s.file.program;
+    var ref = start;
+    var recovered: usize = 0;
+    for (depth..64) |step| {
+        const i = ref.toIndex() orelse return null;
+        switch (p.tag(i)) {
+            .as_node => ref = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data.operand,
+            .extended => {
+                const ext = p.data(i).extended;
+                if (ext.opcode != .field_parent_ptr) return null;
+                ref = p.zir.extraData(Inst.FieldParentPtr, ext.operand).data.field_ptr;
+                recovered += 1;
+            },
+            .field_ptr => {
+                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                if (recovered != 0) {
+                    recovered -= 1;
+                    ref = field.lhs;
+                    continue;
+                }
+                const ty = if (s.addressLocal(field.lhs)) |obj| switch (obj) {
+                    .record => obj.record.ty,
+                    else => return null,
+                } else blk: {
+                    const outer = try s.parentProjection(field.lhs, @intCast(step + 1)) orelse return null;
+                    const child = outer.ty.fields[outer.index].ty;
+                    if (child != .record) return null;
+                    break :blk child.record;
+                };
+                return .{ .ty = ty, .index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start)) };
+            },
+            else => return null,
+        }
+    }
+    return error.ExpressionTooDeep;
+}
+
 fn parentOrigin(s: *Sema, parent: *const Program.Record, ref: Inst.Ref, value: Local, address: ?FieldAddress) !?field_parent.Origin {
     if (value == .target_address) return .unrelated;
     if (value == .symbolic_field) {
@@ -61986,11 +62026,8 @@ fn parentOrigin(s: *Sema, parent: *const Program.Record, ref: Inst.Ref, value: L
         return .{ .field = .{ .same_parent = field.ty.sameType(parent), .index = field.index } };
     }
     if (address == null) return null;
-    if (s.localProjection(ref)) |source| {
-        if (source.obj != .record) return .unrelated;
-        const ty = source.obj.record.ty;
-        return .{ .field = .{ .same_parent = ty.sameType(parent), .index = try ty.fieldIndex(source.name) } };
-    }
+    if (try s.parentProjection(ref, 0)) |source|
+        return .{ .field = .{ .same_parent = source.ty.sameType(parent), .index = source.index } };
     return if (s.evaluation.depth == 0) .runtime else .unrelated;
 }
 
