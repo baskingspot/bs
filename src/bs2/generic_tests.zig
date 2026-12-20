@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "for break preserves both words of a wide element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        data: [2]T,
+        \\        fn first(self: @This()) ?usize {
+        \\            var i: usize = 0;
+        \\            const word = for (self.data) |v| {
+        \\                if (v != 0) break v;
+        \\                i += 128;
+        \\            } else return null;
+        \\            return i + @ctz(word);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var a = Buffer(u128){ .data = @splat(0) };
+        \\    if (a.first() != null) return 1;
+        \\    a.data[1] = @as(u128, 1) << 70;
+        \\    return a.first() orelse 2;
+        \\}
+    , "start", 198);
+}
+
 test "factory method returns a captured wide integer through a sibling alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

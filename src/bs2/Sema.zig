@@ -23735,7 +23735,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (s.variables.contains(ptr)) return s.loadVariable(ptr);
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (try s.packedTarget(ptr, 0)) |target| return target.load(s);
-            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector) {
+            if (try s.recordProjection(ptr)) |proj| if (proj.field.ty == .vector or proj.field.ty == .wide) {
                 return s.recordField(proj.record, proj.field, proj.base, ptr);
             };
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
@@ -50360,6 +50360,7 @@ const LoopValue = struct {
     null_break: bool = false,
     exhausted: ir.Ref = undefined,
     slice: ?*Cursor = null,
+    wide: ?Int = null,
     address: ?OptionalSingle = null,
     union_slot: ?*const UnionSlot = null,
     optional_address: bool = false,
@@ -50390,6 +50391,7 @@ const LoopValue = struct {
     }
 
     fn loadResult(v: *const LoopValue, s: *Sema, block: Inst.Index) !Local {
+        if (v.wide) |ty| return s.loadWide(v.ref, ty);
         if (v.slice) |slice| {
             slice.slot = v.ref;
             return s.loadCursor(block.toRef(), slice);
@@ -50426,6 +50428,19 @@ const LoopValue = struct {
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
+        // The loop carries one word. Keep a snapshot of both halves until
+        // the exhaustion handler has ruled out the empty seed.
+        if (local == .wide and v.allow_descriptor and v.outer == null) {
+            if (v.wide) |prior| {
+                if (prior != local.wide.ty) return error.TypeMismatch;
+            } else {
+                if (v.ty != null or v.literals.items.len != 0) return error.TypeMismatch;
+                v.wide = local.wide.ty;
+                v.ty = .{ .integer = usize_type };
+            }
+            return (try s.stackWide(local.wide)).ptr;
+        }
+        if (v.wide != null) return error.TypeMismatch;
         if (local == .record and v.outer != null) {
             const src = local.record;
             // Only the snapshot address survives the loop, not the source's borrow metadata.
@@ -59349,17 +59364,18 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     }
                 };
                 if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
-                if (s.pointerLocal(ptr)) |local| {
-                    const wide: ?Int = switch (local) {
-                        inline .integer_slot, .comptime_pair => |slot| slot.ty,
-                        .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
-                        else => null,
-                    };
-                    if (wide) |ty| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
-                        .{ .small = ty.shiftCount() }
-                    else
-                        .{ .layout_int = ty } };
-                }
+                const wide: ?Int = if (s.pointerLocal(ptr)) |local| switch (local) {
+                    inline .integer_slot, .comptime_pair => |slot| slot.ty,
+                    .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
+                    else => null,
+                } else if (try s.recordProjection(ptr)) |proj| switch (proj.field.ty) {
+                    .wide => |ty| ty,
+                    else => null,
+                } else null;
+                if (wide) |ty| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
+                    .{ .small = ty.shiftCount() }
+                else
+                    .{ .layout_int = ty } };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },

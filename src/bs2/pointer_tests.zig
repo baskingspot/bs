@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "compound update of a wide integer field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bits = struct {
+        \\    bits: u128,
+        \\    fn trim(self: *Bits, n: u7) void {
+        \\        const mask = (@as(u128, 1) << n) - 1;
+        \\        self.bits &= mask;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var b = Bits{ .bits = 0x47_00000000_00000001 };
+        \\    b.trim(66);
+        \\    return if (b.bits == 0x03_00000000_00000001) 7 else 0;
+        \\}
+    , "start", 7);
+}
+
 test "for break returns a writable element pointer or exits on exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
