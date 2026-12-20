@@ -11,6 +11,24 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory method array sizes follow captured options" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub const Reader = struct {
+        \\            pub fn read(data: [opts.size]u8) u8 { return data[data.len - 1]; }
+        \\        };
+        \\    };
+        \\}
+        \\const A = Page(.{ .size = 3 });
+        \\const B = Page(.{ .size = 2 });
+        \\export fn start() u8 { return A.Reader.read(.{1,2,3}) + B.Reader.read(.{4,5}); }
+    , "start", 8);
+}
+
 test "nested factory record holds a sibling struct with methods" {
     var s = Session.init(gpa);
     defer s.deinit();

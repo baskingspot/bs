@@ -20595,10 +20595,13 @@ pub const NamedParams = struct {
 
     pub fn namedDimension(params: *NamedParams, ref: Inst.Ref) !u64 {
         const s = params.sema;
-        var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
         var walk: ScalarWalk = .scoped(params.file, params.enclosing);
         const value = value: {
+            if (ref.toIndex()) |i| if (params.file.program.tag(i) == .field_ptr_load) {
+                if (try s.factoryProjection(params.file, i, &walk, 0)) |projected| break :value projected;
+            };
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
             const bound = s.bindConstant(params.file, path, &walk, null) catch |err| {
                 if (err != error.ExpectedNamespace or path.explicit_container or path.start != .decl or path.fields.len != 1) return err;
                 const p = &params.file.program;
