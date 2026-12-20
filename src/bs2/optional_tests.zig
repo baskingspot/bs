@@ -48,6 +48,32 @@ test "mutable orelse break bypasses the payload loop on null" {
     , "start", 10);
 }
 
+test "optional record field stores a caught payload without publishing local bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: usize, pre: ?[]const u8 = null };
+        \\const Box = struct { item: ?Item = null };
+        \\fn make(ok: bool) error{Bad}!Item { if (!ok) return error.Bad; return .{ .n = 40 }; }
+        \\fn read(ok: bool) u8 {
+        \\    var b: Box = .{};
+    ;
+    const tail =
+        \\    const item = b.item orelse return 1;
+        \\    return @intCast(item.n);
+        \\}
+        \\export fn answer() u8 { return read(true) + read(false); }
+    ;
+    try tests.checkSource(&s, head ++ "b.item = make(ok) catch |err| switch (err) { error.Bad => return 2 };" ++ tail, "answer", 42);
+    const local =
+        \\    var bytes: [1]u8 = .{40};
+        \\    bytes[0] += @intFromBool(ok);
+        \\    const value = Item{ .n = 40, .pre = &bytes };
+        \\    b.item = value;
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "answer"));
+}
+
 test "optional record field supplies the namespace for a conditional initializer" {
     var s = Session.init(gpa);
     defer s.deinit();

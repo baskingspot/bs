@@ -51876,8 +51876,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (field.ty == .optional_storage and store.rhs != .null_value and field.direct_index != null) {
             const member = try PointerLayout.recordMember(s, field.record.?, field.direct_index.?);
-            const ty = try member.optionalRecord(s);
-            return s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty.optional_record, store.rhs, null);
+            const ty = try member.optionalPayload(s);
+            try s.storeOptionalRecordValue(try s.fieldPtr(field.ptr, field.offset), ty, store.rhs, null);
+            if (ty.publishesBorrow()) s.retention.stores_descriptor = true;
+            return;
         }
         if (field.ty != .array) return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
     }
