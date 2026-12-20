@@ -5,6 +5,31 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union field method distinguishes tags with null imported record payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const data = @import("data.zig");
+        \\const Owner = struct {
+        \\    const Choice = union(enum) {
+        \\        first: ?data.Small,
+        \\        second: ?data.Large,
+        \\        fn isSecond(self: @This()) bool { return self == .second; }
+        \\    };
+        \\    const Options = struct { choice: Choice = .{ .first = null } };
+        \\    fn check(options: Options) bool { return options.choice.isSecond(); }
+        \\};
+        \\export fn start() u8 {
+        \\    if (Owner.check(.{})) return 1;
+        \\    return if (Owner.check(.{ .choice = .{ .second = null } })) 42 else 2;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "data.zig", .bytes = "pub const Small = struct { x: u8 }; pub const Large = struct { x: u64 };" },
+    }, "start", 42);
+}
+
 test "a sibling record with imported fields supplies a declaration literal call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

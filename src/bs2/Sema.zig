@@ -851,10 +851,21 @@ const UnionType = struct {
         try ty.note(s, &s.diagnostic.?);
     }
 
+    fn qualifiedOptional(p: *const Program, i: Inst.Index) !bool {
+        const child = try p.typeOperand(p.data(i).un_node.operand);
+        return switch (p.tag(child.toIndex() orelse return false)) {
+            .field_ptr_load, .import => true,
+            else => false,
+        };
+    }
+
     fn addField(ty: *UnionType, s: *Sema, name: []const u8, payload: Inst.Ref) !void {
         if (ty.kind == .@"extern" and try ty.qualifiedPayload(s, payload) == null) try checkExternField(&ty.file.program, payload);
         if (payload.toIndex()) |i| switch (ty.file.program.tag(i)) {
             .field_ptr_load, .import => ty.qualified_payload = true,
+            .optional_type => if (try qualifiedOptional(&ty.file.program, i)) {
+                ty.qualified_payload = true;
+            },
             .extended => if (isTupleDecl(&ty.file.program, i)) {
                 ty.tuple_payload = true;
             },
@@ -21634,11 +21645,7 @@ pub const NamedParams = struct {
                     return .{ .union_type = try s.namedUnion(params.file, scope.owner) };
                 }
                 if (name) |n| _ = try s.rootContainer(n);
-                const ty = try s.findLocal(scope.owner.toRef()) orelse blk: {
-                    const local = try s.unionType(params.file, scope.owner);
-                    try s.locals.put(s.arena, scope.owner.toRef(), local);
-                    break :blk local;
-                };
+                const ty = try s.findLocal(scope.owner.toRef()) orelse return .{ .union_type = try s.bindUnionDecl(scope.owner) };
                 if (ty != .union_type) return error.UnsupportedSignature;
                 return .{ .union_type = ty.union_type };
             },
@@ -24337,6 +24344,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
             .block_inline => if (file == s.file and try s.infer(ty, 0, null) == .function_type) return ty else return error.UnsupportedUnionType,
             .optional_type => {
                 if (try optionalSchema(file, owner, ty) != null) return ty;
+                if (try UnionType.qualifiedOptional(p, i)) return ty;
                 if (try variantPointerType(p, ty) == null) _ = try p.optionalPayload(ty);
                 return ty;
             },
@@ -25186,6 +25194,10 @@ fn forwardedUnion(s: *const Sema, file: *const Files.File, child: Inst.Index) ?*
 fn localUnionDecl(s: *Sema, child: Inst.Index) !*const UnionType {
     if (s.locals.get(child.toRef())) |local| return local.union_type;
     try s.checkLocal(child);
+    return s.bindUnionDecl(child);
+}
+
+fn bindUnionDecl(s: *Sema, child: Inst.Index) !*const UnionType {
     const value: Local = if (namespace.captures(&s.file.program.zir, child).len == 0)
         .{ .union_type = try s.namedUnion(s.file, child) }
     else
