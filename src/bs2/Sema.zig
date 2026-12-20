@@ -73528,7 +73528,7 @@ fn includeSequence(s: *const Sema, args: *CallArguments, arg: Inst.Ref, seq: Seq
     });
 }
 
-fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, result: ?*const Program.Record) !CallBorrow {
+fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, result: ?Program.Result) !CallBorrow {
     var sources = local;
     var local_record_pointer = false;
     var recovered_inputs: call_borrow.Inputs = .empty;
@@ -73579,7 +73579,8 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
         if (arg.local and arg.ty != null and arg.ty.?.hasBorrow(.record_address)) local_record_pointer = true;
         local_addresses += @intFromBool(arg.local_address);
     }
-    var plan = try call_borrow.plan(records, sources, result);
+    const record = if (result) |ty| ty.recordPayload() else null;
+    var plan = try call_borrow.plan(records, sources, record);
     if (local_record_pointer) plan.local = true;
     // An incoming record address can become another argument's link even
     // when the pointed-to record itself contains no local borrows.
@@ -73590,7 +73591,14 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
     var check: ?Location = null;
     const needs_proof = plan.require_unused.count() != 0;
     if (needs_proof and s.query_depth != 0) return error.UnsupportedBody;
-    if (plan.check_context and s.evaluation.depth != 0) return error.UnsupportedBody;
+    // Void and value-only records cannot carry a loan out. The comptime
+    // graph checks executed callees, including callbacks, for descriptor stores.
+    if (s.evaluation.depth != 0 and (plan.check_context or needs_proof)) {
+        const ty = result orelse return error.UnsupportedBody;
+        if (ty != .plain_void and (record == null or record.?.publishesBorrow())) return error.UnsupportedBody;
+        s.retention.check_expanded = s.location;
+        plan.require_unused = .empty;
+    }
     // Only emitted units participate in the session's retention graph.
     if ((needs_proof or plan.check_table or plan.check_context or local_record_pointer) and s.query_depth == 0 and s.evaluation.depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
     var marks = plan.mark.iterator(.{});
@@ -75163,7 +75171,7 @@ const CallArguments = struct {
         // still rejects returning a view of a local pointer alternative.
         const receiver_only = a.receiver_address_only and !a.local.data and !a.local.table;
         if (a.receiver_address_only) a.local.data = true;
-        var borrow = try s.finishBorrows(records, a.local, record);
+        var borrow = try s.finishBorrows(records, a.local, result);
         // A callee may copy any input address into an output slot. A local
         // slot can inherit that lifetime, but a caller-owned one cannot.
         if (a.pointer_slots.items.len != 0) {
@@ -75176,14 +75184,6 @@ const CallArguments = struct {
                 if (s.in_loop and !dest.local_storage) return error.UnsupportedBody;
                 dest.local_storage = true;
             };
-        }
-        if (s.evaluation.depth != 0 and borrow.require_unused.count() != 0) {
-            // A void call cannot return a view of the local bytes. The
-            // interpreter checks every executed target for descriptor stores,
-            // including callbacks reached through an erased context.
-            if (result == null or result.? != .plain_void or a.local_bytes.count() == 0) return error.UnsupportedBody;
-            s.retention.check_expanded = s.location;
-            borrow.require_unused = .empty;
         }
         if (receiver_only and result != null and result.?.slicePayload() != null and result.?.slicePayload().?.elem.same(.byte)) {
             for (records) |arg| {

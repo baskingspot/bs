@@ -971,6 +971,36 @@ test "a file receiver forwards a nested comptime record and its array snapshots"
     , "start", 42);
 }
 
+test "comptime reader can return a record but cannot save its inline bytes through a context" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { n: u8, saved: []u8 = undefined };
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Reader = struct { ctx: *anyopaque, bytes: [2]u8 };
+        \\const Result = struct { value: u8 };
+        \\fn read(h: Handle, r: *Reader) error{Empty}!Result {
+        \\    const state: *State = @ptrCast(@alignCast(r.ctx));
+        \\    const other: *State = @ptrCast(@alignCast(h.ctx));
+    ;
+    const tail =
+        \\    return .{ .value = state.n + other.n + r.bytes[1] };
+        \\}
+        \\fn clear(r: *Reader) void { r.bytes[1] = 0; }
+        \\fn run() u8 {
+        \\    var state = State{ .n = 4 };
+        \\    var other = State{ .n = 7 };
+        \\    var r = Reader{ .ctx = &state, .bytes = .{ 12, 31 } };
+        \\    defer clear(&r);
+        \\    const result = read(.{ .ctx = &other }, &r) catch unreachable;
+        \\    return result.value;
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "state.saved = &r.bytes;" ++ tail, "start"));
+}
+
 test "comptime callbacks may write local bytes but cannot retain them through an erased context" {
     var s = Session.init(gpa);
     defer s.deinit();
