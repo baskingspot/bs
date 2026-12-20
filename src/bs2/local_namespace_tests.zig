@@ -5,6 +5,34 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested method sizes an array through the outer factory's self alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime n: usize) type {
+        \\    return struct {
+        \\        const Outer = @This();
+        \\        pub const width: usize = n;
+        \\        pub const Child = struct {
+        \\            const width = 1;
+        \\            pub fn size() u8 {
+        \\                var bytes: [Outer.width]u8 = undefined;
+        \\                bytes[0] = 2;
+        \\                return @intCast(bytes.len + bytes[0]);
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const B = Box(
+    ;
+    const tail =
+        \\);
+        \\export fn start() u8 { return B.Child.size(); }
+    ;
+    try tests.checkSource(&s, head ++ "40" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "17" ++ tail, "start", 19);
+}
+
 test "imported callback invoker resolves local self in the defining file" {
     var s = Session.init(gpa);
     defer s.deinit();

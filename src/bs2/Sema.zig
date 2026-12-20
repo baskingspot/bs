@@ -4607,6 +4607,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, inst: Inst.Index) anyerror!Local 
             const index = try names.findMember(&p.zir, parent.container().scope, p.zir.typeDecls(parent.owner), name) orelse return error.MissingMember;
             const decl = p.zir.getDeclaration(index);
             if (parent.factory != null) {
+                if (try p.isThisAlias(index)) return .{ .factory = parent };
                 defer s.caller.enclosing = enclosing;
                 s.caller.enclosing = parent.*;
                 if (try s.selectedCaptureDecl(decl)) |ref| {
