@@ -10485,6 +10485,34 @@ test "an expanded call lends a named reader beside a copied handle" {
     try tests.checkSource(&s, head ++ "io.send(io.ctx, \"!\");" ++ tail, "start", 40);
 }
 
+test "an embedded receiver with local bytes rechecks publication beside an incoming handle" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Owner = struct { n: usize, reader: Reader };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var out: u8 = 5;
+        \\    return run(.{ .ctx = &out });
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    var buf = [_]u8{ 7, 42 };
+        \\    var owner = Owner{ .n = 1, .reader = .{ .bytes = &buf } };
+        \\    owner.reader.read(h);
+        \\    return buf[0];
+        \\}
+        \\const Reader = struct {
+        \\    bytes: []u8,
+        \\    inline fn read(r: *Reader, h: Handle) void {
+        \\        const src: *u8 = @ptrCast(h.ctx);
+        \\        r.bytes[0] += src.*;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "} };", "start", 12);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(r); } };", "start"));
+    try tests.checkSource(&s, head ++ "} };", "start", 12);
+}
+
 test "forwarding a copied handle beside an embedded reader rechecks the helper" {
     const head =
         \\const Handle = struct { ctx: *anyopaque, send: *const fn (*anyopaque, []const u8) void };

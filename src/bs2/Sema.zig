@@ -64401,6 +64401,9 @@ const CallArguments = struct {
             body.values = s.values.items;
             if (call_borrow.Receiver.reads(body, a.inputs[slot])) return .bytes;
         }
+        // A field receiver can carry local slices from its enclosing record.
+        // Check their publication along with the incoming handle on replay.
+        if (has_receiver and index == 1 and writer.local and s.values.items[a.inputs[slot]].kind == .parameter) return .frame;
         if (s.values.items[ptr].kind != .alloc) return .none;
         // A byte-only helper can still update a descriptor in the local
         // writer. Check where its stores land when we own both contexts.
