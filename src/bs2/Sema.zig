@@ -9073,25 +9073,6 @@ fn breakCast(p: *const Program, ref: Inst.Ref) ?Inst.As {
     return p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
 }
 
-fn nestedGuard(tree: Ast, statements: []const Ast.Node.Index) bool {
-    for (statements) |stmt| {
-        if (tree.nodeTag(stmt) != .if_simple) continue;
-        const arm = tree.ifSimple(stmt).ast.then_expr;
-        // A labeled arm owns its own exits and can still fall through.
-        if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
-        var buf: [2]Ast.Node.Index = undefined;
-        const inner = tree.blockStatements(&buf, arm) orelse &.{arm};
-        for (inner) |node| {
-            if (iteration.guardedExit(tree, node)) return true;
-            if (tree.nodeTag(node) != .if_simple) continue;
-            var nested_buf: [2]Ast.Node.Index = undefined;
-            const body = tree.blockStatements(&nested_buf, tree.ifSimple(node).ast.then_expr) orelse continue;
-            if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
-        }
-    }
-    return false;
-}
-
 fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!?Local {
     const outer = s.value_block;
     const base = s.value_base;
@@ -9136,10 +9117,9 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             return s.valueBody(inst, statements[n..], body[pos..], result, depth + 1);
         }
     }
-    // A two-arm join cannot represent an earlier break inside an arm.
-    const nested_exit = statements.len >= 2 and body.len != 0 and
-        valueTarget(p, body) == @backingInt(inst) and nestedGuard(p.tree, statements);
-    if (!nested_exit) if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
+    const shared_exit = statements.len >= 2 and body.len != 0 and
+        valueTarget(p, body) == @backingInt(inst) and iteration.needsBreakJoin(p.tree, statements);
+    if (!shared_exit) if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
         const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != statements[0]) return error.UnsupportedBody;
@@ -9356,9 +9336,9 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
             return s.locals.get(inst.toRef());
         }
     }
-    // A nested guard can leave the outer arm live. Carry the break through
-    // that join and close it only after lowering the label's fallthrough.
-    if (nested_exit) {
+    // Carry the exits through the remaining guards without recursively
+    // lowering the tail of the block for each new alternative.
+    if (shared_exit) {
         var value: LoopValue = .{ .depth = depth, .arg_type = null, .allow_descriptor = true };
         var dest: InlineLoop = .{ .parent = s.inline_loop, .target = inst, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
         s.inline_loop = &dest;
@@ -10584,6 +10564,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 {
                     const guard = try p.ifBlock(block);
                     if (try p.breakTarget(guard.action) == target) {
+                        // A shared destination collects these arms until the last
+                        // break. Only their conditions add expression depth.
+                        if (s.inline_loop) |loop| if (loop.target == target and loop.value != null) {
+                            if (try s.statementIf(block, stmt, result, depth)) return true;
+                            continue;
+                        };
                         if (count != statements.len) {
                             if (try s.valueGuard(block, guard, statements[count..], body[index + 1 ..], result, depth)) return true;
                             continue;
@@ -66796,6 +66782,14 @@ const InlineLoop = struct {
     const Arm = struct { split: ir.Ref, yes: ir.Ref, vars: Variables, taken: ir.Ref, returned: ?[2]ir.Ref = null };
     const Transfer = struct { loop: *InlineLoop, step: bool, ref: ?ir.Ref, vars: Variables };
 
+    fn find(start: *InlineLoop, target: Inst.Index) ?*InlineLoop {
+        var current: ?*InlineLoop = start;
+        while (current) |loop| : (current = loop.parent) {
+            if (loop.target == target or loop.step == target) return loop;
+        }
+        return null;
+    }
+
     // A guarded break and an expanded return both skip the remaining
     // iterations. Only the break reaches the code following the loop.
     fn finishReturns(loop: *InlineLoop, s: *Sema, tail: [2]ir.Ref) !void {
@@ -69052,18 +69046,21 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     const inner = statements orelse &.{target};
     const target_label = if (s.inline_loop != null and s.inline_loop.?.tuple != null) s.inline_loop.?.target else s.value_block;
-    const to_label = p.tag(last) == .@"break" and target_label != null and try p.breakTarget(last) == target_label;
+    const dest = switch (p.tag(last)) {
+        .@"break" => try p.breakTarget(last),
+        .break_inline => try p.exitTarget(last, .break_inline),
+        else => null,
+    };
+    const to_label = p.tag(last) == .@"break" and target_label != null and dest == target_label;
     // A regular for loop unrolled by Sema still uses ordinary ZIR breaks
-    // for both the loop exit and the step that implements continue.
-    const to_unrolled = if (s.inline_loop) |loop| blk: {
-        if (p.tag(last) != .@"break") break :blk false;
-        const dest = try p.breakTarget(last);
-        break :blk dest == loop.target or dest == loop.step;
-    } else false;
-    if (s.inline_loop != null and (p.tag(last) == .break_inline or to_label or to_unrolled) and inner.len != 0) {
-        const dest = if (to_label or to_unrolled) try p.breakTarget(last) else try p.exitTarget(last, .break_inline);
-        var loop = s.inline_loop.?;
-        while (dest != loop.target and dest != loop.step) loop = loop.parent orelse return error.UnsupportedBody;
+    // for exit and continue. An inner value label can own its own breaks.
+    const transfer = if (s.inline_loop) |loop| blk: {
+        if (dest == null or inner.len == 0) break :blk null;
+        if (p.tag(last) == .break_inline) break :blk loop.find(dest.?) orelse return error.UnsupportedBody;
+        if (to_label) break :blk loop.find(dest.?);
+        break :blk if (dest == loop.target or dest == loop.step) loop else null;
+    } else null;
+    if (transfer) |loop| {
         const is_step = dest == loop.step;
         if (is_step and loop.runtime_depth != s.runtime_depth) {
             if (s.runtime_condition) |condition| return s.invalidControl(ungroup(p.tree, inner[inner.len - 1]), condition);

@@ -4756,6 +4756,44 @@ test "fallible boolean guards break from a returned block before rollback" {
     , "start", 25);
 }
 
+test "successive fallible guards share a value label without nesting the statements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn step(p: *u8, stop: u8) error{Full}!bool {
+        \\    p.* += 1;
+        \\    if (p.* == 73) return error.Full;
+        \\    return p.* == stop;
+        \\}
+        \\fn run(p: *u8, stop: u8) error{Full}!bool {
+        \\    return done: {
+        \\        if (first: {
+        \\            if (try step(p, stop)) { p.* += 2; break :first true; }
+        \\            break :first false;
+        \\        }) break :done true;
+        \\        p.* += 1;
+    ++ repeat("if (try step(p, stop)) break :done true; p.* += 1;", 71) ++
+        \\        break :done false;
+        \\    };
+        \\}
+        \\export fn pick(seed: u8, stop: u8) u8 {
+        \\    var n = seed;
+        \\    if (run(&n, stop) catch return 255) return n;
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 { return pick(0, 51); }
+    ;
+    try s.begin(source, "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [4096]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try prepareGraph(&s, "pick", &mem);
+    for ([_][3]u8{ .{ 0, 1, 3 }, .{ 0, 51, 51 }, .{ 1, 51, 146 }, .{ 0, 75, 255 }, .{ 1, 144, 144 } }) |case| {
+        try testing.expectEqual(case[2], try graph.execute(&.{ case[0], case[1] }, &frames, &scratch, .{ .blocks = 1024 }, &mem));
+    }
+}
+
 test "a nested deferred assignment carries its local across loop edges" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

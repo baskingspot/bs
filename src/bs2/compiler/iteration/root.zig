@@ -898,6 +898,33 @@ pub fn guardedExit(tree: Ast, node: Node) bool {
     return tree.nodeTag(action) == .@"break" or tree.nodeTag(action) == .@"continue";
 }
 
+/// A single guard can join its two arms directly. Nested or successive
+/// guards must carry their exits until the label's final break.
+pub fn needsBreakJoin(tree: Ast, statements: []const Node) bool {
+    var seen_break = false;
+    for (statements) |stmt| {
+        if (tree.nodeTag(stmt) != .if_simple) continue;
+        const arm = tree.ifSimple(stmt).ast.then_expr;
+        // A labeled arm owns its own exits and can still fall through.
+        if (tree.isTokenPrecededByTags(tree.nodeMainToken(arm), &.{ .identifier, .colon })) continue;
+        var buf: [2]Node = undefined;
+        const inner = tree.blockStatements(&buf, arm) orelse &.{arm};
+        if (inner.len == 1 and tree.nodeTag(inner[0]) == .@"break") {
+            if (seen_break) return true;
+            seen_break = true;
+            continue;
+        }
+        for (inner) |node| {
+            if (guardedExit(tree, node)) return true;
+            if (tree.nodeTag(node) != .if_simple) continue;
+            var nested_buf: [2]Node = undefined;
+            const body = tree.blockStatements(&nested_buf, tree.ifSimple(node).ast.then_expr) orelse continue;
+            if (body.len != 0 and tree.nodeTag(body[body.len - 1]) == .@"break") return true;
+        }
+    }
+    return false;
+}
+
 // A leading guard can join its two arms directly. A later capture must
 // preserve earlier bindings and skip the statements before the final break.
 pub fn capturedExit(tree: Ast, zir: Zir, baseline: Node, label: Inst.Index, statements: []const Node) bool {
