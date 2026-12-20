@@ -76821,11 +76821,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     if (expansion != null and (narrow or forward_error or codes != null or kind != .emitted or inline_only or float_constructor or s.evaluation.depth == 0 or s.query_depth != 0)) {
         const guarded = result_borrow.require_unused.count() != 0;
         if (guarded and kind != .emitted) return error.UnsupportedBody;
-        // A known argument can select a different path at each expansion.
-        // Inspect source inputs only, excluding any indirect result slot.
+        // Inline specializations share a symbol. An anytype argument's type
+        // can change the selected path even when its value is runtime-only.
         named.runtime_only_inline = (declared_inline or forced) and blk: {
             if (spec) |g| for (g.params) |param| {
-                if (param.is_comptime) break :blk false;
+                if (param.is_comptime or param.ty == .any_type) break :blk false;
             };
             for (frame.inputs[0..slots]) |input| {
                 if (s.values.items[input].kind == .constant) break :blk false;
