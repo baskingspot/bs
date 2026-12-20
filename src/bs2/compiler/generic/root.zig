@@ -983,7 +983,13 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 const child_expr = body[0 .. body.len - 1];
                 const end = child_expr[child_expr.len - 1];
                 if (elem != end.toRef()) return error.UnsupportedSignature;
-                if (ptr.size == .slice and zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load) {
+                const tag = zir.instructions.items(.tag)[@backingInt(end)];
+                if (ptr.size == .slice and !ptr.flags.is_mutable and tag == .ptr_type and body.len >= 3) {
+                    const inner = try typeExpr(zir, child_expr, elem, params);
+                    if (inner != .pointer or inner.pointer.writable or inner.pointer.child != .named) return error.UnsupportedSignature;
+                    return .{ .slice = .{ .parameter = null, .elem = elem, .writable = false } };
+                }
+                if (ptr.size == .slice and tag == .field_ptr_load) {
                     _ = try typeExpr(zir, child_expr, elem, params);
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
@@ -994,7 +1000,6 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
                 if (ptr.size != .one) return error.UnsupportedSignature;
-                const tag = zir.instructions.items(.tag)[@backingInt(end)];
                 if (tag == .field_call) {
                     // Keep the lazy one-argument factory path for recursive pointers.
                     const data = zir.instructions.items(.data)[@backingInt(end)].pl_node;

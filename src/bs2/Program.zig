@@ -8377,6 +8377,13 @@ pub const Signature = struct {
                     break :blk try sig.scalarSlice(child, elem.scalar);
                 }
                 if (child.parameter == null and child.sentinel == null) {
+                    if (!child.writable and spec.wrapper == .plain) if (child.elem.toIndex()) |i| {
+                        if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .one) {
+                            const func = (try p.result(decl.value_body.?)).toIndex().?;
+                            sig.result = try p.functionResult(decl, p.zir.getFnInfo(func), resolver, context, false);
+                            return;
+                        }
+                    };
                     if (@TypeOf(resolver) != @TypeOf(null)) if (child.elem.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
                         const ty = try resolver.signatureType(child.elem);
                         if (ty != .enum_type) return error.UnsupportedSignature;

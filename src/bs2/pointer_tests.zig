@@ -79,10 +79,10 @@ test "forwarded slices of const pointers preserve the qualified pointee even whe
     const head =
         \\const Cpu = struct { const Model = struct { n: u8 }; };
         \\const Other = struct { n: u8 };
-        \\fn items() []const *const Cpu.Model { return &.{}; }
+        \\fn items(comptime T: type) []const *const Cpu.Model { _ = T; return &.{}; }
         \\fn forward() []const *const
     ;
-    const tail = " { return items(); } export fn answer() usize { return forward().len + 42; }";
+    const tail = " { return items(u8); } export fn answer() usize { return forward().len + 42; }";
     try tests.checkSource(&s, head ++ " Cpu.Model" ++ tail, "answer", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "answer"));
 }
