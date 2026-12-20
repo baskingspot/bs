@@ -55795,7 +55795,13 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
                 try s.snapshotStorage(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), (Program.Scalar{ .integer = usize_type }).layout());
                 continue;
             }
-            const member = try PointerLayout.recordMember(s, record.ty, index);
+            var member = try PointerLayout.recordMember(s, record.ty, index);
+            if (member.value == .void_value) continue;
+            if (!member.underaligned) if (member.nested) |ns| {
+                const nested = try PointerLayout.resolve(s, ns, 0);
+                try s.visit(nested.reached);
+                member.value = .{ .record = try nested.materialize(s, ns, .value) };
+            };
             if (member.value == .layout_only and !member.underaligned) if (member.tagged_union) |u| {
                 // A layout-only field carries no borrow information. Check every
                 // possible payload before copying the safety tag and storage.

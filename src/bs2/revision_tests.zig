@@ -182,6 +182,31 @@ test "conditional record defaults resolve the selected declaration literal" {
     try testing.expectError(error.MissingMember, s.compile("const Child = struct { n: u8 };" ++ body, "start"));
 }
 
+test "copying a conditional field skips void and preserves the selected nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Child = struct {
+        \\    n: if (disabled) u16 else u8,
+        \\    pub const init: Child = .{ .n = 26 };
+        \\};
+        \\const Parent = struct {
+        \\    child: if (disabled) void else Child = if (disabled) {} else .init,
+        \\    x: u8,
+        \\};
+        \\fn snapshot(p: anytype) u8 { return consume(p.*); }
+        \\fn consume(copy: anytype) u8 {
+        \\    return copy.x + (if (disabled) 0 else copy.child.n);
+        \\}
+        \\export fn start() u8 {
+        \\    var p: Parent = .{ .x = 16 };
+        \\    return snapshot(&p);
+        \\}
+    ;
+    try tests.checkSource(&s, "const disabled = true;" ++ body, "start", 16);
+    try tests.checkSource(&s, "const disabled = false;" ++ body, "start", 42);
+}
+
 test "frame proof distinguishes a fallible pointer result from its stack argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
