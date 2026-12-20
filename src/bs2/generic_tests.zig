@@ -13542,6 +13542,34 @@ test "tuple slices count both words and preserve caller borrows through forwardi
     }
 }
 
+test "expanded slice result with a copied handle and local tuple checks publication on edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\var count: u8 = 0;
+        \\const Handle = struct { ctx: *anyopaque };
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 7, 9 };
+        \\    const h = Handle{ .ctx = &count };
+        \\    const bytes = forward(h, .{&a}) catch return 0;
+        \\    return bytes[0];
+        \\}
+        \\inline fn forward(h: Handle, args: anytype) error{Invalid}![]const u8 {
+        \\    return select(h, args);
+        \\}
+        \\fn read(h: Handle) u8 {
+        \\    const n: *u8 = @ptrCast(h.ctx);
+        \\    return n.*;
+        \\}
+        \\inline fn select(h: Handle, args: anytype) error{Invalid}![]const u8 {
+        \\    if (args[0][1] == read(h)) return error.Invalid;
+    ;
+    const tail = "return \"Z\"; }";
+    try tests.checkSource(&s, head ++ tail, "start", 'Z');
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(args[0]);" ++ tail, "start"));
+}
+
 test "comptime forwarding binds tuple words after all parameters" {
     try checkRevisions(&.{.{
         \\fn pick(xs: anytype, n: u8) u8 {

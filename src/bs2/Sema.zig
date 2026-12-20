@@ -74605,6 +74605,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.lendStorage(.{ .storage = frame.inputs[0] });
                 receiver_only = true;
                 s.retention.lent_inputs = .full;
+            } else if (sig.result == .error_slice and frame.layout.count == 2 and frame.records.items.len == 1 and
+                frame.records.items[0].value_slot == 0 and !frame.records.items[0].local and
+                frame.local.data and !frame.local.table and !frame.local.writable_table and !s.in_loop and
+                s.values.items[frame.inputs[0]].kind == .alloc and s.values.items[frame.inputs[1]].kind == .alloc)
+            {
+                // Only the copied handle and result slot travel as words.
+                // Expanded arguments can still lend addresses to the handle.
+                s.retention.lent_inputs = .full;
+                checked_storage = true;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
                 s.retention.lent_inputs.set(input);
