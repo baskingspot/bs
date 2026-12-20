@@ -35648,6 +35648,17 @@ fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: 
 
 fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purpose: ElementUse) !ElementAddress {
     const use: ElementUse = if (purpose == .field_store) .store else purpose;
+    if (use == .store) if (try s.recordProjection(target.lhs)) |proj| {
+        if (proj.field.ty == .vector and proj.field.ty.vector.lane.child().is(.bool_type)) {
+            const index, _ = try s.laneIndex(access, target.rhs, depth, proj.field.ty.vector.len);
+            return .{ .packed_ptr = .{
+                .ptr = try s.fieldPtr(proj.record.ptr, proj.field.offset + index / 8),
+                .carrier = byte,
+                .slot = .{ .ty = .boolean, .offset = @intCast(index % 8) },
+                .writable = proj.record.writable(proj.base),
+            } };
+        }
+    };
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .qualified_address) {
@@ -38310,27 +38321,54 @@ fn vectorSlots(s: *Sema, ptr: ir.Ref, v: Program.Vector) !Sequence {
 }
 
 fn vectorField(s: *Sema, record: RecordValue, field: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Sequence {
+    if (field.ty.vector.lane.child().is(.bool_type)) return error.UnsupportedVectorValue;
     var slots = try s.vectorSlots(try s.fieldPtr(record.ptr, field.offset), field.ty.vector);
     if (record.writable(base)) slots.writer = owner;
     return slots;
 }
 
+// A record packs boolean lanes into bits, unlike the byte slots of a mutable
+// local vector. Only the last byte can be partial; leave ABI padding alone.
+fn storeBoolField(s: *Sema, dst: ir.Ref, len: u32, value: Local) !void {
+    const lanes = try s.coerceLanes(try s.booleanVectorOperand(value), len, .boolean);
+    var bits = try CastBits.init(s, lanes, len);
+    for (0..@divCeil(len, 8)) |offset| {
+        const count: u16 = @intCast(@min(8, len - offset * 8));
+        const packed_byte = try bits.scalar(s, try Int.init(.unsigned, count));
+        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = dst, .offset = @intCast(offset), .value = packed_byte } } });
+    }
+}
+
+fn loadBoolField(s: *Sema, ptr: ir.Ref, len: u32) !Local {
+    const refs = try s.arena.alloc(ir.Ref, len);
+    for (0..@divCeil(len, 8)) |offset| {
+        const mask = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(offset) } } });
+        for (refs[offset * 8 .. @min(len, offset * 8 + 8)], 0..) |*ref, bit| ref.* = try s.maskLane(mask, bit);
+    }
+    return .{ .bool_lanes = refs };
+}
+
 fn assignVector(s: *Sema, seq: Sequence, operand: Inst.Ref, depth: u32) !void {
     const p = &s.file.program;
+    if (operand.toIndex()) |i| if (p.tag(i) == .splat and !s.locals.contains(operand)) return s.fillSplat(seq, i, depth);
+    try s.storeVector(seq, try s.vectorAssignment(seq.elem.scalar, try seq.fixedLen(s), operand, depth));
+}
+
+fn vectorAssignment(s: *Sema, lane: Program.Scalar, len: u32, operand: Inst.Ref, depth: u32) !Local {
+    const p = &s.file.program;
     if (operand.toIndex()) |i| if (!s.locals.contains(operand)) {
-        if (p.tag(i) == .splat) return s.fillSplat(seq, i, depth);
         if (p.tag(i) == .array_init) {
             const literal = try p.arrayInit(i);
             if (literal.ty.toIndex()) |t| if (p.tag(t) == .array_init_elem_type or p.tag(t) == .indexable_ptr_elem_type or p.tag(t) == .struct_init_field_type) {
-                if (literal.operands.len != try seq.fixedLen(s)) return error.ArrayLengthMismatch;
-                return s.storeVector(seq, try s.literalLanes(seq.elem.scalar, literal.operands, depth));
+                if (literal.operands.len != len) return error.ArrayLengthMismatch;
+                return s.literalLanes(lane, literal.operands, depth);
             };
         }
     };
-    if (s.vectorSource(operand)) |src| return s.storeVector(seq, src);
+    if (s.vectorSource(operand)) |src| return src;
     const value = try s.infer(operand, depth + 1, null);
     if (value == .sequence and value.sequence.writer != .none) return error.TypeMismatch;
-    return s.storeVector(seq, value);
+    return value;
 }
 
 fn storeVector(s: *Sema, seq: Sequence, source: Local) !void {
@@ -43048,6 +43086,12 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         .vector => |v| {
             const dst = try s.fieldPtr(ptr, offset);
             if (operand == .undef) return s.poisonElement(dst, .{ .vector = v });
+            if (v.lane.child().is(.bool_type)) {
+                const p = &s.file.program;
+                if (operand.toIndex()) |i| if (p.tag(i) == .splat and !s.locals.contains(operand))
+                    return s.storeBoolField(dst, v.len, try s.vectorSplat(v, p.storeOperands(i).rhs, depth));
+                return s.storeBoolField(dst, v.len, try s.vectorAssignment(.boolean, v.len, operand, depth));
+            }
             if (v.lane.child().extendedFloat()) {
                 const src = try s.indirectValue(.{ .vector = v }, try s.infer(operand, depth + 1, null));
                 return s.copyToFreshArray(dst, src, try IndirectVector.sizeOf(v));
@@ -50410,6 +50454,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             break :blk addr.vector;
         }
         const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
+        if (tag == .field_ptr or tag == .field_ptr_named) if (try s.fieldTarget(dest, false)) |field| {
+            if (field.ty == .vector and field.ty.vector.lane.child().is(.bool_type))
+                return s.initVectorAt(field.ptr, field.offset, field.ty.vector, inst.toRef(), stores, 0);
+        };
         if (tag != .ref_deref and tag != .decl_ref and tag != .field_ptr) return error.UnsupportedBody;
         const target = try s.localAt(dest, 0) orelse return error.UnsupportedBody;
         if (target == .vector_storage and target.vector_storage.writer == dest) break :blk target.vector_storage;
@@ -50430,6 +50478,11 @@ fn initVectorAt(s: *Sema, ptr: ir.Ref, offset: u32, v: Program.Vector, operand: 
         const ptrs = aggregate.Stores.components(&p.zir, rhs);
         if (ptrs.len != v.len) return error.ArrayLengthMismatch;
         const dst = try s.fieldPtr(ptr, offset);
+        if (v.lane.child().is(.bool_type)) {
+            const operands = try s.arena.alloc(Inst.Ref, v.len);
+            for (ptrs, operands) |slot, *input| input.* = try (stores orelse return error.UnsupportedBody).take(slot.toRef());
+            return s.storeBoolField(dst, v.len, try s.vectorLiteral(v, operands, depth));
+        }
         _ = try s.storeArrayElements(dst, .{ .scalar = try v.storageLane() }, ptrs, stores orelse return error.UnsupportedBody, depth + 1);
         return;
     };
@@ -51177,6 +51230,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
         }
         if (field.ty == .vector) {
             const v = field.ty.vector;
+            if (v.lane.child().is(.bool_type)) {
+                try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = byte }, @divCeil(v.len, 8));
+                continue;
+            }
             if (v.lane.child().extendedFloat()) {
                 try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, v.len * 2);
                 continue;
@@ -85596,6 +85653,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .array_storage, .optional_records, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
         .vector => |v| blk: {
             const ptr = try s.fieldPtr(record.ptr, f.offset);
+            if (v.lane.child().is(.bool_type)) break :blk s.loadBoolField(ptr, v.len);
             if (!v.lane.child().extendedFloat()) break :blk s.loadLanes(ptr, try v.storageLane(), v.len, false);
             const view: IndirectVector = .{ .ptr = ptr, .ty = v };
             break :blk .{ .indirect_vector = try view.snapshot(s) };

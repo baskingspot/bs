@@ -1893,6 +1893,51 @@ test "array vector conversions widen logical lanes before storing independent sn
     , "main", 42);
 }
 
+test "bool vector fields pack partial bytes and preserve snapshots and adjacent fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { guard: u8, flags: @Vector(9, bool), tail: u8, small: @Vector(2, bool) };
+        \\export fn start() u32 {
+        \\    if (@sizeOf(@Vector(2, bool)) != 1 or @alignOf(@Vector(2, bool)) != 1) return 1;
+        \\    if (@sizeOf(@Vector(9, bool)) != 2 or @alignOf(@Vector(9, bool)) != 2) return 2;
+        \\    if (@sizeOf(S) != 6 or @alignOf(S) != 2) return 3;
+        \\    if (@offsetOf(S, "guard") != 2 or @offsetOf(S, "flags") != 0 or @offsetOf(S, "tail") != 3 or @offsetOf(S, "small") != 4) return 4;
+        \\    var a = S{ .guard = 17, .flags = .{ true, false, false, true, false, false, false, false, true }, .tail = 25, .small = @splat(false) };
+        \\    const copy = a;
+        \\    a.flags = @splat(false);
+        \\    a.small = .{ false, true };
+        \\    a.flags[8] = true;
+        \\    a.flags[1] = true;
+        \\    a.flags[3] = true;
+        \\    a.flags[1] = false;
+        \\    if (!copy.flags[8] or copy.flags[7] or !copy.flags[3] or !copy.flags[0]) return 5;
+        \\    if (!a.flags[8] or !a.flags[3] or a.flags[1] or a.flags[0] or a.small[0] or !a.small[1]) return 6;
+        \\    return @as(u32, a.guard) + a.tail;
+        \\}
+    , "start", 42);
+}
+
+test "bool vector fields use Zig bit order and round three bytes to four" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { before: u8, flags: @Vector(17, bool), after: u8 };
+        \\export fn start() u8 {
+        \\    if (@sizeOf(@Vector(17, bool)) != 4 or @alignOf(@Vector(17, bool)) != 4) return 1;
+        \\    if (@sizeOf(R) != 8 or @alignOf(R) != 4) return 2;
+        \\    if (@offsetOf(R, "before") != 4 or @offsetOf(R, "flags") != 0 or @offsetOf(R, "after") != 5) return 3;
+        \\    var r = R{ .before = 17, .flags = @splat(true), .after = 25 };
+        \\    r.flags[7] = false;
+        \\    r.flags[8] = false;
+        \\    const bytes: *const [8]u8 = @ptrCast(&r);
+        \\    if (bytes[0] != 127 or bytes[1] != 254 or bytes[2] & 1 != 1) return 4;
+        \\    if (!r.flags[16] or r.flags[7] or r.flags[8] or !r.flags[9]) return 5;
+        \\    return r.before + r.after;
+        \\}
+    , "start", 42);
+}
+
 test "bool array vector conversions preserve the ninth lane and copy both ways" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

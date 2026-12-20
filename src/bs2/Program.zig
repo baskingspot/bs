@@ -594,7 +594,9 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .vector_type) return null;
     const v = try p.literalVector(i);
-    _ = try v.storageLane();
+    if (v.lane.child().is(.bool_type)) {
+        if (v.len == 0 or v.len > Vector.max_lanes) return error.UnsupportedSignature;
+    } else _ = try v.storageLane();
     return .{ .vector = v };
 }
 
