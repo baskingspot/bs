@@ -35,8 +35,8 @@ const Files = @import("Files.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
-const session_tests = @import("tests.zig");
 const test_start = @import("test_start.zig");
+const session_tests = @import("tests.zig");
 const TypeFailure = @import("TypeFailure.zig");
 const x86 = @import("x86.zig");
 

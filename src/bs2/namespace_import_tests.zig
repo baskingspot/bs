@@ -5,6 +5,37 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record array length follows enclosing constant edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Shelf = struct { const capacity = ";
+    const tail =
+        \\; const Row = extern struct { cells: [capacity]u8 };
+        \\    fn width() u8 { return measure(Row); }
+        \\};
+        \\fn measure(comptime T: anytype) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return Shelf.width(); }
+    ;
+    try tests.checkSource(&s, head ++ "7" ++ tail, "start", 7);
+    try tests.checkSource(&s, head ++ "11" ++ tail, "start", 11);
+}
+
+test "reflect a constructor through a record type parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct {
+        \\    x: u8,
+        \\    pub fn init(x: u8) Point { return .{ .x = x }; }
+        \\};
+        \\fn count(comptime T: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(T.init)).@"fn";
+        \\    return info.param_types.len;
+        \\}
+        \\export fn start() u8 { return count(Point); }
+    , "start", 1);
+}
+
 test "nested methods read lexical constants across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

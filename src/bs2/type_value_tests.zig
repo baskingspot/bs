@@ -4357,6 +4357,32 @@ test "a reified packed slice uses ABI stride and preserves adjacent bytes" {
     }, "start", 0x78);
 }
 
+test "reified slice retains a record type parameter as its child" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Row = extern struct { cells: [5]u8 };
+        \\fn measure(comptime T: type) u8 {
+        \\    const P = @Pointer(.slice, @typeInfo([]const u8).pointer.attrs, T, null);
+        \\    return @sizeOf(@typeInfo(P).pointer.child);
+        \\}
+        \\export fn start() u8 { return measure(Row); }
+    , "start", 5);
+}
+
+test "computed slice result takes its record child from a type argument" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Row = extern struct { x: u8 };
+        \\fn View(comptime T: type) type {
+        \\    return @Pointer(.slice, @typeInfo([]const u8).pointer.attrs, T, null);
+        \\}
+        \\fn rows(comptime T: type, data: []const u8) View(T) { return @ptrCast(data); }
+        \\export fn start() u8 { return rows(Row, "Hi")[1].x; }
+    , "start", 'i');
+}
+
 test "forwarded slice attributes follow helper edits without extending local borrows" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

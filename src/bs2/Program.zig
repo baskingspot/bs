@@ -935,8 +935,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     };
     if (prefix.len != 0) {
         if (try p.nestedField(p.zir.getStructDecl(container).decls, prefix, name)) |nested| {
-            if (f.default_body != null and nested != .tag) return error.UnsupportedSignature;
+            if (f.default_body != null and nested != .tag and nested != .vector) return error.UnsupportedSignature;
             return nested;
+        }
+        if (try namespace.lexicalScope(&p.zir, &p.decls, container, .decl(name))) |scope| {
+            const member = (try namespace.siblingDecl(&p.zir, scope, .decl(name))).?;
+            const body = try p.fieldBody(p.zir.getDeclaration(member));
+            if (try p.vectorField(try p.result(body))) |ty| return ty;
         }
     }
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
@@ -959,10 +964,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return .{ .record = try p.namedRecord("", .main_struct_inst) orelse return error.UnsupportedSignature };
     if ((f.fixed or f.default_body == null) and body.len == 2 and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .struct_decl)
         return .{ .record = try p.pointedRecord(f.ty) };
+    if (try p.vectorField(try p.result(body))) |ty| return ty;
     if (f.default_body == null) {
         const ref = try p.result(body);
         if (body.len == 2 and ref == body[0].toRef()) if (try p.optionalField(ref)) |ty| return ty;
-        if (try p.vectorField(ref)) |ty| return ty;
         if (try p.sliceField(body, ref)) |slice| return slice;
     }
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
@@ -1186,7 +1191,11 @@ fn fieldDimensionAt(p: *const Program, owner: Inst.Index, ref: Inst.Ref, resolve
         return best;
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
-        const member = try names.findMember(&p.zir, if (owner == .main_struct_inst) .file else .local, p.zir.typeDecls(owner), try p.declName(ref)) orelse return null;
+        const name = try p.declName(ref);
+        const member = try names.findMember(&p.zir, if (owner == .main_struct_inst) .file else .local, p.zir.typeDecls(owner), name) orelse blk: {
+            const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, .decl(name)) orelse return null;
+            break :blk (try namespace.siblingDecl(&p.zir, scope, .decl(name))).?;
+        };
         const decl = p.zir.getDeclaration(member);
         try p.checkDecl(decl);
         const init_value = p.scalarInit(decl, null) catch return null;
@@ -1535,10 +1544,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .integer = zero_bit } }
         else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
-        else if (p.vectorField(f.ty) catch return null) |ty| blk: {
-            if (f.default_body != null) return null;
-            break :blk ty;
-        } else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
+        else if (p.vectorField(f.ty) catch return null) |ty|
+            ty
+        else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
             if (f.fixed) return null;
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) {
                 const init = (try p.result(body)).toIndex() orelse return null;
@@ -1692,7 +1700,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 if (p.data(body[1]).un_node.operand != body[0].toRef() or generic.captureSlot(p.zir, body[0]) != slot) return null;
             }
         };
-        if ((ty == .optional_record or ty == .empty_error_record) and f.default_body != null) observe_source = true;
+        if ((ty == .optional_record or ty == .empty_error_record or ty == .vector) and f.default_body != null) observe_source = true;
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;

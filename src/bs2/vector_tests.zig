@@ -11,6 +11,24 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record uses its enclosing vector alias and lane defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Sizes = struct { const large = 73; };
+        \\const Box = struct {
+        \\    const Pair = @Vector(2, u32);
+        \\    const Row = struct { sizes: Pair = .{ 9, Sizes.large } };
+        \\    row: Row,
+        \\};
+        \\fn read(comptime T: type) u8 {
+        \\    const box = T{ .row = .{} };
+        \\    return @intCast(box.row.sizes[1] - box.row.sizes[0]);
+        \\}
+        \\export fn start() u8 { const T = Box; return read(T); }
+    , "start", 64);
+}
+
 test "vector switch binds lane metadata before a runtime break or return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -22017,6 +22017,7 @@ const NamedParams = struct {
                     if (!std.meta.eql(try aggregateChild(src.elem), ptr.child)) continue;
                     return .{ .slice = .{ .elem = src.elem, .passing = .forSlice(ptr.attrs.is_const, false), .alignment = ptr.attrs.alignment } };
                 }
+                if (ptr.child == .tuple_record) return .{ .slice = try params.sema.reflectedSliceType(ptr) };
             }
             if (ptr.child == .pointer and ptr.sentinel == null) return .{ .slice = .{
                 .elem = .{ .slice = try .fromInfo(ptr.child.pointer) },
@@ -36100,6 +36101,8 @@ fn pointerChild(s: *Sema, operand: Inst.Ref) anyerror!Program.TypeValue {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const ref = try p.typeOperand(operand);
     if (try s.reflectedPointerChild(ref)) |child| return child;
+    if (s.locals.get(ref)) |local| if (local == .record_type)
+        return aggregateChild(.{ .record = local.record_type.record });
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type)
         return (try query.pointerOrOptionalType(ref, 0)).?;
     if (namespace.structIndex(&p.zir, ref)) |owner| {
@@ -42630,10 +42633,14 @@ fn storeSentinel(s: *Sema, ptr: ir.Ref, element: Program.Element, len: u32, bits
         .enumeration => |e| .{ .integer = try e.runtimeTag() },
         else => return error.UnsupportedExpression,
     };
+    try s.storeScalarBits(ptr, len * elem.layout().size, elem, bits);
+}
+
+fn storeScalarBits(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, bits: u64) !void {
     if (elem.zeroBit()) return;
     const width = elem.storage();
     const value = try s.add(.{ .width = width, .kind = .{ .constant = bits } });
-    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = len * elem.layout().size, .value = value } } });
+    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
 }
 
 fn staticInteger(s: *const Sema, operand: Inst.Ref) ?Literal {
@@ -45330,6 +45337,26 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (overridden) continue;
             try s.clearOptionalRecords(try s.fieldPtr(ptr, offset + field.offset), field.ty.optional_records.layout);
             initialized += 1;
+            continue;
+        }
+        if (field.ty == .vector) {
+            const file = s.files.by_path.get(record.file).?;
+            const p = &file.program;
+            const rhs = (try p.result(field.default_body.?)).toIndex() orelse return error.UnsupportedBody;
+            const literal = try aggregate.arrayInit(&p.zir, rhs);
+            if (literal.ty != record.inst.toRef()) return error.UnsupportedBody;
+            const v = field.ty.vector;
+            if (literal.operands.len != v.len) return error.ArrayLengthMismatch;
+            const lane = try vectorScalar(v);
+            var walk: ScalarWalk = .{ .container = .{ .owner = record.inst, .scope = .file }, .default_record = record };
+            for (literal.operands, 0..) |operand, n| {
+                const bits = try s.scalarBits(try s.scalarExpr(file, operand, &walk, depth + 1, record.baseline), lane);
+                if (overridden) continue;
+                const dest = offset + field.offset + @as(u32, @intCast(n)) * lane.layout().size;
+                try s.storeScalarBits(ptr, dest, lane, bits);
+            }
+            try s.visit(walk.reached.items);
+            if (!overridden) initialized += 1;
             continue;
         }
         if (field.ty == .array or field.ty == .void_value) {
@@ -84694,6 +84721,12 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const decl = zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
         var walk: ScalarWalk = .{};
+        if (namespace.method(zir, index) != null) {
+            var origin: Files.Origin = .empty;
+            const method = try s.resolve(.decl(name), try s.constantMethodScope(record), &walk.reached, &origin, null);
+            try s.visit(walk.reached.items);
+            return .{ .function = .{ .returned = try s.fileCallback(method) } };
+        }
         try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, record.inst, null));
         const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = record.inst }, &walk, 0);
         try s.visit(walk.reached.items);
