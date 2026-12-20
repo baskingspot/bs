@@ -109,6 +109,40 @@ test "pointer address space survives reborrowing and optional unwrap" {
     , "start", 31);
 }
 
+test "pointer operations diagnose the operator or projection before reading bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "export fn f(p: [*]const u16) void { _ = p * 2; }", "invalid pointer-integer arithmetic operator", 1 },
+        .{ "export fn f(p: *u8) void { _ = p + p; }", "invalid pointer-pointer arithmetic operator", 1 },
+        .{ "export fn f() void { const p: []u16 = undefined; _ = p - p; }", "invalid operands to binary expression: 'pointer' and 'pointer'", 0 },
+        .{ "comptime { const p: *u32 = @ptrFromInt(8); const q: *u8 = @ptrFromInt(1); _ = p - q; }", "incompatible pointer arithmetic operands '*u32' and '*u8'", 0 },
+        .{ "comptime { const p: *u0 = @ptrFromInt(8); _ = p - p; }", "pointer subtraction requires element type 'u0' to have runtime bits", 0 },
+        .{ "export fn f() void { var a: [3]u16 = undefined; _ = &a + 2; }", "incompatible types: '*[3]u16' and 'comptime_int'", 2 },
+        .{ "export fn f() void { const p: [*]u16 = undefined; _ = p.len; }", "type '[*]u16' does not support field access", 0 },
+        .{ "export fn f(p: [*c]u16) void { _ = p.len; }", "type '[*c]u16' does not support field access", 0 },
+        .{ "export fn f() void { const p: [*]const [7]u16 = undefined; _ = p.len; }", "type '[*]const [7]u16' does not support field access", 0 },
+        .{ "const R = extern struct { n: u32 }; export fn f(p: [*]R) void { p.n += 2; }", "type '[*]tmp.R' does not support field access", 0 },
+        .{ "export fn f() void { var s: []u16 = undefined; _ = s.*.len; _ = &s; }", "index syntax required to access runtime-known slice", 0 },
+    }) |case| {
+        _ = try s.request("tmp.zig", null);
+        try testing.expectError(error.TypeMismatch, s.supply(case[0]));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[1], d.reason.lowering);
+        try testing.expectEqual(case[2], d.notes.len);
+    }
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    return comptime blk: {
+        \\        const p: *u16 = @ptrFromInt(12);
+        \\        const q: *const u16 = @ptrFromInt(4);
+        \\        break :blk p - q;
+        \\    };
+        \\}
+    , "start", 4);
+}
+
 test "compound update of a wide integer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -18,6 +18,53 @@ pub const Offset = metadata.Offset;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
 
+pub const Arithmetic = enum {
+    offset,
+    distance,
+    incompatible_types,
+    invalid_operands,
+    invalid_offset_operator,
+    invalid_distance_operator,
+    incompatible_elements,
+    zero_stride,
+};
+
+/// An array pointer's distance element is the array's child. A many
+/// pointer to arrays instead measures distance in whole rows.
+pub const Operand = struct {
+    size: Size,
+    elem: Program.Element,
+
+    pub fn requiresIndex(ptr: Operand) bool {
+        return ptr.size == .many or ptr.size == .c;
+    }
+};
+
+pub fn arithmetic(tag: Inst.Tag, lhs: Operand, rhs: ?Operand) Arithmetic {
+    const other = rhs orelse {
+        if (!lhs.requiresIndex()) return .incompatible_types;
+        return if (tag == .add or tag == .sub) .offset else .invalid_offset_operator;
+    };
+    if (lhs.size == .slice or other.size == .slice)
+        return if (lhs.size == other.size and lhs.elem.same(other.elem)) .invalid_operands else .incompatible_types;
+    if (tag != .sub) return .invalid_distance_operator;
+    if (!lhs.elem.same(other.elem)) return .incompatible_elements;
+    if (lhs.elem != .incomplete and lhs.elem.layout().size == 0) return .zero_stride;
+    return .distance;
+}
+
+test "pointer operators depend on size and subtraction on element identity" {
+    const one: Operand = .{ .size = .one, .elem = .{ .scalar = .{ .integer = try Program.intType(.u16_type) } } };
+    const many: Operand = .{ .size = .many, .elem = one.elem };
+    const zero: Operand = .{ .size = .c, .elem = .{ .scalar = .void_value } };
+    try std.testing.expectEqual(.incompatible_types, arithmetic(.add, one, null));
+    try std.testing.expectEqual(.offset, arithmetic(.add, many, null));
+    try std.testing.expectEqual(.distance, arithmetic(.sub, one, many));
+    try std.testing.expectEqual(.invalid_distance_operator, arithmetic(.add, zero, many));
+    try std.testing.expectEqual(.incompatible_elements, arithmetic(.sub, zero, many));
+    try std.testing.expectEqual(.zero_stride, arithmetic(.sub, zero, zero));
+}
+
 pub fn checkOptionalMany(src: Info, dest: Info) !void {
     if (src.child != dest.child or (src.attrs.is_const and !dest.attrs.is_const) or src.alignment() < dest.alignment()) return error.TypeMismatch;
     if (dest.sentinel != null and src.sentinel != dest.sentinel) return error.TypeMismatch;

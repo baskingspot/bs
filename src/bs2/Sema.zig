@@ -23985,8 +23985,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => try s.checkUndefinedLanes(p.data(i).pl_node.src_node, tag, bin.lhs, bin.rhs),
                 else => {},
             }
-            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 0, err);
-            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| return s.arithmeticFailure(i, 1, err);
+            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else s.infer(bin.lhs, depth + 1, null) catch |err| try s.failedOperand(i, 0, bin.lhs, err);
+            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else s.infer(bin.rhs, depth + 1, null) catch |err| try s.failedOperand(i, 1, bin.rhs, err);
             return s.binaryValue(i, tag, lhs, rhs) catch |err| switch (err) {
                 error.TypeMismatch => return s.floatPeerFailure(i, lhs, err),
                 else => return s.divisionFailure(s.file, s.baseline, i, err, lhs, rhs),
@@ -23997,11 +23997,21 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     return s.inferOther(ref, depth, expected);
 }
 
+fn failedOperand(s: *Sema, i: Inst.Index, comptime side: u1, ref: Inst.Ref, err: anyerror) anyerror!Local {
+    // Check the operator before observing an undefined pointer's address.
+    if (err == error.Uninitialized) if (s.locals.get(ref)) |v| {
+        if (v == .undef and pointerOperand(v) != null) return v;
+    };
+    return s.arithmeticFailure(i, side, err);
+}
+
 fn arithmeticOperands(tree: Ast, node: Ast.Node.Index) ?[2]Ast.Node.Index {
     var buf: [2]Ast.Node.Index = undefined;
     if (tree.builtinCallParams(&buf, node)) |args| return if (args.len == 2) args[0..2].* else null;
     return switch (tree.nodeTag(node)) {
         .add, .sub, .mul, .div, .mod, .assign_div, .assign_mod => tree.nodeData(node).node_and_node,
+        .add_wrap, .sub_wrap, .mul_wrap, .add_sat, .sub_sat, .mul_sat => tree.nodeData(node).node_and_node,
+        .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat => tree.nodeData(node).node_and_node,
         .shl, .shr, .shl_sat, .assign_shl, .assign_shr, .assign_shl_sat => tree.nodeData(node).node_and_node,
         else => null,
     };
@@ -26218,7 +26228,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         }
                         return err;
                     };
-                    if (cast.operand == .undef and (ty.passing == .many or ty.passing == .mutable_many) and elem == .scalar and elem.scalar == .void_value)
+                    if (cast.operand == .undef and (ty.passing == .many or ty.passing == .mutable_many) and (elem != .scalar or elem.scalar == .void_value))
                         return .{ .undef_many = .{ .elem = elem, .attrs = .{ .is_const = ty.passing == .many, .is_volatile = false, .allow_zero = false } } };
                     return s.sliceConversion(i, cast.operand, .{ .elem = elem, .passing = ty.passing }, depth + 1);
                 }
@@ -26338,12 +26348,84 @@ fn distanceAddress(value: Local) ?struct { ptr: ir.Ref, elem: Program.Element } 
     return switch (value) {
         .sequence => |seq| if (seq.array_ptr) .{ .ptr = seq.ptr, .elem = seq.elem } else null,
         .slice_ptr => |ptr| .{ .ptr = ptr.ptr, .elem = ptr.elem },
+        .target_address => |addr| if (addr.lane == .single_pointer and addr.lane.single_pointer.child == .scalar)
+            .{ .ptr = addr.ptr, .elem = .{ .scalar = addr.lane.single_pointer.child.scalar } }
+        else
+            null,
         .packed_ptr => |ptr| if (ptr.slot.ty == .integer) .{ .ptr = ptr.ptr, .elem = .{ .scalar = .{ .integer = ptr.slot.ty.integer } } } else null,
         else => blk: {
             const address = FieldAddress.fromLocal(value) catch return null;
             break :blk .{ .ptr = address.ptr, .elem = address.elem };
         },
     };
+}
+
+fn pointerOperand(value: Local) ?pointer.Operand {
+    return switch (value) {
+        .sequence => |seq| if (seq.array) null else .{ .size = if (seq.array_ptr) .one else .slice, .elem = seq.elem },
+        .slice_ptr => |ptr| .{ .size = if (ptr.is_c) .c else .many, .elem = ptr.elem },
+        .undef_many => |ptr| .{ .size = .many, .elem = ptr.elem },
+        .undef => |ty| switch (ty) {
+            .pointer => |ptr| .{ .size = ptr.size, .elem = .{ .scalar = .{ .integer = ptr.child } } },
+            .single_pointer => |ptr| if (!ptr.optional and ptr.child == .scalar) .{ .size = .one, .elem = .{ .scalar = ptr.child.scalar } } else null,
+            else => null,
+        },
+        .pointer, .scalar_ptr, .field_address, .incomplete_pointer, .record, .packed_ptr, .target_address => .{ .size = .one, .elem = (distanceAddress(value) orelse return null).elem },
+        else => null,
+    };
+}
+
+fn elementSpelling(s: *Sema, elem: Program.Element) anyerror![]const u8 {
+    if (elem.rowInfo()) |row| return s.arena.print("[{d}]{s}", .{ row.len, try s.elementSpelling(row.elem) });
+    return switch (elem) {
+        .scalar => |scalar| s.typeSpelling(try scalarTypeValue(scalar)),
+        .record => |r| s.containerName(s.files.by_path.get(r.file) orelse return error.UnsupportedExpression, r.inst),
+        else => error.UnsupportedExpression,
+    };
+}
+
+fn operandSpelling(s: *Sema, v: Local) ![]const u8 {
+    switch (v) {
+        .integer => |n| return if (n == .literal) "comptime_int" else s.typeSpelling(try scalarTypeValue(.{ .integer = n.value.ty })),
+        .undef => |ty| return s.typeSpelling(ty),
+        .target_address => |addr| return s.typeSpelling(addr.lane.child()),
+        .sequence => |seq| {
+            if (!seq.array_ptr) return try s.sliceValueName(v) orelse error.UnsupportedExpression;
+            return s.arena.print("*{s}[{d}]{s}", .{ if (seq.writer == .none) "const " else "", try seq.fixedLen(s), try s.elementSpelling(seq.elem) });
+        },
+        .slice_ptr => |ptr| {
+            if (ptr.elem == .scalar and ptr.elem.scalar == .integer) return s.typeSpelling(.{ .pointer = try ptr.info() });
+            return s.arena.print("{s}{s}{s}", .{ if (ptr.is_c) "[*c]" else "[*]", if (ptr.writable) "" else "const ", try s.elementSpelling(ptr.elem) });
+        },
+        .undef_many => |ptr| return s.arena.print("[*]{s}{s}", .{ if (ptr.attrs.is_const) "const " else "", try s.elementSpelling(ptr.elem) }),
+        else => {
+            const shape = try s.localShape(v) orelse return error.UnsupportedExpression;
+            if (shape != .type_value) return error.UnsupportedExpression;
+            return s.typeSpelling(shape.type_value);
+        },
+    }
+}
+
+fn checkPointerArithmetic(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) !void {
+    const a = pointerOperand(lhs) orelse return;
+    const b = pointerOperand(rhs);
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    switch (pointer.arithmetic(tag, a, b)) {
+        .offset, .distance => {},
+        .invalid_offset_operator => return s.typeDiagnostic(node, "invalid pointer-integer arithmetic operator", .{}, &.{"pointer-integer arithmetic only supports addition and subtraction"}),
+        .invalid_distance_operator => return s.typeDiagnostic(node, "invalid pointer-pointer arithmetic operator", .{}, &.{"pointer-pointer arithmetic only supports subtraction"}),
+        .invalid_operands => return s.typeDiagnostic(node, "invalid operands to binary expression: 'pointer' and 'pointer'", .{}, &.{}),
+        .zero_stride => return s.typeDiagnostic(node, "pointer subtraction requires element type '{s}' to have runtime bits", .{try s.elementSpelling(a.elem)}, &.{}),
+        .incompatible_elements => return s.typeDiagnostic(node, "incompatible pointer arithmetic operands '{s}' and '{s}'", .{ try s.operandSpelling(lhs), try s.operandSpelling(rhs) }, &.{}),
+        .incompatible_types => {
+            const operands = arithmeticOperands(p.tree, node) orelse return error.TypeMismatch;
+            try s.incompatiblePeers(node, operands, .{ try s.operandSpelling(lhs), try s.operandSpelling(rhs) });
+            return error.TypeMismatch;
+        },
+    }
+    if (lhs == .undef or lhs == .undef_many) return s.arithmeticFailure(i, 0, error.Uninitialized);
+    if (rhs == .undef or rhs == .undef_many) return s.arithmeticFailure(i, 1, error.Uninitialized);
 }
 
 fn booleanVectorOperand(s: *Sema, value: Local) !Local {
@@ -26405,6 +26487,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         else => {},
     };
     if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(.{ .inst = i }, tag, lhs.integer, rhs.integer) };
+    if (tag != .bit_and and tag != .bit_or and tag != .xor) try s.checkPointerArithmetic(i, tag, lhs, rhs);
     switch (tag) {
         .mulwrap, .mul_sat => if (try multiwordPeer(lhs, rhs)) |ty| return s.emitWordMath(.mul_overflow, ty, lhs, rhs, if (tag == .mulwrap) .wrap else .saturate),
         .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (try multiwordPeer(lhs, rhs)) |ty| return s.multiwordMath(tag, ty, lhs, rhs),
@@ -26488,9 +26571,8 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
     }
     if (tag == .sub and rhs != .integer) if (distanceAddress(lhs)) |a| {
         const b = distanceAddress(rhs) orelse return error.TypeMismatch;
-        if (a.elem == .incomplete or !a.elem.same(b.elem)) return error.TypeMismatch;
+        if (a.elem == .incomplete) return error.TypeMismatch;
         const stride = a.elem.layout().size;
-        if (stride == 0) return error.TypeMismatch;
         const known = s.evaluation.depth != 0 or (s.values.items[a.ptr].kind == .constant and s.values.items[b.ptr].kind == .constant);
         const bytes = try s.binary(if (known) .sub else .sub_wrap, usize_type, .typed(usize_type, a.ptr), .typed(usize_type, b.ptr));
         const kind = &s.values.items[bytes.value.ref].kind;
@@ -29688,6 +29770,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 break :blk .{ .vector_storage = slots };
             }
             if (local == .record and local.record.borrow != .none) break :blk local;
+            if (local == .slice_ptr or (local == .sequence and !local.sequence.array and !local.sequence.array_ptr)) return s.invalidProjection(inst, operand, local, error.TypeMismatch);
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
@@ -74970,6 +75053,10 @@ fn sliceValueName(s: *Sema, obj: Local) !?[]const u8 {
 }
 
 fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void {
+    if (pointerOperand(obj)) |ptr| if (ptr.requiresIndex()) {
+        const node = s.memberNode(i) orelse return;
+        return s.typeDiagnostic(node, "type '{s}' does not support field access", .{try s.operandSpelling(obj)}, &.{});
+    };
     if (obj == .type_value and obj.type_value == .pointer and obj.type_value.pointer.size == .slice)
         return s.missingSliceNamespace(i, try s.typeSpelling(obj.type_value));
     const p = &s.file.program;
@@ -74991,6 +75078,8 @@ fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (s.locals.get(referenceBase(p, field.lhs))) |obj| if (obj == .undef and obj.undef == .pointer)
+        try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
     if (try s.caughtUnionField(field)) |value| return value;
     if (s.evaluation.depth != 0 and std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) {
         if (try s.comptimeArrayLen(field.lhs)) |len| return len;

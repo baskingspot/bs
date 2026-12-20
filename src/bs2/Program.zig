@@ -10421,7 +10421,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (sig.optional_records.isSet(index) or layout.count != index) return error.UnsupportedSignature;
             sig.scalars[index] = try Signature.cRecordScalar(elem.record);
             sig.record_slots.set(index);
-        } else if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
+        } else if (decl.linkage == .@"export" and elem == .record and !passing.isMany()) return error.UnsupportedSignature;
         if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         if (passing.isSlice() and elem == .row) try sig.rowSlice(index, p, elem) else sig.setElement(index, elem);
