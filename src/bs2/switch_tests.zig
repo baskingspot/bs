@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch expression lends the surviving enum payload after an early return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Len = enum(u64) { first, second, _ };
+        \\const State = union(enum) { ready, len: Len, done };
+        \\const Reader = struct { state: State };
+        \\fn update(r: *
+    ;
+    const tail =
+        \\ Reader) error{End}!u8 {
+        \\    const ptr = switch (r.state) {
+        \\        .ready => return error.End,
+        \\        .len => |*x| x,
+        \\        else => unreachable,
+        \\    };
+        \\    ptr.* = .second;
+        \\    return 40;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = Reader{ .state = .{ .len = .first } };
+        \\    const n = update(&r) catch return 0;
+        \\    if (r.state.len != .second) return 1;
+        \\    r.state = .ready;
+        \\    return update(&r) catch n + 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const" ++ tail, "start"));
+}
+
 test "switch on a reflected error union payload type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -29280,7 +29280,10 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 if (expected == null) if (try s.selectedImport(arm)) |value| return value;
                 return s.infer(if (s.folded_return != null) returnOperand(p, arm) else arm, depth + 1, expected);
             }
-            if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
+            if (p.tag(i) == .switch_block_ref) {
+                const obj = try s.taggedSwitchRef(i) orelse return error.UnsupportedExpression;
+                return s.taggedExpression(i, obj, depth, .{ .scalar = expected });
+            }
             const block = p.zir.getSwitchBlock(i);
             const operand: Local = if (try s.switchPointee(i)) |slot| .{ .union_slot = slot } else try s.infer(block.main_operand, depth + 1, null);
             if (s.return_union) |ty| if (s.folded_return) |returned| if (returned.*) |ret| {
@@ -88996,6 +88999,15 @@ fn variantBorrows(obj: Local, index: usize, payload: Program.Record.FieldType) b
 fn variantAddress(s: *Sema, obj: Local, index: usize) !Local {
     const field = obj.tagged_field;
     const payload = try s.variantType(field.ty, index);
+    if (payload == .tag) {
+        const tag = payload.tag;
+        return .{ .enum_slot = .{
+            .ty = try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name),
+            .ptr = try s.fieldPtr(field.ptr, field.offset + field.ty.payloadOffset()),
+            .writable = field.writable,
+            .local_storage = true,
+        } };
+    }
     // The parameter owns the descriptor, not necessarily the data it points at.
     return (FieldAddress{
         .elem = payload.addressElement() orelse return error.UnsupportedUnionType,
@@ -94242,6 +94254,10 @@ const UnionExpression = struct {
         const active = u.arms[index];
         // Read only the active member's bytes before widening to the peer.
         const name = u.fields.keys()[active.field];
+        if (arm.capture_by_ref) {
+            if (u.source != .tagged) return error.UnsupportedExpression;
+            return s.locals.put(s.arena, sw.capture.?.ref, try s.variantAddress(u.source.tagged.*, active.field));
+        }
         const file, const value = switch (u.source) {
             .slot => |slot| .{ slot.ty.file, if (slot.tagged) |tagged|
                 try s.variantPayload(.{ .tagged_field = .{ .ptr = slot.ptr, .ty = tagged, .borrows_local = slot.borrows_local } }, try tagged.index(name), sw.capture.?.ref)
@@ -94270,7 +94286,6 @@ fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct
 fn taggedExpression(s: *Sema, owner: Inst.Index, operand: Local, depth: u32, context: ArmContext) !Local {
     if (operand.tagged_field.frozen != null) return error.UnsupportedExpression;
     const tag, const arms, const fields = try s.taggedArms(owner, operand, depth);
-    for (arms) |arm| if (arm.selection.capture == .by_ref) return error.UnsupportedExpression;
     const key: Operand = .typed(byte, tag);
     var sw = try s.unionCases(owner, arms, .ordinal);
     const captured: UnionExpression = .{ .source = .{ .tagged = &operand }, .arms = arms, .fields = &fields };
