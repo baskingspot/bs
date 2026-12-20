@@ -21573,6 +21573,29 @@ test "a type parameter supplies both the array extent and a captured anonymous c
     , "start", 42);
 }
 
+test "method sizes a local array from a captured type member" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Shape = @import("shape.zig");
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        fn last(x: u8) u8 {
+        \\            var row: [T.width]u8 = undefined;
+        \\            row[row.len - 1] = x;
+        \\            return row[6];
+        \\        }
+        \\    };
+        \\}
+        \\const B = Buffer(Shape);
+        \\export fn start() u8 { return B.last(42); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "shape.zig", .bytes = "value: u8, pub const width = 7;" },
+    }, "start", 42);
+}
+
 test "factory aliases project a type from a parameter record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -92451,8 +92451,13 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     if (try storage.namespaceRef(s)) |ref| return s.rootMember(i, ref, name);
     const obj = if (storage.typeCell()) |cell| try cell.load() else try s.projectionBase(lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
-    if (obj == .type_address or (obj == .record_type and obj.record_type.record.factory == null)) {
-        const record = if (obj == .type_address) obj.type_address.record else obj.record_type.record;
+    const plain_record: ?*const Program.Record = switch (obj) {
+        .type_address => |a| a.record,
+        .record_type => |t| if (t.record.factory == null) t.record else null,
+        .struct_type => |t| if (t == .record and t.record.ty.factory == null) t.record.ty else null,
+        else => null,
+    };
+    if (plain_record) |record| {
         const file = s.files.by_path.get(record.file).?;
         const zir = &file.program.zir;
         const index = try names.findMember(zir, .file, zir.typeDecls(record.inst), name) orelse return error.MissingMember;
