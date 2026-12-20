@@ -8,6 +8,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous factory result lays out sibling types with a computed field size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Config = struct { count: usize };
+        \\fn Grid(comptime p: Config) type {
+        \\    return struct {
+        \\        fn width() usize { return p.count + 3; }
+        \\        pub const Row = struct { data: [width() * p.count]u8 };
+        \\        pub const Mark = struct { value: u32 };
+        \\        pub fn make(x: u32) struct { row: Row, mark: Mark } {
+        \\            var row: Row = undefined;
+        \\            row.data[0] = 5;
+        \\            return .{ .row = row, .mark = .{ .value = x } };
+        \\        }
+        \\    };
+        \\}
+        \\const G = Grid(.{ .count = 3 });
+        \\const H = Grid(.{ .count = 2 });
+        \\export fn probe() usize {
+        \\    const pair = G.make(19);
+        \\    const second = H.make(17);
+        \\    return second.row.data.len + pair.row.data.len + pair.mark.value + pair.row.data[0];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "probe", 52);
+}
+
 test "reified field arrays freeze optional defaults before the next iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

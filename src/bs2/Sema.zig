@@ -3369,10 +3369,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
     const p = &s.file.program;
     const array_dimension = p.tag(root) == .array_type or p.tag(root) == .array_type_sentinel;
     if (array_dimension or (p.tag(root) == .ptr_type and p.data(root).ptr_type.flags.has_align and (s.caller.instance.len != 0 or s.caller.context(s.symbols) != null))) {
-        // AstGen makes a method's offsets relative to its prototype, but a
-        // factory alias's offsets are relative to the declaration itself.
+        // Methods, aliases and struct fields use different ZIR baselines.
         if (p.tree.nodeTag(s.caller.decl.src_node) != .fn_decl) {
             s.baseline = s.caller.decl.src_node;
+            if (array_dimension) if (s.caller.enclosing) |scope| {
+                if (namespace.container(&p.zir, s.caller.decl) == scope.owner and namespace.structIndex(&p.zir, scope.owner.toRef()) != null)
+                    s.baseline = p.zir.getStructDecl(scope.owner).fields_baseline_src_node;
+            };
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
         } else s.beginFunction();
         if (s.caller.instance.len != 0) {
@@ -21343,7 +21346,7 @@ pub const NamedParams = struct {
         var count: usize = 0;
         for (container.captures) |capture| {
             const item = capture.unwrap();
-            if (item == .nested) {
+            if (item == .nested or item == .decl_val) {
                 const enclosing = params.enclosing orelse return error.UnsupportedCapture;
                 outer = enclosing.factory orelse return error.UnsupportedCapture;
                 continue;
@@ -21552,6 +21555,30 @@ pub const NamedParams = struct {
         };
     }
 
+    // The field owns the capture slots, but a captured method runs in the
+    // parent specialization. Evaluate the whole dimension in that child scope.
+    fn fieldCallLength(params: *NamedParams, f: *Program.Factory, field: aggregate.Field, array: Inst.Index, len: Inst.Ref) !?u64 {
+        const parent = f.parent orelse return null;
+        const p = &params.file.program;
+        const call = p.lengthCallIn(field.type_body, len.toIndex() orelse return null) orelse return null;
+        const s = params.sema;
+        if (s.replaying) return error.UnsupportedExpression;
+        for (p.zir.typeDecls(parent.owner)) |idx| {
+            const decl = p.zir.getDeclaration(idx);
+            if (namespace.container(&p.zir, decl) != f.owner) continue;
+            const scope = try s.arena.create(Program.Enclosing);
+            scope.* = try s.factoryScope(params.file, parent.*);
+            const child = try s.armScope(scope, decl, f.owner);
+            var owner: Files.Decl = .init(params.file, decl, child.prefix);
+            owner.enclosing = child.*;
+            const baseline = p.zir.getStructDecl(f.owner).fields_baseline_src_node;
+            const node = p.data(call).pl_node.src_node.toAbsolute(baseline);
+            const length = try s.evaluateDimension(owner, array, node);
+            return length;
+        }
+        return null;
+    }
+
     pub fn dependentField(params: *NamedParams, f: *Program.Factory, field: aggregate.Field, self: *const Program.Record) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
         if (try pointer.decode(&p.zir, field.ty)) |ptr| {
@@ -21600,9 +21627,13 @@ pub const NamedParams = struct {
             return params.namedField(params.sema.symbols, selected);
         }
         const optional = p.tag(selected_inst.?) == .optional_type;
-        const array = try p.arrayType(if (optional) p.data(selected_inst.?).un_node.operand else ty);
+        const array_ref = if (optional) p.data(selected_inst.?).un_node.operand else ty;
+        const array = try p.arrayType(array_ref);
         if (array.sentinel != .none) return error.UnsupportedSignature;
-        const len = try params.reflectedLength(f, array.len) orelse std.math.cast(u32, try query.length(array.len, 0)) orelse return error.Overflow;
+        const len = try params.reflectedLength(f, array.len) orelse blk: {
+            const n = try params.fieldCallLength(f, field, array_ref.toIndex().?, array.len) orelse try query.length(array.len, 0);
+            break :blk std.math.cast(u32, n) orelse return error.Overflow;
+        };
         if (optional) {
             if (splat != null) return error.TypeMismatch;
             const elem = try Program.Scalar.fromElementRef(array.elem_type);

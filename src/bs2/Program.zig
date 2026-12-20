@@ -3118,6 +3118,10 @@ pub fn lengthCall(p: *const Program, operand: Inst.Ref, root: Inst.Index, decl: 
         if (std.mem.findScalar(Inst.Index, ty, root) != null) break :blk ty;
         break :blk owner.value_body orelse return null;
     };
+    return p.lengthCallIn(body, root);
+}
+
+pub fn lengthCallIn(p: *const Program, body: []const Inst.Index, root: Inst.Index) ?Inst.Index {
     var call: ?Inst.Index = null;
     for (body) |step| {
         if (error_flow.isCall(p.tag(step))) call = step;
