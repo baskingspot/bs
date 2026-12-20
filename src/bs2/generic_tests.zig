@@ -188,6 +188,26 @@ test "a computed array pointer checks length and preserves the sentinel" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "\"\"" ++ suffix, "start"));
 }
 
+test "a computed array pointer borrows the frozen copy from a comptime block" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn size(text: []const u8) !usize { if (text.len == 0) return error.Empty; return text.len; }
+        \\fn make(comptime text: []const u8) *const [size(text) catch |err| @compileError(err):0]u16 {
+        \\    return comptime blk: {
+        \\        const n = size(text) catch |err| @compileError(err);
+        \\        var a: [n:0]u16 = @splat(2);
+        \\        a[1] = 0x1234;
+    ;
+    const suffix =
+        \\    };
+        \\}
+        \\export fn start() u16 { const p = make("ab"); return p[0] + p[1] + p[2]; }
+    ;
+    try tests.checkSource(&s, prefix ++ "const final = a; a[1] = 1; break :blk &final;" ++ suffix, "start", 0x1236);
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "break :blk &a;" ++ suffix, "start"));
+}
+
 test "a generic record initializer coerces only the selected arm to the local type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

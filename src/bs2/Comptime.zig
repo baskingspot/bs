@@ -844,13 +844,23 @@ const Graph = struct {
 
     fn freezePointer(g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Result) !*const Sema.Binding {
         // A const view alone proves nothing about the lifetime of its source.
-        // Only a whole sealed integer has no aliases to mutable storage or relocations.
+        // Require a whole sealed allocation without mutable aliases or relocations.
         const index = g.seals.types.get(ptr) orelse return g.freezeGlobal(parent, ptr);
         const source = parent.evaluation.snapshots.items[index];
-        if (source != .integer or ty != .single) return error.UnsupportedBody;
-        const layout = source.integer;
+        if (ty != .single or ty.single.writable) return error.UnsupportedBody;
         const view = ty.single;
-        if (view.writable or !view.child.same(.byte) or view.array_len != layout.size or view.array_sentinel != null) return error.UnsupportedBody;
+        const layout = switch (source) {
+            .integer => |layout| blk: {
+                if (!view.child.same(.byte) or view.array_len != layout.size or view.array_sentinel != null) return error.UnsupportedBody;
+                break :blk layout;
+            },
+            .array => |a| blk: {
+                if (a.elem != .scalar or a.elem.scalar != .integer or !view.child.same(a.elem)) return error.UnsupportedBody;
+                if (try Program.Array.storageCount(view.array_len orelse return error.UnsupportedBody, view.array_sentinel) != a.len) return error.UnsupportedBody;
+                break :blk try a.elem.layout().array(a.len);
+            },
+            .record => return error.UnsupportedBody,
+        };
         if (view.alignment) |alignment| if (alignment.toByteUnits() > layout.alignment) return error.UnsupportedBody;
         const binding = try parent.arena.create(Sema.Binding);
         binding.* = parent.inlineData(.{ .literal_aggregate = .{

@@ -2930,6 +2930,13 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         }
         if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
+            if (block_value != null and seq.array_ptr and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
+                var view = Program.Result.Single.scalar(seq.elem.scalar, .read_only);
+                view.array_len = try seq.fixedLen(s);
+                view.array_sentinel = seq.sentinel;
+                view.alignment = seq.alignment;
+                break :blk .{ .emitted = .{ .ty = .{ .single = view }, .value = seq.ptr } };
+            }
             if (!seq.array or seq.sentinel != null) return error.UnsupportedExpression;
             try outputs.setArray(seq.elem, try seq.fixedLen(s));
             try s.endReturn(seq.ptr);
@@ -3129,8 +3136,7 @@ fn wrapValueBlock(s: *Sema, block: Inst.Index, plan: comptime_call.ValueBlock, d
     // A taken break binds the block. A trap also ends the path,
     // but the interpreter must run it to report the failure.
     if (try s.wrapStatements(plan.statements, plan.body, depth)) return s.locals.get(block.toRef());
-    const fallback = try s.infer(plan.fallback, depth, null);
-    return fallback;
+    return try s.infer(returnOperand(&s.file.program, plan.fallback), depth, null);
 }
 
 // A failed try carries its ZIR reference above the low status byte.
@@ -13988,11 +13994,11 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     if (s.evaluation.depth != 0 and s.query_depth == 0 and p.addresses.contains(ref)) if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.locals.get(p.data(i).un_node.operand)) |source| if (source.arrayValue()) {
             const seq = source.sequence;
-            if (seq.sentinel == null and (seq.elem == .scalar or seq.elem == .enumeration or seq.elem == .slice)) {
-                const len = try seq.fixedLen(s);
+            if (seq.elem == .scalar or (seq.sentinel == null and (seq.elem == .enumeration or seq.elem == .slice))) {
+                const len = std.math.cast(u32, try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel)) orelse return error.NoSpaceLeft;
                 const layout = try seq.elem.layout().array(len);
                 const ptr = if (layout.size == 0) try s.stackSpace(layout) else try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
-                return s.bindConst(ref, .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .local_storage = layout.size != 0 } });
+                return s.bindConst(ref, .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .sentinel = seq.sentinel, .array = true, .local_storage = layout.size != 0 } });
             }
         };
     };
@@ -48372,8 +48378,9 @@ fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth
     if (p.tree.nodeTag(p.data(block).pl_node.src_node.toAbsolute(s.baseline)) == .@"catch") try s.checkPayloadTest(condition);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
     if (unwrap.capture) {
-        const body = branch_data.no;
+        var body = branch_data.no;
         if (s.evaluation.depth == 0 or unwrap.source != .call or p.tag(body[body.len - 1]) != .compile_error) return error.UnsupportedExpression;
+        if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
         if (body.len != 2 and !(body.len == 3 and p.tag(body[1]) == .error_name)) return error.UnsupportedExpression;
         const code = body[0];
         if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedExpression;
@@ -66752,7 +66759,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     }
     const value = if (p.tag(i) == .array_init_ref)
         try s.aggregateInit(i, depth, null)
-    else if (p.tag(i) == .elem_ptr_node or p.tag(i) == .field_ptr_load or p.tag(i) == .as_node or p.tag(i) == .add or p.tag(i) == .sub or p.tag(i) == .array_cat or p.tag(i) == .switch_block_err_union)
+    else if (p.tag(i) == .block_comptime or p.tag(i) == .elem_ptr_node or p.tag(i) == .field_ptr_load or p.tag(i) == .as_node or p.tag(i) == .add or p.tag(i) == .sub or p.tag(i) == .array_cat or p.tag(i) == .switch_block_err_union)
         try s.infer(arg, depth, null)
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
