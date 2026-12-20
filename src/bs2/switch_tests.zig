@@ -2589,6 +2589,33 @@ test "switch destructuring resolves an optional scalar alias" {
     , "start", 42);
 }
 
+test "loop switch infers each tuple field across live arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(input: []const u8) u16 {
+        \\    var total: u16 = 0;
+        \\    var i: usize = 0;
+        \\    while (true) {
+        \\        const n = input[i];
+        \\        const a, const b, const c = switch (n) {
+        \\            0 => unreachable,
+        \\            1...2 => .{ n, 0, 0 },
+        \\            3...10 => .{ @as(u16, 300), n - 3, @as(u8, 2) },
+        \\            else => .{ 18, n - 11, 7 },
+        \\        };
+        \\        total += a;
+        \\        total += b;
+        \\        total += c;
+        \\        i += 1;
+        \\        if (i == input.len) break;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u16 { return sum(&.{ 2, 10, 12, 1 }); }
+    , "start", 338);
+}
+
 test "runtime switch joins tuple stores only on arms reaching the destructure" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -641,36 +641,35 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 if (scope == .runtime_body and indexedConst(tree, zir, scope.runtime_body, body[pos..], statements[n..])) n += 1;
                 continue;
             },
-            .switch_block, .switch_block_err_union => {
-                if (scope != .runtime_body) continue;
-                if (switchConst(tree, zir, scope.runtime_body, body[pos..], statements[n..])) |ptr| {
-                    pos += ptr + 1;
-                    n += 1;
-                } else if (discardedSwitch(tree, zir, inst, scope.runtime_body, statements[n..]) != null) n += 1;
-                continue;
-            },
-            .block => {
-                if (scope == .step) continue;
+            .block, .switch_block, .switch_block_err_union => {
+                if (scope == .step or (tag != .block and scope == .inline_body)) continue;
                 const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
                 const node = z.data(inst).pl_node.src_node.toAbsolute(baseline);
-                if (scopeStatement(tree, node, statements[n..])) {
+                if (tag == .block and scopeStatement(tree, node, statements[n..])) {
                     n += 1;
                     continue;
                 }
                 if (scope == .inline_body) continue;
-                if (destructureBlock(tree, node, statements[n..])) {
-                    // The block writes the destinations directly. Sema matches
-                    // each binding against the stores on every exit.
+                if (tag != .switch_block_err_union and destructureBlock(tree, node, statements[n..])) {
+                    // Each exit stores directly to the destinations. Sema
+                    // checks those stores against the bindings below.
                     const ds = tree.assignDestructure(statements[n]);
                     if (ds.comptime_token != null) return error.UnsupportedBody;
                     for (ds.ast.variables) |variable| {
                         const decl = tree.fullVarDecl(variable) orelse return error.UnsupportedBody;
-                        if (decl.ast.type_node == .none or decl.comptime_token != null or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
-                        if (body.len - pos <= 2 or z.tag(body[pos + 1]) != .make_ptr_const or z.tag(body[pos + 2]) != .dbg_var_ptr) return error.UnsupportedBody;
+                        if (decl.comptime_token != null or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
+                        if (tag == .block and decl.ast.type_node == .none) return error.UnsupportedBody;
+                        const resolve: Inst.Tag = if (decl.ast.type_node == .none) .resolve_inferred_alloc else .make_ptr_const;
+                        if (body.len - pos <= 2 or z.tag(body[pos + 1]) != resolve or z.tag(body[pos + 2]) != .dbg_var_ptr) return error.UnsupportedBody;
                         pos += 2;
                     }
                     n += 1;
-                } else if (discardedOrelse(tree, node, statements[n..])) n += 1;
+                } else if (tag == .block) {
+                    if (discardedOrelse(tree, node, statements[n..])) n += 1;
+                } else if (switchConst(tree, zir, baseline, body[pos..], statements[n..])) |ptr| {
+                    pos += ptr + 1;
+                    n += 1;
+                } else if (discardedSwitch(tree, zir, inst, baseline, statements[n..]) != null) n += 1;
                 continue;
             },
             .compile_error => {

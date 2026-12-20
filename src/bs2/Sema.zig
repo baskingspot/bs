@@ -47636,7 +47636,7 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
             s.runtime_depth -= 1;
         };
         var tuple = try s.tupleDestinations(sw, cases, ds.variables);
-        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields);
+        const next = start + try s.prepareDestructure(ds.variables, body[start..], tuple.fields, .{ .sw = sw, .cases = cases });
         if (next <= index) return error.UnsupportedBody;
         if (guard != null) {
             // A catch in a live arm may still leave this label. Carry its
@@ -47828,7 +47828,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
         const next = if (inferred)
             try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, first.fields, .function)
         else
-            try s.prepareDestructure(ds.variables, suffix, first.fields);
+            try s.prepareDestructure(ds.variables, suffix, first.fields, null);
         if (edge == .known) {
             if (inferred) {
                 for (first.fields) |field| try s.bindDestructure(field, depth, .function);
@@ -47878,7 +47878,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
                 const owner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 const cond = try p.conditional(owner);
                 const first = try s.breakStores(block, ds.variables, cond.yes);
-                const next = try s.prepareDestructure(ds.variables, suffix, first.fields);
+                const next = try s.prepareDestructure(ds.variables, suffix, first.fields, null);
                 const outer = s.tuple_label;
                 defer s.tuple_label = outer;
                 s.tuple_label = .{ .target = block, .nodes = ds.variables, .fields = first.fields };
@@ -47903,7 +47903,7 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
     const next = if (stores.inferred)
         try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, stores.fields, .function)
     else
-        try s.prepareDestructure(ds.variables, suffix, stores.fields);
+        try s.prepareDestructure(ds.variables, suffix, stores.fields, null);
     try s.emitTuple(stores, ds.variables, result, depth);
     if (!stores.inferred) try s.publishDestructure(stores.fields);
     return next;
@@ -48129,13 +48129,13 @@ fn breakStores(s: *Sema, block: Inst.Index, nodes: []const Ast.Node.Index, inner
 }
 
 // Read the typed exit without evaluating its operands before the guards.
-fn inferredPointerExit(s: *Sema, ref: Inst.Ref) !Program.Result {
+fn inferredPointerExit(s: *Sema, ref: Inst.Ref) !?Program.Result {
     const p = &s.file.program;
-    const inst = ref.toIndex() orelse return error.UnsupportedBody;
+    const inst = ref.toIndex() orelse return null;
     switch (p.tag(inst)) {
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
-            return try s.localOptionalPointer(cast.dest_type) orelse error.UnsupportedBody;
+            return s.localOptionalPointer(cast.dest_type);
         },
         .atomic_load => {
             const load = p.zir.extraData(Inst.AtomicLoad, p.data(inst).pl_node.payload_index).data;
@@ -48143,14 +48143,39 @@ fn inferredPointerExit(s: *Sema, ref: Inst.Ref) !Program.Result {
             const cell = try s.atomicPointerCell(load.ptr, load.elem_type, false, 0) orelse return error.UnsupportedBody;
             return .{ .optional_single = cell.ty };
         },
-        else => return error.UnsupportedBody,
+        else => return null,
     }
 }
 
-fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const Inst.Index, fields: []Destructure.FieldStore) !usize {
+const SwitchPeers = struct {
+    sw: Inst.Index,
+    cases: switch_cases.Switch,
+    arms: std.ArrayList([]const Destructure.FieldStore) = .empty,
+
+    fn fieldType(source: *SwitchPeers, s: *Sema, nodes: []const Ast.Node.Index, index: usize) !Program.Scalar {
+        // Only live arms contribute to the field's peer type. Query the
+        // operands without emitting their stores before the switch.
+        const cases = source.cases;
+        if (source.arms.items.len == 0) for (0..cases.cases.len + 1) |i| {
+            const arm = if (i == cases.cases.len) cases.fallback else cases.cases[i].arm;
+            if (switch_cases.armEnd(s.file.program.zir, source.sw, arm.body) != .live) continue;
+            const stores = try s.tupleStores(source.sw, arm.body, nodes);
+            if (stores.block != null) return error.UnsupportedBody;
+            try source.arms.append(s.arena, stores.fields);
+        };
+        const refs = try s.arena.alloc(Inst.Ref, source.arms.items.len);
+        for (source.arms.items, refs) |arm, *ref| ref.* = arm[index].rhs;
+        const ty = try s.typeQuery(source.sw, .{ .operands = refs });
+        if (ty != .type_value) return error.UnsupportedBody;
+        return s.localScalar(ty.type_value);
+    }
+};
+
+fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const Inst.Index, fields: []Destructure.FieldStore, peers: ?SwitchPeers) !usize {
     const p = &s.file.program;
     const next = try Destructure.bindings(&p.zir, p.tree, nodes, suffix, fields, .function);
-    for (fields) |field| {
+    var source = peers;
+    for (fields, 0..) |field, index| {
         if (field.lhs == .none) continue;
         if (field.binding == .none) {
             if (!s.variables.contains(field.lhs) or p.addresses.contains(field.lhs)) return error.UnsupportedBody;
@@ -48205,6 +48230,12 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             }
         };
         const optional = if (operand == .none) try s.inferredPointerExit(field.rhs) else try s.localOptionalPointer(operand);
+        if (operand == .none and optional == null) {
+            if (source == null) return error.UnsupportedBody;
+            const ty = try source.?.fieldType(s, nodes, index);
+            try s.variables.put(s.arena, field.lhs, .{ .ty = ty, .ref = null });
+            continue;
+        }
         if (optional) |opt| {
             if (opt != .optional_single) return error.UnsupportedBody;
             const slot = try s.arena.create(OptionalSingle);
@@ -62291,6 +62322,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .compile_error => return s.compileError(inst),
             .switch_block, .switch_block_err_union => {
+                if (p.tag(inst) == .switch_block and iteration.destructureBlock(p.tree, p.data(inst).pl_node.src_node.toAbsolute(s.baseline), statements[count..])) {
+                    pos += 1 + (try s.destructureSwitch(statements[count], parts[0], pos + 1, result, 0, null, count + 1) orelse return error.UnsupportedBody);
+                    count += 1;
+                    continue;
+                }
                 if (iteration.switchConst(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) |ptr| {
                     try s.bindSwitchConst(inst, parts[0][pos + ptr], result);
                     pos += ptr + 1;
@@ -69880,6 +69916,7 @@ fn peerSpelling(s: *Sema, ty: Program.TypeValue) ![]const u8 {
 }
 
 fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
+    operands: ?[]const Inst.Ref = null,
     formals: []const Program.generic.Parameter = &.{},
     indices: ?[]const Inst.Index = null,
     instance: []const Program.Argument = &.{},
@@ -69889,7 +69926,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
     s.query_depth += 1;
     defer s.query_depth -= 1;
     const p = &s.file.program;
-    const args: []const Inst.Ref = switch (p.tag(i)) {
+    const args: []const Inst.Ref = inputs.operands orelse switch (p.tag(i)) {
         .field_ptr_load => &.{i.toRef()},
         .typeof_builtin => &.{try p.result(p.blockBody(i))},
         else => blk: {
@@ -70450,7 +70487,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
     if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
     const resolved = Program.Scalar.fromPeers(peers) catch |err| {
-        if (err != error.TypeMismatch) return err;
+        if (err != error.TypeMismatch or inputs.operands != null) return err;
         const int = float_sites.integer orelse return err;
         const float = float_sites.float orelse return err;
         const node = p.zir.extraData(Inst.TypeOfPeer, p.data(i).extended.operand).data.src_node.toAbsolute(s.baseline);
