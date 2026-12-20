@@ -843,6 +843,21 @@ test "generic error result keeps the enclosing local enum in an anonymous field"
     , "start", 42);
 }
 
+test "a by-value argument reads the new tag of a local union after a writable loan" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(p: anytype) void { p.* = .{ .foo = .{ .x = 42 } }; }
+        \\fn read(v: anytype) u32 { return switch (v) { .none => 0, .foo => |f| f.x }; }
+        \\export fn start() u32 {
+        \\    const U = union(enum) { none, foo: struct { x: u32 } };
+        \\    var v: U = .none;
+        \\    change(&v);
+        \\    return read(v);
+        \\}
+    , "start", 42);
+}
+
 test "forwarded anytype record field addresses keep their pointees" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -852,16 +867,18 @@ test "forwarded anytype record field addresses keep their pointees" {
         \\        out.* = "ok";
         \\    } else if (@TypeOf(out.*) == bool) {
         \\        out.* = true;
+        \\    } else if (@TypeOf(out.*) == u32) {
+        \\        out.* = 1234;
         \\    } else out.* = .b;
         \\}
         \\fn update(T: type, value: *T) void {
         \\    inline for (@typeInfo(T).@"struct".field_names) |name| write(&@field(value, name));
         \\}
         \\export fn start() u8 {
-        \\    const Config = struct { mode: enum { a, b }, other: enum { b, a }, text: []const u8, flag: bool };
-        \\    var value: Config = .{ .mode = .a, .other = .a, .text = "", .flag = false };
+        \\    const Config = struct { mode: enum { a, b }, other: enum { b, a }, text: []const u8, flag: bool, count: u32 };
+        \\    var value: Config = .{ .mode = .a, .other = .a, .text = "", .flag = false, .count = 0 };
         \\    update(Config, &value);
-        \\    if (value.text.len != 2 or !value.flag) return 1;
+        \\    if (value.text.len != 2 or !value.flag or value.count != 1234) return 1;
         \\    return if (value.mode == .b and value.other == .b) 42 else 3;
         \\}
     , "start", 42);

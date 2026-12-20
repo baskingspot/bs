@@ -244,7 +244,7 @@ pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst
     return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
-const AddressUse = enum { implicit, explicit, field, as_integer };
+const AddressUse = enum { implicit, explicit, whole, field, as_integer };
 pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, AddressUse);
 
 // Keep the strongest use. Borrowing a slice field needs the descriptor's
@@ -280,7 +280,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .switch_block_ref, .switch_block_err_union => {
                 const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
                 if (tag == .switch_block_err_union and !block.non_err_case.?.operand_is_ref) continue;
-                try result.put(arena, block.main_operand, .explicit);
+                try markRef(&result, arena, block.main_operand, .explicit);
                 continue;
             },
             .ref => {
@@ -329,7 +329,10 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .ref => try markRef(&result, arena, data[@backingInt(alloc)].un_tok.operand, if (tag == .int_from_ptr) .as_integer else .explicit),
-                .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .make_ptr_const => try result.put(arena, ref, .explicit),
+                // Passing &x as a value can replace the whole union, unlike
+                // a switch capture or a projection of its active payload.
+                .alloc_mut, .resolve_inferred_alloc => try markRef(&result, arena, ref, if (tag == .field_call) .explicit else .whole),
+                .alloc_comptime_mut, .make_ptr_const => try result.put(arena, ref, .explicit),
                 .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, .explicit),
                 .field_ptr => {
                     // A nested field borrows the root allocation too.
@@ -337,7 +340,7 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                     while (tags[@backingInt(parent)] == .field_ptr) {
                         const field = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data;
                         const entry = try result.getOrPut(arena, field.lhs);
-                        if (entry.found_existing and entry.value_ptr.* == .explicit) break;
+                        if (entry.found_existing and (entry.value_ptr.* == .explicit or entry.value_ptr.* == .whole)) break;
                         entry.value_ptr.* = .explicit;
                         parent = field.lhs.toIndex() orelse break;
                     }

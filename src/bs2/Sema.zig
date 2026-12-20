@@ -40680,10 +40680,11 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             value.union_slot.writable = true;
         } else if (s.file.program.addresses.contains(ref) or v.aggregatePayload()) {
             try value.union_value.borrow(s, true);
-            // A named union's address can cross a call. Even the first
+            // A union's address can cross a call. Even the first
             // read on a back edge may see another tag or a local pointer.
             if (value.union_value.address) |slot| {
-                if ((s.file.program.addresses.get(ref) orelse .implicit) != .implicit and (fileContainerName(v.ty.file, v.ty.owner) catch null) != null) {
+                const use = s.file.program.addresses.get(ref) orelse .implicit;
+                if (use == .whole or (use != .implicit and (fileContainerName(v.ty.file, v.ty.owner) catch null) != null)) {
                     value = .{ .union_slot = slot };
                     value.union_slot.borrows_local = v.ty.pointer_payload;
                 }
@@ -84308,7 +84309,6 @@ const ArgumentBinding = struct {
         }
         if (value == .pointer) {
             const ptr = value.pointer;
-            if (ptr.record_writer != null) return error.UnsupportedSignature;
             op.inferred = .{ .single = ptr };
             // A void consumer can lend external storage to a callback. Keep
             // a distinct instance for stack inputs. A pointer-returning
