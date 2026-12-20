@@ -3341,6 +3341,46 @@ test "factory scalar members follow the type parameter specialization" {
     try tests.checkSource(&s, source ++ " 21)); }", "start", 25);
 }
 
+test "a factory reads nested constants in the type argument's namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Row = struct { pub const size = 90; };
+        \\const size = 80;
+        \\fn Make(comptime Container: type) type {
+        \\    const n = Container.Row.size;
+        \\    return struct { pub const width = n; };
+        \\}
+        \\export fn start() usize { return Make(A).width; }
+        \\const A = struct {
+    ;
+    try tests.checkSource(&s, source ++ "pub const Row = struct { pub const size = 13; }; };", "start", 13);
+    try tests.checkSource(&s, source ++ "pub const Row = Item; }; const Item = struct { pub const size: usize = 27; };", "start", 27);
+    try testing.expectError(error.MissingMember, s.compile(source ++ "};", "start"));
+    try testing.expectError(error.MissingMember, s.compile(source ++ "pub const Row = struct {}; };", "start"));
+    try testing.expectError(error.ExpectedNamespace, s.compile(source ++ "pub const Row = 4; };", "start"));
+}
+
+test "a factory checks visibility at each selector of an imported type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\fn Make(comptime Container: type) type {
+        \\    const n = Container.Row.size;
+        \\    return struct { pub const width = n; };
+        \\}
+        \\export fn start() usize { return Make(@import("lib.zig").A).width; }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const A = struct { pub const Row = Item; }; const Item = struct { pub const size: usize = 13; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[1].bytes = "pub const A = struct { const Row = struct { pub const size = 13; }; };";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+    files[1].bytes = "pub const A = struct { pub const Row = struct { const size = 13; }; };";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
 test "factory constant blocks mutate local arrays before returning a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

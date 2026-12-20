@@ -34422,6 +34422,9 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
             if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .enum_type) return try s.enumField(inst, obj.enum_type, name);
+            // AstGen addresses intermediate selectors. Keep the type's declaring
+            // file and scope instead of reading the parameter as a file name.
+            if (s.nominalIdentity(obj)) |t| if (t.pointer_mutable == null) return try s.nestedNamespace(t, name);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) {
@@ -88441,6 +88444,26 @@ fn nominalMethod(s: *Sema, scope: CallScope, name: []const u8) !Local {
     return .{ .function = .{ .returned = try s.fileCallback(method) } };
 }
 
+fn nestedNamespace(s: *Sema, t: NominalType, name: []const u8) !Local {
+    const zir = &t.file.program.zir;
+    const index = try names.findMember(zir, .file, zir.typeDecls(t.index), name) orelse return error.MissingMember;
+    if (t.file != s.file and !zir.getDeclaration(index).is_pub) return error.PrivateFunction;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const ty = try s.files.memberType(s.arena, t.file, .{ .owner = t.index, .scope = .file }, .decl(name), &reached, &origin);
+    const child = namespace.containerIndex(&ty.file.program.zir, ty.ref) orelse return error.ExpectedNamespace;
+    try s.visit(reached.items);
+    return .{ .nominal_type = .{ .file = ty.file, .index = child } };
+}
+
+fn scalarMember(s: *Sema, t: NominalType, decl: Program.Decl) !Local {
+    var walk: ScalarWalk = .{};
+    try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(t.file.path).?, t.index, null));
+    const value = try s.resolveScalar(.{ .file = t.file, .decl = decl, .index = null, .owner = t.index }, &walk, 0);
+    try s.visit(walk.reached.items);
+    return s.scalarLocal(value);
+}
+
 fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     const p = &t.file.program;
     const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(t.index), name) orelse return error.MissingMember;
@@ -88449,7 +88472,7 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     if (namespace.method(&p.zir, index) != null) return s.nominalMethod(try s.containerMethodScope(t.file.path, t.index), name);
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedDeclaration;
-    if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return error.TypeMismatch;
+    if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return s.scalarMember(t, decl);
     try s.checkConstantError(t.file, decl);
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const ref = try p.result(body);
@@ -88941,17 +88964,14 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const index = try names.findMember(zir, .file, zir.typeDecls(record.inst), name) orelse return error.MissingMember;
         const decl = zir.getDeclaration(index);
         if (file != s.file and !decl.is_pub) return error.PrivateFunction;
-        var walk: ScalarWalk = .{};
         if (namespace.method(zir, index) != null) {
+            var walk: ScalarWalk = .{};
             var origin: Files.Origin = .empty;
             const method = try s.resolve(.decl(name), try s.constantMethodScope(record), &walk.reached, &origin, null);
             try s.visit(walk.reached.items);
             return .{ .function = .{ .returned = try s.fileCallback(method) } };
         }
-        try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, record.inst, null));
-        const value = try s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = record.inst }, &walk, 0);
-        try s.visit(walk.reached.items);
-        return s.scalarLocal(value);
+        return s.scalarMember(.{ .file = file, .index = record.inst }, decl);
     }
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMember(obj.nominal_type, name);
     if (obj == .enum_info) return s.enumInfoField(obj.enum_info, name);
