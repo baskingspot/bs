@@ -103,6 +103,31 @@ test "a specialized argument reads an array dimension through a captured namespa
     try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, lib }, "start"));
 }
 
+test "a nested method parameter captures a record computed in the parent factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Wrapper(comptime T: type) type {
+        \\    return struct { value: T };
+        \\}
+        \\fn Factory(comptime T: type) type {
+        \\    const Context = Wrapper(T);
+        \\    return struct {
+        \\        const Entry = struct {
+        \\            value: T,
+        \\            fn init(ctx: Context) Entry { return .{ .value = ctx.value }; }
+        \\        };
+        \\        fn get(v: T) T {
+        \\            const e = Entry.init(Wrapper(T){ .value = v });
+        \\            return e.value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 { return Factory(u32).get(300) + Factory(u8).get(7); }
+    ;
+    try tests.checkSource(&s, source, "start", 307);
+}
+
 test "a nested method result preserves the row width of an aliased array field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

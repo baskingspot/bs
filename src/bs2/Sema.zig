@@ -23789,12 +23789,17 @@ pub const NamedParams = struct {
         if (scope.factory) |factory| {
             if (try factory.siblingRecord(params.sema.symbols, &params.file.program, slot, params)) |record| return record;
         }
-        if (scope.factory_parent) |parent| {
+        if (scope.factory_parent) |parent| if (scope.parent == parent.owner) {
             const zir = &params.file.program.zir;
-            if (scope.parent == parent.owner and namespace.capturedSelf(zir, zir.typeDecls(parent.owner), scope.owner, slot)) {
+            if (namespace.capturedSelf(zir, zir.typeDecls(parent.owner), scope.owner, slot)) {
                 if (try params.nestedFactoryRecord(parent.*, scope.owner)) |record| return record;
             }
-        }
+            const capture = namespace.captures(zir, scope.owner)[slot].unwrap();
+            if (capture == .nested) if (parent.factory) |factory| {
+                const arg = try factory.capture(&params.file.program, capture.nested);
+                return Program.Factory.resultRecord(arg, params);
+            };
+        };
         if (scope.parent != null) if (try params.siblingStructAt(scope.owner, slot)) |child| return params.sema.bodyRecord(child);
         return scope.capturedRecord(&params.file.program, slot);
     }
