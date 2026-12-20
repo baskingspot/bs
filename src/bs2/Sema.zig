@@ -60576,7 +60576,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 const member = try s.pointerField(identity, name);
                 if (member.field.raw.fixed or member.field.underaligned) return error.TypeMismatch;
                 const value = try member.field.declaredSlice(s, member.owner) orelse try member.sliceType(s);
-                if (value != .record and value != .scalar and !(value == .slice and !value.slice.optional)) return error.UnsupportedBody;
+                if (value != .record and value != .scalar and value != .slice) return error.UnsupportedBody;
                 return .{ .base = target.base, .ptr = ptr, .offset = member.offset, .record = null, .ty = value };
             }
             if (elem != .record) return error.UnsupportedSignature;

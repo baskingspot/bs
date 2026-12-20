@@ -1226,6 +1226,28 @@ test "a slice stored through a pointer field belongs to the pointee" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn write(e: Entry, _: []u8) void { var tmp = [_]u8{ 0, 1 }; e.v.bytes = &tmp; }", "start"));
 }
 
+test "an indirect optional slice store cannot publish a local buffer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const IO = struct { const Status = enum(u32) { ready, busy }; };
+        \\const Entry = struct {
+        \\    result: *Result,
+        \\    const Result = struct { status: IO.Status, bytes: ?[]u8 };
+        \\};
+        \\export fn start() usize {
+        \\    var result: Entry.Result = undefined;
+        \\    var buf = [_]u8{ 8, 40 };
+        \\    write(.{ .result = &result }, &buf);
+        \\    const bytes = result.bytes orelse return 1;
+        \\    return bytes[1] + bytes.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn write(e: Entry, xs: []u8) void { e.result.bytes = xs; }", "start", 42);
+    try tests.checkSource(&s, head ++ "fn write(e: Entry, _: []u8) void { e.result.bytes = null; }", "start", 1);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn write(e: Entry, _: []u8) void { var buf = [_]u8{ 1, 2 }; e.result.bytes = &buf; }", "start"));
+}
+
 test "a slice of tagged unions keeps its element type through an indirect store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
