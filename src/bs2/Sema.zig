@@ -15435,7 +15435,8 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
             const baseline = s.baseline;
             defer s.baseline = baseline;
             s.baseline = decl.src_node;
-            return try s.arrayLiteral(root, 0, null, true);
+            const literal = try s.arrayLiteral(root, 0, null, true);
+            return literal;
         }
         if (p.tag(i) == .field_ptr_load) {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -20356,7 +20357,8 @@ const NamedParams = struct {
         if (p.tag(result.toIndex() orelse return null) != .call) return null;
         try p.checkDecl(decl);
         const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result, &.{});
-        return try params.generatedRecord(decl, call.inst, null, null);
+        const record = try params.generatedRecord(decl, call.inst, null, null);
+        return record;
     }
 
     pub fn factoryResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
@@ -21794,7 +21796,10 @@ const NamedParams = struct {
     }
 
     pub fn unionPointee(params: *NamedParams, index: usize, slot: usize) !?Program.Element {
-        if (try params.taggedArgument(slot, .inline_local)) |tagged| return try params.taggedElement(tagged);
+        if (try params.taggedArgument(slot, .inline_local)) |tagged| {
+            const element = try params.taggedElement(tagged);
+            return element;
+        }
         const binding = params.inline_locals[slot].*;
         if (binding != .nominal_type) return null;
         const t = binding.nominal_type;
@@ -54587,18 +54592,23 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
     try p.checkDecl(decl);
     const outer = if (enclosing != null and enclosing.?.owner == container.owner) enclosing else null;
     const args = try PointerLayout.mixedArguments(s, source, container, call, wrapper, null, outer, reached);
-    if (try callee.returnedStruct(target.index, args)) |factory| return try s.factoryAliasScope(target.file, factory);
+    if (try callee.returnedStruct(target.index, args)) |factory| {
+        const scope = try s.factoryAliasScope(target.file, factory);
+        return scope;
+    }
     // The wrapper supplies fixed arguments, but the returned struct owns the method.
     if (args.len == 1) if (PointerLayout.tailCall(callee, info) catch null) |inner| {
         _ = try PointerLayout.typeFactoryInfo(s, callee, target.index);
         const file, const factory = try PointerLayout.forwardedFactory(s, wrapper, info, inner, args[0], reached);
-        return try s.factoryAliasScope(file, factory);
+        const scope = try s.factoryAliasScope(file, factory);
+        return scope;
     };
     // Evaluate guards before accepting the returned namespace.
     const mark = s.values.items.len;
     defer s.values.shrinkRetainingCapacity(mark);
     const factory = try PointerLayout.layoutFactory(.{ .sema = s, .file = target.file, .enclosing = null }, target.index, args);
-    return try s.factoryAliasScope(target.file, factory);
+    const scope = try s.factoryAliasScope(target.file, factory);
+    return scope;
 }
 
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
