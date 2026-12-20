@@ -11,6 +11,7 @@ pub const Type = struct {
     ptr: Peer,
     elem: []const u8,
     natural: usize,
+    child_allows_zero: ?bool = null,
 
     fn alignment(t: Type) usize {
         return if (t.ptr.alignment) |a| a.toByteUnits() else t.natural;
@@ -69,7 +70,12 @@ pub fn issue(c: Conversion, cast: ?Cast) ?Issue {
     if (src.is_volatile and !dst.is_volatile) return .volatile_;
     if (src.allow_zero and !dst.allow_zero and dst.kind != .c) return .zero;
     if (dst.kind == .array and src.kind == .array and src.len != dst.len) return .length;
-    if (!std.mem.eql(u8, c.from.elem, c.to.elem)) return .child;
+    if (!std.mem.eql(u8, c.from.elem, c.to.elem)) {
+        // A checked C-to-Zig conversion can remove null only when the
+        // children agree. Otherwise Zig reports the in-memory mismatch.
+        if (src.kind == .c and dst.kind != .c and !dst.allow_zero and !dst.optional) return .zero;
+        return .child;
+    }
     if (dst.kind == .array and src.kind == .single and dst.len != 1) return .child;
     if (dst.sentinel != null and dst.sentinel != src.sentinel) return .sentinel;
     return if (stronger and !empty) .alignment else null;
@@ -99,7 +105,10 @@ pub fn explain(c: Conversion, arena: Allocator, cast: ?Cast) !?Message {
     };
     const arrays = c.from.ptr.kind == .array and c.to.ptr.kind == .array;
     const decay = c.from.ptr.kind == .array and c.to.ptr.kind != .array and c.to.ptr.kind != .single;
-    const detail = if (arrays) try c.arrayDetail(arena, problem) else null;
+    const detail = if (arrays) try c.arrayDetail(arena, problem) else if (problem == .child and c.to.ptr.writable and c.from.child_allows_zero == false and c.to.child_allows_zero == true)
+        try arena.print("mutable '{s}' would allow illegal null values stored to type '{s}'", .{ c.to.elem, c.from.elem })
+    else
+        null;
     return .{
         .text = try arena.print("expected type '{s}', found '{s}'", .{ dst, src }),
         .note = switch (if (detail != null) Issue.child else problem) {

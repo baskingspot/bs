@@ -48,6 +48,16 @@ pub const Passing = enum {
         return self.isC() or self.allowZero();
     }
 
+    /// A borrowed slot needs no check on the outer pointer's address,
+    /// but every possible read and (if writable) write must be valid.
+    pub fn canViewSlot(src: Passing, dst: Passing, writable: bool) bool {
+        if (src == dst) return true;
+        if (!src.isC() and !dst.isC()) return false;
+        if (src.isVolatile() or dst.isVolatile() or dst.terminated()) return false;
+        if (writable) return src.acceptsZero() == dst.acceptsZero() and src.writableAddress() == dst.writableAddress();
+        return (!src.acceptsZero() or dst.acceptsZero()) and (!dst.writableAddress() or src.writableAddress());
+    }
+
     pub fn writableAddress(self: Passing) bool {
         return self.writableSingle() or self.isMutableMany();
     }
@@ -312,6 +322,15 @@ test "optional coercion cannot reinterpret the null tag" {
     try testing.expectError(error.TypeMismatch, Passing.writable.checkOptionalQualifiers(.zero_writable, false));
     try testing.expectError(error.TypeMismatch, Passing.zero_writable.checkOptionalQualifiers(.writable, false));
     try Passing.writable.checkOptionalQualifiers(.zero_writable, true);
+}
+
+test "C slot views preserve legal reads and writes independently" {
+    try testing.expect(Passing.mutable_many.canViewSlot(.c, false));
+    try testing.expect(!Passing.mutable_many.canViewSlot(.mutable_c, true));
+    try testing.expect(!Passing.many.canViewSlot(.mutable_c, false));
+    try testing.expect(!Passing.c.canViewSlot(.many, false));
+    try testing.expect(Passing.mutable_c.canViewSlot(.zero_mutable_many, true));
+    try testing.expect(!Passing.mutable_c.canViewSlot(.zero_many, true));
 }
 
 test "only C pointers absorb null without an optional, even with allowzero" {

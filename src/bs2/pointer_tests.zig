@@ -13351,6 +13351,49 @@ test "null peers keep the C pointer type and select a zero address in either ord
     , "start", 42);
 }
 
+test "comptime C pointer narrowing checks the last stored address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "comptime { var c: [*c]u8 = 0; c = ";
+    const suffix = "; const p: *u8 = c; if (@intFromPtr(p) != 42) @compileError(\"wrong address\"); } export fn start() u8 { return 0; }";
+    try tests.checkSource(&s, prefix ++ "42" ++ suffix, "start", 0);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "0" ++ suffix, "start"));
+    try testing.expectEqualStrings("null pointer casted to type '*u8'", s.diagnostic.?.reason.lowering);
+}
+
+test "C pointer integer coercions check the signed or unsigned address range" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const p: [*c]u8 = @as(u65, 18446744073709551615);
+        \\    const q: [*c]u8 = @as(i65, -2);
+        \\    return @intFromPtr(p) ^ @intFromPtr(q);
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { _ = @as([*c]u8, @as(i65, 9223372036854775808)); return 0; }", "start"));
+    try testing.expectEqualStrings("signed 64-bit int cannot represent all possible signed 65-bit values", s.diagnostic.?.notes[0].message);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { _ = @as([*c]u8, 18446744073709551616); return 0; }", "start"));
+    try testing.expectEqualStrings("expected type '[*c]u8', found 'comptime_int'", s.diagnostic.?.reason.lowering);
+}
+
+test "C pointer tables can read a non-null slot but cannot put null back" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var buf: [4]u8 = "abcd".*;
+        \\    var slice: []u8 = &buf;
+        \\    var p: [*]u8 = slice.ptr;
+        \\    var slot = &p;
+        \\    _ = .{ &slice, &slot };
+    ;
+    const suffix = " = slot; _ = &c; return c[0][2]; }";
+    try tests.checkSource(&s, prefix ++ "var c: [*c]const [*c]u8" ++ suffix, "start", 'c');
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var c: [*c][*c]u8" ++ suffix, "start"));
+    try testing.expectEqualStrings("mutable '[*c]u8' would allow illegal null values stored to type '[*]u8'", s.diagnostic.?.notes[1].message);
+}
+
 test "C pointers reject invalid borrows, null conversions and stack escapes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
