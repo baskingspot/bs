@@ -19748,6 +19748,43 @@ test "generic method result keeps outer type and inner option captures" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "first = a.iterator(.{ .reverse = true }); return first.next(); }", "start"));
 }
 
+test "nested record method returns an array sized by the outer factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Format = struct { columns: u8, lines: u8 };
+        \\fn Layout(comptime n: u8) type {
+        \\    return struct {
+        \\        cells: [n]u8,
+        \\        const size = 2 * n;
+        \\    };
+        \\}
+        \\fn Page(comptime format: Format) type {
+        \\    return struct {
+        \\        const Line = Layout(format.columns);
+        \\        const width = Line.size * format.lines + 2;
+        \\        const Row = struct {
+        \\            line: Line,
+        \\            fn fill(row: Row) [width]u8 { return @splat(row.line.cells[row.line.cells.len - 1]); }
+        \\        };
+        \\        fn init(byte: u8) Row {
+        \\            var line: Line = undefined;
+        \\            line.cells = @splat(byte);
+        \\            return .{ .line = line };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const row = P.init(7);
+        \\    const bytes = row.fill();
+        \\    return @intCast(bytes[bytes.len - 1] + bytes.len);
+        \\}
+        \\const P = Page(.{ .lines = 2, .columns =
+    ;
+    try tests.checkSource(&s, source ++ "3 });", "start", 21);
+    try tests.checkSource(&s, source ++ "8 });", "start", 41);
+}
+
 test "nested factory fields and methods share the outer integer result type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

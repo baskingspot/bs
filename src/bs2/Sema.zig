@@ -15035,12 +15035,13 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
     if (outer.members.get(name)) |record| if (record.factory) |factory| {
         return .{ .file = s.files.by_path.get(record.file).?, .factory = factory.* };
     };
-    if (call.count != 1) {
+    // A field of a captured argument needs the sibling's argument evaluator.
+    const body = if (call.count == 1) call.argument(p.zir, 0) else &.{};
+    if (body.len != 2) {
         const scope = try s.siblingFactoryScope(file, .{ .owner = outer.owner, .scope = outer.scope }, outer, alias_decl, &walk.reached) orelse return null;
         return .{ .file = scope.factory_file.?, .factory = scope.factory.?.* };
     }
-    const body = call.argument(p.zir, 0);
-    if (body.len != 2 or try Program.generic.operand(p.zir, call.inst, body[1]) != body[0].toRef()) return null;
+    if (try Program.generic.operand(p.zir, call.inst, body[1]) != body[0].toRef()) return null;
     const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
     const arg = try outer.capture(p, slot);
     if (arg != .type_arg and arg != .inline_enum) return error.TypeMismatch;
@@ -75415,13 +75416,13 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
             else => false,
         };
         if (p.tag(i) == .switch_block) if (try s.findLocal(ref)) |local| return local;
-        // Bind the same lexical enum as the signature before the inner cast.
+        // Resolve sibling types in the same specialization as the signature.
         if (p.tag(i) == .decl_val and !s.locals.contains(ref)) if (s.caller.enclosing) |scope| {
             if (scope.factory != null) {
                 if (try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), try p.declName(ref))) |index| {
                     const decl = p.zir.getDeclaration(index);
                     try p.checkDecl(decl);
-                    if (try s.factoryEnum(s.file, scope, decl)) |ty| try s.bindConst(ref, .{ .enum_type = ty });
+                    if (try s.factoryMemberType(s.file, scope, decl)) |ty| try s.bindConst(ref, ty);
                 }
             } else if (scope.source == null and p.tag(scope.owner) == .extended and p.data(scope.owner).extended.opcode == .enum_decl) {
                 var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
