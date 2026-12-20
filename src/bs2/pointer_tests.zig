@@ -71,12 +71,37 @@ test "a returned record gives an indexed byte cast its pointer field type" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "&bytes[offset]" ++ tail, "start"));
 }
 
+test "a pointer receiver updates indexed many-pointer fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Buffer = struct {
+        \\    const Word = usize;
+        \\    items: [*]
+    ;
+    const body =
+        \\    fn fill(self: *const Buffer, n: usize, mask: usize) void {
+        \\        self.items[n - 1] |= ~mask;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var data = [_]usize{ 7, 2, 9 };
+        \\    const b = Buffer{ .items = &data };
+        \\    b.fill(2, ~@as(usize, 40));
+        \\    return data[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "Word," ++ body, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const Word," ++ body, "start"));
+}
+
 test "a many pointer defaults to a sibling array view" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix =
         \\const Buffer = struct {
         \\    const Word = usize;
+        \\    length: usize = 0,
         \\    items: [*]Word = empty,
         \\    const data = [_]Word{ 13, 42, undefined };
         \\    const empty =

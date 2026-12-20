@@ -27437,6 +27437,11 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                     if (ptr.optional) return error.TypeMismatch;
                     return f.field.namedArrayField(s, f.owner, ptr.ptr, f.offset, ptr.local, if (ptr.writable) base else .none);
                 }
+                if (f.value == .many) {
+                    if (ptr.optional) return error.TypeMismatch;
+                    if (ptr.alignment != null or f.field.underaligned) return error.UnsupportedSignature;
+                    return try s.loadCursor(base, &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));
+                }
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.value == .tagged) return .{ .tagged_field = .{
                     .ptr = ptr.ptr,
@@ -35814,13 +35819,17 @@ fn fieldErrorCode(s: *Sema, codes: *const ErrorNames, value: Local) !ir.Ref {
     return s.coerce(.{ .literal = codes.lookup(value.error_literal.name).? }, byte);
 }
 
+fn storeAddress(s: *Sema, ptr: ir.Ref, byte_offset: u32, address: ir.Ref) !void {
+    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = byte_offset, .value = address } } });
+}
+
 fn storeManyField(s: *Sema, ptr: ir.Ref, offset: u32, many: Program.Result.Slice, operand: Inst.Ref, depth: u32) !bool {
     if (operand == .undef) {
         try s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = .{ .integer = usize_type } });
         return false;
     }
     const address = (try s.manyArgument(operand, many, depth)).slice_ptr;
-    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
+    try s.storeAddress(ptr, offset, address.ptr);
     if (!address.local_storage) return false;
     const source = s.values.items[address.ptr].kind;
     return many.passing != .many or source != .comptime_snapshot or source.comptime_snapshot.seal == null;
@@ -36170,7 +36179,7 @@ fn loadRecordSlot(s: *Sema, slot: RecordValue) !Local {
 fn storePointerField(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     if (ty == .single) {
         const value = try s.coerceSingle(operand, depth, .scalar(ty.single.pointee().scalar, ty.single.passing));
-        try s.storeWord(ptr, usize_type, offset, value.pointer.ptr);
+        try s.storeAddress(ptr, offset, value.pointer.ptr);
         return value.pointer.local_storage;
     }
     if (ty == .optional_single) {
@@ -37825,15 +37834,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (record.factory != null and (field.ty == .many or (field.ty == .record_pointer and !field.ty.record_pointer.optional))) {
             const binding = try s.factoryPointerDefault(record, field);
             if (overridden) continue;
-            const value = try s.dataAddress(binding);
-            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            try s.storeAddress(ptr, offset + field.offset, try s.dataAddress(binding));
             initialized += 1;
             continue;
         }
         if (field.ty == .many) {
             const value = try s.manyDefault(record, field, depth);
             if (overridden) continue;
-            try s.storeWord(ptr, usize_type, offset + field.offset, value);
+            try s.storeAddress(ptr, offset + field.offset, value);
             initialized += 1;
             continue;
         }
@@ -37851,7 +37859,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             target.fields = try s.arena.dupe([]const u8, &.{p.zir.nullTerminatedString(projection.field_name_start)});
             const binding = try s.siblingStatic(target, s.next_order) orelse return error.TypeMismatch;
             if (overridden) continue;
-            try s.storeWord(ptr, usize_type, offset + field.offset, try s.dataAddress(binding));
+            try s.storeAddress(ptr, offset + field.offset, try s.dataAddress(binding));
             initialized += 1;
             continue;
         }
