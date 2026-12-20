@@ -2101,7 +2101,7 @@ test "a constant record needs every array element known to fold its flag" {
 test "a comptime method reads a captured record's splat slice for an array length" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const head =
         \\const Info = struct {
         \\    values: []const usize,
         \\    flag: bool,
@@ -2110,11 +2110,15 @@ test "a comptime method reads a captured record's splat slice for an array lengt
         \\    }
         \\};
         \\export fn start() u8 {
-        \\    const info: Info = .{ .values = &@as([64]usize, @splat(39)), .flag = true };
+    ;
+    const tail =
+        \\    const info: Info = .{ .values = &@as([64]usize, @splat(value)), .flag = true };
         \\    const buf: [info.size(2)]u8 = undefined;
         \\    return buf.len;
         \\}
-    , "start", 42);
+    ;
+    try tests.checkSource(&s, head ++ "const value = 39;" ++ tail, "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "var value: usize = 39; _ = &value;" ++ tail, "start"));
 }
 
 test "record constants preserve typed arrays and the backing of a splat slice" {
