@@ -66,6 +66,28 @@ test "generic many pointer alignment follows the captured record" {
     try tests.checkSource(&s, source ++ "u16" ++ tail, "probe", 42);
 }
 
+test "non-generic many pointer checks captured alignment and element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Writer(comptime Fields: type) type {
+        \\    return struct {
+        \\        pub fn put(p: [*]align(@alignOf(Fields)) u8, n: u8) void { p[0] = n; }
+        \\    };
+        \\}
+        \\export fn probe() u8 {
+        \\    const W = Writer(struct { x: u8, y: u32 });
+        \\    var bytes: [8]u8 align(8) = undefined;
+        \\    const p: [*]align(
+    ;
+    const tail = " = @ptrCast(&bytes); W.put(p, 42); return bytes[0]; }";
+    try tests.checkSource(&s, source ++ "4) u8" ++ tail, "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "2) u8" ++ tail, "probe"));
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "4) u16" ++ tail, "probe"));
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "4) const u8" ++ tail, "probe"));
+    try tests.checkSource(&s, source ++ "8) u8" ++ tail, "probe", 42);
+}
+
 test "factory callback prototype captures a local record beside a named result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

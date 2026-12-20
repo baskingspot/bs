@@ -7303,7 +7303,9 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
     return .{ .integer = .{ .ty = ty.integer, .number = n } };
 }
 
-fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?struct { ty: pointer.Aligned, alignment: std.mem.Alignment } {
+const AlignedPointer = struct { ty: pointer.Aligned, alignment: std.mem.Alignment };
+
+fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?AlignedPointer {
     if (body.len < 2 or body.len > 4) return null;
     const last = body[body.len - 2];
     if (ref != last.toRef() or p.tag(last) != .ptr_type or !p.data(last).ptr_type.flags.has_align) return null;
@@ -11910,7 +11912,18 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 else => return error.UnsupportedSignature,
             }
         };
-        if (if (external) null else try p.alignedPointer(param_body, ref, resolver)) |aligned| {
+        const aligned_param: ?AlignedPointer = if (external) null else blk: {
+            if (@TypeOf(resolver) != @TypeOf(null) and context != null and !c_abi and param_body.len == 4) {
+                const last = param_body[2];
+                if (ref == last.toRef() and p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align) {
+                    const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
+                    if (ptr.size == .many and generic.capturedAlignment(p.zir, param_body[0..2], ptr.alignment))
+                        break :blk .{ .ty = ptr, .alignment = try resolver.resultAlignment(decl, last, &.{}) };
+                }
+            }
+            break :blk try p.alignedPointer(param_body, ref, resolver);
+        };
+        if (aligned_param) |aligned| {
             if (decl.linkage != .normal and aligned.ty.size == .one) return error.UnsupportedSignature;
             sig.alignments[index] = aligned.alignment;
             passing = aligned.ty.passing();

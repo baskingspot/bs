@@ -209,6 +209,12 @@ pub fn captureSlot(zir: Zir, i: Inst.Index) ?u16 {
     return inst.data.extended.small;
 }
 
+pub fn capturedAlignment(zir: Zir, prefix: []const Inst.Index, alignment: Inst.Ref) bool {
+    if (prefix.len != 2 or captureSlot(zir, prefix[0]) == null or alignment != prefix[1].toRef()) return false;
+    const query = zir.instructions.get(@backingInt(prefix[1]));
+    return query.tag == .align_of and query.data.un_node.operand == prefix[0].toRef();
+}
+
 /// Named field types add declaration loads before the tuple instruction.
 pub fn directTupleResult(zir: Zir, body: []const Inst.Index) bool {
     if (body.len < 2) return false;
@@ -1102,9 +1108,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (alignment) |a| {
                 if (ptr.size == .c) return error.UnsupportedSignature;
                 if (ptr.size == .many) {
-                    if (body.len != 3 or captureSlot(zir, body[0]) == null or a != body[1].toRef()) return error.UnsupportedSignature;
-                    const query = zir.instructions.get(@backingInt(body[1]));
-                    if (query.tag != .align_of or query.data.un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
+                    if (!capturedAlignment(zir, body[0 .. body.len - 1], a)) return error.UnsupportedSignature;
                 } else if (a.toIndex()) |i| {
                     if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
                     if (body.len > 2) {
