@@ -11,6 +11,63 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tagged union payloads preserve captured records through nested factory aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("pair.zig");
+        \\export fn start() usize {
+        \\    var x: lib.Small = undefined;
+        \\    var y: lib.Large = undefined;
+        \\    _ = &x;
+        \\    _ = &y;
+        \\    const a: [9]u8 = @splat(0);
+        \\    const b: [19]u8 = @splat(0);
+        \\    const c: [@sizeOf(lib.Small)]u8 = a;
+        \\    const d: [@sizeOf(lib.Large)]u8 = b;
+        \\    return c.len + d.len;
+        \\}
+    ;
+    const pair =
+        \\const steps = @import("steps.zig");
+        \\fn Inner(comptime T: type) type {
+        \\    return union {
+        \\        item: T, other: Part,
+        \\        pub const Item = T;
+        \\        pub const First = steps.Step(Item);
+        \\        pub const Second = steps.Step(First);
+        \\        pub const count = Item.width;
+        \\        pub const Part = extern struct { bytes: [count]u8 };
+        \\    };
+        \\}
+        \\fn Outer(comptime T: type) type {
+        \\    return struct {
+        \\        const A = Inner(T);
+        \\        value: A.Item,
+        \\        state: union {
+        \\            short: struct { part: A.Part, bytes: [A.count]u8 },
+        \\            long: struct { x: [A.Second.width]u8, y: [A.Item.width]u8 },
+        \\        },
+        \\    };
+        \\}
+        \\const Byte = struct { pub const width = 2; n: u8 };
+        \\fn Box(comptime size: comptime_int) type { return struct { pub const width = size; n: [size]u8 }; }
+        \\const Word = Box(5);
+        \\pub const Small = union(enum) { data: Outer(Byte), none };
+        \\pub const Large = union(enum) { data: Outer(Word), none };
+    ;
+    const step = "pub fn Step(comptime T: type) type { return struct { pub const width = T.width + ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "pair.zig", .bytes = pair },
+        .{ .path = "steps.zig", .bytes = step ++ "1; }; }" },
+    };
+    const image = try s.compileFiles(&files, "start");
+    defer gpa.free(image);
+    files[2].bytes = step ++ "2; }; }";
+    try testing.expectError(error.ArrayLengthMismatch, s.compileFiles(&files, "start"));
+}
+
 test "tagged union payloads pass each outer specialization to a sibling factory" {
     var s = Session.init(gpa);
     defer s.deinit();

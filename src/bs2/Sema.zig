@@ -6745,8 +6745,8 @@ fn initializerTypeCall(s: *Sema, root: Files.Decl, idx: Inst.Index, depth: u32) 
     };
 }
 
-// A computed scalar alias needs its declaring scope for the call arguments.
-fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, factory: ?*const Program.Factory, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.TypeValue {
+// Keep a captured record's declaring file and specialization across the alias.
+fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container, factory: ?*const Program.Factory, path: names.Path, reached: *std.ArrayList(Files.Namespace), depth: u32) !?Program.Argument {
     if (path.fields.len == 1) if (try namespace.siblingDecl(&file.program.zir, scope, path)) |index| {
         const alias = file.program.zir.getDeclaration(index);
         if (try s.siblingFactoryScope(file, scope.?, factory, alias, reached)) |e| {
@@ -6755,11 +6755,24 @@ fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container
             const member = try names.findMember(zir, e.factory.?.scope, zir.typeDecls(e.owner), path.fields[0]) orelse return error.MissingMember;
             const decl = zir.getDeclaration(member);
             if (owner != file and !decl.is_pub) return error.PrivateFunction;
+            if (try Program.Factory.structDecl(&owner.program, decl, .probe)) |child| {
+                var nested: Program.Factory = .init(e.factory.?.origin, child, &.{}, &.{});
+                nested.parent = e.factory;
+                const result = try s.symbols.create(Program.Enclosing);
+                result.* = try s.factoryScope(owner, nested);
+                return .{ .factory_type = result };
+            }
+            if (try Program.Factory.memberInitializer(&owner.program, member)) |initializer| {
+                if (Program.generic.captureSlot(owner.program.zir, initializer)) |slot| {
+                    const arg = try e.factory.?.capture(&owner.program, slot);
+                    if (arg == .inline_struct or arg == .record_type or arg == .type_arg) return arg;
+                }
+            }
             try owner.program.checkDecl(decl);
             var walk: ScalarWalk = .{ .reached = reached.* };
             defer reached.* = walk.reached;
             const value = try s.factoryScalar(owner, e.factory.?, decl, &walk, depth);
-            return if (value == .type_value) value.type_value else null;
+            return if (value == .type_value) .{ .type_arg = value.type_value } else null;
         }
     };
     var origin: Files.Origin = .empty;
@@ -6786,7 +6799,7 @@ fn computedMemberType(s: *Sema, file: *const Files.File, scope: ?names.Container
         .prefix = try std.mem.join(s.arena, ":", container.names),
     };
     const value = try s.scopedTypeCall(target.file, alias_scope, decl, call, depth) orelse return null;
-    return if (value == .type_value) value.type_value else null;
+    return if (value == .type_value) .{ .type_arg = value.type_value } else null;
 }
 
 fn localVector(s: *Sema, lane: ?Program.TypeValue, value: Local) !Local {
@@ -15232,6 +15245,20 @@ fn factoryProjectionBase(p: *const Program, field: Inst.Field, selectors: [][]co
     return .{ lhs, first };
 }
 
+fn capturedSibling(p: *const Program, factory: *const Program.Factory, ref: Inst.Ref) !?struct { *const Program.Factory, []const u8 } {
+    var slot = Program.generic.captureSlot(p.zir, ref.toIndex() orelse return null) orelse return null;
+    var current = factory;
+    while (true) {
+        const capture = namespace.captures(&p.zir, current.owner)[slot].unwrap();
+        switch (capture) {
+            .nested => slot = capture.nested,
+            .decl_ref => return .{ current.parent orelse return error.UnsupportedCapture, p.zir.nullTerminatedString(capture.decl_ref) },
+            else => return null,
+        }
+        current = current.parent orelse return error.UnsupportedCapture;
+    }
+}
+
 // In a returned struct, `const A = F(T)` closes over the outer factory's
 // argument. Resolve A.member with the inner factory's captures, not by name
 // in the file or by the shared ZIR owner alone.
@@ -15265,10 +15292,11 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     var selectors: [names.max_fields - 1][]const u8 = undefined;
     const lhs, var first = try factoryProjectionBase(p, field, &selectors);
+    const member_name = p.zir.nullTerminatedString(field.field_name_start);
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
         const alias = p.data(ptr).str_tok.get(p.zir);
         const index = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), alias) orelse return null;
-        if (try s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth)) |value| return value;
+        if (try s.factoryAliasProjection(file, outer, index, selectors[first..], member_name, walk, depth)) |value| return value;
         if (first != selectors.len) return null;
         // An alias of T.Child has one more selector than the use site.
         const decl = p.zir.getDeclaration(index);
@@ -15284,29 +15312,38 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     };
     // A sibling type is captured by reference in the nested declaration.
     // Resolve it in the parent specialization, even when neither type needs layout.
-    if (lhs.toIndex()) |ptr| if (Program.generic.captureSlot(p.zir, ptr)) |slot| {
-        const capture = namespace.captures(&p.zir, outer.owner)[slot].unwrap();
-        if (capture == .decl_ref) {
-            const parent = outer.parent orelse return error.UnsupportedCapture;
-            const alias = p.zir.nullTerminatedString(capture.decl_ref);
-            const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
-            if (try s.factoryAliasProjection(file, parent, index, selectors[first..], field, walk, depth)) |value| return value;
-            if (first != selectors.len) return null;
-            const decl = p.zir.getDeclaration(index);
-            const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
-                var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
-                child.parent = parent;
-                break :blk .{ file, child };
-            } else blk: {
-                const container: names.Container = .{ .owner = parent.owner, .scope = parent.scope };
-                const scope = try s.siblingFactoryScope(file, container, parent, decl, &walk.reached) orelse return error.UnsupportedCapture;
-                break :blk .{ scope.factory_file.?, scope.factory.?.* };
-            };
-            const member = try factoryMemberDecl(file, source, &sibling, p.zir.nullTerminatedString(field.field_name_start));
-            const scalar = try s.factoryScalar(source, &sibling, member, walk, depth);
-            return scalar;
+    if (try capturedSibling(p, outer, lhs)) |binding| {
+        const parent, const alias = binding;
+        const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
+        if (try s.factoryAliasProjection(file, parent, index, selectors[first..], member_name, walk, depth)) |value| return value;
+        const decl = p.zir.getDeclaration(index);
+        const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
+            var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
+            child.parent = parent;
+            break :blk .{ file, child };
+        } else blk: {
+            const container: names.Container = .{ .owner = parent.owner, .scope = parent.scope };
+            const scope = try s.siblingFactoryScope(file, container, parent, decl, &walk.reached) orelse return error.UnsupportedCapture;
+            break :blk .{ scope.factory_file.?, scope.factory.?.* };
+        };
+        if (first != selectors.len) {
+            const q = &source.program;
+            const child = try names.findMember(&q.zir, sibling.scope, q.zir.typeDecls(sibling.owner), selectors[first]) orelse return error.MissingMember;
+            if (source != file and !q.zir.getDeclaration(child).is_pub) return error.PrivateFunction;
+            if (try s.factoryAliasProjection(source, &sibling, child, selectors[first + 1 ..], member_name, walk, depth)) |value| return value;
+            if (first + 1 != selectors.len) return null;
+            var inner: ScalarWalk = .specialization(source, &sibling);
+            inner.reached = walk.reached;
+            defer walk.reached = inner.reached;
+            const target = try s.factoryMemberNamed(source, selectors[first], member_name, &inner, depth + 1) orelse return null;
+            if (target.file != file and !target.decl.is_pub) return error.PrivateFunction;
+            const value = try s.factoryScalar(target.file, &target.factory, target.decl, &inner, depth + 1);
+            return value;
         }
-    };
+        const member = try factoryMemberDecl(file, source, &sibling, member_name);
+        const scalar = try s.factoryScalar(source, &sibling, member, walk, depth);
+        return scalar;
+    }
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
@@ -15340,11 +15377,11 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     return scalar;
 }
 
-fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Program.Factory, index: Inst.Index, selectors: []const []const u8, field: Inst.Field, walk: *ScalarWalk, depth: u32) !?ScalarValue {
+fn factoryAliasProjection(s: *Sema, file: *const Files.File, factory: *const Program.Factory, index: Inst.Index, selectors: []const []const u8, name: []const u8, walk: *ScalarWalk, depth: u32) !?ScalarValue {
     const p = &file.program;
     const init_inst = try Program.Factory.memberInitializer(p, index) orelse return null;
     const param = Program.generic.captureSlot(p.zir, init_inst) orelse return null;
-    const member = try s.capturedTypeMember(file, try factory.capture(p, param), selectors, p.zir.nullTerminatedString(field.field_name_start), &walk.reached);
+    const member = try s.capturedTypeMember(file, try factory.capture(p, param), selectors, name, &walk.reached);
     const scalar = try s.resolveScalar(member, walk, depth + 1);
     return scalar;
 }
@@ -15431,9 +15468,15 @@ fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *Sc
                 break .{ Program.generic.factoryCall(p.zir, body[0 .. body.len - 1], ref) catch return null, decl };
             if (p.tag(arg[0]) != .decl_val) return null;
             const member = try outer.signatureMember(p, arg[0].toRef()) orelse return null;
-            const init_ref = try Program.Factory.memberInitializer(p, member) orelse return null;
-            const captured = try outer.capture(p, Program.generic.captureSlot(p.zir, init_ref) orelse return null);
-            if (captured != .inline_struct and captured != .record_type and captured != .type_arg and captured != .inline_enum) return error.TypeMismatch;
+            const captured = if (try Program.Factory.memberInitializer(p, member)) |init_ref|
+                try outer.capture(p, Program.generic.captureSlot(p.zir, init_ref) orelse return null)
+            else blk: {
+                const inner = try s.nestedFactory(file, try p.declName(arg[0].toRef()), walk, depth + 1) orelse return null;
+                const scope = try s.symbols.create(Program.Enclosing);
+                scope.* = try s.factoryScope(inner.file, inner.factory);
+                break :blk Program.Argument{ .factory_type = scope };
+            };
+            if (captured != .inline_struct and captured != .record_type and captured != .type_arg and captured != .inline_enum and captured != .factory_type) return error.TypeMismatch;
             const target = try PointerLayout.bindFactory(s, file, walk.container, i, &walk.reached);
             return .{ .file = target.file, .factory = try target.specialize(s, captured) };
         };
@@ -22833,7 +22876,8 @@ pub const NamedParams = struct {
             if (err != error.ExpectedNamespace) return err;
             const ty = try s.computedMemberType(params.file, outer, scope.factory, path, &reached, 0) orelse return err;
             try s.visit(reached.items);
-            return .{ .integer = try ty.integer() };
+            if (ty != .type_arg) return error.UnsupportedSignature;
+            return .{ .integer = try ty.type_arg.integer() };
         };
         if (resolved == .call) {
             const record = try s.factoryRecordAt(resolved.call.file, resolved.call.index, &reached) orelse return error.ExpectedNamespace;
@@ -57873,19 +57917,47 @@ const PointerLayout = struct {
         return record;
     }
 
+    fn capturedStorage(s: *Sema, arg: Program.Argument, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        if (arg == .type_arg) {
+            const scalar = try arg.type_arg.scalar();
+            if (field) |f| f.value = .{ .scalar = scalar };
+            return scalar.layout();
+        }
+        if (arg == .factory_type) {
+            const e = arg.factory_type;
+            const owner = s.files.by_path.getIndex(e.factory_file.?.path).?;
+            return siblingLayout(s, .init(owner, e.owner, null), e.*, if (field) |f| &f.sibling_factory else null, reached);
+        }
+        if (arg == .record_type) {
+            const record = arg.record_type.record;
+            if (field) |f| f.value = .{ .record = record };
+            return record.layout;
+        }
+        if (arg == .inline_struct and arg.inline_struct == .declared) {
+            const ty = arg.inline_struct.declared;
+            const owner = s.files.by_path.getIndex(ty.file.path).?;
+            return recordStorage(s, .init(owner, ty.inst, null), field, depth, reached);
+        }
+        return error.UnsupportedSignature;
+    }
+
     fn fieldStorage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, factory: ?*const Program.Factory, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         var scope = enclosing;
         const p = &file.program;
+        if (factory) |f| if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+            const access = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (try capturedSibling(p, f, access.lhs)) |binding| {
+                const parent, const alias = binding;
+                const path: names.Path = .init(.{ .decl = alias }, &.{p.zir.nullTerminatedString(access.field_name_start)});
+                const computed = try s.computedMemberType(file, .{ .owner = parent.owner, .scope = parent.scope }, parent, path, reached, depth) orelse return error.UnsupportedCapture;
+                return capturedStorage(s, computed, field, depth, reached);
+            }
+        };
         if (factory) |f| if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
             const arg = try f.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .ref and arg.type_arg.ref.toIndex() == null)
                 return storage(s, file, null, arg.type_arg.ref, field, depth, reached);
-            if (arg == .inline_struct and arg.inline_struct == .declared) {
-                const ty = arg.inline_struct.declared;
-                const owner = s.files.by_path.getIndex(ty.file.path).?;
-                return recordStorage(s, .init(owner, ty.inst, null), field, depth, reached);
-            }
-            return error.UnsupportedSignature;
+            return capturedStorage(s, arg, field, depth, reached);
         };
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
             const resolved = try errorStorage(s, file, scope, i, depth, reached);
@@ -57943,6 +58015,19 @@ const PointerLayout = struct {
             return enumStorage(s, try s.fileEnum(file, inst, null), null, field);
         };
         if (ref.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .union_decl) {
+            if (factory) |outer| if (p.zir.getUnionDecl(inst).kind == .auto and namespace.captures(&p.zir, inst).len != 0) specialized: {
+                // Anonymous arms capture through the union before reaching the outer factory.
+                var arms = try union_decl.read(&p.zir, inst);
+                while (try arms.next()) |arm| {
+                    if (arm.align_body != null or namespace.structIndex(&p.zir, arm.payload) == null) break :specialized;
+                }
+                try checkFactory(&p.zir, inst);
+                var nested: Program.Factory = .init(outer.origin, inst, &.{}, &.{});
+                nested.parent = outer;
+                const shape = try specializedUnion(s, file, &nested, "", reached, false);
+                if (field) |f| try f.unionStorage(s, file, inst, shape);
+                return shape.layout;
+            };
             return unionField(s, file, inst, null, field, depth, reached);
         };
         if (namespace.structIndex(&p.zir, child)) |inst| {
@@ -58123,9 +58208,7 @@ const PointerLayout = struct {
                 if (err != error.ExpectedNamespace) return err;
                 if (path.fields.len == 0) return try importedFactoryField(s, file, scope, alias, field, reached) orelse err;
                 const computed = try s.computedMemberType(file, scope, factory, path, reached, depth) orelse return err;
-                const scalar = try computed.scalar();
-                if (field) |f| f.value = .{ .scalar = scalar };
-                return scalar.layout();
+                return capturedStorage(s, computed, field, depth, reached);
             };
             const inst = member.ref.toIndex() orelse return storage(s, member.file, null, member.ref, field, depth, reached);
             if (try member.file.program.vectorField(member.ref)) |vector_field| {
@@ -58741,6 +58824,13 @@ const PointerLayout = struct {
             const fields = try factoryFields(s, ns, factory, reached);
             return if (by_value) .{ .record = try fields.materialize(s, ns, .value) } else fields.layout;
         }
+        const result = try specializedUnion(s, file, factory, call.name, reached, by_value);
+        return if (by_value) .{ .tagged = result } else result.layout;
+    }
+
+    fn specializedUnion(s: *Sema, file: *const Files.File, factory: *Program.Factory, name: []const u8, reached: *std.ArrayList(Files.Namespace), comptime by_value: bool) !if (by_value) *Program.Record.Tagged else Layout.Union {
+        const p = &file.program;
+        const index = factory.owner;
         var decl = try union_decl.read(&p.zir, index);
         if (decl.tag != .ordinary and decl.tag != .inferred) return error.UnsupportedUnionTag;
         const count = p.zir.getUnionDecl(index).field_names.len;
@@ -58749,7 +58839,8 @@ const PointerLayout = struct {
         var payload: Layout.UnionPayload = .{};
         while (try decl.next()) |variant| {
             if (variant.value != null) return error.UnsupportedUnionTag;
-            const child = try factory.memberStruct(p, try p.declName(variant.payload)) orelse return error.UnsupportedSignature;
+            if (variant.align_body != null) return error.UnsupportedUnionAlignment;
+            const child = namespace.structIndex(&p.zir, variant.payload) orelse try factory.memberStruct(p, try p.declName(variant.payload)) orelse return error.UnsupportedSignature;
             try checkFactory(&p.zir, child);
             var arm: Program.Factory = undefined;
             const nested = if (by_value) try s.symbols.create(Program.Factory) else &arm;
@@ -58765,14 +58856,14 @@ const PointerLayout = struct {
             payload.add(fields.layout, null);
         }
         if (by_value) {
-            const tagged = try p.unionVariants(s.symbols, call.name, index, variants, if (count > 1) Program.byte_tag else null);
+            const tagged = try p.unionVariants(s.symbols, name, index, variants, if (count > 1) Program.byte_tag else null);
             tagged.factory = factory;
             tagged.implicit_tag = Program.Record.Tagged.soleVariant(variants);
             tagged.safety_only = decl.tag == .ordinary;
-            return .{ .tagged = tagged };
+            return tagged;
         }
         const abi = backend.target(s.files.abi, s.files.cpu);
-        return (try payload.finish(&abi, true, payload.inhabited, null)).layout;
+        return payload.finish(&abi, true, payload.inhabited, null);
     }
 
     const BoundFactory = struct {
