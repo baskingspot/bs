@@ -78,6 +78,7 @@ const constant_data = @import("constant_data.zig");
 const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
 const LayoutLoop = @import("LayoutLoop.zig");
+const TypeFailure = @import("TypeFailure.zig");
 const linux_calls = @import("linux_calls.zig");
 const LoopWrites = @import("LoopWrites.zig");
 const MemoryOp = @import("MemoryOp.zig");
@@ -2561,6 +2562,11 @@ fn localTypeFailure(s: *Sema, local: Ast.full.VarDecl, err: anyerror) anyerror {
     return err;
 }
 
+// The diagnostic can outlive a nested comptime evaluation's local arena.
+fn typeFailure(s: *Sema, file: *const Files.File) TypeFailure {
+    return .{ .file = file, .arena = s.evaluation.symbols };
+}
+
 fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err: anyerror) anyerror {
     s.failed_decl = .init(decl);
     if (err != error.UnsupportedSignature or s.diagnostic != null or s.failed_expr != null) return err;
@@ -2578,7 +2584,12 @@ fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err:
             if (tree.nodeTag(decl.decl.src_node) == .fn_decl) try s.checkFunctionConvention(decl.file, decl.decl, decl.enclosing);
             return err;
         },
-        .result => tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return err),
+        .result => blk: {
+            const node = proto.ast.return_type.unwrap() orelse return err;
+            s.diagnostic = try s.typeFailure(decl.file).result(decl.decl, node, if (decl.enclosing) |e| e.container() else null);
+            if (s.diagnostic != null) return err;
+            break :blk tree.nodeToSpan(node);
+        },
         .parameter => |index| blk: {
             // anytype occupies a ZIR parameter but has no AST type node.
             var it = proto.iterate(tree);
@@ -9723,7 +9734,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (err == error.UnsupportedExpression) try s.checkMemoryUse(ref, body[index + 1 ..]);
             if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-                const ty = s.localScalar(p.typeValue(cast.dest_type)) catch return err;
+                const ty = s.localScalar(p.typeValue(cast.dest_type)) catch {
+                    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                    try query.diagnoseFields(cast.dest_type, err);
+                    return err;
+                };
                 return s.scalarFailure(err, ty, cast.operand);
             };
             return err;
@@ -10902,7 +10917,12 @@ const LayoutQuery = struct {
             try q.checkInit(site, .{ .vector = ty.vector.len }, operands.len);
             return error.UnsupportedVectorValue;
         };
-        const spec = try q.arraySpec(operand);
+        const spec = q.arraySpec(operand) catch |err| {
+            if (site) |node| if (q.sema.diagnostic == null and LayoutLoop.candidate(err)) {
+                q.sema.diagnostic = try q.sema.typeFailure(q.file).initializer(node, operand, q.queryScope());
+            };
+            return err;
+        };
         try q.checkInit(site, .{ .array = spec.len }, operands.len);
         return .literal(spec.elem, operands, spec.sentinel);
     }
@@ -12037,6 +12057,17 @@ const LayoutQuery = struct {
         return null;
     }
 
+    fn diagnoseFields(q: LayoutQuery, ref: Inst.Ref, err: anyerror) !void {
+        if (q.sema.diagnostic != null or !LayoutLoop.candidate(err)) return;
+        const p = &q.file.program;
+        const ty = directType(p, ref, q.queryScope()) orelse return;
+        const owner = if (names.isThis(&p.zir, ty) and q.queryScope() == null)
+            Inst.Index.main_struct_inst
+        else
+            namespace.structIndex(&p.zir, ty) orelse return;
+        q.sema.diagnostic = try q.sema.typeFailure(q.file).fields(owner);
+    }
+
     const LayoutIssue = struct { ty: Inst.Ref, comptime_only: bool = false };
 
     fn prototypeInst(p: *const Program, ref: Inst.Ref) ?Inst.Index {
@@ -12261,7 +12292,10 @@ const LayoutQuery = struct {
             if (p.tag(i) == .size_of) return q.invalidLayout(i, issue.ty, .comptime_only);
             if (Program.generic.comptimeOnly(p.zir, issue.ty)) return 1;
         };
-        const info = try result;
+        const info = result catch |err| {
+            try q.diagnoseFields(ref, err);
+            return err;
+        };
         return switch (p.tag(i)) {
             .size_of => info.layout.size,
             .align_of => info.layout.alignment,
@@ -51315,6 +51349,8 @@ const PointerLayout = struct {
         const result = compute(s, ns, depth, null) catch |err| {
             if (depth == 0 and ns.parent != .main_struct_inst and s.diagnostic == null and (err == error.MissingMember or LayoutLoop.candidate(err)))
                 s.diagnostic = try LayoutLoop.diagnoseNested(s.evaluation.symbols, file, ns.parent, ns.container);
+            if (s.diagnostic == null and LayoutLoop.candidate(err))
+                s.diagnostic = try s.typeFailure(file).fields(ns.container);
             return err;
         };
         s.pointer_layouts.getPtr(key).?.* = result;
@@ -55740,7 +55776,11 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const p = &s.file.program;
     const cond = try p.conditional(block);
     try s.checkPayloadTest(cond.condition);
-    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    const unwrap = (error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) catch |err| {
+        if (s.diagnostic == null)
+            s.diagnostic = try s.typeFailure(s.file).caughtInitializer(cond.condition, s.baseline, if (s.caller.enclosing) |e| e.container() else null);
+        return err;
+    }) orelse return error.UnsupportedBody;
     if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
     const outer = s.trace_targets;
     defer s.trace_targets = outer;

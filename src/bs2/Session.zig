@@ -34,6 +34,7 @@ const Files = @import("Files.zig");
 const math_symbols = @import("math_symbols.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
+const TypeFailure = @import("TypeFailure.zig");
 const test_start = @import("test_start.zig");
 const x86 = @import("x86.zig");
 
@@ -259,7 +260,13 @@ const Snapshot = struct {
             };
             return constant_data.globals(a, q.scratch, &s.files, &s.data, &q.tables, .{
                 .decl = root,
-                .global = try p.global(root.decl, null, null),
+                .global = p.global(root.decl, null, null) catch |err| {
+                    if (err == error.UnsupportedDeclaration) {
+                        const failure: TypeFailure = .{ .file = root.file, .arena = q.scratch };
+                        if (try failure.call(root.decl)) |d| q.failure.first.* = try d.clone(q.gpa);
+                    }
+                    return err;
+                },
             });
         }
 

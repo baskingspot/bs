@@ -199,6 +199,61 @@ fn expectUnionDiagnostic(source: [:0]const u8, expected: []const u8) !void {
     return error.ExpectedDiagnostic;
 }
 
+test "non-type initializer names retain the declared scalar type" {
+    try expectUnionDiagnostic(
+        \\const n: u16 = 1;
+        \\const xs = n{2};
+        \\export fn size() usize { return @sizeOf(@TypeOf(xs)); }
+    , "root.zig:2:12: error: expected type 'type', found 'u16'\n");
+}
+
+test "non-type field names distinguish functions from their results" {
+    try expectUnionDiagnostic(
+        \\fn Item() type { return u16; }
+        \\item: Item,
+        \\comptime { _ = @sizeOf(@This()); }
+    , "root.zig:2:7: error: expected type 'type', found 'fn () type'\n");
+}
+
+test "non-type field errors point inside the demanded record" {
+    try expectUnionDiagnostic(
+        \\const S = struct { x: u8, y: undefined };
+        \\export fn use() void { const v: S = undefined; _ = v; }
+    , "root.zig:1:30: error: use of undefined value here causes illegal behavior\n");
+}
+
+test "non-type result expressions blame the signature" {
+    try expectUnionDiagnostic(
+        \\inline fn bad() null { return null; }
+        \\export fn use() void { _ = bad(); }
+    , "root.zig:1:17: error: expected type 'type', found '@TypeOf(null)'\n");
+}
+
+test "non-type field casts diagnose their operand before the outer type" {
+    try expectUnionDiagnostic(
+        \\const S = struct {
+        \\    x: @as(u16, u32),
+        \\    fn make() S { return undefined; }
+        \\};
+        \\export fn use() void { _ = S.make(); }
+    , "root.zig:2:17: error: expected type 'u16', found 'type'\n");
+}
+
+test "non-type argument identifies the record and the parameter" {
+    try expectUnionDiagnostic(
+        \\const Box = struct { n: u8 };
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export const n = size(Box{ .n = 4 });
+    , "root.zig:3:26: error: expected type 'type', found 'root.Box'\nroot.zig:1:13: note: struct declared here\nroot.zig:2:21: note: parameter type declared here\n");
+}
+
+test "non-type generic function retains its inferred error set" {
+    try expectUnionDiagnostic(
+        \\fn make(comptime T: type) !T { return undefined; }
+        \\export fn use() void { _ = make{u16} catch {}; }
+    , "root.zig:2:28: error: expected type 'type', found 'fn (comptime type) @typeInfo(@typeInfo(@TypeOf(root.make)).@\"fn\".return_type.?).error_union.error_set!anytype'\n");
+}
+
 const union_head = "const U = union(enum) { a: u8, b: u8 };\nconst S = struct { a: u8 };\nexport fn start() void {\n    ";
 const union_note = "root.zig:1:11: note: union declared here\n";
 
