@@ -281,6 +281,45 @@ pub fn alignedBase(values: []const ir.Value, address: ir.Ref) ?ir.Ref {
     return value.binary.lhs;
 }
 
+// Recover the two loads in alignDown(pointer) + pointer.index * stride.
+// A variable stride must use the same index that selected the pointer.
+pub fn indexedField(values: []const ir.Value, blocks: []const ir.Block, address: ir.Ref) ?struct { owner: ir.Ref, pointer: ir.Ref } {
+    const sum = values[address].kind;
+    if (sum != .binary or sum.binary.op != .add) return null;
+    const ptr = alignedBase(values, sum.binary.lhs) orelse return null;
+    const source = values[ptr].kind;
+    if (source != .load or source.load.is_volatile or source.load.numeric_field) return null;
+    const offset = values[sum.binary.rhs].kind;
+    if (offset != .binary or offset.binary.op != .mul) return null;
+    var index = offset.binary.lhs;
+    while (true) switch (values[index].kind) {
+        .widen => |word| index = word,
+        .shift => |shift| {
+            if (values[shift.count].kind != .constant) return null;
+            index = shift.operand;
+        },
+        .load => |field| {
+            if (field.ptr != ptr or !field.numeric_field or field.is_volatile or values[index].width == .qword) return null;
+            break;
+        },
+        else => return null,
+    };
+    var owner = source.load.ptr;
+    const stride = values[offset.binary.rhs].kind;
+    if (checkedElement(values, blocks, ptr)) |element| {
+        owner = element.base;
+        if (stride != .constant) {
+            if (stride != .shift or stride.shift.op != .left or values[stride.shift.operand].kind != .constant) return null;
+            const count = values[stride.shift.count].kind;
+            if (count != .narrow or !count.narrow.checked or count.narrow.operand != element.index) return null;
+        }
+    } else if (stride != .constant) return null;
+    const field = values[owner].kind;
+    if (field == .binary and field.binary.op == .add and values[field.binary.rhs].kind == .constant) owner = field.binary.lhs;
+    if (values[owner].kind != .parameter) return null;
+    return .{ .owner = owner, .pointer = ptr };
+}
+
 pub fn alignedResult(values: []const ir.Value, args: []const ir.Ref, bindings: anytype, address: ir.Ref) bool {
     var base = alignedBase(values, address) orelse return false;
     while (values[base].kind == .binary) {
@@ -314,6 +353,31 @@ pub fn arithmeticOnly(f: ir.Function) bool {
 
 pub const Displacement = union(enum) { unknown, length, table: struct { binding: u32, bytes: u32 } };
 
+// A raw many-pointer offset also has .offset. Require a dominating bounds
+// check for the exact index and a stride matching the loaded word.
+fn checkedElement(values: []const ir.Value, blocks: []const ir.Block, ref: ir.Ref) ?struct { base: ir.Ref, index: ir.Ref, bytes: u32 } {
+    const load = values[ref].kind.load;
+    if (load.offset != 0 or load.is_volatile) return null;
+    const ptr = values[load.ptr].kind;
+    if (ptr != .binary or ptr.binary.op != .add or ptr.binary.pointer_check != .offset) return null;
+    const scaled = values[ptr.binary.rhs].kind;
+    if (scaled != .binary or scaled.binary.op != .mul) return null;
+    const stride = values[scaled.binary.rhs].kind;
+    if (stride != .constant or stride.constant != @backingInt(values[ref].width) / 8) return null;
+    var start: ir.Ref = 0;
+    for (blocks) |block| {
+        if (block.end > load.ptr) break;
+        start = block.end;
+    }
+    for (values[start..load.ptr]) |v| {
+        if (v.kind != .bounds or v.kind.bounds.inclusive or v.kind.bounds.index != scaled.binary.lhs) continue;
+        const limit = values[v.kind.bounds.len].kind;
+        if (limit != .constant or limit.constant > std.math.maxInt(u32) / stride.constant) continue;
+        return .{ .base = ptr.binary.lhs, .index = scaled.binary.lhs, .bytes = @intCast(limit.constant * stride.constant) };
+    }
+    return null;
+}
+
 // The index picks a value, not an address. Only accept a typed indexed
 // load and integer widening or masking of its value. The final image must
 // still place the table in read-only storage without relocations.
@@ -328,29 +392,11 @@ pub fn displacement(values: []const ir.Value, blocks: []const ir.Block, word: ir
             ref = shift.operand;
         },
         .load => |load| {
-            if (!load.numeric_field or load.is_volatile or load.offset != 0) return .unknown;
-            const ptr = values[load.ptr].kind;
-            if (ptr != .binary or ptr.binary.op != .add or ptr.binary.pointer_check != .offset) return .unknown;
-            const base = values[ptr.binary.lhs].kind;
+            if (!load.numeric_field) return .unknown;
+            const element = checkedElement(values, blocks, ref) orelse return .unknown;
+            const base = values[element.base].kind;
             if (base != .data) return .unknown;
-            const scaled = values[ptr.binary.rhs].kind;
-            if (scaled != .binary or scaled.binary.op != .mul) return .unknown;
-            const stride = values[scaled.binary.rhs].kind;
-            if (stride != .constant or stride.constant != @backingInt(values[ref].width) / 8) return .unknown;
-            // A raw many-pointer offset also has .offset. Require a dominating
-            // bounds check and compare its extent with the current data atom.
-            var start: ir.Ref = 0;
-            for (blocks) |block| {
-                if (block.end > load.ptr) break;
-                start = block.end;
-            }
-            for (values[start..load.ptr]) |v| {
-                if (v.kind != .bounds or v.kind.bounds.inclusive or v.kind.bounds.index != scaled.binary.lhs) continue;
-                const limit = values[v.kind.bounds.len].kind;
-                if (limit != .constant or limit.constant > std.math.maxInt(u32) / stride.constant) continue;
-                return .{ .table = .{ .binding = base.data, .bytes = @intCast(limit.constant * stride.constant) } };
-            }
-            return .unknown;
+            return .{ .table = .{ .binding = base.data, .bytes = element.bytes } };
         },
         else => return .unknown,
     };

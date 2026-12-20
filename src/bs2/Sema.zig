@@ -66990,12 +66990,28 @@ fn requirePackedLink(s: *Sema, shift: u8) !void {
     s.retention.packed_link = .{ .site = .{ .line = s.debugLine().?, .column = s.location.column }, .shift = shift };
 }
 
-// Delay the proof until a view actually escapes. A private pointer transform
-// with one pointer input inherits that input's lifetime; the remaining inputs
-// must be ordinary scalar values. Never follow a dynamic pointer offset.
+// Delay the proof until a view actually escapes. Match the loaded pointer
+// and its owner to typed bindings, not just address-sized integers.
 fn requireExternalResult(s: *Sema, address: ir.Ref) !void {
     if (s.in_loop or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
     const values = s.values.items;
+    if (call_borrow.indexedField(values, s.blocks.items, address)) |source| {
+        var owner = false;
+        var borrowed = false;
+        for (s.locals.keys(), s.locals.values()) |ref, local| {
+            if (local == .optional_single) {
+                const v = local.optional_single;
+                if (v.ptr == source.pointer and !v.local_storage and !v.ty.tagged() and v.ty.passing.isSingle() and
+                    (v.ty.child == .record or v.ty.child == .incomplete)) borrowed = true;
+            }
+            if (s.file.program.tag(ref.toIndex() orelse continue) != .param) continue;
+            if (local == .record and local.record.borrow != .none and local.record.ptr == source.owner) owner = true;
+            if (local == .incomplete_pointer and local.incomplete_pointer.ptr == source.owner) owner = true;
+        }
+        if (owner and borrowed) return;
+    }
+    // A private transform with one pointer input inherits that input's
+    // lifetime; its remaining inputs must be ordinary scalar values.
     var ref = call_borrow.addressBase(values, address);
     if (values[ref].kind == .call) {
         const call = values[ref].kind.call;

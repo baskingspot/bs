@@ -13599,6 +13599,37 @@ test "captured field addresses follow tuple offsets and factory layout edits" {
     }
 }
 
+test "an aligned pointer and its numeric offset must come from the same borrowed record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Page = struct { n: u16 align(8), data: [8]u8 };
+        \\const Pool = struct { current: ?*Page };
+        \\fn set(pool: *Pool, p: *Page) void { pool.current = p; }
+        \\fn at(pool: *Pool) ?[*]u8 {
+        \\    if (pool.current) |page| {
+    ;
+    const tail =
+        \\        const base = @intFromPtr(origin) & ~@as(usize, 7);
+        \\        return @ptrFromInt(base + @as(usize, index) * 2);
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var page = Page{ .n = 2, .data = @splat(42) };
+        \\    var pool = Pool{ .current = null };
+        \\    if (at(&pool) != null) return 1;
+        \\    set(&pool, &page);
+        \\    const p = at(&pool) orelse return 2;
+        \\    return p[0];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const origin = page; const index = page.n;" ++ tail, "start", 42);
+    const local = head ++ "var tmp = Page{ .n = 1, .data = @splat(1) };";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const origin = &tmp; const index = page.n;" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const origin = page; const index = (&tmp).n;" ++ tail, "start"));
+}
+
 test "aligned byte addresses borrow records without changing mutability or lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
