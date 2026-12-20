@@ -5483,6 +5483,34 @@ test "generic reflection on a local declaration follows edits" {
     try tests.checkSource(&session, prefix ++ "pub const read: u8 = 3;" ++ suffix, "start", 7);
 }
 
+test "recursive reflection preserves optionals through pointers and the declaring self type" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn walk(T: type, seen: []const type, optional: bool) bool {
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |p| walk(p.child, seen, optional),
+        \\        .optional => |o| if (optional) false else walk(o.child, seen, true),
+        \\        .@"struct" => |s| {
+        \\            for (seen) |V| if (V == T) return true;
+        \\            for (s.field_types) |F| if (!walk(F, seen ++ .{T}, false)) return false;
+        \\            return true;
+        \\        },
+        \\        else => T == u8,
+        \\    };
+        \\}
+        \\fn same(T: type, U: type) bool { return T == U; }
+        \\export fn start() u8 {
+        \\    const Node = struct { next: ?*@This(), data: *?*u8 };
+        \\    if (!comptime walk(Node, &.{}, false)) return 1;
+        \\    if (comptime walk(*?*?*u8, &.{}, false)) return 2;
+        \\    if (!comptime same(??u8, ??u8)) return 3;
+        \\    if (comptime same(??u8, ??u16)) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "forward a reflected pointer child to a generic namespace query" {
     var session = Session.init(gpa);
     defer session.deinit();

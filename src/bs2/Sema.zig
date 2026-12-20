@@ -10247,6 +10247,14 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     const mark = walk.reached.items.len;
     if (try s.nominalType(def.file, ref, walk)) |ty| return .{ .nominal = ty };
     walk.reached.shrinkRetainingCapacity(mark);
+    const types: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = walk, .baseline = field.payload.baseline } };
+    if (try types.singlePointer(ref, depth)) |one| {
+        const ptr = try types.singleReflection(one, depth);
+        if (ptr.runtimeType()) |ty| return .{ .ty = ty };
+        const local = try s.arena.create(Local);
+        local.* = .{ .reflected_pointer = ptr };
+        return .{ .resolved = local };
+    }
     const value = try s.scalarExpr(def.file, ref, walk, depth + 1, field.payload.baseline);
     if (value != .type_value) return error.TypeMismatch;
     return .{ .ty = value.type_value };
@@ -11074,8 +11082,10 @@ const LayoutQuery = struct {
             Program.TypeValue{ .ref = .empty_tuple_type }
         else if (q.scalar == null and ref.toIndex() != null and q.file.program.isTupleDecl(ref.toIndex().?))
             Program.TypeValue{ .tuple_record = .{ .file = q.file.path, .inst = ref.toIndex().?, .layout = null } }
-        else if (try q.singlePointer(operand, depth + 1)) |inner|
-            try q.singlePointerType(inner, depth + 1)
+        else if (try optionalSchema(q.file, if (q.scalar) |ctx| ctx.walk.owner() else null, ref)) |schema|
+            schema
+        else if (try q.pointerOrOptionalType(ref, depth + 1)) |ty|
+            ty
         else
             try q.resolveType(operand, depth + 1);
         return pointer.Reflection.init(child, .one, .{
@@ -13808,6 +13818,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
         .typeof_builtin => {
             const operand = try p.scalarBody(p.blockBody(i));
+            if (operand.toIndex()) |idx| if (p.tag(idx) == .enum_literal) return .{ .type_value = .{ .ref = .enum_literal_type } };
             const value = try s.scalarExpr(file, operand, walk, depth + 1, baseline);
             return .{ .type_value = switch (value) {
                 .void_value => .{ .ref = .void_type },
@@ -22577,6 +22588,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
             },
             .block_inline => if (file == s.file and try s.infer(ty, 0, null) == .function_type) return ty else return error.UnsupportedUnionType,
             .optional_type => {
+                if (try optionalSchema(file, owner, ty) != null) return ty;
                 if (try variantPointerType(p, ty) == null) _ = try p.optionalPayload(ty);
                 return ty;
             },
@@ -65349,6 +65361,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             if (ty != .tuple_record and (peer == .struct_type or peer == .record_type)) return .{ .known = op == .neq };
         }
         if (left == .struct_type or right == .struct_type) {
+            if (left == .union_type or right == .union_type) return .{ .known = op == .neq };
             if (left == .struct_type and right == .struct_type and left.struct_type == .reified and right.struct_type == .reified)
                 return .{ .known = left.struct_type.reified.sameType(right.struct_type.reified) == (op == .eq) };
             const a = recordIdentity(left) orelse return error.UnsupportedExpression;
@@ -65364,7 +65377,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return .{ .known = std.meta.eql(left.reflected_pointer, right.reflected_pointer) == (op == .eq) };
         }
         if (left.typeCell()) |a| if (right.typeCell()) |b| return .{ .known = a.sameAddress(b) == (op == .eq) };
-        if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
+        if (left == .type_value and right == .type_value) {
+            // Distinct optional expressions can describe the same type.
+            if (left.type_value == .optional_schema and right.type_value == .optional_schema)
+                return s.scalarComparison(cmp, op, try s.schemaChild(left.type_value.optional_schema), try s.schemaChild(right.type_value.optional_schema));
+            return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
+        }
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
         if (left == .union_type and right == .union_type) return .{ .known = (left.union_type == right.union_type) == (op == .eq) };
@@ -67565,7 +67583,13 @@ fn inlineDeclaration(s: *Sema, ref: Inst.Ref) !?Program.StructFields {
     // An extern record can need imports to lay out its fields. A comptime
     // argument can carry the declaration until the query needs that layout.
     const extern_query = decl.layout == .@"extern" and decl.captures.len == 0 and walk.named_type and s.caller.decl.kind == .@"comptime";
-    if (decl.field_names.len == 0 or (!extern_query and decl.layout != .@"packed" and !comptimeField(p, ty.index.toRef()))) return null;
+    if (decl.field_names.len == 0) return null;
+    if (!extern_query and decl.layout != .@"packed" and !comptimeField(p, ty.index.toRef())) {
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (field.is_comptime or try optionalSchema(ty.file, ty.index, try p.result(field.type_body)) != null) break;
+        } else return null;
+    }
     if (walk.named_type) try s.visit(walk.reached.items);
     return .{ .declared = .{ .file = ty.file, .inst = ty.index } };
 }
@@ -67720,6 +67744,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         // Unlike a result location, a type argument can demand a bare call.
         if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl) try s.bindLocal(ref);
         if (ref == arg and (p.tag(i) == .call or p.tag(i) == .field_call)) try s.bindLocal(ref);
+        if (try optionalSchema(s.file, null, ref)) |schema| return s.inlineTypeArgument(.{ .type_value = schema }, saved);
         if (p.tag(i) == .ptr_type or p.tag(i) == .optional_type) try s.bindLocal(ref);
         if (p.tag(i) == .field_ptr_load or p.tag(i) == .decl_val) {
             if (p.tag(i) == .decl_val) if (try LayoutQuery.nestedSelf(s, ref)) |ns| {
@@ -67752,12 +67777,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
-        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_tagged_type, .optional_enum_type, .optional_record_type, .error_union_type, .error_set, .inline_array_type => blk: {
-            const local = try s.arena.create(Local);
-            local.* = ty;
-            saved.* = local;
-            break :blk .inline_local;
-        },
+        .type_value => |value| if (value == .optional_schema) s.inlineTypeArgument(ty, saved) else .{ .type_arg = value },
+        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_tagged_type, .optional_enum_type, .optional_record_type, .error_union_type, .error_set, .inline_array_type => s.inlineTypeArgument(ty, saved),
         .record_type => |r| .{ .record_type = r },
         .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.tagged.?.file).?, .index = u.inst, .storage = u } },
         .factory => |e| if (e.factory_file.?.program.data(e.owner).extended.opcode == .union_decl)
@@ -67771,9 +67792,15 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
             break :blk .{ .record_type = named };
         },
         .enum_type => |e| .{ .inline_enum = e },
-        .type_value => |value| .{ .type_arg = value },
         else => error.TypeMismatch,
     };
+}
+
+fn inlineTypeArgument(s: *Sema, ty: Local, saved: **const Local) !Program.Argument {
+    const local = try s.arena.create(Local);
+    local.* = ty;
+    saved.* = local;
+    return .inline_local;
 }
 
 pub fn errorSetType(s: *Sema, child: Inst.Ref) !?error_sets.Set {
@@ -67790,6 +67817,45 @@ fn optionalAggregateType(s: *Sema, child: Inst.Ref) !?Local {
     if (try s.contextRecordType(child) orelse try s.tryImportRecord(child)) |r| return .{ .optional_record_type = r };
     if (child.toIndex()) |idx| if (s.file.program.tag(idx) == .array_type) return .{ .optional_array_type = child };
     return null;
+}
+
+// Keep the declaring scope for children that cannot be represented by a
+// scalar optional or a nullable address. Only resolve a layer on projection.
+fn optionalSchema(file: *const Files.File, owner: ?Inst.Index, ref: Inst.Ref) !?Program.TypeValue {
+    const p = &file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .optional_type) return null;
+    const child = try p.typeOperand(p.data(i).un_node.operand);
+    const idx = child.toIndex() orelse return null;
+    switch (p.tag(idx)) {
+        .optional_type => {},
+        .vector_type => if (owner == null) return null,
+        .extended => switch (p.data(idx).extended.opcode) {
+            .struct_decl, .tuple_decl, .union_decl => {},
+            else => return null,
+        },
+        .ptr_type => {
+            const ptr = p.data(idx).ptr_type;
+            const elem = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
+            if (ptr.size != .c and !names.isThis(&p.zir, elem) and p.tag(elem.toIndex() orelse return null) != .optional_type) return null;
+        },
+        else => return null,
+    }
+    return .{ .optional_schema = .{ .file = file, .owner = owner, .child = child } };
+}
+
+fn schemaChild(s: *Sema, schema: @FieldType(Program.TypeValue, "optional_schema")) !Local {
+    var walk: ScalarWalk = .{};
+    if (schema.owner) |owner| walk.container = .{ .owner = owner, .scope = .file };
+    if (try s.nominalType(schema.file, schema.child, &walk)) |ty| {
+        try s.visit(walk.reached.items);
+        if (ty.pointer_mutable == null and ty.file.program.data(ty.index).extended.opcode == .union_decl)
+            return .{ .union_type = try s.namedUnion(ty.file, ty.index) };
+        return .{ .nominal_type = ty };
+    }
+    if (try optionalSchema(schema.file, schema.owner, schema.child)) |child| return .{ .type_value = child };
+    if (schema.file != s.file) return error.UnsupportedSignature;
+    return s.infer(schema.child, 0, null);
 }
 
 fn optionalType(s: *Sema, i: Inst.Index) !?Local {
@@ -68858,6 +68924,11 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const fields = try s.evaluation.scratch.alloc(TupleField, decl.len());
     for (fields, 0..) |*field, index| {
         const item = decl.field(index);
+        if (try optionalSchema(s.file, null, item.ty)) |schema| {
+            if (item.default != .none) return error.UnsupportedSignature;
+            field.* = .{ .ty = schema };
+            continue;
+        }
         if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
         // An empty union has a type to reflect, but no value layout.
         if (namespace.containerIndex(&p.zir, item.ty)) |inst| if (p.data(inst).extended.opcode == .union_decl and p.zir.getUnionDecl(inst).field_names.len == 0) {
@@ -81202,6 +81273,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
         .array => |a| .{ .array_info = a },
         .address_array => |a| .{ .address_array_info = a },
         .record_array => |a| .{ .record_array_info = a },
+        .optional_schema => .{ .optional_info = binding.type_value },
         .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
         .optional_many => |ptr| .{ .optional_info = .{ .pointer = ptr } },
         .optional_wide => |wide| .{ .optional_info = wide.child() },
@@ -81353,6 +81425,7 @@ fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
     };
     if (walk.container) |scope| if (ref.toIndex()) |i| {
         if (src.file.program.tag(i) == .error_union_type) return s.projectedErrorUnion(src.file, scope, i);
+        if (try optionalSchema(src.file, scope.owner, ref)) |schema| return .{ .type_value = schema };
     };
     const query: LayoutQuery = .{ .sema = s, .file = src.file, .scalar = .{ .walk = &walk, .baseline = baseline } };
     if (try query.singlePointer(ref, 0)) |one| {
@@ -81525,6 +81598,8 @@ const RecordAttributes = struct {
 
     fn fieldType(a: RecordAttributes, s: *Sema) !Local {
         if (try a.capturedType(s)) |ty| return ty;
+        const ref = try a.owner.file.program.result(a.field().type_body);
+        if (try optionalSchema(a.owner.file, a.owner.inst, ref)) |schema| return .{ .type_value = schema };
         const name = a.owner.fieldName(a.index);
         var walk: ScalarWalk = if (a.factory) |f| .specialization(a.owner.file, f) else .{};
         const result = try s.declaredMember(.direct(a.owner.file, a.owner.inst.toRef()), .{ .kind = .field_type, .name = name }, &walk, null, 0);
@@ -82133,6 +82208,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (info == .optional_info) {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            if (info.optional_info == .optional_schema) return s.schemaChild(info.optional_info.optional_schema);
             return .{ .type_value = info.optional_info };
         }
         if (info == .indirect_type) {
@@ -85703,7 +85779,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     };
     if (ty == .vector) return .vector;
     if (ty == .array or ty == .address_array or ty == .record_array) return .array;
-    if (ty == .optional_comptime_int or ty == .optional or ty == .optional_wide or ty == .optional_many) return .optional;
+    if (ty == .optional_comptime_int or ty == .optional_schema or ty == .optional or ty == .optional_wide or ty == .optional_many) return .optional;
     if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
     if (ty == .pointer or ty == .array_pointer) return .pointer;
     if (ty.is(.type_type)) return .type;

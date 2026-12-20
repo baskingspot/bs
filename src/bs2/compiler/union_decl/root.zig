@@ -140,14 +140,9 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type, .error_set_decl => if (kind == .value) return unsupported,
-        .vector_type => if (kind != .payload or br.operand != i.toRef()) return unsupported,
+        .vector_type, .optional_type => if (kind != .payload) return unsupported,
         .decl_literal, .reify_int => if (kind != .payload) return unsupported,
         .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
-        .optional_type => {
-            if (kind != .payload or br.operand != i.toRef()) return unsupported;
-            const child = zir.instructions.items(.data)[@backingInt(i)].un_node.operand.toIndex() orelse continue;
-            if (zir.instructions.items(.tag)[@backingInt(child)] != .ptr_type) return unsupported;
-        },
         .block => {
             // Forward the whole conditional, never an arbitrary block's final value.
             if (kind != .payload or body.len != 2 or br.operand != i.toRef()) return unsupported;

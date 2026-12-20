@@ -4570,6 +4570,8 @@ pub const TypeValue = union(enum) {
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
     tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment },
     optional_comptime_int,
+    // Reflection can inspect an optional without a runtime payload layout.
+    optional_schema: struct { file: *const Files.File, owner: ?Inst.Index, child: Inst.Ref },
     optional: Payload,
     optional_wide: WideChild,
     small: Int,
@@ -4654,7 +4656,7 @@ pub const TypeValue = union(enum) {
         if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
         if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
+            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector, .optional_comptime_int, .optional_schema, .optional, .optional_wide, .optional_many => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -4699,7 +4701,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
-            .optional, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .optional, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
             .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .packed_pointer, .vector => unreachable,
         };
     }
@@ -4723,7 +4725,7 @@ pub const TypeValue = union(enum) {
                 .{ .optional_context = ptr.writable }
             else
                 error.UnsupportedSignature,
-            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide, .optional_many => error.UnsupportedSignature,
+            .tuple_enum, .tuple_error_set, .tuple_record, .tuple_pointer, .pointer, .packed_pointer, .array, .address_array, .vector_array, .record_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_schema, .optional_wide, .optional_many => error.UnsupportedSignature,
         };
     }
 };
