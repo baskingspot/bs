@@ -417,10 +417,26 @@ test "byte array casts to writable extern record slice with array fields" {
     }
 }
 
+test "comptime record argument views an integer through an extern pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = extern struct { a: u8, b: u8 };
+        \\fn read(p:
+    ;
+    const tail =
+        \\) u8 { return p.b; }
+        \\fn pick(word: *const u16) u8 { return read(@ptrCast(word)); }
+        \\export fn start() u8 { return comptime pick(&0x2a17); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*Pair" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "*const Pair" ++ tail, "start", 42);
+}
+
 test "labeled argument gives each pointer cast the record parameter type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const source =
         \\const Pair = extern struct { a: u8, b: u8 };
         \\fn read(p: *const Pair) u8 { return p.b; }
         \\fn choose(first: bool) u8 {
@@ -435,8 +451,10 @@ test "labeled argument gives each pointer cast the record parameter type" {
         \\        }
         \\    });
         \\}
-        \\export fn start() u8 { return choose(false) - choose(true); }
-    , "start", 25);
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&s, source ++ "export fn start() u8 { return " ++ mode ++ "(choose(false) - choose(true)); }", "start", 25);
+    }
 }
 
 test "recursive record slices use the declaring record as the element" {

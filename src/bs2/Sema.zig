@@ -39097,7 +39097,7 @@ const PointerCast = struct {
         const sequence_view = source == .sequence and !source.sequence.array and blk: {
             const seq = source.sequence;
             if (!seq.array_ptr) break :blk target == .single_pointer and seq.elem.same(.byte);
-            break :blk seq.elem == .scalar and seq.elem.scalar == .integer and seq.elem.scalar.integer.bits() == seq.elem.layout().size * 8;
+            break :blk paddingFreeInteger(seq.elem);
         };
         const extern_view = target == .single_pointer and source == .record and source.record.ty.kind == .@"extern";
         const scalar_view = target == .array_pointer and source == .pointer;
@@ -39340,6 +39340,10 @@ fn backedField(s: *Sema, attr: RecordAttributes, elem: Program.Element) !bool {
         ty.nominal_type.index == record.inst and std.mem.eql(u8, ty.nominal_type.file.path, record.file);
 }
 
+fn paddingFreeInteger(elem: Program.Element) bool {
+    return elem == .scalar and elem.scalar == .integer and elem.scalar.integer.bits() == elem.layout().size * 8;
+}
+
 fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand: Local, flags: Inst.FullPtrCastFlags) !Local {
     // A copied column can forward the raw bytes. Recovering a typed view
     // still requires a matching declared field below.
@@ -39525,7 +39529,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand:
     const writable = mode.isMutableSlice() or mode.isMutableMany();
     if (writable and !view.writable and !flags.const_cast) return error.TypeMismatch;
     if (s.evaluation.depth != 0 and mode.isMany() and elem == .record and
-        !(view.elem.same(.byte) and elem.record.kind == .@"extern") and
+        !(paddingFreeInteger(view.elem) and elem.record.kind == .@"extern") and
         (view.elem != .record or !view.elem.record.sameType(elem.record))) return error.TypeMismatch;
     const between_slices = mode.isSlice() and source == .sequence and !source.sequence.array_ptr;
     if (view.extent != null and view.elem == .incomplete) {
@@ -64333,7 +64337,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         carried[0] = &index;
         len = 1;
     } else if (labeled) {
-        if (s.folded_return != null or s.evaluation.depth != 0) return error.UnsupportedBody;
+        if (s.folded_return != null) return error.UnsupportedBody;
+        if (s.evaluation.depth != 0 and (value == null or !value.?.record_argument)) return error.UnsupportedBody;
         if (field) |f| field_exit = try f.start(p, updates.parts[0]);
     } else if (updates.condition_ref == .bool_false and value == null) {
         if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
