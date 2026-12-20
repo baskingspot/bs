@@ -15733,6 +15733,7 @@ const NamedParams = struct {
         if (params.enclosing) |scope| if (ref.toIndex()) |i| {
             if (scope.factory) |f| if (p.tag(i) == .decl_val) {
                 if (try params.memberInteger(f, ref)) |ty| return .{ .integer = ty };
+                if (try f.memberRecord(s.symbols, p, try p.declName(ref), params)) |record| return .{ .record = record };
                 if (borrowsEnum(f.args)) if (try params.projectedEnum(f, ref)) |ty| return .{ .enum_type = ty };
             };
             if (scope.factory == null and p.tag(i) == .decl_val) {
@@ -30033,6 +30034,27 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     return if (optional) .{ .optional_record = value.record } else value;
 }
 
+// A contextual .member or .init(...) needs the specialization, not just
+// its layout. Bind the alias before lowering the initializer's arguments.
+fn initializerFactory(s: *Sema, ty: Inst.Ref) !?*const Program.Enclosing {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    const target = ref.toIndex() orelse return null;
+    if (p.tag(target) == .call or p.tag(target) == .field_call) {
+        const owner = try s.typeBinding(ty);
+        return if (owner == .factory) owner.factory else null;
+    }
+    if (p.tag(target) != .decl_val) return null;
+    if (s.locals.get(ref)) |owner| return if (owner == .factory) owner.factory else null;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    const bound = try s.factoryAlias(s.file, ref, &reached) orelse return null;
+    try s.visit(reached.items);
+    const scope = try s.arena.create(Program.Enclosing);
+    scope.* = try s.factoryAliasScope(bound.file, bound.value);
+    try s.bindConst(ref, .{ .factory = scope });
+    return scope;
+}
+
 fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const ref = try p.typeOperand(ty);
@@ -30072,11 +30094,7 @@ fn declLiteral(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) anyerror!?Loca
             if (try s.fileLiteral(bound, reached.items)) |value| return value;
         }
     }
-    const e = if (p.tag(target) == .call or p.tag(target) == .field_call) blk: {
-        const owner = try s.typeBinding(ty);
-        if (owner != .factory) return null;
-        break :blk owner.factory.*;
-    } else blk: {
+    const e = if (try s.initializerFactory(ty)) |owner| owner.* else blk: {
         const scope = s.caller.enclosing orelse return null;
         const factory = scope.factory orelse return null;
         if (p.tag(target) == .elem_type) {
@@ -30676,6 +30694,13 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     };
     const source = s.vectorSource(rhs);
     const vector_source = if (source) |local| local.vectorValue() or local.arrayValue() or local == .indirect_vector or local == .indirect_vector_slot else false;
+    if (p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .builtin_call) {
+        if (try s.initializerFactory(ty)) |owner| {
+            if (s.locals.contains(rhs)) return error.UnsupportedBody;
+            const record = try s.factoryLayout(owner);
+            return .{ .record = try s.recordOperand(rhs, record, 0) };
+        }
+    }
     if (arithmetic_result or vector_source or p.tag(i) == .call or p.tag(i) == .field_call) {
         if (try s.literalVector(ty)) |dest| {
             const value = if (source == null or source.? == .indirect_vector_slot) try s.infer(rhs, 0, null) else source.?;
@@ -30736,13 +30761,6 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         },
         .call, .field_call, .builtin_call => {
             const target = type_ref.toIndex() orelse return null;
-            if (p.tag(target) == .call or p.tag(target) == .field_call) {
-                const owner = try s.typeBinding(ty);
-                if (owner != .factory) return null;
-                if (s.locals.contains(rhs)) return error.UnsupportedBody;
-                const record = try owner.factory.factory.?.layout(s.symbols, &owner.factory.factory_file.?.program);
-                return .{ .record = try s.recordOperand(rhs, record, 0) };
-            }
             if (try s.isArrayType(target)) {
                 if (s.locals.contains(rhs)) return error.UnsupportedBody;
                 return try s.checkArrayValue(target.toRef(), try s.lowerCall(i, 0));
@@ -34753,7 +34771,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 if (a.sentinel) |bits| try s.storeSentinel(dst, a.elem, a.len, bits);
             },
-            .void_value => if (try s.infer(init_field.operand, depth + 1, null) != .void_value) return error.TypeMismatch,
+            .void_value => try s.checkVoidPayload(init_field.operand, depth),
             .error_union => return error.UnsupportedBody,
             .optional_records => |a| {
                 if (init_field.operand == .undef) {

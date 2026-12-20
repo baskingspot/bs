@@ -6147,7 +6147,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             };
             if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int_type or ref != expr[0].toRef())) return null;
             const ty = p.typeValue(ref);
-            _ = try ty.scalar();
+            if (!ty.is(.void_type)) _ = try ty.scalar();
             arg.* = .{ .type_arg = ty };
         } else {
             if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;

@@ -85,6 +85,34 @@ test "a generic parameter points to a specialized factory record" {
     , "start", 42);
 }
 
+test "factory aliases supply the namespace for declaration literals and initializer calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Cell(comptime T: type, comptime Context: type, comptime op: fn (Context, T) T) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Change = struct { amount: T };
+        \\        n: T,
+        \\        ctx: Context,
+        \\        const seed: Self = .{ .n = 17, .ctx = undefined };
+        \\        fn init(n: T) Self { return .{ .n = n, .ctx = undefined }; }
+        \\        fn apply(self: *Self, change: Change) void { self.n = op(self.ctx, self.n) + change.amount; }
+        \\        fn step(self: *Self) void { self.apply(.{ .amount = 3 }); }
+        \\    };
+        \\}
+        \\fn twice(_: void, n: u32) u32 { return n * 2; }
+        \\const C = Cell(u32, void, twice);
+        \\export fn start() u32 {
+        \\    var a: C = .seed;
+        \\    var b: C = .init(5);
+        \\    a.step();
+        \\    b.step();
+        \\    return a.n + b.n;
+        \\}
+    , "start", 50);
+}
+
 test "a generic method takes a writable slice of its captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
