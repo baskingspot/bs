@@ -507,6 +507,70 @@ test "nested factory methods return a captured record in an inferred error union
     , "start", 59);
 }
 
+test "a returned receiver resolves a factory alias in its fallible sibling record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { count: usize };
+        \\fn Cells(comptime count: usize) type { return struct { values: [count]u8 }; }
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        const Data = Cells(opts.count);
+        \\        pub const Row = struct { data: Data };
+        \\        pub const Reader = struct {
+        \\            n: u8,
+        \\            pub fn init(n: u8) Reader { return .{ .n = n }; }
+        \\            pub fn read(self: Reader) !Row {
+        \\                if (self.n == 0) return error.Empty;
+        \\                return .{ .data = .{ .values = .{ self.n, 9 } } };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const P = Page(.{ .count = 2 });
+        \\export fn start() u8 {
+        \\    const r = P.Reader.init(7);
+        \\    const row = r.read() catch return 1;
+        \\    const empty = P.Reader.init(0);
+        \\    _ = empty.read() catch return row.data.values[0] + row.data.values[1];
+        \\    return 2;
+        \\}
+    , "start", 16);
+}
+
+test "a fallible sibling record uses an imported factory alias as a field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\fn Page(comptime base: u8) type {
+        \\    return struct {
+        \\        pub const Row = struct { data: rows.Pair };
+        \\        pub const Reader = struct {
+        \\            n: u8,
+        \\            pub fn init(n: u8) Reader { return .{ .n = n }; }
+        \\            pub fn read(self: *const Reader) !Row {
+        \\                return .{ .data = .{ .values = .{ self.n, base } } };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\const P = Page(13);
+        \\export fn start() u8 {
+        \\    const r = P.Reader.init(7);
+        \\    const row = r.read() catch return 1;
+        \\    return row.data.values[0] + row.data.values[1];
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\fn Cells(comptime n: usize) type { return struct { values: [n]u8 }; }
+        \\fn Row(comptime n: usize) type { return Cells(n); }
+        \\pub const Pair = Row(2);
+        },
+    }, "start", 20);
+}
+
 test "nested factory constants select sibling types in the parent specialization" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -21718,7 +21718,12 @@ pub const NamedParams = struct {
             var origin: Files.Origin = .empty;
             const bound = try s.files.bind(.scalar, s.arena, params.file, target, &reached, &origin);
             var resolved: PointerLayout.Field = .{ .raw = &field };
-            _ = try PointerLayout.reflectedTag(s, bound, false, &resolved) orelse return err;
+            if (try PointerLayout.reflectedTag(s, bound, false, &resolved) == null) {
+                if (bound.field != null) return err;
+                const index = bound.index orelse return err;
+                const record = try s.factoryRecordAt(bound.file, index, &reached) orelse return err;
+                resolved.value = .{ .record = record };
+            }
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return resolved.value;
         };
@@ -21934,7 +21939,13 @@ pub const NamedParams = struct {
         }
         const decl = p.zir.getDeclaration(member);
         var scope = params.enclosing orelse return null;
-        while (scope.factory != outer) scope = (scope.factory_parent orelse return null).*;
+        // A returned receiver keeps its original parent, while factoryMethodScope
+        // copies that specialization. Follow both chains at the same depth.
+        var factory: ?*const Program.Factory = scope.factory;
+        while (scope.factory != outer and factory != outer) {
+            factory = if (factory) |f| f.parent else null;
+            scope = (scope.factory_parent orelse return null).*;
+        }
         const child = try Program.Factory.structDecl(p, decl, .layout_only) orelse {
             if (!try Program.Factory.canAliasType(p, decl)) return null;
             const body = decl.value_body orelse return null;
