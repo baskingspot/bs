@@ -1,7 +1,10 @@
 //! Explain rejected conversions. An absent explanation never grants a conversion.
+
 const std = @import("std");
-const Peer = @import("Peers.zig").Peer;
 const Allocator = std.mem.Allocator;
+
+const Peer = @import("Peers.zig").Peer;
+
 const Conversion = @This();
 
 pub const Type = struct {

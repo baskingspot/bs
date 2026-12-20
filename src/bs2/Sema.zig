@@ -42035,13 +42035,17 @@ const PointerLayout = struct {
                 };
                 return layout;
             };
-            // Keep the qualified path, not the element layout: the slice
-            // can lead back to this record through another module.
+            // A copy needs only the descriptor. Keep the element path for access.
             if (field != null and child == ref and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                 var parts: [names.max_fields][]const u8 = undefined;
-                if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| if (path.fields.len != 0 and try namespace.siblingDecl(&p.zir, scope, path) == null) {
+                if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| descriptor: {
+                    if (try namespace.siblingDecl(&p.zir, scope, path) != null) break :descriptor;
+                    if (path.fields.len == 0) {
+                        if (path.start != .decl) break :descriptor;
+                        _ = p.recordDecl(p.decls.get(path.start.decl) orelse break :descriptor) catch break :descriptor;
+                    }
                     field.?.value = .{ .record_slice = .{ .target = try path.clone(s.evaluation.symbols), .writable = ptr.passing == .mutable_slice } };
-                };
+                }
             }
             break :blk ptr.passing;
         };

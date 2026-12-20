@@ -1,5 +1,6 @@
 //! Adapt resolved types to bit_cast. Retain nominal identities so only errors
 //! need to resolve names and declaration spans, before lowering to carriers.
+
 const bit_cast = @import("bit_cast");
 const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;

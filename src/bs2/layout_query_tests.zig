@@ -239,6 +239,31 @@ test "a record field uses the nested layout of an imported factory alias across 
     try testing.expectError(error.ReachedUnreachable, s.compileFiles(&files, "start"));
 }
 
+test "mutable copy of an imported file record defers the slice element layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\export fn start() usize {
+        \\    var state = State.init();
+        \\    state.offset += 7;
+        \\    return state.offset;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\meta: lib.Meta,
+        \\errors: []const Error,
+        \\offset: usize,
+        \\const Error = struct { extra: union { none: void, pos: usize } };
+        \\pub fn init() @This() { return .{ .meta = undefined, .errors = undefined, .offset = 35 }; }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Meta = struct { id: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "nested result sizes its pointer array from the factory and cannot publish local bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

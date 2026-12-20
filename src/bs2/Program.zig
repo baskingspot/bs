@@ -446,7 +446,7 @@ fn aggregateDecl(p: *const Program, decl: Decl) !Inst.Index {
     };
 }
 
-fn recordDecl(p: *const Program, decl: Decl) !Inst.Index {
+pub fn recordDecl(p: *const Program, decl: Decl) !Inst.Index {
     const owner = try p.aggregateDecl(decl);
     if (p.data(owner).extended.opcode != .struct_decl) return error.UnsupportedSignature;
     return owner;
