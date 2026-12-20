@@ -49094,7 +49094,8 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     // Snapshot both operands before entering the loop, even for an empty range.
     if (p.tag(inst) == .memset) {
         const seq = dest.sequence;
-        if (bin.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
+        if (bin.rhs == .undef or (elem == .scalar and try s.undefinedScalar(elem.scalar, bin.rhs, 0)))
+            return s.poison(seq.ptr, try s.sequenceBytes(seq));
         const fill = switch (elem) {
             .scalar => |scalar| try s.scalarValue(scalar, bin.rhs, 0),
             .row => |row| blk: {
@@ -78066,8 +78067,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             inline_only = true;
             continue;
         }
-        // A comptime borrow must see typed undefined, not Debug's runtime fill bytes.
-        if (s.evaluation.depth != 0 and op.value == null and named.enums[index] == null and named.records[index] == null) undef: {
+        // Expanded calls keep undefined symbolic so stores poison replay memory.
+        if ((s.evaluation.depth != 0 or declared_inline) and op.value == null and named.enums[index] == null and named.records[index] == null) undef: {
             const scalar = sig.callbackScalarParameter(index) catch break :undef;
             if (scalar != .integer or scalar.zeroBit() or scalar.integer.bits() > 64) break :undef;
             if (!try s.undefinedScalar(scalar, arg, depth + 1)) break :undef;

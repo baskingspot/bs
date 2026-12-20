@@ -275,8 +275,11 @@ test "undefined memset poisons only the selected Debug bytes and leaves replay s
     defer s.deinit();
     _ = try s.request("root.zig", null);
     try testing.expectEqual(null, try s.supply(
+        \\inline fn fill(ptr: [*]u8, value: u8, n: usize) void {
+        \\    @memset(ptr[0..n], value);
+        \\}
         \\export fn wipe(byte_ptr: [*]u8, count: usize) u8 {
-        \\    @memset(byte_ptr[0..count], undefined);
+        \\    fill(byte_ptr, undefined, count);
         \\    return byte_ptr[0..count + 1][count];
         \\}
     ));
