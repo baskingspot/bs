@@ -1212,9 +1212,16 @@ const Scan = struct {
                 try into.append(s.scratch, actual);
             } else try s.read(into, actual.shift(p.via), p.numeric_field);
         }
+        // A parent recovery can end the path. Check the final loaded
+        // receiver before shifting it, just as for intermediate receivers.
+        const prefix = switch (p.via) {
+            .direct, .deep, .deeper => 0,
+            else => if (p.first == .direct) p.child_prefix else p.grandchild_prefix,
+        };
         var kept: usize = 0;
         for (into.items) |actual| {
-            const value = if (p.allocator == .backing) backing(actual) orelse continue else actual;
+            const receiver = actual.requirePrefix(prefix, 0) orelse continue;
+            const value = if (p.allocator == .backing) backing(receiver) orelse continue else receiver;
             into.items[kept] = value.transfer(p.offset, p.fragment_only) orelse continue;
             if (p.owner != .none) into.items[kept].owner = owner;
             kept += 1;

@@ -177,12 +177,14 @@ test "only parent recovery requires a matching field and room before a callback 
             values[7],
         }), &.{7}, 9);
         for ([_]bool{ false, true }) |parent| {
-            const leaf = try analyze(a, &.{
+            const recover = [_]ir.Value{
                 .{ .width = .qword, .kind = .{ .parameter = 0 } },
                 .{ .width = .qword, .kind = .{ .constant = 16 } },
                 .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_wrap, .lhs = 0, .rhs = 1, .pointer_check = if (parent) .parent else .none, .field_key = if (parent) 1 else 0 } } },
+            };
+            const leaf = try analyze(a, &(recover ++ [_]ir.Value{
                 .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 8, .numeric_field = true } } },
-            }, &.{}, 3);
+            }), &.{}, 3);
             const summaries = try Frame.solve(a, testing.allocator, &.{ .init(root, &.{&.{1}}), .init(leaf, &.{}) });
             try testing.expectEqual(parent and (prefix < 16 or field == 2), summaries[0].closed());
             // The method can also project its receiver from an argument
@@ -208,6 +210,13 @@ test "only parent recovery requires a matching field and room before a callback 
             try testing.expectEqual(parent and prefix < 16, nested[0].closed());
             const twice = try Frame.solve(a, testing.allocator, &.{ .init(outer, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(forward, &.{&.{3}}), .init(leaf, &.{}) });
             try testing.expectEqual(parent and prefix < 16, twice[0].closed());
+            // The receiver still needs room when the callback returns the
+            // parent itself rather than loading another word through it.
+            const address = try analyze(a, &recover, &.{}, 2);
+            const once_ptr = try Frame.solve(a, testing.allocator, &.{ .init(wrapper, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(address, &.{}) });
+            try testing.expectEqual(parent and prefix < 16, once_ptr[0].closed());
+            const twice_ptr = try Frame.solve(a, testing.allocator, &.{ .init(outer, &.{&.{1}}), .init(forward, &.{&.{2}}), .init(forward, &.{&.{3}}), .init(address, &.{}) });
+            try testing.expectEqual(parent and prefix < 16, twice_ptr[0].closed());
         }
     }
 }
