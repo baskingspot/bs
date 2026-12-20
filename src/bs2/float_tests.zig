@@ -11,6 +11,19 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "floating compound assignment loads the selected record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: f64, y: f64 };
+        \\export fn start() u8 {
+        \\    var pair = Pair{ .x = 3, .y = 2.25 };
+        \\    pair.y *= 2;
+        \\    return if (pair.x == 3 and pair.y == 4.5) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "floating compound assignment evaluates the subscript once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

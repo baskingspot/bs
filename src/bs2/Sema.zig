@@ -27734,6 +27734,10 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
                 }
                 if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
+            if (try s.fieldTarget(ptr, false)) |field| {
+                if (field.ty != .scalar) return error.TypeMismatch;
+                return s.loadScalarField(field.ptr, field.offset, field.ty.scalar);
+            }
         },
         else => unreachable,
     }
