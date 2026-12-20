@@ -290,6 +290,21 @@ test "dependent integer arithmetic agrees with Zig at both word and type limits"
     , "start", error.Overflow);
 }
 
+test "bitCast reads nine bytes into signed and unsigned word pairs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *const [9]u8) u8 {
+        \\    const x: u72 = @bitCast(p.*);
+        \\    const y: i72 = @bitCast(p.*);
+        \\    if (@byteSwap(x) != 0x123456789abcdef0fe) return 1;
+        \\    if (y >> 64 != -2) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return read(&.{0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0,0xfe}); }
+    , "start", 42);
+}
+
 test "bitCast packs array fields across words and preserves a partial top word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -18380,9 +18380,16 @@ fn wideBitCast(s: *Sema, i: Inst.Index, to: Int, depth: u32) !Local {
             return .{ .wide = try s.wideOperand(.{ .integer = .{ .literal = n } }, to) };
         },
     };
-    if (input == .sequence and to.bits() == 128) {
-        const seq = try s.byteArray(input, 128);
-        return s.loadWide(seq.ptr, to);
+    if (input == .sequence) {
+        const seq = try s.byteArray(input, to.bits());
+        // End the second load at the array boundary. Shifting away the
+        // overlap also extends the high word from the logical sign bit.
+        const lo = try s.wordAt(seq.ptr, 0);
+        const offset = to.bits() / 8 - 8;
+        const top = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = seq.ptr, .offset = offset } } });
+        const op: ir.Shift = if (to.signedness() == .signed) .right_signed else .right;
+        const hi = try s.shiftWord(top, op, .{ .literal = 128 - to.bits() });
+        return .{ .wide = .{ .ty = to, .lo = lo, .hi = hi } };
     }
     if (input == .packed_words and input.packed_words.ty == .record) {
         const record = input.packed_words;
