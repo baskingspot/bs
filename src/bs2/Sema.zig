@@ -54565,10 +54565,11 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
     while (iter.next()) |i| {
         if (p.tag(i) == .make_ptr_const or p.tag(i) == .save_err_ret_index) continue;
         if (p.tag(i) == .dbg_stmt or p.tag(i) == .load or p.tag(i) == .restore_err_ret_index_fn_entry) continue;
-        if (p.tag(i) != .switch_block and p.tag(i) != .block) break;
-        if (p.data(i).pl_node.src_node.toAbsolute(s.baseline) != node) break;
-        const arm, const expr = if (p.tag(i) == .switch_block) blk: {
-            const sel = try s.typeSwitch(i) orelse {
+        const catching = p.tag(i) == .switch_block_err_union and p.tree.nodeTag(node) == .@"catch" and runtime_type != null;
+        if (!catching and p.tag(i) != .switch_block and p.tag(i) != .block) break;
+        if (!catching and p.data(i).pl_node.src_node.toAbsolute(s.baseline) != node) break;
+        const arm, const expr = if (p.tag(i) == .switch_block or catching) blk: {
+            const sel = (if (catching) null else try s.typeSwitch(i)) orelse {
                 const ty = runtime_type orelse return .{ .runtime_switch = i };
                 if (stores.values.count() != 0) return error.UnsupportedExpression;
                 const elem = try s.recordElement(ty);
@@ -54579,7 +54580,10 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                     .target = i,
                     .slot = .{ .record = .{ .ptr = local.ptr, .ty = elem.record, .local_borrow = &local.borrows_local } },
                 };
-                try target.dispatch(s, i, s.body_result orelse return error.UnsupportedBody, depth);
+                const result = s.body_result orelse return error.UnsupportedBody;
+                if (catching) {
+                    if (try s.capturedCatch(node, i.toRef(), result, depth, .{ .destination = target })) return error.UnsupportedBody;
+                } else try target.dispatch(s, i, result, depth);
                 return .{ .local = .{ .record = local } };
             };
             // A folded return consumes the stores after selection, while
@@ -63037,6 +63041,13 @@ fn residualRecord(s: *Sema, call: Emitted, status: ir.Ref, errors: *const switch
     return .{ .fallible = saved };
 }
 
+fn terminalRecovery(s: *Sema, arm: switch_cases.Arm, handler: Ast.Node.Index) !void {
+    const i = s.armOperand(arm.result).toIndex() orelse return error.UnsupportedBody;
+    if (arm.value_block != null or !error_flow.isCall(s.file.program.tag(i))) return error.UnsupportedBody;
+    const node = try switch_cases.statement(arm.index, s.file.program.tree, handler);
+    if (!try s.statementCall(i, node)) return error.UnsupportedBody;
+}
+
 fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Ref, cases: switch_cases.Switch, result: Program.Result, handler: Ast.Node.Index, depth: u32) !bool {
     const p = &s.file.program;
     const success = p.zir.getSwitchBlock(block).non_err_case.?;
@@ -63079,7 +63090,10 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
             return false;
         }
         if (null_join and arm.result != payload) {
-            if (arm.result != .null_value) return error.UnsupportedBody;
+            if (arm.result != .null_value) {
+                try s.terminalRecovery(arm, handler);
+                return true;
+            }
             if (arm.value_block) |i| if (try s.nullRecovery(i, null, result, depth)) return true;
             if (call.optionalEnumPayload()) {
                 try s.bindConst(ref, try s.optionalEnum(block, call.payload_enum.?, null));
@@ -63151,14 +63165,26 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     if (null_join) {
         // Run each recovery's statements on its own edge, including the
         // last live case promoted to the default.
+        var nullable = false;
         for (1..count + 1) |index| {
             const arm = if (index == count) sw.fallback else values[index].arm;
-            if (arm.result != .null_value) return error.UnsupportedBody;
-            const i = arm.value_block orelse continue;
+            if (arm.result == .null_value) {
+                nullable = true;
+                if (arm.value_block == null) continue;
+            }
             const edge = if (index == count) try s.catchDefault(key.value, sw.cases) else try s.switchBranch(key.value, values[index].ranges);
             try s.bindSwitchCapture(key, sw, arm);
-            _ = try s.nullRecovery(i, edge, result, depth);
+            if (arm.result == .null_value) {
+                _ = try s.nullRecovery(arm.value_block.?, edge, result, depth);
+            } else {
+                try s.terminalRecovery(arm, handler);
+                try s.afterGuard(edge);
+            }
             try s.locals.put(s.arena, capture, original);
+        }
+        if (!nullable) {
+            try s.bindConst(ref, try context.value(s, payload, depth + 1));
+            return false;
         }
         // Snapshot the result only on success, retaining its original borrow.
         const split = try s.switchBranch(key.value, values[0].ranges);
@@ -63327,7 +63353,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, attempt: *Attempt };
+const CatchUse = union(enum) { discard, statement, statement_label: struct { statements: []const Ast.Node.Index, body: []const Inst.Index, discard: bool = false }, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, slice, stored: ErrorDestination, destination: SwitchDestination, attempt: *Attempt };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
@@ -63451,7 +63477,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         // A value binding evaluates the whole success expression in its
         // arm. The other paths below forward just the original payload.
-        if (!binds or success.operand_is_ref) {
+        if (use == .destination) {
+            if (success.operand_is_ref) return error.UnsupportedBody;
+        } else if (!binds or success.operand_is_ref) {
             if (success.operand_is_ref and body.len == 2 and (p.tag(body[0]) == .deref or p.tag(body[0]) == .ref_deref) and payload == body[0].toRef()) {
                 payload = p.data(body[0]).un_node.operand;
             } else if (body.len != 1) return error.UnsupportedBody;
@@ -63473,6 +63501,19 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         // execution after the switch, just like a void statement.
         const statement = is_statement or use == .discard or (use == .returned and (result == .error_void or result == .plain_void));
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes }, .call = &call };
+        if (use == .destination) {
+            if (call.ty != .error_record) return error.UnsupportedBody;
+            const cases = try decodeLabels(labels, depth, .error_statement);
+            defer _ = s.locals.swapRemove(ref);
+            return s.dispatchStatements(block, .{
+                .node = handler,
+                .key = .typed(byte, status),
+                .cases = try cases.withSuccess(s.arena, success.body),
+                .errors = codes,
+                .payload = &call,
+                .destination = use.destination,
+            }, result, depth);
+        }
         if (!discard and (call.ty == .error_void) != statement) {
             // Validate the handler before rejecting the unused success value.
             if (is_statement) _ = try decodeLabels(labels, depth, .error_statement);
@@ -67956,6 +67997,13 @@ const SwitchDestination = struct {
         const p = &s.file.program;
         if (body.len < 2 or try p.breakTarget(body[body.len - 1]) != d.target) return error.UnsupportedBody;
         var payload = body[0 .. body.len - 1];
+        // A catch prong reloads the result location for error-trace restoration.
+        if (payload.len >= 3 and p.tag(d.target) == .switch_block_err_union) {
+            const load = payload[payload.len - 2];
+            const restore = payload[payload.len - 1];
+            if (p.tag(load) == .load and p.data(load).un_node.operand == d.dest and p.tag(restore) == .extended and
+                p.data(restore).extended.opcode == .restore_err_ret_index) payload = payload[0 .. payload.len - 2];
+        }
         if (p.data(body[body.len - 1]).@"break".operand != .void_value) {
             if (payload.len != 1 or p.tag(payload[0]) != .block or try p.result(body) != payload[0].toRef()) return error.UnsupportedBody;
             const label = payload[0];

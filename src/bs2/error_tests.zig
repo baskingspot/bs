@@ -3002,6 +3002,45 @@ test "optional errors from nested switch breaks skip the returned catch and run 
     , "start", 23);
 }
 
+test "a catch switch initializes a record only on continuing edges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn read(n: u32) error{Missing,Denied}!Pair {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Denied;
+        \\    return .{ .a = n, .b = 7 };
+        \\}
+        \\fn recover(n: u32, hits: *u8) !u32 {
+        \\    const p: Pair = read(n) catch |err| switch (err) {
+        \\        error.Missing => return error.Missing,
+        \\        error.Denied => b: {
+        \\            hits.* += 1;
+        \\            break :b .{ .a = 11, .b = 13 };
+        \\        },
+        \\    };
+        \\    return p.a * 2 + p.b;
+        \\}
+        \\fn stop() noreturn { @panic("denied"); }
+        \\fn strict(n: u32) !u32 {
+        \\    const p = read(n) catch |err| switch (err) {
+        \\        error.Missing => return error.Missing,
+        \\        error.Denied => stop(),
+        \\    };
+        \\    return p.a * 2 + p.b;
+        \\}
+        \\export fn start() u8 {
+        \\    var hits: u8 = 0;
+        \\    if (recover(0, &hits)) |_| return 1 else |e| if (e != error.Missing) return 2;
+        \\    if ((recover(2, &hits) catch return 3) != 11 or hits != 0) return 4;
+        \\    if ((recover(1, &hits) catch return 5) != 35 or hits != 1) return 6;
+        \\    if (strict(0)) |_| return 7 else |e| if (e != error.Missing) return 8;
+        \\    return @intCast(strict(17) catch return 9);
+        \\}
+    , "start", 41);
+}
+
 test "a catch switch forwards only the successful record to a call" {
     var s = Session.init(gpa);
     defer s.deinit();
