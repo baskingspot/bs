@@ -561,6 +561,33 @@ test "labeled null recovery runs only for the selected optional enum error" {
     , "start", 42);
 }
 
+test "returned catch block retries or returns an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u16) error{Empty}!u16 {
+        \\    if (n < 10) return error.Empty;
+        \\    return n;
+        \\}
+        \\fn recover(n: u16) error{End}!u16 {
+        \\    return read(n) catch retry: {
+        \\        if (n != 0) {
+        \\            break :retry read(n * 4) catch return error.End;
+        \\        } else {
+        \\            return error.End;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u16 {
+        \\    const a = recover(26) catch return 1;
+        \\    const b = recover(4) catch return 2;
+        \\    if (a != 26 or b != 16) return 3;
+        \\    if ((recover(0) catch 99) != 99) return 4;
+        \\    return recover(1) catch 42;
+        \\}
+    , "start", 42);
+}
+
 test "both branches break to one value label and try bypasses its join" {
     var s = Session.init(gpa);
     defer s.deinit();

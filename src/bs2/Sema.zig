@@ -64209,6 +64209,14 @@ fn endAggregateReturn(s: *Sema, result: Program.Result) !void {
     return s.endReturn(if (result.fallible() or result == .error_array) try s.coerce(.{ .literal = 0 }, result.storage().integer()) else s.return_ptr.?);
 }
 
+fn returnBlockArm(s: *Sema, target: Inst.Index, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !void {
+    const p = &s.file.program;
+    if (valueTarget(p, body) != @backingInt(target)) return s.terminalStatements(block, node, body, result, depth);
+    var buf: [2]Ast.Node.Index = undefined;
+    const arm = p.tree.blockStatements(&buf, node) orelse &.{node};
+    return s.returnBlock(target, arm, body, result, depth);
+}
+
 fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const base = s.deferred.items.len;
@@ -64229,24 +64237,22 @@ fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body
             return s.returnSwitch(inst, key, sw, result, last, depth, target, null);
         };
     }
-    if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
-    // A break to the returned label finishes the function. Only the false
-    // edge runs the remaining statements and evaluates the final operand.
-    if (p.tree.nodeTag(stmts[0]) == .if_simple) guard: {
-        const branch_ast = p.tree.ifSimple(stmts[0]);
+    // A break to the returned label finishes the function. The false edge
+    // runs either the final if's else arm or the remaining statements.
+    if (p.tree.fullIf(stmts[0])) |branch_ast| guard: {
         if (branch_ast.payload_token != null) break :guard;
-        var buf: [2]Ast.Node.Index = undefined;
-        const arm = p.tree.blockStatements(&buf, branch_ast.ast.then_expr) orelse &.{branch_ast.ast.then_expr};
-        if (arm.len == 0 or p.tree.nodeTag(arm[arm.len - 1]) != .@"break") break :guard;
+        const fallback = branch_ast.ast.else_expr.unwrap();
+        if (fallback != null and stmts.len != 1) break :guard;
         for (body, 0..) |check, pos| {
             if (p.tag(check) != .ensure_result_used) continue;
             const block = p.data(check).un_node.operand.toIndex() orelse break;
             if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmts[0]) break;
             const cond = try p.conditional(block);
-            if (valueTarget(p, cond.yes) != @backingInt(target) or cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) break;
+            if (fallback == null and (valueTarget(p, cond.yes) != @backingInt(target) or cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block)) break;
             const edge = try s.conditionBranch(block, cond.condition, depth);
             if (edge == .known) {
-                if (edge.known) return s.returnBlock(target, arm, cond.yes, result, depth + 1);
+                if (edge.known) return s.returnBlockArm(target, block, branch_ast.ast.then_expr, cond.yes, result, depth + 1);
+                if (fallback) |node| return s.returnBlockArm(target, block, node, cond.no, result, depth + 1);
                 return s.returnBlock(target, stmts[1..], body[pos + 1 ..], result, depth + 1);
             }
             s.runtime_depth += 1;
@@ -64258,12 +64264,14 @@ fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body
                 const locals = s.locals;
                 s.locals = try locals.clone(s.arena);
                 defer s.restoreLocals(locals);
-                try s.returnBlock(target, arm, cond.yes, result, depth + 1);
+                try s.returnBlockArm(target, block, branch_ast.ast.then_expr, cond.yes, result, depth + 1);
             }
             const yes = if (s.inline_result) |value| try s.endArm(value) else null;
             s.inline_result = null;
             try s.beginElse(edge.runtime);
-            try s.returnBlock(target, stmts[1..], body[pos + 1 ..], result, depth + 1);
+            if (fallback) |node| {
+                try s.returnBlockArm(target, block, node, cond.no, result, depth + 1);
+            } else try s.returnBlock(target, stmts[1..], body[pos + 1 ..], result, depth + 1);
             if (yes) |taken| {
                 const no = s.inline_result orelse return error.UnsupportedBody;
                 s.inline_result = try s.merge(edge.runtime, taken, try s.endArm(no), result.storage());
@@ -64271,6 +64279,7 @@ fn returnBlock(s: *Sema, target: Inst.Index, stmts: []const Ast.Node.Index, body
             return;
         }
     }
+    if (p.tree.nodeTag(last) != .@"break") return error.UnsupportedBody;
     const value = p.tree.nodeData(stmts[stmts.len - 1]).opt_token_and_opt_node[1].unwrap() orelse return error.UnsupportedBody;
     if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body, result, depth + 1, null)) return;
     return s.returnArm(body, result, value, depth + 1);
