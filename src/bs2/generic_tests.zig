@@ -5666,6 +5666,33 @@ test "a factory field unwraps a nullable many pointer to its packed member" {
     , "start", 42);
 }
 
+test "a factory casts bytes to its sibling record with alignment and const checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Header = struct { count: T };
+        \\        fn put(memory:
+    ;
+    const tail =
+        \\            p.count = 0x2a01;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [2]u8 align(2) = @splat(0);
+        \\    Box(u16).put(&bytes);
+        \\    return bytes[1];
+        \\}
+    ;
+    const cast = ") void { const p = @as(*Header, @ptrCast(";
+    const aligned = cast ++ "@alignCast(memory.ptr)));" ++ tail;
+    try tests.checkSource(&s, head ++ " []u8" ++ aligned, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " []const u8" ++ aligned, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " []u8" ++ cast ++ "memory.ptr));" ++ tail, "start"));
+}
+
 test "an allocation header pointer keeps the factory member's captures" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -33418,9 +33418,13 @@ const PointerCast = struct {
         if (data != null and q.file.program.tag(i) == .decl_val) {
             const seq = data.?;
             var params: NamedParams = .{ .sema = s, .file = q.file, .enclosing = s.caller.enclosing };
-            const elem = if (local) |owner| blk: {
+            const elem: Program.Element = if (local) |owner| blk: {
                 if (namespace.structIndex(&q.file.program.zir, owner.toRef()) == null) return null;
                 break :blk try params.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
+            } else if (s.caller.context(s.symbols) != null) blk: {
+                const sibling = try s.siblingType(i) orelse return null;
+                if (sibling != .record_type) return null;
+                break :blk .{ .record = sibling.record_type.record };
             } else try params.nestedSelfPointer(i.toRef()) orelse return null;
             if (one.allow_zero or one.is_volatile or one.alignment != null) return error.UnsupportedExpression;
             try cast.checkRecordBytes(s, seq, elem, one.writable);
