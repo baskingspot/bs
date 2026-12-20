@@ -3533,6 +3533,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         if (literalNumber(value)) |n| break :blk .{ .literal = n };
         if (value == .packed_value) break :blk .{ .packed_value = value.packed_value };
         if (value == .record and value.record.borrow == .none) break :blk .{ .emitted = .{ .ty = .{ .record = value.record.ty }, .value = value.record.ptr } };
+        if (value == .int_vector or value == .float_vector or value == .bool_lanes) break :blk .{ .inline_vector = value };
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
@@ -67885,6 +67886,9 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
     var right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    // Keep the array's lane type until both operands choose a peer width.
+    if (left.arrayValue() and right.hasLanes()) left = try s.arrayComparisonLanes(left.sequence, vectorLen(right));
+    if (right.arrayValue() and left.hasLanes()) right = try s.arrayComparisonLanes(right.sequence, vectorLen(left));
     try s.checkComparison(cmp, op, bin, left, right);
     if (left == .undef or right == .undef) {
         const target = if (left == .undef) left.undef else right.undef;
@@ -68017,6 +68021,14 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .lanes = (try s.vectorBinary(left, right, op)).bool_lanes };
     }
     return .{ .scalar = try s.scalarComparison(cmp, op, left, right) };
+}
+
+fn arrayComparisonLanes(s: *Sema, seq: Sequence, len: u32) !Local {
+    if (try seq.fixedLen(s) != len or seq.elem != .scalar) return error.TypeMismatch;
+    return switch (seq.elem.scalar) {
+        .integer, .boolean, .float => s.loadVector(seq),
+        else => error.TypeMismatch,
+    };
 }
 
 fn compareWords(s: *Sema, op: std.math.CompareOperator, a: ir.Ref, b: ir.Ref, ty: Int) !Edge {

@@ -1458,6 +1458,35 @@ test "integer comparisons produce independent bool arrays in lane order" {
     }
 }
 
+test "by-value array prefixes compare with comptime vector lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const probe =
+        \\fn probe(a: [19]u16) u4 {
+        \\    const V = @Vector(4, u16);
+        \\    const weights: V = comptime blk: {
+        \\        var w: [4]u16 = undefined;
+        \\        for (0..4) |i| w[i] = 3 - i;
+        \\        break :blk w;
+        \\    };
+        \\    const mask = a[0..4].* != @as(@Vector(4, u8), @splat(0));
+        \\    return @intCast(@reduce(.Max, @intFromBool(mask) * weights));
+        \\}
+    ;
+    try tests.checkSource(&s, probe ++
+        \\export fn main() u8 {
+        \\    var a: [19]u16 = @splat(0);
+        \\    a[4] = 5;
+        \\    if (probe(a) != 0) return 1;
+        \\    a[2] = 256;
+        \\    const before = probe(a);
+        \\    a[0] = 3;
+        \\    return @as(u8, before) * 16 + probe(a);
+        \\}
+    , "main", 19);
+    try testing.expectError(error.TypeMismatch, s.begin(probe ++ "export fn main() u8 { const a: [18]u16 = @splat(0); return probe(a); }", "main"));
+}
+
 test "comptime wide and byte vector comparisons keep individual bool lanes" {
     // Wide lanes: < = > <. Byte lanes 0, 2, 5, 7: > = < >.
     inline for (.{ "<", "<=", "==", "!=", ">=", ">" }, .{ 0x92, 0xd6, 0x44, 0xbb, 0x6d, 0x29 }) |op, expected| {
