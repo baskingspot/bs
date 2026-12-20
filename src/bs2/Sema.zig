@@ -78024,7 +78024,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 return .typed(.{ .integer = slot.ty.integer }, try s.add(try s.constant(0, slot.ty.integer)));
         }
     };
-    if (s.outer) |outer| if (outer.file == s.file) if (outer.localProjection(i.toRef())) |projection| {
+    var enclosing = s.outer;
+    while (enclosing) |outer| : (enclosing = outer.outer) {
+        if (outer.file != s.file) break;
+        const projection = outer.localProjection(i.toRef()) orelse continue;
         if (projection.obj == .sequence and std.mem.eql(u8, projection.name, "len")) {
             const seq = projection.obj.sequence;
             if (seq.array or seq.array_ptr) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(try seq.fixedLen(outer), usize_type)));
@@ -78034,7 +78037,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const member = record.fields[try record.fieldIndex(projection.name)];
             if (member.fixed and member.ty == .scalar) return s.scalarLocal(try s.fixedScalar(record, member));
         }
-    };
+        break;
+    }
     if (s.sliceField(i.toRef())) |addr| return addr.load(s);
     if (field.lhs.toIndex()) |lhs| {
         const ref = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;

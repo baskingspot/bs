@@ -3362,6 +3362,26 @@ test "an imported factory has the same identity in a return type and a local ann
     try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
 }
 
+test "nested comptime calls read array length without capturing tuple storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\const Row = struct { []const u8, E };
+        \\fn quota(n: usize) usize { return 100 * n; }
+        \\inline fn count(comptime rows: anytype) usize {
+        \\    comptime {
+        \\        @setEvalBranchQuota(quota(rows.len));
+        \\        return rows.len;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const rows = [_]Row{ .{ "hi", .b }, .{ "x", .a } };
+        \\    return @intCast(count(rows));
+        \\}
+    , "start", 2);
+}
+
 test "comptime arrays keep distinct storage across calls and pointer offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
