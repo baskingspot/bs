@@ -10,6 +10,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested methods bind enclosing vector aliases by address and by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Grid = struct {
+        \\    const Row = @Vector(4, u32);
+        \\    const Cell = struct {
+        \\        row: Row,
+        \\        inline fn add(noalias dst: *Row, src: Row) void {
+        \\            dst.* +%= src;
+        \\        }
+        \\        fn read(src: *const Row) u32 { return src.*[2]; }
+        \\        inline fn copy(src: *const Cell) Row { return src.row; }
+        \\        fn run() u8 {
+        \\            var cell = Cell{ .row = .{ 2, 5, 11, 17 } };
+        \\            add(&cell.row, cell.copy());
+        \\            return @intCast(read(&cell.row));
+        \\        }
+        \\    };
+        \\};
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&s, head ++ "export fn start() u8 { return " ++ mode ++ "Grid.Cell.run(); }", "start", 22);
+    }
+}
+
 test "inline Zig calls bind noalias pointers and reject marked integers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

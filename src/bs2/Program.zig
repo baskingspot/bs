@@ -590,7 +590,7 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
     return .{ .record_pointer = .{ .target = target, .local_child = local_child, .array_len = len, .writable = ptr.passing == .writable, .optional = true } };
 }
 
-fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
+pub fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .vector_type) return null;
     const v = try p.literalVector(i);
@@ -598,6 +598,18 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
         if (v.len == 0 or v.len > Vector.max_lanes) return error.UnsupportedSignature;
     } else _ = try v.storageLane();
     return .{ .vector = v };
+}
+
+fn lexicalVector(p: *const Program, owner: Inst.Index, name: []const u8) !?Vector {
+    const path = names.Path.decl(name);
+    const scope = try namespace.lexicalScope(&p.zir, &p.decls, owner, path) orelse return null;
+    const member = (try namespace.siblingDecl(&p.zir, scope, path)).?;
+    const decl = p.zir.getDeclaration(member);
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const ty = (try p.result(try p.fieldBody(decl))).toIndex() orelse return null;
+    if (p.tag(ty) != .vector_type) return null;
+    const vector = try p.literalVector(ty);
+    return vector;
 }
 
 pub fn capturedVectorField(p: *const Program, owner: Inst.Index, slot: u16) !?Record.FieldType {
@@ -938,10 +950,9 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             if (f.default_body != null and nested != .tag and nested != .vector) return error.UnsupportedSignature;
             return nested;
         }
-        if (try namespace.lexicalScope(&p.zir, &p.decls, container, .decl(name))) |scope| {
-            const member = (try namespace.siblingDecl(&p.zir, scope, .decl(name))).?;
-            const body = try p.fieldBody(p.zir.getDeclaration(member));
-            if (try p.vectorField(try p.result(body))) |ty| return ty;
+        if (try p.lexicalVector(container, name)) |v| {
+            _ = try v.storageLane();
+            return .{ .vector = v };
         }
     }
     const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
@@ -5839,6 +5850,12 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
         const peer = info.ret_ty_is_generic and body.len == 2;
         const expand = switch (p.tag(last)) {
             .vector_type => !info.inferred_error_set,
+            .decl_val => blk: {
+                if (@TypeOf(resolver) == @TypeOf(null)) break :blk false;
+                if (enclosing == null or enclosing.?.source != null or enclosing.?.factory != null or info.inferred_error_set) break :blk false;
+                resolver.vector_result = try p.lexicalVector(enclosing.?.owner, try p.declName(last.toRef())) orelse break :blk false;
+                break :blk true;
+            },
             .typeof_builtin, .block => peer,
             .extended => switch (p.data(last).extended.opcode) {
                 .reify_tuple => true,
@@ -9014,6 +9031,7 @@ pub const Signature = struct {
         // private vectors pass one address to a snapshot of the logical lanes.
         const len = sig.vector_lens[index];
         if (len != 0) {
+            if (sig.passing[index].isSingle()) return layout.place(.{ .passing = sig.passing[index] });
             const lane = sig.scalars[index];
             if (lane != .boolean and len * lane.layout().size == 16 and (lane != .integer or lane.integer.bits() == @backingInt(lane.storage()))) return layout.place(.vector);
             return layout.place(.{ .passing = .read_only });
@@ -11369,6 +11387,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| switch (sibling) {
                 .record => break :blk .{ .record = sibling.record },
                 .union_type => break :blk try resolver.pointerIdentity(ref),
+                .vector => |v| if (!c_abi) {
+                    const lane = try v.storageLane();
+                    if (try v.lane.bits() != lane.layout().size * 8) return error.UnsupportedSignature;
+                    break :blk .{ .scalar = try sig.vectorLane(index, v) };
+                },
                 else => {},
             };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
@@ -12679,7 +12702,7 @@ pub fn membershipType(p: *const Program, body: []const Inst.Index, ref: Inst.Ref
         };
     }
     if (try p.callbackPointerBody(body, ref)) return true;
-    if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel and p.tag(i) != .field_type_ref) return false;
+    if (p.tag(i) != .ptr_type and p.tag(i) != .array_type and p.tag(i) != .array_type_sentinel and p.tag(i) != .vector_type and p.tag(i) != .field_type_ref) return false;
     _ = try p.scalarResult(body, ref);
     return true;
 }

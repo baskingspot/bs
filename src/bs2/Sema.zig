@@ -7830,7 +7830,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
             local.* = try s.decodeErrorParameter(info.signature.parameter(index), ty.*, local.error_identity);
         };
         if (info.signature.vector_lens[index] != 0) {
-            try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(pending_slots[index], info.signature.scalars[index], info.signature.vector_lens[index]));
+            try s.locals.put(s.arena, param.toRef(), try s.bindVectorParameter(&info.signature, index, param, pending_slots[index]));
         }
         if (erased.isSet(index)) {
             try s.locals.put(s.arena, param.toRef(), try s.zeroParameter(info.signature.parameter(index), &named, index));
@@ -20635,6 +20635,10 @@ const NamedParams = struct {
             try s.visit(reached.items);
             return .{ .integer = int };
         } else |_| {}
+        if (member.ref.toIndex()) |i| if (member.file.program.tag(i) == .vector_type) {
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
+            return .{ .vector = try member.file.program.literalVector(i) };
+        };
         const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return null;
         if (outer.owner != scope.owner and namespace.structIndex(&member.file.program.zir, member.ref) != null and !isPacked(&member.file.program, member.ref)) {
             const record = try member.file.program.recordType(index) orelse
@@ -28142,7 +28146,10 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
             };
             if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
             if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
-            if (s.pointerLocal(ptr)) |local| if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
+            if (s.pointerLocal(ptr)) |local| {
+                if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
+                if (local == .vector_ptr and !local.vector_ptr.is_volatile) return s.loadVector(local.vector_ptr.slots);
+            }
             if (s.locals.get(ptr)) |local| {
                 if (local == .comptime_array and !local.comptime_array.slice) switch (local.comptime_array.slots) {
                     inline .records, .tuples => |rows, tag| {
@@ -38609,6 +38616,20 @@ fn loadVector(s: *Sema, seq: Sequence) !Local {
     return s.loadLanes(seq.ptr, seq.elem.scalar, try seq.fixedLen(s), false);
 }
 
+fn bindVectorParameter(s: *Sema, sig: *const Program.Signature, index: usize, param: Inst.Index, ptr: ir.Ref) !Local {
+    const lane = sig.scalars[index];
+    const len = sig.vector_lens[index];
+    if (!sig.passing[index].isSingle()) return s.vectorParameter(ptr, lane, len);
+    const slots: Sequence = .{
+        .ptr = ptr,
+        .elem = .{ .scalar = lane },
+        .len = try s.coerce(.{ .literal = len }, usize_type),
+        .array = true,
+        .writer = if (sig.passing[index].writableSingle()) param.toRef() else .none,
+    };
+    return .{ .vector_ptr = .{ .slots = slots, .is_volatile = false } };
+}
+
 fn vectorParameter(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: u32) !Local {
     if (len == 16 and lane == .integer and lane.integer == byte) return .{ .byte_vector = .{ .mask_width = .word, .operand = .{ .kind = .address, .ref = ptr } } };
     return s.loadLanes(ptr, lane, len, false);
@@ -38649,6 +38670,7 @@ fn vectorSlots(s: *Sema, ptr: ir.Ref, v: Program.Vector) !Sequence {
 fn vectorField(s: *Sema, record: RecordValue, field: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Sequence {
     if (field.ty.vector.lane.child().is(.bool_type)) return error.UnsupportedVectorValue;
     var slots = try s.vectorSlots(try s.fieldPtr(record.ptr, field.offset), field.ty.vector);
+    slots.local_storage = record.borrow == .none or record.local_projection or record.borrows_local;
     if (record.writable(base)) slots.writer = owner;
     return slots;
 }
@@ -52873,6 +52895,10 @@ const PointerLayout = struct {
                 return scalar.layout();
             };
             const inst = member.ref.toIndex() orelse return storage(s, member.file, null, member.ref, field, depth, reached);
+            if (try member.file.program.vectorField(member.ref)) |vector_field| {
+                if (field) |f| f.value = vector_field;
+                return vector_field.vector.layout();
+            }
             if (member.file.program.tag(inst) == .array_type) {
                 const container: ?names.Container = if (member.parent == .main_struct_inst) null else .{ .owner = member.parent, .scope = .file };
                 return namedArray(s, .{ .file = member.file, .ref = member.ref, .baseline = member.baseline }, container, field, depth, reached);
@@ -70321,6 +70347,10 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     inline .integer_slot, .comptime_pair => |slot| slot.ty,
                     .comptime_element => |elem| if (elem.array.slots == .extended) return .{ .type_value = .{ .ref = elem.array.slots.extended.ty } } else null,
                     .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
+                    .vector_ptr => |addr| if (p.tag(i) == .typeof or p.tag(i) == .extended)
+                        return .{ .type_value = try vectorTypeValue(try addr.slots.fixedLen(s), addr.slots.elem.scalar) }
+                    else
+                        null,
                     else => null,
                 } else if (try s.recordProjection(ptr)) |proj| switch (proj.field.ty) {
                     .wide => |ty| ty,
@@ -75412,6 +75442,16 @@ const CallArguments = struct {
         if (sig.vector_lens[index] != 0) {
             const len = sig.vector_lens[index];
             const lane = sig.scalars[index];
+            if (sig.passing[index].isSingle()) {
+                const value = if (op.value) |v| v.* else try s.infer(arg, depth + 1, null);
+                if (value != .vector_ptr or value.vector_ptr.is_volatile) return error.TypeMismatch;
+                const seq = value.vector_ptr.slots;
+                if (!seq.elem.same(.{ .scalar = lane }) or try seq.fixedLen(s) != len) return error.TypeMismatch;
+                if (sig.passing[index].writableSingle() and seq.writer == .none) return error.TypeMismatch;
+                try s.includeSequence(a, arg, seq);
+                a.inputs[slot] = seq.ptr;
+                return null;
+            }
             if (arg == .undef and sig.discarded.isSet(index)) {
                 a.placeholders.set(index);
                 a.inputs[slot] = try s.stackSpace(.{ .size = len * lane.layout().size, .alignment = 16 });
@@ -79090,7 +79130,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const returns_names = if (spec) |g| g.wrapper == .plain and g.result == .slice and g.result.slice.elem == .slice_const_u8_sentinel_0_type else false;
     const returns_vector = if (spec) |g| blk: {
         if (g.wrapper != .plain or g.result != .ref) break :blk false;
-        break :blk callee.tag(g.result.ref.toIndex() orelse break :blk false) == .vector_type;
+        break :blk named.vector_result != null or callee.tag(g.result.ref.toIndex() orelse break :blk false) == .vector_type;
     } else false;
     const narrow = fallible and call_context.dest != null and (if (spec) |g|
         g.error_set == .none
@@ -79976,7 +80016,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (callee.tag(key) == .type_info) break :result .comptime_record;
         };
         if (returns_vector) {
-            if (s.evaluation.depth != 0) break :result .vector;
+            if (s.evaluation.depth != 0 and slots == 0) break :result .vector;
             // A generator with only comptime parameters can still fold.
             if (g.params.len != 0) {
                 for (g.params) |param| {
@@ -81114,7 +81154,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             continue;
         }
         if (sig.vector_lens[index] != 0) {
-            try child.locals.put(child.arena, param.toRef(), try child.vectorParameter(inputs[slot], sig.scalars[index], sig.vector_lens[index]));
+            try child.locals.put(child.arena, param.toRef(), try child.bindVectorParameter(sig, index, param, inputs[slot]));
             continue;
         }
         if (sig.callbacks.isSet(index)) {
@@ -85700,6 +85740,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (f.value == .layout_only) if (f.field.array_view) |view| {
             return s.recordCopy(.{ .ty = view, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         };
+        if (f.value == .vector) return s.loadVector(try s.vectorSlots(try s.fieldPtr(ptr.ptr, f.offset), f.value.vector));
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
         if (f.value == .optional_records) {
             const a = f.value.optional_records;
