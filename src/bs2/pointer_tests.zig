@@ -11569,7 +11569,7 @@ test "an expanded constructor lends a local byte slice until a helper returns it
 }
 
 test "an expanded receiver loan distinguishes the callback context from inline storage" {
-    const head =
+    const common =
         \\var saved: usize = 0;
         \\const Handle = struct { ptr: *anyopaque, call: *const fn (*anyopaque) u8 };
         \\const Buffer = struct {
@@ -11579,6 +11579,8 @@ test "an expanded receiver loan distinguishes the callback context from inline s
         \\    }
         \\};
         \\fn leaf(p: *anyopaque) u8 { _ = p; return 5; }
+    ;
+    const head = common ++
         \\fn run(h: Handle) u8 {
         \\    var b = Buffer{ .bytes = .{ 7, 37 } };
         \\    return b.read(h);
@@ -11607,6 +11609,21 @@ test "an expanded receiver loan distinguishes the callback context from inline s
     }
     try tests.checkSource(&s, safe, "start", 42);
     try testing.expect(s.committed.?.reused > 0);
+    const returned = common ++
+        \\const Result = struct { handle: Handle, n: u8 };
+        \\fn run(h: Handle) Result {
+        \\    var b = Buffer{ .bytes = .{ 7, 37 } };
+        \\    const n = b.read(h);
+        \\    return .{ .handle = h, .n = n };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 3;
+        \\    return run(.{ .ptr = &n, .call = leaf }).n;
+        \\}
+        \\fn relay(h: Handle, b: *Buffer) u8 { _ = b;
+    ;
+    try tests.checkSource(&s, returned ++ "return h.call(h.ptr); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(returned ++ "saved = @intFromPtr(h.ptr); return h.call(h.ptr); }", "start"));
 }
 
 test "a forwarded tagged result cannot publish a local array through a helper" {
