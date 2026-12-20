@@ -39025,7 +39025,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                     }
                 };
                 const value = try s.recordOperand(init_field.operand, child, depth + 1);
-                borrows_local = borrows_local or s.snapshotBorrowsLocal(value);
+                if (s.snapshotBorrowsLocal(value) and !s.checkReturnedMethod(ptr, init_field.operand)) borrows_local = true;
                 const dst = try s.fieldPtr(ptr, offset + field.offset);
                 // Declaration literals have independent storage. Copy undefined
                 // bytes without demanding their values in the interpreter.
@@ -39224,11 +39224,20 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.storeFactoryWord(ptr, offset + field.offset, child, p.zir.nullTerminatedString(literal.field_name_start), initializer, method.argument orelse return error.TypeMismatch);
             },
             .slice => {
-                if (try s.storeSliceField(ptr, offset + field.offset, field.ty, init_field.operand, depth)) borrows_local = true;
+                if (try s.storeSliceField(ptr, offset + field.offset, field.ty, init_field.operand, depth) and !s.checkReturnedMethod(ptr, init_field.operand)) borrows_local = true;
             },
         }
     }
     return try s.recordDefaults(ptr, offset, record, fields, layout, depth) or borrows_local;
+}
+
+// A method on a local receiver may return caller-owned storage. Recheck
+// writes to the hidden result slot against the resolved bodies on replay.
+fn checkReturnedMethod(s: *Sema, ptr: ir.Ref, operand: Inst.Ref) bool {
+    if (ptr != s.return_ptr or s.inline_depth != 0 or s.evaluation.depth != 0 or s.query_depth != 0) return false;
+    if (s.file.program.tag(operand.toIndex() orelse return false) != .field_call) return false;
+    if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+    return true;
 }
 
 fn scalarDefault(s: *Sema, read: DefaultField) !ScalarValue {

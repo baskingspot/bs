@@ -10535,6 +10535,38 @@ test "an expanded call lends a named reader beside a copied handle" {
     try tests.checkSource(&s, head ++ "io.send(io.ctx, \"!\");" ++ tail, "start", 40);
 }
 
+test "returned method fields distinguish incoming bytes from a local sibling" {
+    const head =
+        \\const View = struct { bytes: []const u8 };
+        \\const Result = struct { view: View, bytes: []const u8 };
+        \\const Owner = struct {
+        \\    bytes: []const u8,
+        \\    fn read(o: *Owner) View { return .{ .bytes = o.bytes }; }
+        \\    fn get(o: *Owner) []const u8 { return o.bytes; }
+        \\};
+        \\const State = struct { other: []const u8, owner: Owner };
+        \\export fn start() u8 {
+        \\    const r = run("AB");
+        \\    return r.view.bytes[1] + r.bytes[0];
+        \\}
+        \\fn run(data: []const u8) Result {
+        \\    var buf = [_]u8{ 17, 18 };
+        \\    var state = State{
+    ;
+    const tail =
+        \\    };
+        \\    return .{ .view = state.owner.read(), .bytes = state.owner.get() };
+        \\}
+    ;
+    const safe = head ++ ".other = &buf, .owner = .{ .bytes = data }" ++ tail;
+    const escape = head ++ ".other = data, .owner = .{ .bytes = &buf }" ++ tail;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe, "start", 131);
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    try tests.checkSource(&s, safe, "start", 131);
+}
+
 test "an embedded receiver with local bytes rechecks publication beside an incoming handle" {
     const head =
         \\const Handle = struct { ctx: *anyopaque };
