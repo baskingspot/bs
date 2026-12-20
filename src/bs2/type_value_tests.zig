@@ -2456,6 +2456,21 @@ test "function reflection preserves optional pointer qualifiers and pointee iden
     , "probe", 0);
 }
 
+test "a reflected union method returns its enclosing union through @This" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) {
+        \\    item: u8, empty,
+        \\    pub fn make() !@This() { @compileError("unused"); }
+        \\};
+        \\export fn start() u8 {
+        \\    const R = @typeInfo(@TypeOf(Value.make)).@"fn".return_type.?;
+        \\    return if (@typeInfo(R).error_union.payload == Value) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "function type queries follow prototype edits and defer inferred error sets" {
     var s = Session.init(gpa);
     defer s.deinit();

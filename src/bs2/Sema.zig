@@ -84282,6 +84282,11 @@ fn typeInfoBinding(s: *Sema, target: Inst.Ref) !Local {
 fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
+    if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .this) {
+        const owner = (try s.localTypeOperand(ref)).toIndex().?;
+        if (p.tag(owner) == .extended and p.data(owner).extended.opcode == .union_decl)
+            return .{ .union_type = try s.namedUnion(s.file, owner) };
+    };
     if (try s.selectedCapture(ref)) |capture| return s.reflectionBinding(capture);
     if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try s.bindLocal(ref);
     // Reflection needs the source schema, not a constructible runtime record.
