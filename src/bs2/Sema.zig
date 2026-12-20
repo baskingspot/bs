@@ -5708,14 +5708,14 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             .file => {},
         };
     }
-    // A nested method can use a namespace alias declared by its parent.
-    // Start there only for a bare qualifier missing from the method's scope.
+    // A nested test or method may retain only its owner. Recover the
+    // lexical scope for a bare qualifier missing from that owner.
     var walk: ScalarWalk = .lexical(s);
     if (!target.explicit_container and target.start == .decl and target.fields.len != 0) {
-        if (s.caller.enclosing) |e| if (e.parent) |parent| {
+        if (s.caller.enclosing) |e| {
             if (e.source == null and e.factory == null and try names.lookup(&p.zir, &p.decls, walk.container, target.start.decl) == .missing)
-                walk.container = .{ .owner = parent, .scope = .file };
-        };
+                walk.container = if (e.parent) |parent| .{ .owner = parent, .scope = .file } else try walk.projectionScope(p, target);
+        }
     }
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
         error.UnsupportedDeclaration, error.OutOfRange => {

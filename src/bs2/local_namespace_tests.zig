@@ -1806,6 +1806,28 @@ test "file loops discover factory tests by declaration and type" {
     if (tests.native) try tests.executeOutput(one, .{ .exited = 1 }, "\x01");
 }
 
+test "nested decltest resolves qualified calls through its lexical parent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestSelectedTests("root.zig", .{ .nested_name = "Outer.Inner.decltest.value" });
+    try testing.expectEqual(null, try s.supply(
+        \\const Other = struct { const Inner = struct { fn value() u8 { return 7; } }; };
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        fn value() u8 { return 42; }
+        \\        test value {
+        \\            if (Inner.value() != 42) return error.WrongParent;
+        \\            if (Other.Inner.value() != 7) return error.WrongQualifier;
+        \\        }
+        \\    };
+        \\};
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+}
+
 test "discarding a namespace in a test reaches its unnamed tests" {
     var s = Session.init(gpa);
     defer s.deinit();
