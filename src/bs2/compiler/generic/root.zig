@@ -1069,7 +1069,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     if (inner != last.toRef()) return error.UnsupportedSignature;
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
-        .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
+        .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
         .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .decl_val, .str => {},
             else => return error.UnsupportedSignature,
@@ -1095,6 +1095,11 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
         .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
+            .block => {
+                if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature;
+                const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
+                if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedSignature;
+            },
             .ptr_type, .optional_type => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,

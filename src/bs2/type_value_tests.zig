@@ -13,6 +13,33 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "integer constructor takes a conditional sign and bounded conditional width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn width(x: anytype) @TypeOf(x) {
+        \\    const T = @Int(if (x < 0) .signed else .unsigned, @max(16, if (x == 0) 0 else x));
+        \\    return @bitSizeOf(T);
+        \\}
+        \\export fn start() u8 { return width(23) + width(0); }
+    , "start", 39);
+}
+
+test "integer constructor infers the width cast in an inline range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var result: u8 = 0;
+        \\    inline for (2..6) |bits| {
+        \\        const T = @Int(.unsigned, @intCast(bits));
+        \\        result += @bitSizeOf(T);
+        \\    }
+        \\    return result;
+        \\}
+    , "start", 14);
+}
+
 test "conditional union field initializer binds the optional payload only when present" {
     var s = Session.init(gpa);
     defer s.deinit();
