@@ -7536,6 +7536,46 @@ test "inline merged error union tracks the qualified alias and both failure edge
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "merged errors preserve a generic record with a projected field type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Input = error{Empty};
+        \\const Output = error{Full};
+        \\const Count = usize;
+        \\fn Cell(comptime T: type) type { return struct { n: T }; }
+        \\fn Packet(comptime T: type) type { return struct { const Item = Cell(T); item: Item, }; }
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const P = Packet(T);
+        \\        const Item = P.Item;
+        \\        packet: P,
+        \\        value: Item,
+        \\        count: Count,
+        \\        fn make(comptime U: type, x: U) (Input || Output)!Self {
+        \\            if (x == 0) return error.Empty;
+        \\            if (x == 1) return error.
+    ;
+    const tail =
+        \\;
+        \\            return .{ .packet = .{ .item = .{ .n = 3 } }, .value = .{ .n = x }, .count = 7 };
+        \\        }
+        \\    };
+        \\}
+        \\fn score(x: u8) usize {
+        \\    const b = Box(u8).make(u8, x) catch |e| switch (e) {
+        \\        error.Empty => return 20,
+        \\        error.Full => return 5,
+        \\    };
+        \\    return b.value.n + b.packet.item.n + b.count;
+        \\}
+        \\export fn start() usize { return score(0) + 2 * score(1) + score(2); }
+    ;
+    try tests.checkSource(&s, head ++ "Full" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Unknown" ++ tail, "start"));
+}
+
 test "file container method resolves a sibling merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();

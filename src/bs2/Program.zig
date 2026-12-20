@@ -6877,8 +6877,13 @@ pub const Factory = struct {
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
                 if (try f.memberRecord(arena, p, key, resolver)) |r| return .{ .record = r };
-                const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr));
-                const record = try resolver.generatedRecord(decl, call.inst, f, null);
+                const rhs = try p.result(expr);
+                const record = if (expr.len == 3 and rhs == expr[1].toRef() and p.tag(expr[1]) == .field_ptr_load)
+                    try resolver.projectedMemberRecord(f, rhs) orelse return error.UnsupportedSignature
+                else blk: {
+                    const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], rhs);
+                    break :blk try resolver.generatedRecord(decl, call.inst, f, null);
+                };
                 try f.members.put(arena, key, record);
                 return .{ .record = record };
             }

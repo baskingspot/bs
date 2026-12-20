@@ -21821,8 +21821,8 @@ pub const NamedParams = struct {
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return resolved.value;
         };
-        if (params.global_fields and (def.ref.toIndex() == null or def.reified_int != null)) {
-            try params.call.?.appendSlice(s.arena, reached.items);
+        if (def.ref.toIndex() == null or def.reified_int != null) {
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             if (def.reified_int) |int| {
                 if (int.bits() > 64) return error.UnsupportedSignature;
                 return .{ .scalar = .{ .integer = int } };
@@ -22398,15 +22398,7 @@ pub const NamedParams = struct {
                     if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
                 };
                 try p.checkDecl(decl);
-                const s = params.sema;
-                var walk: ScalarWalk = .specialization(params.file, outer);
-                const target = try s.nestedMember(params.file, result.toRef(), &walk, 0) orelse break :factory;
-                const child = &target.file.program;
-                const scope = try s.factoryScope(target.file, target.factory);
-                var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = scope, .call = params.call };
-                const record = try scope.factory.?.memberRecord(s.symbols, child, child.zir.nullTerminatedString(target.decl.name), &resolver) orelse
-                    try resolver.generatedResult(target.decl) orelse break :factory;
-                if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                const record = try params.projectedMemberRecord(outer, result.toRef()) orelse break :factory;
                 return .{ .record = record };
             };
             if (try params.generatedResult(decl)) |record| return .{ .record = record };
@@ -22463,6 +22455,19 @@ pub const NamedParams = struct {
             .record_type => |r| .{ .record = r.record },
             else => null,
         };
+    }
+
+    pub fn projectedMemberRecord(params: *NamedParams, outer: *const Program.Factory, ref: Inst.Ref) !?*const Program.Record {
+        const s = params.sema;
+        var walk: ScalarWalk = .specialization(params.file, outer);
+        const target = try s.nestedMember(params.file, ref, &walk, 0) orelse return null;
+        const child = &target.file.program;
+        const scope = try s.factoryScope(target.file, target.factory);
+        var resolver: NamedParams = .{ .sema = s, .file = target.file, .enclosing = scope, .call = params.call };
+        const record = try scope.factory.?.memberRecord(s.symbols, child, child.zir.nullTerminatedString(target.decl.name), &resolver) orelse
+            try resolver.generatedResult(target.decl) orelse return null;
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        return record;
     }
 
     fn generatedResult(params: *NamedParams, decl: Program.Decl) !?*const Program.Record {
