@@ -1395,7 +1395,7 @@ test "tuple field types preserve explicit error sets" {
     , "start", 42);
 }
 
-test "record field types preserve many and C pointer identity" {
+test "record field types preserve pointer identity for captured, many and C pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -1407,6 +1407,12 @@ test "record field types preserve many and C pointer identity" {
         \\    if (!comptime matches(struct { f: [*]u8 }, [*]u8)) return 1;
         \\    if (!comptime matches(struct { f: [*c]const u16 }, [*c]const u16)) return 2;
         \\    if (comptime matches(struct { f: [*]u8 }, [*]const u8)) return 3;
+        \\    const A = struct { x: f32 };
+        \\    const B = struct { x: f32 };
+        \\    const T = struct { f: *const A };
+        \\    if (!comptime matches(T, *const A)) return 4;
+        \\    if (comptime matches(T, *A)) return 5;
+        \\    if (comptime matches(T, *const B)) return 6;
         \\    return 42;
         \\}
     , "start", 42);

@@ -11373,6 +11373,17 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
         if (ptr.size != .one or ptr.flags.has_align) return null;
         mutable = ptr.flags.is_mutable;
         child = try p.typeOperand((try pointer.decode(&p.zir, ref)).?.elem);
+        if (child.toIndex()) |elem| if (Program.generic.captureSlot(p.zir, elem)) |slot| {
+            if (ptr.flags.is_volatile or ptr.flags.is_allowzero) return null;
+            const captures = namespace.captures(&p.zir, walk.owner() orelse return null);
+            if (slot >= captures.len) return null;
+            const capture = captures[slot].unwrap();
+            if (capture != .instruction) return null;
+            const target = namespace.containerIndex(&p.zir, capture.instruction.toRef()) orelse return null;
+            if (namespace.captures(&p.zir, target).len != 0) return null;
+            try s.visit(&.{});
+            return .{ .file = file, .index = target, .pointer_mutable = mutable };
+        };
         if (file == s.file and !ptr.flags.is_volatile and namespace.projection(&p.zir, child) != null) {
             if (try s.localContainer(child)) |owner| return .{ .file = file, .index = owner, .pointer_mutable = mutable };
         }
