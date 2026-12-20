@@ -700,10 +700,46 @@ const UnionType = struct {
         entry.value_ptr.* = payload;
     }
 
-    fn explicitTag(ty: *UnionType, e: *const Enum) !void {
+    fn explicitTag(ty: *UnionType, s: *Sema, e: *const Enum) !void {
         // Unnamed enum values don't add variants to the union.
-        try union_decl.checkTag(ty.fields.keys(), e.fields.keys());
+        if (union_decl.checkTag(&ty.fields, &e.fields)) |problem| {
+            if (ty.reified()) return error.TypeMismatch;
+            const p = &ty.file.program;
+            const node = p.zir.getUnionDecl(ty.owner).src_node;
+            const file = e.key.file;
+            const tag_node = file.program.zir.getEnumDecl(e.key.index).src_node;
+            const arena = s.evaluation.scratch;
+            switch (problem) {
+                .extra => |index| {
+                    const name = try s.containerName(file, e.key.index);
+                    s.report(ty.file, fieldNameSpan(&p.tree, node, index), .{ .lowering = try arena.print("no field named '{s}' in enum '{s}'", .{ ty.fields.keys()[index], name }) });
+                    try s.enumDeclarationNote(e, "enum declared here");
+                },
+                .missing => |index| {
+                    s.report(ty.file, p.tree.nodeToSpan(node), .{ .lowering = try arena.print("enum field '{s}' missing from union", .{e.fields.keys()[index]}) });
+                    try s.addNote(&s.diagnostic.?, file, fieldNameSpan(&file.program.tree, tag_node, index), "enum field here");
+                },
+                .order => |order| {
+                    const name = e.fields.keys()[order.tag];
+                    s.report(ty.file, p.tree.nodeToSpan(node), .{ .lowering = "union field order does not match tag enum field order" });
+                    try s.addNote(&s.diagnostic.?, ty.file, fieldNameSpan(&p.tree, node, order.field), try arena.print("union field '{s}' is index {d}", .{ name, order.field }));
+                    try s.addNote(&s.diagnostic.?, file, fieldNameSpan(&file.program.tree, tag_node, order.tag), try arena.print("enum field '{s}' is index {d}", .{ name, order.tag }));
+                },
+            }
+            return error.TypeMismatch;
+        }
         ty.tag = e;
+    }
+
+    fn fieldNameSpan(tree: *const Ast, node: Ast.Node.Index, index: usize) Ast.Span {
+        var buf: [2]Ast.Node.Index = undefined;
+        var n: usize = 0;
+        for (tree.fullContainerDecl(&buf, node).?.ast.members) |member| {
+            const field = tree.fullContainerField(member) orelse continue;
+            if (n == index) return tree.tokenToSpan(field.ast.main_token);
+            n += 1;
+        }
+        unreachable;
     }
 
     fn info(ty: *const UnionType) Program.UnionInfo {
@@ -18997,7 +19033,7 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     } else if (decl.tag == .explicit) {
         const tag = (try s.unionPayloadType(file, i, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
         if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
-        try ty.explicitTag(try s.fileEnum(file, tag, null));
+        try ty.explicitTag(s, try s.fileEnum(file, tag, null));
     }
     return .{ .union_type = ty };
 }
@@ -19122,7 +19158,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     if (tagged) {
         const tag = try Program.generic.castTarget(p.zir, args.arg_ty);
         if (tag.toIndex()) |idx| if (p.tag(idx) == .optional_payload_safe or p.tag(idx) == .decl_val) try s.bindLocal(tag);
-        try ty.explicitTag(try s.enumTarget(tag) orelse return error.UnsupportedUnionTag);
+        try ty.explicitTag(s, try s.enumTarget(tag) orelse return error.UnsupportedUnionTag);
     }
     if (layout == .@"packed") {
         var walk: ScalarWalk = .{};

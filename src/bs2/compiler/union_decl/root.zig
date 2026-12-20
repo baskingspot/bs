@@ -10,9 +10,29 @@ const Inst = Zir.Inst;
 
 /// Zig 0.17 requires the same names in the same order. Once checked,
 /// a payload index also indexes the enum's (possibly sparse) values.
-pub fn checkTag(fields: []const []const u8, tags: []const []const u8) !void {
-    if (fields.len != tags.len) return error.TypeMismatch;
-    for (fields, tags) |field, tag| if (!std.mem.eql(u8, field, tag)) return error.TypeMismatch;
+pub const Mismatch = union(enum) {
+    extra: usize,
+    missing: usize,
+    order: struct { field: usize, tag: usize },
+};
+
+const Fields = std.array_hash_map.String(Inst.Ref);
+const Tags = std.array_hash_map.String(i130);
+
+pub fn checkTag(fields: *const Fields, tags: *const Tags) ?Mismatch {
+    if (fields.count() == tags.count()) {
+        for (fields.keys(), tags.keys()) |field, tag| {
+            if (!std.mem.eql(u8, field, tag)) break;
+        } else return null;
+    }
+    // Zig diagnoses unknown names before omissions, and omissions before order.
+    for (fields.keys(), 0..) |name, i| if (!tags.contains(name)) return .{ .extra = i };
+    var order: ?Mismatch = null;
+    for (tags.keys(), 0..) |name, i| {
+        const j = fields.getIndex(name) orelse return .{ .missing = i };
+        if (i != j and order == null) order = .{ .order = .{ .field = j, .tag = i } };
+    }
+    return order;
 }
 
 /// Map the discriminant to a field. Sema checks whether that field needs
@@ -29,12 +49,23 @@ test "sparse signed tags select payloads by value, not index" {
 }
 
 test "a named tag covers the union in declaration order" {
-    const fields: []const []const u8 = &.{ "b", "a" };
-    try checkTag(fields, &.{ "b", "a" });
-    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "a", "b" }));
-    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "b", "c" }));
-    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{"b"}));
-    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "b", "a", "c" }));
+    const gpa = testing.allocator;
+    var fields: Fields = .empty;
+    defer fields.deinit(gpa);
+    var tags: Tags = .empty;
+    defer tags.deinit(gpa);
+    try fields.put(gpa, "b", .void_type);
+    try tags.put(gpa, "b", -7);
+    try testing.expectEqual(null, checkTag(&fields, &tags));
+    try tags.put(gpa, "a", 9);
+    fields.clearRetainingCapacity();
+    try fields.put(gpa, "a", .u8_type);
+    try fields.put(gpa, "b", .void_type);
+    try testing.expectEqualDeep(Mismatch{ .order = .{ .field = 1, .tag = 0 } }, checkTag(&fields, &tags).?);
+    try tags.put(gpa, "c", 10);
+    try testing.expectEqual(2, checkTag(&fields, &tags).?.missing);
+    try fields.put(gpa, "d", .void_type);
+    try testing.expectEqual(2, checkTag(&fields, &tags).?.extra);
 }
 
 pub const Declaration = struct {
