@@ -17736,9 +17736,22 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         }
     };
     if (bound.field) |name| if (bound.decl.type_body == null and bound.intInfoOperand() == null) {
-        try s.visit(walk.reached.items);
-        if (bound.isTypeId()) return s.enumValue(i, (try s.infoUnion()).tag.?, .{ .enum_literal = name });
-        return s.anonymousField(bound, name);
+        if (bound.isTypeId()) {
+            try s.visit(walk.reached.items);
+            return s.enumValue(i, (try s.infoUnion()).tag.?, .{ .enum_literal = name });
+        }
+        const owner = &bound.file.program;
+        const initializer = (try owner.result(bound.decl.value_body.?)).toIndex() orelse return error.UnsupportedExpression;
+        if (owner.tag(initializer) == .struct_init_anon) {
+            try s.visit(walk.reached.items);
+            return s.anonymousField(bound, name);
+        }
+        // In `const defaults = T{ ... }` the literal supplies the record type.
+        // Evaluate it in its declaring namespace before selecting the field.
+        var whole = bound;
+        whole.field = null;
+        const value = try s.recordConstant(whole, &walk) orelse return error.UnsupportedExpression;
+        return s.loadLocalMember(i, base, value, name);
     };
     if (bound.file.program.hasStorage(bound.decl)) {
         const binding = try s.globalData(target, s.next_order, bound, walk.reached);

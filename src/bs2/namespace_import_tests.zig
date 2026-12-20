@@ -424,6 +424,29 @@ test "reflect a constructor through a record type parameter" {
     , "start", 1);
 }
 
+test "a named record literal projects fields from another namespace constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    const first = Item{ .n = 7 };
+        \\    const second = Item{ .n = 35 };
+        \\};
+        \\const Catalog = struct {
+        \\    a: Item, b: Item,
+        \\    const defaults = Catalog{ .a = Item.first, .b = Item.second };
+        \\    fn difference() u8 { return read(View.defaults.a) - read(View.defaults.b); }
+        \\};
+        \\const View = struct {
+        \\    a: Item, b: Item,
+        \\    const defaults = View{ .a = Catalog.defaults.b, .b = Catalog.defaults.a };
+        \\};
+        \\fn read(x: Item) u8 { return x.n; }
+        \\export fn start() u8 { return Catalog.difference(); }
+    , "start", 28);
+}
+
 test "methods read record constants through imported type aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
