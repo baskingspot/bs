@@ -17773,15 +17773,16 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         const payload = try s.staticOptionalReceiver(target, bound, walk, 0) orelse return .null_value;
         return s.presentValue(payload);
     }
-    if (bound.field == null and bound.receiver == null and bound.file == s.file) {
+    if (bound.receiver == null and bound.file == s.file) {
         if (try s.unionSliceConstant(bound)) |value| {
             try s.visit(walk.reached.items);
+            if (bound.field) |name| return s.readVariant(i, value, name);
             return value;
         }
-        if (try PointerLayout.constantUnion(s, bound, &walk, 0)) |value| {
+        if (bound.field == null) if (try PointerLayout.constantUnion(s, bound, &walk, 0)) |value| {
             try s.visit(walk.reached.items);
             return value.local(s);
-        }
+        };
     }
     const projected = s.bindingProjection(bound, &walk, 0, false) catch |err| {
         if (err == error.UnsupportedExpression and s.diagnostic == null) try s.checkErrorBitwise(bound, &walk);

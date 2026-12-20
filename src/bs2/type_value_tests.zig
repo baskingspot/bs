@@ -9951,6 +9951,23 @@ test "tagged union constructs and projects only the active payload" {
     try testing.expectError(error.MissingMember, session.compile(prefix ++ "return v.other; }", "start"));
 }
 
+test "typed union member constant projects a slice of nested records" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\const Catalog = union(enum) {
+        \\    items: []const Item,
+        \\    other: []const Item,
+        \\    const Item = struct { id: u8 };
+        \\    const sample: Catalog = .{ .items = &[2]Catalog.Item{ .{ .id = 7 }, .{ .id = 31 } } };
+        \\};
+        \\fn second(items: []const Catalog.Item) u8 { return items[1].id; }
+        \\export fn start() u8 { return second(Catalog.sample.
+    ;
+    try tests.checkSource(&session, prefix ++ "items); }", "start", 31);
+    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "other); }", "start"));
+}
+
 test "constant union projections check every initializer and keep the selected variant" {
     var session = Session.init(gpa);
     defer session.deinit();
