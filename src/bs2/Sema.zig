@@ -22607,9 +22607,14 @@ pub const NamedParams = struct {
         const tagged = file.program.declaredVariants(arena, name, inst, Variants{ .sema = s, .file = file, .slice_element = true }) catch |err| blk: {
             // A recursive factory payload may expose only its storage. That
             // still determines the element stride and discriminant offset.
-            if (err != error.UnsupportedSignature or name.len == 0) return err;
+            if (err != error.UnsupportedSignature) return err;
+            const declared = if (name.len != 0) name else nested: {
+                var parts: [64][]const u8 = undefined;
+                const path = namespace.containerPath(&file.program.zir, inst, &parts) catch return err;
+                break :nested path.names[path.names.len - 1];
+            };
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            break :blk try params.taggedStorage(file, inst, name, &reached);
+            break :blk try params.taggedStorage(file, inst, declared, &reached);
         };
         try s.visit(&.{});
         return params.taggedElement(tagged);
@@ -25196,6 +25201,15 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     return .{ .union_type = try s.buildUnion(file, i) };
 }
 
+// A qualified tag can belong to another file. Check the declaration before
+// building its type, since the path could name this union.
+fn qualifiedTagEnum(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !*const Enum {
+    var fields: [names.max_fields][]const u8 = undefined;
+    const def = try s.typeDefinition(file, try names.read(&file.program.zir, ref, null, &fields), reached);
+    if (def.enum_name == null) return error.UnsupportedUnionTag;
+    return s.fileEnum(def.file, def.extended().?, def.enum_name);
+}
+
 fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
     const p = &file.program;
     const union_decl_info = p.zir.getUnionDecl(i);
@@ -25293,14 +25307,10 @@ fn buildUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*UnionType {
         const ref = try s.unionPayloadType(file, i, decl.tag.explicit);
         const tag = ref.toIndex();
         if (tag != null and p.tag(tag.?) == .field_ptr_load) {
-            // A qualified tag can belong to another file. Check the declaration
-            // before building its type, since the path could name this union.
-            var fields: [names.max_fields][]const u8 = undefined;
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            const def = try s.typeDefinition(file, try names.read(&p.zir, ref, null, &fields), &reached);
-            if (def.enum_name == null) return error.UnsupportedUnionTag;
+            const e = try s.qualifiedTagEnum(file, ref, &reached);
             try s.visit(reached.items);
-            try ty.explicitTag(s, try s.fileEnum(def.file, def.extended().?, def.enum_name));
+            try ty.explicitTag(s, e);
             return ty;
         }
         if (tag == null or p.tag(tag.?) != .extended or p.data(tag.?).extended.opcode != .enum_decl) {
@@ -56435,12 +56445,14 @@ const PointerLayout = struct {
         // use the same representation only when its values agree in order.
         const explicit = if (decl.tag == .explicit) blk: {
             const tag = (try s.unionPayloadType(file, owner, decl.tag.explicit)).toIndex() orelse return error.UnsupportedUnionTag;
-            if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
-            const tag_name = try fileContainerName(file, tag);
-            const e = try s.fileEnum(file, tag, tag_name);
+            const e = if (p.tag(tag) == .field_ptr_load) try s.qualifiedTagEnum(file, tag.toRef(), reached) else direct: {
+                if (p.tag(tag) != .extended or p.data(tag).extended.opcode != .enum_decl) return error.UnsupportedUnionTag;
+                const tag_name = try fileContainerName(file, tag);
+                try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, tag, tag_name));
+                break :direct try s.fileEnum(file, tag, tag_name);
+            };
             if (e.fields.count() != count) return error.TypeMismatch;
             if (e.tag.bits() > 8 or count < 2) return error.UnsupportedSignature;
-            try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, tag, tag_name));
             break :blk e;
         } else if (decl.tag == .inferred or decl.tag == .ordinary) null else return error.UnsupportedSignature;
         const arena = s.evaluation.symbols;

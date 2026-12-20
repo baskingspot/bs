@@ -336,6 +336,30 @@ test "a nested union alias resolves its qualified tag enum across edits" {
     try tests.checkSource(&s, head ++ "a = 3, b = 28" ++ tail, "start", 70);
 }
 
+test "generic slices of a nested union use the qualified enum's dense tag layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tail =
+        \\const Context = struct {
+        \\    const Ops = struct { const Op = union(Tags.Op) { a: u32, b: u32 }; };
+        \\};
+        \\fn view(comptime T: type, data: []T) []T { return data; }
+        \\export fn start() u32 {
+        \\    const Op = Context.Ops.Op;
+        \\    var buf: [2]Op = undefined;
+        \\    const items = view(Op, &buf);
+        \\    items[0] = .{ .a = 13 };
+        \\    items[1] = .{ .b = 29 };
+        \\    return items[0].a + items[1].b;
+        \\}
+    ;
+    const dense = "const Tags = struct { const Op = enum(u8) { a, b }; };";
+    try tests.checkSource(&s, dense ++ tail, "start", 42);
+    // A sparse discriminant cannot be stored as a variant index.
+    try testing.expectError(error.UnsupportedSignature, s.begin("const Tags = struct { const Op = enum(u8) { a = 1, b = 3 }; };" ++ tail, "start"));
+    try tests.checkSource(&s, dense ++ tail, "start", 42);
+}
+
 test "union scope keeps explicit tag in a payloadless method result" {
     var s = Session.init(gpa);
     defer s.deinit();
