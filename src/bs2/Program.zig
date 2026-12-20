@@ -492,7 +492,12 @@ fn namedRecord(p: *const Program, name: []const u8, value: Inst.Index) anyerror!
     const cache = p.local_records;
     if (cache.types.get(value)) |record| return record;
     try cache.types.put(cache.arena, value, null);
-    const record = try p.makeRecord(cache.arena, name, value, null, null);
+    // Indexing a name doesn't demand its layout. Leave an oversized record
+    // uncached as a concrete type so Sema can diagnose it at first use.
+    const record = p.makeRecord(cache.arena, name, value, null, null) catch |err| switch (err) {
+        error.Overflow => null,
+        else => return err,
+    };
     cache.types.getPtr(value).?.* = record;
     return record;
 }

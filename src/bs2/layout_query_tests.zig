@@ -184,6 +184,44 @@ test "sibling factory array dimensions use each call's captured integer" {
     try tests.checkSource(&s, head ++ "1" ++ tail, "start", 28);
 }
 
+test "layout diagnostics count tail padding and the Debug union tag before narrowing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "struct { word: u16, data: [4294967293]u8 }", "struct layout requires size 4294967296" },
+        .{ "union { word: u64, data: [2147483648]u16 }", "union layout requires size 4294967304" },
+    }) |case| {
+        const source = "const T = " ++ case[0] ++ ";\nexport fn start() usize { return @sizeOf(T); }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings(case[1] ++ ", this compiler implementation supports up to 4294967295", d.reason.lowering);
+        try testing.expectEqual(1, d.location.line);
+        try testing.expectEqual(11, d.location.column);
+    }
+    try tests.checkSource(&s,
+        \\const T = struct { data: [4294967295]u8 };
+        \\export fn start() usize { return @sizeOf(T); }
+    , "start", 4294967295);
+}
+
+test "layout diagnostics distinguish opaque storage from a pointer through an alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const O = opaque {}; const A = O;\n";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\const T = struct { child: A };
+        \\export fn start() u8 { var z: T = undefined; _ = &z; return 0; }
+    , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("cannot directly embed opaque type 'root.O' in struct", d.reason.lowering);
+    try testing.expectEqualStrings("opaque types have unknown size", d.notes[0].message);
+    try testing.expectEqualStrings("opaque declared here", d.notes[1].message);
+    try tests.checkSource(&s, head ++
+        \\const T = struct { child: *A };
+        \\export fn start() usize { return @sizeOf(T); }
+    , "start", 8);
+}
+
 test "reflection queries: reject non-container operands at the type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

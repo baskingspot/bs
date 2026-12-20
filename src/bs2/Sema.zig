@@ -2916,6 +2916,14 @@ fn compileError(s: *Sema, i: Inst.Index) anyerror {
     return error.ComptimeError;
 }
 
+fn checkBackingBody(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, body: ?[]const Inst.Index) !void {
+    const steps = body orelse return;
+    const last = steps[steps.len - 1];
+    if (file.program.tag(last) != .compile_error) return;
+    s.diagnostic = try compileErrorDiagnostic(file, baseline, last);
+    return error.ComptimeError;
+}
+
 fn checkConstantError(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
     const body = decl.value_body orelse return;
     const ref = file.program.result(body) catch return;
@@ -6703,6 +6711,24 @@ fn opaqueStorageFailure(s: *Sema, node: Ast.Node.Index, file: *const Files.File,
     return failure;
 }
 
+fn embeddedOpaque(s: *Sema, file: *const Files.File, span: Ast.Span, owner: Inst.Index, kind: []const u8) anyerror {
+    const name = try s.containerName(file, owner);
+    s.report(file, span, .{ .lowering = try s.evaluation.scratch.print("cannot directly embed opaque type '{s}' in {s}", .{ name, kind }) });
+    try s.addNote(&s.diagnostic.?, file, span, "opaque types have unknown size");
+    try s.containerNote(file, owner);
+    return error.TypeMismatch;
+}
+
+fn directFieldType(s: *Sema, file: *const Files.File, owner: Inst.Index, node: Ast.Node.Index, index: usize, ref: Inst.Ref) !?Inst.Ref {
+    const p = &file.program;
+    const child = LayoutQuery.directType(p, ref, .{ .owner = owner, .scope = .checked }) orelse return null;
+    if (namespace.containerIndex(&p.zir, child)) |next| if (p.data(next).extended.opcode == .opaque_decl) {
+        const kind = if (p.data(owner).extended.opcode == .struct_decl) "struct" else "union";
+        return s.embeddedOpaque(file, p.tree.nodeToSpan(fieldTypeNode(&p.tree, node, index)), next, kind);
+    };
+    return child;
+}
+
 // Only by-value fields demand storage. Leave cycles and computed types to layout.
 fn checkRuntimeFields(s: *Sema, ty: Inst.Ref, site: Ast.Node.Index) !void {
     const p = &s.file.program;
@@ -6737,7 +6763,7 @@ const RuntimeFields = struct {
                     const ref = p.result(body) catch continue;
                     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) try s.checkPointerChild(s.file, decl.fields_baseline_src_node, i);
                     if (op == .struct_decl and field.is_comptime) continue;
-                    const child = LayoutQuery.directType(p, ref, .{ .owner = owner, .scope = .checked }) orelse continue;
+                    const child = try s.directFieldType(s.file, owner, decl.src_node, field.idx, ref) orelse continue;
                     walk.path[depth] = .{ .owner = owner, .node = decl.src_node, .index = field.idx };
                     if (namespace.containerIndex(&p.zir, child)) |next| {
                         try walk.check(s, next, depth + 1);
@@ -12214,7 +12240,78 @@ const LayoutQuery = struct {
         return null;
     }
 
+    // Don't reenter a failed layout query or execute calls while diagnosing it.
+    fn fieldExtent(q: LayoutQuery, body: ?[]const Inst.Index, shapes: *Shapes) !struct { elem: Layout, count: u64 } {
+        const p = &q.file.program;
+        const steps = body orelse return .{ .elem = .{ .size = 0, .alignment = 1 }, .count = 1 };
+        for (steps) |step| switch (p.tag(step)) {
+            .call, .field_call, .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of, .decl_val, .decl_ref, .import => return error.UnsupportedExpression,
+            else => {},
+        };
+        var elem = try p.scalarBody(steps);
+        var count: u64 = 1;
+        if (elem.toIndex()) |idx| if (p.tag(idx) == .array_type or p.tag(idx) == .array_type_sentinel) {
+            const spec = try p.arrayType(elem);
+            count = try Program.Array.storageCount(try q.length(spec.len, 0), try q.sentinel(spec, 0));
+            elem = spec.elem_type;
+        };
+        if (elem.toIndex()) |idx| if (p.tag(idx) != .int_type) return error.UnsupportedExpression;
+        return .{ .elem = (try q.shape(elem, 0, shapes)).layout, .count = count };
+    }
+
+    // Layout stores u32 byte offsets. On failure keep array products wide
+    // until after the enclosing aggregate's tag and tail padding are known.
+    fn diagnoseExtent(q: LayoutQuery, ref: Inst.Ref, err: anyerror) !void {
+        if (q.sema.diagnostic != null or (err != error.Overflow and !LayoutLoop.candidate(err))) return;
+        const p = &q.file.program;
+        const ty = directType(p, ref, q.queryScope()) orelse return;
+        const owner = namespace.ownerIndex(&p.zir, ty) orelse return;
+        switch (p.data(owner).extended.opcode) {
+            inline .struct_decl, .union_decl => |op| {
+                const record = op == .struct_decl;
+                const decl = if (record) p.zir.getStructDecl(owner) else p.zir.getUnionDecl(owner);
+                if (decl.field_align_body_lens != null or decl.captures.len != 0) return;
+                if (record and decl.layout != .auto) return;
+                if (!record and decl.kind != .auto and decl.kind != .tagged_enum) return;
+                var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .checked } };
+                const fields_query: LayoutQuery = .{ .sema = q.sema, .file = q.file, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
+                var shapes: Shapes = .empty;
+                var payload: Layout.UnionPayload = .{};
+                var end: u128 = 0;
+                var fields = decl.iterateFields();
+                while (fields.next()) |field| {
+                    if (record and field.is_comptime) continue;
+                    const body: ?[]const Inst.Index = field.type_body;
+                    const operand = if (body) |steps| p.result(steps) catch return else Inst.Ref.void_type;
+                    if (!record and operand == .noreturn_type) continue;
+                    _ = try q.sema.directFieldType(q.file, owner, decl.src_node, field.idx, operand);
+                    const extent = fields_query.fieldExtent(body, &shapes) catch |failure| return if (failure == error.OutOfMemory) failure else {};
+                    payload.add(extent.elem, null);
+                    const size = @as(u128, extent.elem.size) * extent.count;
+                    // Natural auto fields are ordered by descending alignment.
+                    end = if (record) end + size else @max(end, size);
+                }
+                var alignment = payload.extent.alignment;
+                if (!record) {
+                    const target = backend.target(q.sema.files.abi, q.sema.files.cpu);
+                    if (try payload.tagLayout(&target, true, decl.field_names.len, null)) |tag| {
+                        end += tag.size;
+                        alignment = @max(alignment, tag.alignment);
+                    }
+                }
+                const size = std.mem.alignForward(u128, end, alignment);
+                const limit = std.math.maxInt(u32);
+                if (size <= limit) return;
+                const message = try q.sema.evaluation.scratch.print("{s} layout requires size {d}, this compiler implementation supports up to {d}", .{ if (record) "struct" else "union", size, limit });
+                q.sema.report(q.file, p.tree.nodeToSpan(decl.src_node), .{ .lowering = message });
+                return error.TypeMismatch;
+            },
+            else => unreachable,
+        }
+    }
+
     fn diagnoseFields(q: LayoutQuery, ref: Inst.Ref, err: anyerror) !void {
+        try q.diagnoseExtent(ref, err);
         if (q.sema.diagnostic != null or !LayoutLoop.candidate(err)) return;
         const p = &q.file.program;
         const ty = directType(p, ref, q.queryScope()) orelse return;
@@ -16027,6 +16124,8 @@ fn checkUndefinedContainer(s: *Sema, i: Inst.Index, ty: Inst.Ref) !void {
 }
 
 fn discardedLayoutFailure(s: *Sema, ty: Inst.Ref, err: anyerror) anyerror {
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    try query.diagnoseExtent(ty, err);
     if (s.caller.enclosing != null or s.diagnostic != null or s.reason != null or !LayoutLoop.candidate(err)) return err;
     const name = s.file.program.declName(ty) catch return err;
     s.diagnostic = try LayoutLoop.diagnose(s.evaluation.symbols, s.file, name);
@@ -16755,6 +16854,8 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         return .{ .undef_error = binding.error_set };
     }
     if (source == null and binding == .function_type) return .{ .undef_function = binding.function_type };
+    if (binding == .nominal_type and binding.nominal_type.isOpaque())
+        return s.opaqueStorageFailure(p.data(i).pl_node.src_node.toAbsolute(s.baseline), binding.nominal_type.file, binding.nominal_type.index, "cannot cast to opaque type");
     if (source == null and binding == .function_pointer_type) return .{ .undef_callback = binding.function_pointer_type };
     if (source == null and binding == .enum_type and !binding.enum_type.nonexhaustive and binding.enum_type.fields.count() == 0) {
         const name = try s.switchEnumName(binding.enum_type);
@@ -22045,7 +22146,9 @@ fn enumBacking(s: *Sema, file: *const Files.File, node: Ast.Node.Index, t: Progr
 fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, supplied_name: ?[]const u8) !*const Enum {
     const p = &file.program;
     if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedEnum;
-    const captures = p.zir.getEnumDecl(i).captures;
+    const decl_info = p.zir.getEnumDecl(i);
+    try s.checkBackingBody(file, decl_info.arg_baseline_src_node, decl_info.tag_type_body);
+    const captures = decl_info.captures;
     const capture: ?Int = if (captures.len == 0) null else blk: {
         if (file != s.file) return error.UnsupportedEnum;
         // *E and E.tag capture the same declaration by value and by reference.
@@ -22259,11 +22362,7 @@ fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref
                     if (!reified) return error.UnsupportedUnionType;
                     const node = p.zir.extraData(Inst.ReifyUnion, p.data(owner).extended.operand).data.node;
                     const span = enum_decl.fieldSpan(&p.tree, node, 0, .value);
-                    const name = try s.containerName(file, i);
-                    s.report(file, span, .{ .lowering = try s.evaluation.scratch.print("cannot directly embed opaque type '{s}' in union", .{name}) });
-                    try s.addNote(&s.diagnostic.?, file, span, "opaque types have unknown size");
-                    try s.containerNote(file, i);
-                    return error.TypeMismatch;
+                    return s.embeddedOpaque(file, span, i, "union");
                 },
                 else => error.UnsupportedUnionType,
             },
@@ -22667,6 +22766,7 @@ fn checkUnionLayout(s: *Sema, file: *const Files.File, decl: frontend.Zir.Unwrap
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
     const union_decl_info = p.zir.getUnionDecl(i);
+    try s.checkBackingBody(file, union_decl_info.arg_baseline_src_node, union_decl_info.arg_type_body);
     try s.checkUnionLayout(file, union_decl_info);
     try s.checkFieldAlignments(file, union_decl_info);
     if (union_decl_info.kind == .@"extern") try s.validateExternFields(file, i);
@@ -24434,6 +24534,7 @@ fn enumDeclarationNode(ty: *const Enum) ?Ast.Node.Index {
     return switch (p.data(i).extended.opcode) {
         .enum_decl => p.zir.getEnumDecl(i).src_node,
         .reify_enum => p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data.node,
+        .union_decl => p.zir.getUnionDecl(i).src_node,
         else => null,
     };
 }
@@ -26580,6 +26681,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     switch (p.tag(i)) {
         .field_ptr => {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            _ = try s.tagField(ref);
             if (s.sliceField(ref)) |address| return .{ .slice_address = address };
             if (s.localProjection(ref)) |proj| if (TupleStorage.get(proj.obj)) |t| {
                 return (try t.project(s, try TupleStorage.member(proj.obj, proj.name))).value();
@@ -32871,7 +32973,9 @@ fn opaqueTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?struct { ty: Program.Resu
         const nominal = try s.nominalLocal(child) orelse return null;
         const ty = nominal.nominal_type;
         if (!ty.isOpaque()) return null;
-        break :blk &ty.file.program.zir.instructions.items(.data)[@backingInt(ty.index)];
+        var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
+        const elem = try params.incompleteType(.init(s.files.by_path.getIndex(ty.file.path).?, ty.index, null));
+        break :blk elem.incomplete;
     };
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const one = (try query.singlePointer(i.toRef(), depth)).?;
@@ -40542,6 +40646,7 @@ fn packedBacking(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scalar
     const node = if (overlay) p.zir.getUnionDecl(i).src_node else p.zir.getStructDecl(i).src_node;
     var buf: [2]Ast.Node.Index = undefined;
     const arg = p.tree.fullContainerDecl(&buf, node).?.ast.arg.unwrap().?;
+    try s.checkBackingBody(file, arg, body);
     const operand = try p.result(body);
     const name = if (aggregate.unpackable(&p.zir, operand) == null) blk: {
         const ref = try s.selectedTypeOperand(file, try p.scalarResult(body, operand), walk, depth, arg);
@@ -73119,6 +73224,11 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             return result;
         };
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
+        if (try s.tagField(call.data.obj_ptr)) |tag| if (p.data(tag.key.index).extended.opcode == .union_decl) {
+            try s.missingMethod(i, member, try s.switchEnumName(tag));
+            if (s.diagnostic != null) try s.enumDeclarationNote(tag, "enum declared here");
+            return error.MissingMember;
+        };
         if (s.locals.get(referenceBase(p, call.data.obj_ptr))) |value| if (value == .fallible) {
             try s.missingMethod(i, member, try s.errorUnionName(value.fallible));
             if (s.memberNode(i)) |site| if (s.diagnostic) |*diag| try s.addNote(diag, s.file, p.tree.nodeToSpan(site), "consider using 'try', 'catch', or 'if'");
@@ -80616,6 +80726,32 @@ fn capturedSlicePointer(scope: Program.Enclosing, decl: Program.Decl) !?Local {
         if (child == null or !child.?.sameType(capture.record_slice.ty.record)) return error.TypeMismatch;
     }
     return .{ .record_many = capture.record_slice };
+}
+
+// U.field is a value of the generated tag enum, not an instance of U.
+fn tagField(s: *Sema, ref: Inst.Ref) !?*const Enum {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .field_ptr) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (p.tag(field.lhs.toIndex() orelse return null) != .decl_ref) return null;
+    const owner = try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, field.lhs) orelse return null;
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    switch (p.data(owner).extended.opcode) {
+        .enum_decl => {
+            const decl = p.zir.getEnumDecl(owner);
+            for (decl.field_names) |item| if (std.mem.eql(u8, name, p.zir.nullTerminatedString(item)))
+                return try s.fileEnum(s.file, owner, try p.declName(field.lhs));
+        },
+        .union_decl => {
+            const decl = p.zir.getUnionDecl(owner);
+            if (decl.kind != .tagged_enum and decl.kind != .tagged_enum_explicit) return null;
+            for (decl.field_names) |item| if (std.mem.eql(u8, name, p.zir.nullTerminatedString(item)))
+                return (try s.namedUnion(s.file, owner)).tag;
+        },
+        else => {},
+    }
+    return null;
 }
 
 fn missingMethod(s: *Sema, i: Inst.Index, name: []const u8, container: []const u8) !void {

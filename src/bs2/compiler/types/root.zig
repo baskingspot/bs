@@ -253,10 +253,14 @@ pub const Layout = struct {
         }
 
         pub fn finish(payload: UnionPayload, target: *const std.Target, auto: bool, declared: usize, backing: ?Int) !Union {
-            if (!auto or payload.inhabited < 2) return unionStorage(payload.extent, null);
+            return unionStorage(payload.extent, try payload.tagLayout(target, auto, declared, backing));
+        }
+
+        pub fn tagLayout(payload: UnionPayload, target: *const std.Target, auto: bool, declared: usize, backing: ?Int) !?Layout {
+            if (!auto or payload.inhabited < 2) return null;
             // Discriminants retain their original numbers across noreturn arms.
             const tag = backing orelse try Int.init(.unsigned, std.math.log2_int_ceil(usize, declared));
-            return unionStorage(payload.extent, .{ .size = tag.abiSize(target), .alignment = tag.abiAlignment(target) });
+            return .{ .size = tag.abiSize(target), .alignment = tag.abiAlignment(target) };
         }
     };
 
