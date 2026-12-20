@@ -29,6 +29,22 @@ test "namespace array length uses a caught call in arithmetic" {
     , "start", 4);
 }
 
+test "comptime record array from calls feeds an inline loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { index: usize, weight: usize };
+        \\fn entry(i: usize, w: usize) Entry { return Entry{ .index = i, .weight = w }; }
+        \\export fn start() usize {
+        \\    const rows = comptime [_]Entry{ entry(1, 3), .{ .index = 0, .weight = 2 } };
+        \\    const values = [_]usize{ 6, 10 };
+        \\    var sum: usize = 0;
+        \\    inline for (rows) |row| sum += values[row.index] * row.weight;
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
 test "comptime scalar arithmetic evaluates a labeled block operand" {
     var s = Session.init(gpa);
     defer s.deinit();

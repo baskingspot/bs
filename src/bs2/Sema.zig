@@ -3600,7 +3600,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, request: Comptime
         if (block_value != null and value == .union_slot) break :blk .{ .union_slot = value.union_slot };
         if (value == .int_vector or value == .float_vector or value == .bool_lanes)
             break :blk .{ .inline_vector = value };
-        if ((initializer or block_value != null or (in_value and p.tag(root) == .array_init)) and value == .sequence) {
+        if ((initializer or block_value != null or p.tag(root) == .array_init) and value == .sequence) {
             const seq = value.sequence;
             if (block_value != null and seq.array_ptr and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
                 var view = Program.Result.Single.scalar(seq.elem.scalar, .read_only);

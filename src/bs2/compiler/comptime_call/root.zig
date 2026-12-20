@@ -195,7 +195,7 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     };
 }
 
-/// Scalar operands and shuffle masks form one expression tree. Reject statement effects
+/// Scalar operands, array literals and shuffle masks form one expression tree. Reject statement effects
 /// that walking the result alone would leave unevaluated.
 pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
@@ -233,7 +233,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .switch_block_err_union => {},
+        .switch_block_err_union, .array_init => {},
         .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
         .shl, .shr, .shl_sat, .shl_exact, .shr_exact => {},
         .int, .int_big, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
@@ -246,22 +246,21 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != root.toRef() or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
-    // Scalar roots were checked above. A shuffle mask still needs its root checked.
-    const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
-    try checkOperands(zir, operands, if (mask) .mask else if (tags[@backingInt(root)] == .builtin_call) .builtin_call else .scalar);
+    const array = mask or tags[@backingInt(root)] == .array_init;
+    const operands = if (array) body[0 .. body.len - 1] else body[0 .. body.len - 2];
+    try checkOperands(zir, operands, if (array) .array else if (tags[@backingInt(root)] == .builtin_call) .builtin_call else .scalar);
     return root;
 }
 
-fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { mask, builtin_call, scalar }) error{UnsupportedBody}!void {
+fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { array, builtin_call, scalar }) error{UnsupportedBody}!void {
     const tags = zir.instructions.items(.tag);
     for (operands) |i| switch (tags[@backingInt(i)]) {
-        .validate_struct_init_result_ty => if (kind != .builtin_call) return error.UnsupportedBody,
         .typeof_builtin, .type_info => if (kind != .scalar) return error.UnsupportedBody,
         .typeof, .elem_type, .elem_ptr_node, .elem_ptr_load, .int_from_ptr, .ptr_from_int, .ptr_type, .optional_type => {},
         .validate_struct_init_ty, .struct_init_empty, .struct_init_field_type, .struct_init => {},
-        .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
+        .validate_struct_init_result_ty, .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
         .vector_type, .splat_op_result_ty, .splat, .int_cast, .load, .block => if (kind == .builtin_call) return error.UnsupportedBody,
-        .array_type, .array_cat, .bit_not => if (kind != .mask) return error.UnsupportedBody,
+        .array_type, .array_cat, .bit_not => if (kind != .array) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
