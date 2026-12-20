@@ -15,6 +15,7 @@ pub const Value = struct {
         runtime,
         undef,
         integer: i130,
+        number_text: []const u8,
         boolean: bool,
         type_name: []const u8,
         string: []const u8,
@@ -43,7 +44,7 @@ pub const Value = struct {
                 .undef => try w.writeAll("undefined"),
                 .integer => |n| try w.print("{d}", .{n}),
                 .boolean => |b| try w.print("{}", .{b}),
-                .type_name => |name| try w.writeAll(name),
+                .type_name, .number_text => |text| try w.writeAll(text),
                 .string => |bytes| try w.print("\"{f}\"", .{std.zig.fmtString(bytes)}),
                 .slice => |v| try w.print("\"{f}\"[0..{d}]", .{ std.zig.fmtString(v.base), v.len }),
                 .tag => |name| try w.print(".{s}", .{name}),
@@ -123,7 +124,9 @@ pub const Logs = struct {
     pub fn finish(logs: Logs, arena: Allocator) !?Diagnostic {
         const units = logs.units.items;
         if (units.len == 0) return null;
-        // Stable ties preserve analysis order for instances at one site.
+        // Zig processes the first queued unit, then pops pending work
+        // from the back. A stable source sort exposes this only at ties.
+        std.mem.reverse(Unit, units[1..]);
         std.mem.sort(Unit, units, {}, Unit.before);
         var d = units[0].first.?;
         var text: std.ArrayList(u8) = .empty;
@@ -170,4 +173,20 @@ test "source order between units, execution order within each unit" {
     try std.testing.expectEqual(1, d.notes.len);
     try std.testing.expectEqualStrings("also here (2 times)", d.notes[0].message);
     try std.testing.expectEqualStrings("y", d.notes[0].file.?);
+}
+
+test "instances sharing a log site follow Zig's work queue" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var logs: Logs = .{};
+    const x = Diagnostic.at("x", .{ .line = 2, .column = 1 }, .comptime_error);
+    const y = Diagnostic.at("a", .{ .line = 1, .column = 1 }, .comptime_error);
+    for ([_]Diagnostic{ x, y, x, y, x }, [_][]const u8{ "a", "b", "c", "d", "e" }) |site, line| {
+        var unit: Unit = .{};
+        try unit.record(a, site, line);
+        try logs.collect(a, unit);
+    }
+    const d = (try logs.finish(a)).?;
+    try std.testing.expectEqualStrings("d\nb\na\ne\nc\n", d.compile_log);
 }

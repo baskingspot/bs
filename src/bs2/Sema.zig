@@ -18,6 +18,7 @@ const bit_cast = @import("bit_cast");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
 const LogValue = @import("compile_log").Value;
+const undefined_math = @import("undefined_math");
 const comptime_call = @import("comptime_call");
 const ArgumentCount = @import("diagnostic").ArgumentCount;
 const Diagnostic = @import("diagnostic").Diagnostic;
@@ -5871,8 +5872,26 @@ fn anonymousVariable(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
     try p.checkDecl(decl);
     const ty = try s.capturedParameter(owner, decl.type_body orelse return null) orelse return null;
     if (ty != .type_value) return null;
-    const value = try s.capturedParameter(owner, decl.value_body orelse return null) orelse return null;
+    const body = decl.value_body orelse return null;
+    const value = try s.capturedParameter(owner, body) orelse blk: {
+        const ref = p.scalarBody(body) catch return null;
+        if (p.integer(ref)) |n| break :blk Local{ .integer = .{ .literal = n } } else |_| {}
+        break :blk Local{ .float_literal = floatMagnitude(p, ref.toIndex() orelse return null) catch return null };
+    };
     if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    const target = ty.type_value;
+    if (value == .float_literal or (value == .integer and value.integer == .literal)) {
+        if (target.extendedFloat() or target.wordPair() != null) return try s.runtimeWidePayload(target, value);
+        if (target.indirectInt()) |int| {
+            const ptr = try s.wordPointer(.{ .integer = int }, value);
+            return indirectLocal(target, try s.add(.{ .width = .qword, .kind = .{ .copy = ptr } }));
+        }
+        if (concreteFloat(target)) return .{ .float = try s.runtimeValue(try s.coerceFloat(value, Program.floatWidth(target.ref).?)) };
+        if (value == .integer) {
+            const int = try target.integer();
+            return .{ .integer = .typed(int, try s.runtimeValue(try s.coerce(value.integer, int))) };
+        }
+    }
     if (value == .vector_arg and ty.type_value == .vector and std.meta.eql(ty.type_value.vector, value.vector_arg.ty)) {
         if (value.vector_arg.ty.indirect()) return .{ .indirect_vector = try s.runtimeVector(value) };
         const lanes = try s.argumentLanes(value.vector_arg);
@@ -15918,9 +15937,11 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
     };
     if (namespace.ownerIndex(zir, ref)) |owner| {
         const decls = zir.typeDecls(owner);
-        for (decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
+        for (decls) |member| {
+            const decl = zir.getDeclaration(member);
+            if (decl.linkage != .@"export" and decl.kind != .@"comptime") continue;
             return s.registerLocal(.{ .name = "", .owner = owner, .decls = decls, .captures = namespace.captures(zir, owner) });
-        };
+        }
         return;
     }
     // Taking a generic function's address at comptime needs its prototype,
@@ -16138,6 +16159,7 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
 fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
     const p = &s.file.program;
     if (ref.toIndex()) |i| {
+        if (try s.partialVectorLog(i)) |value| return value.format(w);
         const bytes = switch (p.tag(i)) {
             .str => p.data(i).str.get(p.zir),
             .type_name => try s.typeNameBytes(p.data(i).un_node.operand, 1),
@@ -16145,7 +16167,166 @@ fn logArgument(s: *Sema, w: *Io.Writer, ref: Inst.Ref) anyerror!void {
         };
         if (bytes) |str| return (LogValue{ .ty = try s.arena.print("*const [{d}:0]u8", .{str.len}), .payload = .{ .string = str } }).format(w);
     }
-    return (try s.logValue(try s.bindingValue(ref, 0), 0)).format(w);
+    var value = try s.logValue(try s.bindingValue(ref, 0), 0);
+    if (value.payload == .undef) if (ref.toIndex()) |i| if (p.tag(i) == .xor) {
+        const bin = p.storeOperands(i);
+        for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |operand| {
+            const local = s.locals.get(operand) orelse continue;
+            if (s.runtimeInteger(local) == null) continue;
+            if (local == .packed_words and s.values.items[local.packed_words.ptr].kind == .data) continue;
+            value.payload = .runtime;
+        }
+    };
+    return value.format(w);
+}
+
+// A runtime element makes the whole operand runtime. Otherwise preserve
+// undefined lanes before lowering replaces them with Debug fill bytes.
+const PartialVector = struct {
+    ty: Program.Vector,
+    lanes: []const ?Number,
+    state: undefined_math.State,
+    has_undef: bool,
+
+    fn read(s: *Sema, ref: Inst.Ref) !?PartialVector {
+        const p = &s.file.program;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .array_init) return null;
+        const literal = try aggregate.arrayInit(&p.zir, i);
+        const v = try s.literalVector(literal.ty) orelse return null;
+        if (v.len != literal.operands.len or v.len == 0 or v.len > max_vector_lanes) return null;
+        const child = v.lane.child();
+        const lanes = try s.arena.alloc(?Number, v.len);
+        var state: undefined_math.State = .undef;
+        var has_undef = false;
+        for (literal.operands, lanes) |operand, *lane| {
+            lane.* = null;
+            if (operand == .undef) {
+                has_undef = true;
+                continue;
+            }
+            // Only inspect literals and bound operands. Expressions with effects
+            // must run once through normal inference.
+            const local = s.locals.get(operand) orelse {
+                const ty = concreteInt(child) catch return null;
+                const n: Number = .{ .small = p.integer(operand) catch return null };
+                if (!n.fits(ty)) return null;
+                lane.* = n;
+                if (state != .runtime) state = .known;
+                continue;
+            };
+            if (local == .undef) {
+                if (!std.meta.eql(local.undef, child)) return null;
+                has_undef = true;
+                continue;
+            }
+            if (concreteFloat(child)) {
+                const t = local.extendedType() orelse if (local == .float) floatRef(s.values.items[local.float].width) else return null;
+                if (t != child.ref) return null;
+                if (local == .extended_pair) {
+                    if (s.knownWide(local.extended_pair.bits)) |bits| lane.* = .{ .small = bits };
+                } else if (local == .extended_float) {
+                    lane.* = .{ .small = local.extended_float.bits() };
+                } else if (s.values.items[local.float].kind == .constant) lane.* = .{ .small = s.values.items[local.float].kind.constant };
+            } else {
+                const ty = concreteInt(child) catch return null;
+                const actual = switch (local) {
+                    .integer, .wide, .wide_int, .spill => typedInteger(local),
+                    .packed_words => multiwordType(local),
+                    else => return null,
+                };
+                if (actual != ty) return null;
+                if (local == .packed_words) {
+                    const ptr = s.values.items[local.packed_words.ptr].kind;
+                    if (ptr == .data) {
+                        const data = s.bindings.items[ptr.data].dependency.kind;
+                        if (data == .string and data.string == .literal and data.string.literal.len * 8 >= ty.bits())
+                            lane.* = try Number.fromSlot(s.arena, data.string.literal, ty);
+                    }
+                } else lane.* = s.comptimeInteger(local) catch null;
+            }
+            if (state != .runtime) state = if (lane.* == null) .runtime else .known;
+        }
+        return .{ .ty = v, .lanes = lanes, .state = state, .has_undef = has_undef };
+    }
+};
+
+fn partialVectorLog(s: *Sema, inst: Inst.Index) !?LogValue {
+    const p = &s.file.program;
+    const i = if (p.tag(inst) == .as_node) blk: {
+        const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
+        const inner = cast.operand.toIndex() orelse return null;
+        if (p.tag(inner) != .truncate or p.storeOperands(inner).lhs != cast.dest_type) return null;
+        break :blk inner;
+    } else inst;
+    const tag = p.tag(i);
+    const unary = switch (tag) {
+        .bit_reverse, .byte_swap, .bit_not, .negate, .truncate => true,
+        .add, .sub, .mul => false,
+        else => if (undefined_math.integerBinary(tag)) false else return null,
+    };
+    const lhs = if (!unary) p.storeOperands(i).lhs else if (tag == .truncate) p.storeOperands(i).rhs else p.data(i).un_node.operand;
+    const a = try PartialVector.read(s, lhs) orelse return null;
+    const b = if (unary) a else try PartialVector.read(s, p.storeOperands(i).rhs) orelse return null;
+    if (!a.has_undef and !b.has_undef) return null;
+    if (!std.meta.eql(a.ty, b.ty)) return null;
+    const child = a.ty.lane.child();
+    var dest = a.ty;
+    if (concreteFloat(child)) {
+        if (!s.floatPropagatesUndefined(tag)) return null;
+    } else {
+        const ty = concreteInt(child) catch return null;
+        if (ty.bits() == 0 or (tag == .byte_swap and ty.bits() % 8 != 0) or (tag == .shl_sat and ty.signedness() == .signed)) return null;
+        if (tag == .negate or (!unary and !undefined_math.integerBinary(tag))) return null;
+        if (tag == .truncate) {
+            dest = try s.literalVector(p.storeOperands(i).lhs) orelse return null;
+            const to = concreteInt(dest.lane.child()) catch return null;
+            if (dest.len != a.ty.len or to.bits() == 0 or to.bits() > ty.bits() or to.signedness() != ty.signedness()) return null;
+        }
+    }
+    const name = try s.typeSpelling(.{ .vector = dest });
+    if (tag == .bit_and or tag == .bit_or) {
+        if (a.state != .undef or b.state != .undef) return null;
+    }
+    switch (undefined_math.result(tag, a.state, b.state)) {
+        .undef => return .{ .ty = name, .payload = .undef },
+        .runtime => return .{ .ty = name, .payload = .runtime },
+        .known => {},
+    }
+    const items = try s.arena.alloc(LogValue.Payload, dest.len);
+    for (a.lanes, b.lanes, items) |l, r, *item| {
+        item.* = .undef;
+        const x = l orelse continue;
+        const y = r orelse continue;
+        if (concreteFloat(child)) {
+            const n = if (child.extendedFloat()) blk: {
+                const left = Program.ExtendedFloat.fromBits(child.ref, x.small);
+                if (tag == .negate) break :blk -left.widen();
+                break :blk (try foldExtended(try floatArithmetic(tag), left, .fromBits(child.ref, y.small))).widen();
+            } else blk: {
+                const width = Program.floatWidth(child.ref).?;
+                if (tag == .negate) break :blk -ir.floatValue(width, @intCast(x.small));
+                break :blk ir.floatValue(width, try (try floatArithmetic(tag)).foldBits(width, @intCast(x.small), @intCast(y.small)));
+            };
+            item.* = .{ .number_text = try s.arena.print("{d}", .{n}) };
+        } else {
+            const ty = try concreteInt(child);
+            const n = switch (tag) {
+                .bit_reverse => try x.reverse(s.arena, ty, .bit_reverse),
+                .byte_swap => try x.reverse(s.arena, ty, .byte_swap),
+                .bit_not => try s.numberBitwise(tag, x, try s.bitMask(ty)),
+                .xor => try s.numberBitwise(tag, x, y),
+                .truncate => try x.truncated(s.arena, try concreteInt(dest.lane.child())),
+                .shl_sat => try s.foldShift(tag, x, ty, try s.comptimeShiftAmount(y, ty.bits())),
+                else => try s.foldIntegerLane(tag, ty, x, y),
+            };
+            item.* = switch (n) {
+                .small => |v| .{ .integer = v },
+                .spill => |v| .{ .number_text = try v.value.toStringAlloc(s.arena, 10, .lower) },
+            };
+        }
+    }
+    return .{ .ty = name, .payload = .aggregate(items) };
 }
 
 fn logValue(s: *Sema, value: Local, depth: u32) anyerror!LogValue {
@@ -16267,11 +16448,7 @@ fn undefinedType(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Program.TypeValu
 }
 
 fn floatPropagatesUndefined(s: *const Sema, tag: Inst.Tag) bool {
-    return switch (tag) {
-        .add, .sub, .mul => true,
-        .div, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => s.float_mode == .strict,
-        else => false,
-    };
+    return undefined_math.float(tag, s.float_mode == .strict);
 }
 
 fn concreteInt(ty: Program.TypeValue) !Int {
@@ -16355,7 +16532,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const peer = try s.bindingValue(if (left == null) bin.lhs else bin.rhs, depth + 1);
             if (peer == .undefined_value) return .{ .undef = ty };
             if (peer == .float) break :blk Program.TypeValue{ .ref = floatRef(s.values.items[peer.float].width) };
-            if (peer == .extended_float) break :blk Program.TypeValue{ .ref = peer.extended_float.ref() };
+            if (peer.extendedType()) |t| break :blk Program.TypeValue{ .ref = t };
             _ = try floatLiteral(peer);
             return .{ .undef = ty };
         };
@@ -16363,7 +16540,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         if (ty.extendedFloat() or other.extendedFloat()) return .{ .undef = .{ .ref = extendedPeer(ty.ref, other.ref) } };
         return .{ .undef = .{ .ref = floatRef(widerFloat(Program.floatWidth(ty.ref).?, Program.floatWidth(other.ref).?)) } };
     }
-    if (tag == .addwrap or tag == .subwrap or tag == .mulwrap or tag == .add_sat or tag == .sub_sat or tag == .mul_sat or tag == .xor or tag == .shl_sat or tag == .bit_and or tag == .bit_or) {
+    if (undefined_math.integerBinary(tag)) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const left = try s.undefinedType(bin.lhs, depth + 1);
         const right = try s.undefinedType(bin.rhs, depth + 1);
@@ -16476,6 +16653,10 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         }
         // The slice length comes from the array type, not the undefined address.
         if (from.undef == .array_pointer and from.undef.array_pointer.ty.len == 0) return null;
+        if (from.undef == .pointer and concreteFloat(target)) {
+            s.reason = .{ .lowering = try s.evaluation.scratch.print("expected type '{s}', found '{s}'", .{ try s.typeSpelling(target), try s.typeSpelling(from.undef) }) };
+            return error.TypeMismatch;
+        }
         try checkUndefinedCast(try from.undef.scalar(), try target.scalar());
     } else _ = target.scalar() catch return null;
     return .{ .undef = target };
@@ -28742,28 +28923,30 @@ fn foldVectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, 
     }
     if (a.ty.lane != .layout_int or b.ty.lane != .layout_int) return error.UnsupportedVectorValue;
     const ty = try a.ty.lane.layout_int.peer(b.ty.lane.layout_int);
-    for (lanes, a.lanes, b.lanes) |*lane, x, y| {
-        const n = switch (tag) {
-            .add, .addwrap, .add_sat => try x.arithmetic(s.arena, .add, y),
-            .sub, .subwrap, .sub_sat => try x.arithmetic(s.arena, .sub, y),
-            .mul, .mulwrap, .mul_sat => try x.arithmetic(s.arena, .mul, y),
-            .div, .div_trunc, .div_ceil, .div_floor, .div_exact, .mod_rem, .mod, .rem => literalNumber(try s.multiwordMath(tag, null, numberLocal(x), numberLocal(y))).?,
-            else => return error.UnsupportedVectorValue,
-        };
-        lane.* = if (n.fits(ty)) n else switch (tag) {
-            .addwrap, .subwrap, .mulwrap => try n.truncated(s.arena, ty),
-            .add_sat, .sub_sat, .mul_sat => blk: {
-                const negative = n.order(.{ .small = 0 }) == .lt;
-                const signed = ty.signedness() == .signed;
-                if (negative and !signed) break :blk .{ .small = 0 };
-                const one: Number = .{ .small = 1 };
-                const bound = try one.shiftLeft(s.arena, ty.bits() - @as(u16, @intFromBool(signed)));
-                break :blk if (negative) try bound.negate(s.arena) else try bound.arithmetic(s.arena, .sub, one);
-            },
-            else => return error.Overflow,
-        };
-    }
+    for (lanes, a.lanes, b.lanes) |*lane, x, y| lane.* = try s.foldIntegerLane(tag, ty, x, y);
     return .{ .vector_arg = .{ .ty = .{ .len = a.ty.len, .lane = .{ .layout_int = ty } }, .lanes = lanes } };
+}
+
+fn foldIntegerLane(s: *Sema, tag: Inst.Tag, ty: Int, x: Number, y: Number) !Number {
+    const n = switch (tag) {
+        .add, .addwrap, .add_sat => try x.arithmetic(s.arena, .add, y),
+        .sub, .subwrap, .sub_sat => try x.arithmetic(s.arena, .sub, y),
+        .mul, .mulwrap, .mul_sat => try x.arithmetic(s.arena, .mul, y),
+        .div, .div_trunc, .div_ceil, .div_floor, .div_exact, .mod_rem, .mod, .rem => literalNumber(try s.multiwordMath(tag, null, numberLocal(x), numberLocal(y))).?,
+        else => return error.UnsupportedVectorValue,
+    };
+    return if (n.fits(ty)) n else switch (tag) {
+        .addwrap, .subwrap, .mulwrap => try n.truncated(s.arena, ty),
+        .add_sat, .sub_sat, .mul_sat => blk: {
+            const negative = n.order(.{ .small = 0 }) == .lt;
+            const signed = ty.signedness() == .signed;
+            if (negative and !signed) break :blk .{ .small = 0 };
+            const one: Number = .{ .small = 1 };
+            const bound = try one.shiftLeft(s.arena, ty.bits() - @as(u16, @intFromBool(signed)));
+            break :blk if (negative) try bound.negate(s.arena) else try bound.arithmetic(s.arena, .sub, one);
+        },
+        else => return error.Overflow,
+    };
 }
 
 fn vectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.IntVector, b: Program.IntVector) !Local {
@@ -28909,14 +29092,15 @@ fn vectorLiteral(s: *Sema, v: Program.Vector, operands: []const Inst.Ref, depth:
         for (operands, 0..) |operand, j| try s.pointerLaneOperand(out, j, operand, depth);
         return .{ .indirect_vector = out };
     }
-    if (v.lane.child().extendedFloat()) {
+    if (v.lane.child().extendedFloat() or v.lane.child().indirectInt() != null) {
         const stride = indirectStride(v.lane.child());
-        const ptr = try s.stackSpace(.{ .size = @intCast(v.len * stride), .alignment = 16 });
+        const out: IndirectVector = .{ .ty = v, .ptr = try s.stackSpace(.{ .size = try IndirectVector.sizeOf(v), .alignment = 16 }) };
         for (operands, 0..) |operand, i| {
-            const value = try s.infer(operand, depth + 1, null);
-            try s.storeExtended(try s.fieldPtr(ptr, @intCast(i * stride)), v.lane.ref, value);
+            if (operand == .undef) {
+                try s.poison(try out.lanePtr(s, i), try s.coerce(.{ .literal = stride }, usize_type));
+            } else try out.write(s, i, try s.infer(operand, depth + 1, null));
         }
-        return .{ .indirect_vector = .{ .ty = v, .ptr = ptr } };
+        return .{ .indirect_vector = out };
     }
     if (v.lane.child().wordPair()) |ty| {
         const lanes = try s.arena.alloc(Wide, v.len);
@@ -82587,12 +82771,26 @@ fn shiftOperandType(s: *Sema, ref: Inst.Ref, value: Local) !Program.TypeValue {
     return try s.projectionOperand(ref, value) orelse error.TypeMismatch;
 }
 
+fn undefinedElement(s: *const Sema, ref: Inst.Ref) bool {
+    if (ref == .undef) return true;
+    const value = s.locals.get(ref) orelse return false;
+    return value == .undef or value == .undef_integer;
+}
+
 // Inspect the initializer, never the Debug fill pattern: 0xaa is also
 // a legitimate integer. Zig visits lanes first, then left before right.
 fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst.Ref, rhs: Inst.Ref) !void {
     const p = &s.file.program;
     var first: ?struct { lane: usize, side: usize } = null;
     for ([_]Inst.Ref{ lhs, rhs }, 0..) |ref, side| {
+        if (s.locals.get(ref)) |value| if (value == .undef) {
+            const ty = value.undef;
+            if (concreteFloat(ty)) {
+                if (s.floatPropagatesUndefined(tag)) continue;
+            } else if ((concreteInt(ty) catch continue).bits() == 0) continue;
+            const args = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
+            return s.undefinedUse(s.file, p.tree.nodeToSpan(args[side]));
+        };
         const i = ref.toIndex() orelse continue;
         const literal = switch (p.tag(i)) {
             .array_init => try aggregate.arrayInit(&p.zir, i),
@@ -82605,7 +82803,9 @@ fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst
             },
             else => continue,
         };
-        const lane = std.mem.findScalar(Inst.Ref, literal.operands, .undef) orelse continue;
+        const lane = for (literal.operands, 0..) |operand, n| {
+            if (s.undefinedElement(operand)) break n;
+        } else continue;
         if (first != null and first.?.lane <= lane) continue;
         const v = try s.literalVector(literal.ty) orelse continue;
         if (v.len != literal.operands.len) continue;
@@ -82613,6 +82813,18 @@ fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst
         if (concreteFloat(child)) {
             if (s.floatPropagatesUndefined(tag)) continue;
         } else if ((concreteInt(child) catch continue).bits() == 0) continue;
+        // With a runtime peer Zig rejects a wholly undefined vector
+        // before it starts evaluating individual lanes.
+        const peer = if (side == 0) rhs else lhs;
+        const source = if (peer.toIndex()) |idx| if (p.tag(idx) == .truncate) p.storeOperands(idx).rhs else peer else peer;
+        if (lane == 0 and mutableGlobal(p, source)) {
+            for (literal.operands) |operand| {
+                if (!s.undefinedElement(operand)) break;
+            } else {
+                const args = arithmeticOperands(p.tree, node.toAbsolute(s.baseline)) orelse return error.Uninitialized;
+                return s.undefinedUse(s.file, p.tree.nodeToSpan(args[side]));
+            }
+        }
         first = .{ .lane = lane, .side = side };
     }
     const failure = first orelse return;

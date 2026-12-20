@@ -387,6 +387,43 @@ test "undefined consumers blame the call, tag operand or explicit discriminant" 
     , "start", 10);
 }
 
+test "typed undefined slices do not coerce to floats" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const x: []u8 = undefined; const y: f32 = ";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "x; _ = y; return 7; }", "start"));
+    try testing.expectEqual(head.len + 1, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("expected type 'f32', found '[]u8'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "undefined; _ = x; _ = y; return 7; }", "start", 7);
+}
+
+test "partial vector logs fold defined lanes at their declared width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("tmp.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(
+        \\export fn entry() void {
+        \\    const V = @Vector(2, u8);
+        \\    const u: u8 = undefined;
+        \\    const x: u8 = 250;
+        \\    const y: u8 = 11;
+        \\    @compileLog(V{x,u} +% V{y,x}, V{u,x} +| V{y,y}, V{x,u} -% V{y,y});
+        \\}
+    ));
+    try testing.expectEqualStrings("@as(@Vector(2, u8), .{ 5, undefined }), @as(@Vector(2, u8), .{ undefined, 255 }), @as(@Vector(2, u8), .{ 239, undefined })\n", s.diagnostic.?.compile_log);
+}
+
+test "a runtime count observes the whole undefined vector before individual lanes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "var b: @Vector(2,u9) = undefined; comptime { const x: @Vector(2,u500) = .{ ";
+    const tail = ", undefined }; _ = x << b; } export fn start() u8 { return 7; }";
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "undefined" ++ tail, "start"));
+    try testing.expectEqual(0, s.diagnostic.?.notes.len);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "1" ++ tail, "start"));
+    try testing.expectEqualStrings("when computing vector element at index '1'", s.diagnostic.?.notes[0].message);
+}
+
 test "undefined shift operands and checked arithmetic identify the first offending operand" {
     var s = Session.init(gpa);
     defer s.deinit();
