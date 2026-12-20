@@ -59,6 +59,7 @@ pub const Result = union(enum) {
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
+    field_types: []const Program.TupleField,
     aggregate: Aggregate,
     array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
     records: Program.Array,

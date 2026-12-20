@@ -13143,6 +13143,32 @@ test "ordinary reflected field names support runtime indexing" {
     , "start", 'n');
 }
 
+test "reflected field type slices retain declaration order across comptime calls" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    const head =
+        \\fn types(comptime T: type) []const type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |s| s.field_types,
+        \\        .@"union" => |u| u.field_types,
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct { a: u16, b: bool };
+        \\    const U = union { a: u8, b: void };
+        \\    const a = comptime types(S);
+        \\    const b = comptime types(U);
+        \\    if (a.len != 2 or a[0] != u16 or a[1] != bool) return 1;
+        \\    if (b.len != 2 or b[0] != u8 or b[1] != void) return 2;
+    ;
+    try tests.checkSource(&session, head ++ "return 42; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(
+        \\fn types(comptime T: type) []const type { return @typeInfo(T).@"struct".field_attrs; }
+        \\export fn start() usize { return types(struct { x: u8 }).len; }
+    , "start"));
+}
+
 test "comptime field names select reordered and repeated heterogeneous arguments" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

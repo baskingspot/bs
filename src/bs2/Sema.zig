@@ -2380,7 +2380,7 @@ vector_result: ?Program.Vector = null,
 return_aggregate: ?Inst.Ref = null,
 optional_literal_result: bool,
 widened_result: bool,
-field_names_result: bool,
+reflected_list_result: bool,
 folded_return: ?*?Inst.Ref = null,
 folded_record_owner: ?Inst.Index = null,
 value_block: ?Inst.Index = null,
@@ -2619,7 +2619,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .trace_scope = .{},
         .optional_literal_result = false,
         .widened_result = false,
-        .field_names_result = false,
+        .reflected_list_result = false,
         .value_base = 0,
         .pointer_initializer = .none,
         .return_ptr = null,
@@ -3335,6 +3335,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                 .optional_int => |n| .{ .optional_int = n },
                 .type_value => |ty| .{ .type_value = ty },
                 .reflected_pointer => |ptr| .{ .reflected_pointer = ptr },
+                .field_types => |fields| .{ .field_types = try parent.arena.dupe(TupleField, fields) },
                 // Only the names escape the evaluator, not the temporary layout.
                 .field_names => |fields| blk: {
                     if (fields == .tuple) break :blk .{ .field_names = .{ .tuple = .{ .count = fields.len() } } };
@@ -12701,7 +12702,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .field_types, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -16526,6 +16527,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     if (value.result == .reflected_pointer) return .{ .reflected_pointer = value.result.reflected_pointer };
     if (value.result == .aggregate) return .{ .aggregate = value.result.aggregate };
     if (value.result == .field_names) return .{ .field_names = value.result.field_names };
+    if (value.result == .field_types) return .{ .field_types = value.result.field_types };
     if (value.result == .vector) return .{ .vector = value.result.vector };
     if (value.result == .optional_int) return .{ .optional_int = value.result.optional_int };
     if (value.result == .string) {
@@ -16866,6 +16868,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
     }
     if (value == .field_names) return .{ .field_names = value.field_names };
+    if (value == .field_types) return .{ .tuple_fields = .{ .fields = value.field_types, .attrs = false } };
     if (value == .frozen_slice) return .{ .sequence = value.frozen_slice };
     if (value == .union_slot) return .{ .union_slot = value.union_slot };
     if (value == .packed_value) return .{ .packed_value = value.packed_value };
@@ -26723,7 +26726,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     else => {},
                 };
             }
-            if (s.field_names_result) {
+            if (s.reflected_list_result) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.infer(cast.operand, depth + 1, null);
             }
             // A returned label joins the successful payloads before the
@@ -65491,6 +65494,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (result == .union_slot) return .{ .union_slot = result.union_slot };
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
+    if (result == .field_types) return .{ .tuple_fields = .{ .fields = result.field_types, .attrs = false } };
     if (result == .frozen_slice) return .{ .sequence = result.frozen_slice };
     if (result == .frozen_enums) return .{ .frozen_enums = result.frozen_enums };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
@@ -66922,6 +66926,7 @@ const CallResult = union(enum) {
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
+    field_types: []const TupleField,
     frozen_slice: Sequence,
     frozen_enums: @FieldType(Local, "frozen_enums"),
     enum_value: EnumValue,
@@ -73503,6 +73508,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             if (!ordinary and slots == 0) break :result .extended_float;
         }
         if (returns_names) break :result .field_names;
+        if (g.result == .slice and g.result.slice.elem == .type_type and !g.result.slice.writable and g.result.slice.sentinel == null and g.result.slice.aligned == null) break :result .field_types;
         if (s.type_result and g.result == .slice and !g.result.slice.writable and g.result.slice.sentinel == null and g.result.slice.aligned == null) {
             if (g.result.slice.parameter) |n| if (instance[n] == .inline_enum) {
                 sig.result = .{ .slice = .{ .elem = .{ .enumeration = instance[n].inline_enum }, .passing = .slice } };
@@ -74777,7 +74783,7 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     // Folded results never retain references to the child's scratch IR.
     child.optional_literal_result = kind == .optional_literal;
     child.widened_result = kind == .widened_bytes;
-    child.field_names_result = kind == .field_names;
+    child.reflected_list_result = kind == .field_names or kind == .field_types;
     if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
     const depth = child.evaluation.depth;
     if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
@@ -74970,6 +74976,22 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
         const value = try child.infer(operand, 0, null);
         if (value != .field_names) return error.TypeMismatch;
         break :blk .{ .field_names = value.field_names };
+    } else if (kind == .field_types) blk: {
+        const list = ReflectedList.from(try child.infer(operand, 0, null)) orelse return error.TypeMismatch;
+        switch (list) {
+            inline .record_fields, .union_fields, .reified_fields, .tuple_fields => |fields| if (fields.attrs) return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        }
+        const fields = try s.arena.alloc(TupleField, list.len());
+        for (fields, 0..) |*field, index| {
+            const value = try list.at(child, index);
+            if (value != .type_value) return error.UnsupportedExpression;
+            switch (value.type_value) {
+                .ref, .small, .layout_int, .vector => field.* = .{ .ty = value.type_value },
+                else => return error.UnsupportedExpression,
+            }
+        }
+        break :blk .{ .field_types = fields };
     } else if (kind == .vector or kind == .inline_vector) blk: {
         const vector = child.vector_result.?;
         const value = try child.infer(operand, 0, null);
