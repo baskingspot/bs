@@ -55061,7 +55061,7 @@ fn callOutput(s: *Sema, slot: ir.Ref) ?struct { binding: *Binding, slot: u8 } {
         if (binding.try_split == null) {
             var writer = false;
             for (sig.passing, 0..) |passing, i| {
-                if (!sig.runtime(i) or passing == .value) continue;
+                if (!sig.runtime(i) or passing == .value or passing == .array_value) continue;
                 if (writer or passing != .writable) return null;
                 writer = true;
             }

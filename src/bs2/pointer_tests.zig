@@ -18501,6 +18501,27 @@ test "a scalar output needs a store on every ordinary return across edits" {
     try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
 }
 
+test "a by-value array input still requires a definite word output across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn put(out: *u64, values: [4]u64) void { const n = values[2]; ";
+    const tail =
+        \\}
+        \\fn check(values: [4]u64) bool {
+        \\    var word: @TypeOf(values[0]) = undefined;
+        \\    put(&word, values);
+        \\    return word == 42;
+        \\}
+        \\export fn start() u8 { return @intFromBool(check(.{ 1, 2, 42, 4 })); }
+    ;
+    try tests.checkSource(&s, head ++ "out.* = n;" ++ tail, "start", 1);
+    inline for (.{ "_ = out; _ = n;", "if (n != 0) out.* = n;" }) |body| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+        try testing.expectEqual(5, s.diagnostic.?.location.line);
+    }
+    try tests.checkSource(&s, head ++ "out.* = n + 1;" ++ tail, "start", 0);
+}
+
 test "try defines a scalar output only on success and only with a definite store" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
