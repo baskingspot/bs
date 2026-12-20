@@ -6883,6 +6883,42 @@ test "generic reflection on a local declaration follows edits" {
     try tests.checkSource(&session, prefix ++ "pub const read: u8 = 3;" ++ suffix, "start", 7);
 }
 
+test "recursive reflection follows anonymous fields, arrays and union self pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn recursive(T: type, seen: []const type) bool {
+        \\    for (seen) |V| if (V == T) return true;
+        \\    const next = seen ++ .{T};
+        \\    return switch (@typeInfo(T)) {
+        \\        .pointer => |p| recursive(p.child, next),
+        \\        .optional => |o| recursive(o.child, next),
+        \\        .array => |a| recursive(a.child, next),
+        \\        .@"union" => |u| inline for (u.field_types) |F| {
+        \\            if (recursive(F, next)) break true;
+        \\        } else false,
+        \\        .@"struct" => |s| for (s.field_types) |F| {
+        \\            if (recursive(F, next)) break true;
+        \\        } else false,
+        \\        else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime recursive(struct { a: *struct { x: ?u8 } }, &.{})) return 1;
+        \\    if (!comptime recursive(struct { a: [3]*@This() }, &.{})) return 2;
+        \\    if (!comptime recursive(struct { a: union { a: i32, b: *@This() } }, &.{})) return 3;
+        \\    return if (comptime recursive(struct { a: struct {
+        \\        const A = @This();
+        \\        b: struct { c: *struct { a: ?A } },
+        \\    } }, &.{})) 42 else 0;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\fn count(T: type) usize { return @typeInfo(T).@"struct".field_types.len; }
+        \\export fn start() usize { return count(struct { a: struct { b: @This() } }); }
+    , "start"));
+}
+
 test "recursive reflection preserves optionals through pointers and the declaring self type" {
     var session = Session.init(gpa);
     defer session.deinit();

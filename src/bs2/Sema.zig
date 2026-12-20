@@ -44424,6 +44424,7 @@ fn typeList(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         value.* = try s.infer(operand, depth + 1, null);
         switch (value.*) {
             .type_value, .reflected_pointer, .indirect_type, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            .inline_array_type => |a| if (a.len == null) return error.RuntimeArgument,
             else => return error.TypeMismatch,
         }
     }
@@ -70592,6 +70593,7 @@ const InlineArrayType = struct {
     fn same(ty: InlineArrayType, other: Local) !bool {
         if (ty.len == null or (other == .inline_array_type and other.inline_array_type.len == null)) return error.RuntimeArgument;
         if (other == .inline_array_type) return std.meta.eql(ty.attrs, other.inline_array_type.attrs) and ty.len == other.inline_array_type.len and ty.matches(other.inline_array_type.elem);
+        if (other == .record_type) return false;
         if (ty.elem != .record or other != .type_value or other.type_value != .record_array) {
             _ = try typeId(other);
             return false;
@@ -72276,7 +72278,27 @@ fn localRecordArgument(s: *Sema, scope: Program.Enclosing) !Program.Argument {
     const record = if (scope.factory != null)
         try s.factoryLayout(&scope)
     else
-        try s.bodyRecord(scope.owner) orelse return error.UnsupportedSignature;
+        try s.bodyRecord(scope.owner) orelse {
+            // Validate embedded containers separately. Reflection needs their
+            // declarations, not a runtime representation of the outer record.
+            const p = &s.file.program;
+            const decl = p.zir.getStructDecl(scope.owner);
+            if (decl.name_strategy != .anon or decl.layout != .auto or decl.captures.len != 0 or
+                decl.field_default_body_lens != null or decl.field_align_body_lens != null) return error.UnsupportedSignature;
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            var shapes: LayoutQuery.Shapes = .empty;
+            var fields = decl.iterateFields();
+            while (fields.next()) |field| {
+                const child = field.type_body[0];
+                if (field.type_body.len != 2 or try p.result(field.type_body) != child.toRef() or p.tag(child) != .extended) return error.UnsupportedSignature;
+                switch (p.data(child).extended.opcode) {
+                    .struct_decl => _ = try s.bodyRecord(child) orelse return error.UnsupportedSignature,
+                    .union_decl => _ = try query.unionShape(child, 0, &shapes, null),
+                    else => return error.UnsupportedSignature,
+                }
+            }
+            return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = scope.owner } } };
+        };
     return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
 }
 
@@ -72441,6 +72463,37 @@ pub fn errorSetType(s: *Sema, child: Inst.Ref) !?error_sets.Set {
 fn optionalAggregateType(s: *Sema, child: Inst.Ref) !?Local {
     if (try s.contextRecordType(child) orelse try s.tryImportRecord(child)) |r| return .{ .optional_record_type = r };
     if (child.toIndex()) |idx| if (s.file.program.tag(idx) == .array_type) return .{ .optional_array_type = child };
+    return null;
+}
+
+// AstGen reserves each struct before its fields. Follow only direct field
+// edges, consuming one nested capture slot at each enclosing declaration.
+fn capturedFieldSelf(p: *const Program, owner: Inst.Index, slot: u16) !?Inst.Index {
+    var child = owner;
+    var capture = namespace.captures(&p.zir, child)[slot].unwrap();
+    if (capture != .nested and capture != .decl_val) return null;
+    var cursor = @backingInt(owner);
+    while (cursor != 0) {
+        cursor -= 1;
+        const parent: Inst.Index = @fromBackingInt(cursor);
+        if (namespace.structIndex(&p.zir, parent.toRef()) == null) continue;
+        const decl = p.zir.getStructDecl(parent);
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            if (std.mem.findScalar(Inst.Index, field.type_body, child) != null) break;
+        } else continue;
+        switch (capture) {
+            .nested => |next| {
+                child = parent;
+                capture = decl.captures[next].unwrap();
+            },
+            .decl_val => |name| {
+                const member = try names.findMember(&p.zir, .checked, decl.decls, p.zir.nullTerminatedString(name)) orelse return null;
+                return if (try p.isThisAlias(member)) parent else null;
+            },
+            else => return null,
+        }
+    }
     return null;
 }
 
@@ -87585,6 +87638,8 @@ fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
     };
     const query: LayoutQuery = .{ .sema = s, .file = src.file, .scalar = .{ .walk = &walk, .baseline = baseline } };
     if (try query.singlePointer(ref, 0)) |one| {
+        if (src.origin == .declared and !one.allow_zero and !one.is_volatile and names.isThis(zir, one.child))
+            return .{ .nominal_type = .{ .file = src.file, .index = src.origin.declared, .pointer_mutable = one.writable, .alignment = one.alignment } };
         const ptr = try query.singleReflection(one, 0);
         try s.visit(walk.reached.items);
         return pointerTypeValue(ptr);
@@ -87832,6 +87887,8 @@ const RecordAttributes = struct {
         const p = &a.owner.file.program;
         if (a.record) |record| if (a.factory == null) {
             const ty = record.fields[a.index].ty;
+            if (ty == .array and ty.array.elem == .record_address)
+                return .{ .inline_array_type = .{ .elem = ty.array.elem, .len = ty.array.len } };
             const inst = a.field().type_body[0];
             if (ty == .record and ty.record.inst == inst and namespace.structIndex(&p.zir, inst.toRef()) != null and p.zir.getStructDecl(inst).captures.len != 0)
                 return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };
@@ -87845,6 +87902,12 @@ const RecordAttributes = struct {
             return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = record } } };
         };
         if (try optionalSchema(a.owner.file, a.owner.inst, ref)) |schema| return .{ .type_value = schema };
+        if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+            if (p.data(i).un_node.operand.toIndex()) |child| if (Program.generic.captureSlot(p.zir, child)) |slot| {
+                if (try capturedFieldSelf(p, a.owner.inst, slot)) |target|
+                    return .{ .type_value = .{ .optional_schema = .{ .file = a.owner.file, .owner = null, .child = target.toRef() } } };
+            };
+        };
         if (a.factory == null) if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) {
             const ptr = p.data(i).ptr_type;
             const elem = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
@@ -88639,6 +88702,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 .vector => |v| .{ .type_value = .{ .vector = v } },
                 .packed_record => |r| .{ .nominal_type = .{ .file = r.decl.file, .index = r.decl.inst } },
                 .record => |r| .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } } },
+                .record_address => |r| .{ .nominal_type = .{ .file = s.files.by_path.get(r.file).?, .index = r.inst, .pointer_mutable = true } },
                 .union_storage => |u| try s.taggedTypeBinding(s.files.by_path.get(u.tagged.?.file).?, u.tagged.?.inst),
                 .optional_record_address => |r| .{ .indirect_type = .{ .elem = .{ .record = r }, .layer = .optional, .writable = true } },
                 .row => |r| .{ .type_value = .{ .array = .{ .ty = r.leaf, .sentinel = r.sentinel } } },
