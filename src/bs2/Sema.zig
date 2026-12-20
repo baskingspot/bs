@@ -12068,10 +12068,10 @@ const LayoutQuery = struct {
                 }
                 if (namespace.structIndex(&p.zir, ref) != null or names.isThis(&p.zir, ref)) return q.sema.recordElement(ref);
             }
-            const local = if (q.scalar == null and q.file == q.sema.file) q.sema.locals.getPtr(ref) else null;
-            if (local) |binding| if (recordIdentity(binding.*)) |record| return .{ .record = record };
-            if (local) |binding| if (binding.* == .union_type) return q.sema.unionSliceElement(binding.union_type);
-            if (local) |binding| if (binding.* == .enum_type) {
+            const local = if (q.scalar == null and q.file == q.sema.file) try q.sema.findLocal(ref) else null;
+            if (local) |binding| if (recordIdentity(binding)) |record| return .{ .record = record };
+            if (local) |binding| if (binding == .union_type) return q.sema.unionSliceElement(binding.union_type);
+            if (local) |binding| if (binding == .enum_type) {
                 _ = try binding.enum_type.runtimeTag();
                 return .{ .enumeration = binding.enum_type };
             };

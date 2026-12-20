@@ -132,6 +132,23 @@ test "nested error union uses the enclosing specialization's array length" {
     , "start", 50);
 }
 
+test "inline tuple supplies the element type of a comptime block array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u16 {
+        \\    var sum: u16 = 0;
+        \\    inline for (.{ u8, u16 }) |T| {
+        \\        const cases = comptime blk: {
+        \\            break :blk [_]T{ 1, @bitSizeOf(T) };
+        \\        };
+        \\        for (cases) |value| sum += value;
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 26);
+}
+
 test "inline tuple follows reexported struct namespaces" {
     var s = Session.init(gpa);
     defer s.deinit();
