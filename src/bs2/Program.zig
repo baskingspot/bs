@@ -4147,6 +4147,7 @@ pub const Result = union(enum) {
     never,
     error_void: ?ErrorSet,
     error_never: ?ErrorSet,
+    error_comptime: struct { payload: Inst.Ref, errors: ?ErrorSet },
     error_scalar: ErrorScalar,
     optional_union: ErrorScalar,
     bare_error: ?ErrorSet,
@@ -4335,6 +4336,7 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
+        if (r == .error_comptime) return true;
         if (r == .error_array) return r.error_array.wrapper != .optional_union;
         return r == .error_scalar or r == .error_wide or r == .error_vector or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
@@ -4387,6 +4389,7 @@ pub const Result = union(enum) {
 
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
+            .error_comptime => |ty| ty.errors,
             .error_scalar, .optional_union => |ty| ty.errors,
             .error_wide => |ty| ty.errors,
             .error_vector => |ty| ty.errors,
@@ -4484,7 +4487,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .optional_wide, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_comptime, .optional_wide, .error_wide, .error_single, .error_optional_single, .error_slice => .byte,
             .error_tagged => |t| if (t.optional) .qword else .byte,
             .error_vector => |v| if (v.optional) .qword else .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
@@ -8467,11 +8470,17 @@ pub const Signature = struct {
         blk: {
             break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
-        if (spec.wrapper == .fallible) if (sig.constantFloatType(p, spec.result)) |ref| {
-            if (ref == .comptime_float_type or spec.optional_payload) return error.UnsupportedSignature;
-            sig.result = .{ .error_wide = .{ .payload = .{ .extended = ref }, .errors = set } };
-            return;
-        };
+        if (spec.wrapper == .fallible) {
+            const number: ?Inst.Ref = if (sig.comptimeInt(spec.result)) .comptime_int_type else sig.constantFloatType(p, spec.result);
+            if (number) |ref| {
+                if (spec.optional_payload) return error.UnsupportedSignature;
+                sig.result = if (ref == .comptime_int_type or ref == .comptime_float_type)
+                    .{ .error_comptime = .{ .payload = ref, .errors = set } }
+                else
+                    .{ .error_wide = .{ .payload = .{ .extended = ref }, .errors = set } };
+                return;
+            }
+        }
         if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .fallible and resolver.packed_result != null) {
             if (spec.optional_payload) return error.UnsupportedSignature;
             sig.result = try resolver.falliblePackedResult(set);

@@ -56622,6 +56622,7 @@ fn wrappedAggregate(ty: Program.Result) bool {
 }
 
 fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
+    if (call.ty == .error_comptime) return s.bindConst(ref, (call.folded_payload orelse return error.ReachedUnreachable).*);
     if (call.ty == .error_void) return s.bindConst(ref, .void_value);
     if (wrappedAggregate(call.ty)) {
         var inner = call;
@@ -63468,7 +63469,7 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
         break :blk paths.inst;
     } else last;
     if (s.folded_return) |dest| {
-        if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
+        if (p.tag(inst) != .ret_node and !(result == .error_comptime and p.tag(inst) == .ret_err_value)) return error.UnsupportedBody;
         dest.* = inst.toRef();
         return;
     }
@@ -66541,6 +66542,7 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
 fn finishInferredCall(s: *Sema, call: *Emitted, codes: *ErrorNames) !void {
     const set = call.ty.errors() orelse Program.ErrorSet{ .members = codes.names.keys(), .owners = &.{} };
     switch (call.ty) {
+        .error_comptime => |*r| r.errors = set,
         .error_void => call.ty.error_void = set,
         .error_scalar => |*r| r.errors = set,
         .error_wide => |*r| r.errors = set,
@@ -69254,7 +69256,7 @@ fn callLocal(s: *Sema, i: Inst.Index, context: CallContext, result: CallResult) 
     if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_array or call.ty == .error_vector or call.ty == .error_wide or call.ty == .error_tagged) return .{ .fallible = call };
     if (call.ty == .error_slice and call.ty.errors() != null) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain) return .{ .fallible = call };
-    if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
+    if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never or call.ty == .error_comptime) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .optional_wide) {
         const ty = call.ty.optional_wide;
@@ -70695,6 +70697,7 @@ const Dispatch = union(enum) {
 
 const Emitted = struct {
     ty: Program.Result,
+    folded_payload: ?*const Local = null,
     optional_type_result: bool = false,
     value: ir.Ref,
     dispatch: Dispatch = .none,
@@ -76283,6 +76286,7 @@ const ArgumentBinding = struct {
         }
         if (value == .fallible) {
             const call = value.fallible;
+            if (call.ty == .error_comptime) return named.inlineLocal(index, value);
             // A full-width scalar also needs its result slot on the success edge.
             const indirect_scalar = (call.ty == .error_scalar or call.ty == .error_wide) and call.result_ptr != null;
             // An open set needs its identity beside the status, just as at a branch join.
@@ -77913,6 +77917,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;
             }
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
+        if (kind == .emitted and sig.result == .error_comptime) {
+            kind = if (sig.result.error_comptime.payload == .comptime_int_type) .literal else .float_literal;
+        }
     };
     if (view) |v| {
         if (kind != .emitted or computed != null) return error.UnsupportedSignature;
@@ -78041,7 +78048,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     const expands_function = kind == .function and spec.?.result == .prototype and
         (decl.enclosing != null or callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type);
     if (kind != .emitted) {
-        if (inline_result) sig.result = .plain_void;
+        if (inline_result and !fallible) sig.result = .plain_void;
         if (kind == .descriptor_symbol) {
             if (slots != 0) return error.UnsupportedSignature;
             try decl.instantiate(s.symbols, instance);
@@ -78205,10 +78212,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 if (!inline_tags.isSet(slot)) input.* = try s.runtimeValue(input.*);
             }
         }
-        const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
+        const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or (kind == .literal and fallible) or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
         // Expanded calls have no binding for checkPropagation to inspect.
         // Check inferred exits against the destination during expansion.
         if (expansion.?.inferred_error_set) switch (sig.result) {
+            .error_comptime => |*r| r.errors = call_context.dest,
             .error_scalar => |*r| r.errors = call_context.dest,
             .error_wide => |*r| r.errors = call_context.dest,
             .error_vector => |*r| r.errors = call_context.dest,
@@ -79155,13 +79163,29 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     var returned: ?Inst.Ref = null;
     child.folded_return = &returned;
     if (kind == .comptime_record) child.folded_record_owner = p.comptimeRecordOwner(try p.result(info.ret_ty_body), decl.enclosing);
-    if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
+    const fallible_number = (kind == .literal or kind == .float_literal) and payload != null and payload.?.wrapper == .fallible;
+    if (!try child.lowerStatements(statements, info.body, if (fallible_number) sig.result else .plain_void, 0)) return error.UnsupportedBody;
     if (kind == .inline_vector and child.inline_result != null) {
         try child.joinReturns(0);
         const v = child.vector_result.?;
         return .{ .inline_vector = try child.loadLanes(child.inline_result.?, try v.storageLane(), v.len, false) };
     }
     const last = (returned orelse return error.UnsupportedBody).toIndex().?;
+    if (fallible_number) {
+        // Only the status has runtime storage. Keep the number at its original precision.
+        var number: ?*Local = null;
+        const status = if (p.tag(last) == .ret_err_value) blk: {
+            const err = p.data(last).str_tok;
+            break :blk try child.checkedStatus(err.get(p.zir), sig.result, p.tree.tokenToSpan(err.src_tok.toAbsolute(p.tree.firstToken(child.baseline))));
+        } else blk: {
+            const value = try child.infer(returnOperand(p, p.data(last).un_node.operand), 0, null);
+            number = try s.arena.create(Local);
+            number.?.* = if (kind == .literal) numberLocal(try child.comptimeInteger(value)) else .{ .float_literal = try child.constantFloat(value, f128, false) };
+            break :blk 0;
+        };
+        if (!inline_result) try child.finishFold(s, body_start);
+        return .{ .emitted = .{ .ty = sig.result, .value = try child.coerce(.{ .literal = status }, byte), .folded_payload = number } };
+    }
     var operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
     // An enum specialization can borrow the selected struct until the caller
     // checks its namespace. Extern wrappers still need their nominal carrier.

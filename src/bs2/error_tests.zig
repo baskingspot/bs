@@ -33,6 +33,27 @@ test "a labeled catch switch writes the fallback bytes only on failure" {
     , "start", 205);
 }
 
+test "generic fallible comptime numbers preserve the payload and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn double(comptime T: type, x: T) !T {
+        \\    if (x == 0) return error.Zero;
+        \\    return x + x;
+        \\}
+        \\fn isZero(result: anytype) bool {
+        \\    if (result) |_| return false else |err| return err == error.Zero;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((double(comptime_int, -123456789123456789123) catch unreachable) != -246913578246913578246) return 1;
+        \\    if ((double(comptime_float, 1.25) catch unreachable) != 2.5) return 2;
+        \\    if ((double(comptime_int, 0) catch 13) != 13) return 3;
+        \\    if (!isZero(double(comptime_float, 0.0))) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "loop return runs errdefer only on the failing iteration" {
     var s = Session.init(gpa);
     defer s.deinit();
