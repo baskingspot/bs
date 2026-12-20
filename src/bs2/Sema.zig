@@ -23466,11 +23466,15 @@ pub const NamedParams = struct {
     }
 
     pub fn unionPointee(params: *NamedParams, index: usize, slot: usize) !?Program.Element {
+        const binding = params.inline_locals[slot].*;
+        if (binding == .union_type and binding.union_type.kind == .ordinary) {
+            const element = try params.unionParameter(index, binding.union_type, false);
+            return element;
+        }
         if (try params.taggedArgument(slot, .inline_local)) |tagged| {
             const element = try params.taggedElement(tagged);
             return element;
         }
-        const binding = params.inline_locals[slot].*;
         if (binding != .nominal_type) return null;
         const t = binding.nominal_type;
         if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .union_decl) return null;
@@ -25814,6 +25818,11 @@ fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, align
     } else if (isAddress(p, inst)) blk: {
         const local = try s.findLocal(arg) orelse break :blk null;
         break :blk if (local == .union_slot) local.union_slot else null;
+    } else if (s.locals.get(arg)) |local| blk: {
+        if (local != .incomplete_pointer) break :blk null;
+        const ptr = local.incomplete_pointer;
+        if (ptr.union_slot == null or ptr.base != null) break :blk null;
+        break :blk try s.pointedUnion(ptr);
     } else null;
     if (projected) |source| {
         var slot = source;
@@ -42821,13 +42830,12 @@ fn literalVector(s: *Sema, ty: Inst.Ref) !?Program.Vector {
     return if (bound == .type_value and bound.type_value == .vector) bound.type_value.vector else null;
 }
 
-fn invalidUnionType(s: *Sema, i: Inst.Index, ref: Inst.Ref, name: []const u8, depth: u32) anyerror {
+fn invalidUnionType(s: *Sema, i: Inst.Index, value: Local, name: []const u8) anyerror {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
     const span = p.tree.nodeToSpan(args[0]);
-    const value = try s.infer(try p.typeOperand(ref), depth + 1, null);
     const scratch = s.evaluation.scratch;
     if (s.nominalIdentity(value)) |t| {
         const owner = &t.file.program;
@@ -42872,7 +42880,9 @@ fn unionInitField(s: *Sema, i: Inst.Index, depth: u32) !struct { ty: *const Unio
             } else try factory.capture(p, slot);
             if (arg == .inline_union) break :blk try s.namedUnion(arg.inline_union.file, arg.inline_union.index);
         };
-        return s.invalidUnionType(i, data.union_type, name, depth);
+        const value = try s.infer(ref, depth + 1, null);
+        if (value == .union_type and value.union_type.overlay == null) break :blk value.union_type;
+        return s.invalidUnionType(i, value, name);
     };
     // unionInit applies the field coercion itself. Keep explicit casts.
     var operand = data.init;
@@ -46943,8 +46953,7 @@ fn observeCallback(s: *Sema, slot: CallbackSlot, target: names.Path, order: u32)
 }
 
 fn variantTag(s: *Sema, tagged: *const Program.Record.Tagged, ref: Inst.Ref) !ir.Ref {
-    const index = try tagged.index(try literalName(&s.file.program, s.armOperand(ref)));
-    if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
+    const index = try tagged.literalIndex(try literalName(&s.file.program, s.armOperand(ref)));
     return s.coerce(.{ .literal = index }, byte);
 }
 
@@ -47121,7 +47130,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     var fields: [1]aggregate.InitField = undefined;
     const items = if (p.tag(i) == .decl_literal or p.tag(i) == .enum_literal) blk: {
         const name = try literalName(p, operand);
-        if (tagged.variants[try tagged.index(name)].ty != .void_type) return error.TypeMismatch;
+        _ = try tagged.literalIndex(name);
         fields[0] = .{ .name = name, .operand = .void_value, .result_location = .none };
         break :blk &fields;
     } else if (p.tag(i) == .validate_ptr_struct_init)

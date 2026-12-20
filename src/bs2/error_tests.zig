@@ -5719,6 +5719,54 @@ test "fallible generic tables retain their slice elements" {
     , "start"));
 }
 
+test "generic fallible forwarding preserves a local union and its errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { x, y, z };
+        \\fn write(dest: anytype) void { dest.* = 42; }
+        \\fn fill(out: anytype, comptime i: usize) void {
+        \\    if (@TypeOf(out.*) == Kind) return;
+        \\    const info = @typeInfo(@TypeOf(out.*)).@"union";
+        \\    out.* = @unionInit(@TypeOf(out.*), info.field_names[i], undefined);
+        \\    write(&@field(out.*, info.field_names[i]));
+        \\}
+        \\fn inner(T: type, out: *T) void { fill(out, 1); }
+        \\fn init(T: type, out: *T) void { inner(T, out); }
+        \\fn make(T: type, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    var value: T = undefined;
+        \\    init(T, &value);
+        \\    return value;
+        \\}
+        \\fn read(T: type, fail: bool) error{Bad, Other}!T { return make(T, fail); }
+        \\export fn start() u8 {
+        \\    const U = union { y: bool, x: u8, z: void };
+        \\    const v = read(U, false) catch return 1;
+        \\    _ = read(U, true) catch |e| return if (e == error.Bad) v.x else 2;
+        \\    return 3;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn make(T: type) error{Bad}!T { return .z; }
+        \\export fn start() u8 {
+        \\    const U = union { x: u8, z: void };
+        \\    _ = make(U) catch return 1;
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(T: type, out: *T) void { out.* = .{ .x = 42 }; }
+        \\fn read(T: type, out: *const T) void { write(T, out); }
+        \\export fn start() u8 {
+        \\    const U = union { x: u8, y: bool };
+        \\    var v: U = .{ .x = 1 };
+        \\    read(U, &v);
+        \\    return v.x;
+        \\}
+    , "start"));
+}
+
 test "fallible vectors retain empty lane types and neighboring nonempty lanes" {
     var s = Session.init(gpa);
     defer s.deinit();

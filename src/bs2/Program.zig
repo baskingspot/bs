@@ -2224,6 +2224,12 @@ pub const Record = struct {
             return error.MissingMember;
         }
 
+        pub fn literalIndex(t: *const Tagged, name: []const u8) !usize {
+            const i = try t.index(name);
+            if (t.safety_only or t.variants[i].ty != .void_type) return error.TypeMismatch;
+            return i;
+        }
+
         pub fn payloadOffset(t: *const Tagged) u32 {
             return @intFromBool(t.tag_offset == 0);
         }
