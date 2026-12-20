@@ -1635,6 +1635,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         } else if (@TypeOf(resolver) != @TypeOf(null) and (value == .main_struct_inst or context != null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
             .{ .record = try resolver.factoryRecord(arena, value, f) }
         else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
+            if (context) |c| if (f.type_body.len == 3 and f.type_body[1] == f.ty.toIndex().?) {
+                const selector = p.zir.extraData(Inst.Field, p.data(f.type_body[1]).pl_node.payload_index).data;
+                if (selector.lhs == f.type_body[0].toRef() and try c.isSelf(p, selector.lhs))
+                    break :blk try c.aliasField(p.zir.nullTerminatedString(selector.field_name_start), resolver);
+            };
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
             break :blk try resolver.namedField(arena, f);
@@ -6143,6 +6148,14 @@ pub const Factory = struct {
         return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
     }
 
+    fn aliasField(f: *const Factory, name: []const u8, resolver: anytype) !Record.FieldType {
+        const arg = try resolver.factoryAliasArgument(f, name);
+        if (arg == .inline_enum) return capturedEnumField(arg.inline_enum);
+        const ty = arg.type_arg;
+        if (ty.wordPair()) |int| return .{ .wide = int };
+        return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
+    }
+
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
         const body = field.type_body;
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
@@ -6158,13 +6171,7 @@ pub const Factory = struct {
                 if (item == .decl_val) {
                     const name = p.zir.nullTerminatedString(item.decl_val);
                     if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
-                    if (f.parent) |parent| {
-                        const arg = try resolver.factoryAliasArgument(parent, name);
-                        if (arg == .inline_enum) return capturedEnumField(arg.inline_enum);
-                        const ty = arg.type_arg;
-                        if (ty.wordPair()) |int| return .{ .wide = int };
-                        return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
-                    }
+                    if (f.parent) |parent| return parent.aliasField(name, resolver);
                 }
             }
         }

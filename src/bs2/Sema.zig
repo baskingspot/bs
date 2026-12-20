@@ -39752,6 +39752,13 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
         _ = try s.observeRecord(record);
         return record;
     };
+    if (p.tag(owner) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
+        if (s.locals.get(referenceBase(p, field.lhs))) |parent| if (parent == .factory) {
+            const child = try s.loadLocalMember(owner, field.lhs, parent, p.zir.nullTerminatedString(field.field_name_start));
+            return recordIdentity(child);
+        };
+    }
     if (p.tag(owner) == .decl_val) if (try s.fileFactoryRecord(owner.toRef())) |record| return record;
     if (p.tag(owner) == .call or p.tag(owner) == .field_call) {
         // Keep the cast wrapper: a bare call can be its own argument's result location.

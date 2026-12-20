@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "qualified factory child initializer resolves its own integer aliases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Repr(comptime Float: type) type {
+        \\    const bits = if (Float == f32) 23 else 52;
+        \\    const exp = if (Float == f32) 8 else 11;
+        \\    return packed struct {
+        \\        pub const Normalized = struct {
+        \\            fraction: Fraction,
+        \\            exponent: Normalized.Exponent,
+        \\            pub const Fraction = @Int(.unsigned, bits);
+        \\            pub const Exponent = @Int(.signed, 1 + exp);
+        \\        };
+        \\    };
+        \\}
+        \\fn read(comptime Float: type, n: u64) u32 {
+        \\    const R = Repr(Float);
+        \\    const value: R.Normalized = .{ .fraction = @truncate(n), .exponent = -3 };
+        \\    if (value.exponent != -3) return 0;
+        \\    return @intCast(value.fraction);
+        \\}
+        \\export fn start() u32 { return read(f32, 8388613) + read(f64, 37); }
+    , "start", 42);
+}
+
 test "nested factory member width follows the outer specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
