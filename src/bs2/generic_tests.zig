@@ -12432,6 +12432,34 @@ test "only empty array pointers can strengthen alignment through a tuple" {
     try tests.checkSource(&s, prefix ++ "\"\"}); }", "start", 0);
 }
 
+test "factory methods return scalar slice element pointers through error unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []
+    ;
+    const body =
+        \\,
+        \\        fn add(self: *Self) error{Full}!*T {
+        \\            if (self.items.len == 0) return error.Full;
+        \\            return self.last();
+        \\        }
+        \\        fn last(self: *Self) *T { return &self.items[self.items.len - 1]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a =
+    ;
+    const call = " var list: List(bool) = .{ .items = &a }; const p = list.add() catch unreachable; p.* = true;";
+    const good = body ++ " [_]bool{false,false};" ++ call ++ " return @intFromBool(a[1]); }";
+    try tests.checkSource(&s, head ++ "T" ++ good, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "const T" ++ good, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "u8" ++ body ++ " [_]u8{0,0};" ++ call ++ " return a[1]; }", "start"));
+}
+
 test "generic pointer arguments retain explicit alignment and enum identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

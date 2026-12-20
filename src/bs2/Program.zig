@@ -5866,7 +5866,14 @@ pub const Factory = struct {
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
-        if (ptr.passing.isSingle()) return .{ .single = .scalar(if (ty.is(.void_type)) .void_value else .{ .integer = try ty.integer() }, ptr.passing) };
+        if (ptr.passing.isSingle()) {
+            const child: Scalar = switch (ty) {
+                .ref => |r| if (r == .void_type) .void_value else try Scalar.fromElementRef(r),
+                .small => |int| .{ .integer = int },
+                else => return error.UnsupportedSignature,
+            };
+            return .{ .single = .scalar(child, ptr.passing) };
+        }
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
         if (ty == .single_pointer and !ptr.passing.terminated()) {

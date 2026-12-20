@@ -33293,7 +33293,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
     }
     if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float)) {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
-        return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs), .alignment = proof.alignment } };
+        return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs), .alignment = proof.alignment, .local_storage = seq.local_storage } };
     }
     if (seq.elem == .scalar and seq.elem.scalar == .void_value) return .{ .field = .{
         .elem = seq.elem,
