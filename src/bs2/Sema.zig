@@ -4371,6 +4371,15 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
     s.baseline = if (initializer.local) parent.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     const record = if (expected) |ty| switch (p.tag(value)) {
+        .block => blk: {
+            if (initializer.local) break :blk try s.recordOperand(value.toRef(), ty, 0);
+            const body = s.caller.decl.value_body.?;
+            const target = try p.exitTarget(body[body.len - 1], .break_inline);
+            s.contextual_record = .{ .target = target.toRef(), .ty = ty };
+            const result = try s.initializerOperand(value.toRef());
+            if (result != .record or result.record.borrow != .none or !ty.sameType(result.record.ty)) return error.TypeMismatch;
+            break :blk result.record;
+        },
         .struct_init, .struct_init_empty, .struct_init_empty_result => blk: {
             const literal = try s.readStruct(p, value);
             const t = literal.ty.toIndex() orelse return error.TypeMismatch;
@@ -9415,7 +9424,11 @@ const LayoutQuery = struct {
                 return .{ .scalar = try ty.scalar() };
             }
             if (p.tag(i) == .decl_val and q.scalar == null) if (q.sema.caller.context(q.sema.symbols)) |c| {
-                if (try c.factory.memberType(p, try p.declName(ref))) |ty| return p.element(ty);
+                if (try c.factory.signatureMember(p, ref)) |idx| if (try c.factory.memberType(p, idx)) |ty| {
+                    if (ty == .layout_int) return q.wideElement(ty.layout_int);
+                    if (ty == .ref) return p.element(ty.ref);
+                    return .{ .scalar = try ty.scalar() };
+                };
             };
             if (p.tag(i) == .decl_val and q.scalar == null and q.file == q.sema.file)
                 return q.sema.recordElement(ref) catch |err| switch (err) {
@@ -11435,6 +11448,7 @@ fn coerceScalarType(s: *Sema, value: ScalarValue, ty: Program.TypeValue) !Scalar
         if (value != .integer) return error.TypeMismatch;
         return .{ .integer = .{ .number = value.integer.number, .ty = null } };
     }
+    if (ty.wordPair()) |int| return s.coerceScalar(value, .{ .integer = int });
     return s.coerceScalar(value, try ty.scalar());
 }
 
@@ -11461,7 +11475,7 @@ fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !Scalar
         s.reason = .{ .expected_bool = if (value.integer.ty) |t| diagnosticInt(t) else null };
         return error.TypeMismatch;
     }
-    _ = try s.constant(value.integer.number, ty.integer);
+    try s.checkRange(value.integer.number, ty.integer);
     return .{ .integer = .{ .number = value.integer.number, .ty = ty.integer } };
 }
 
@@ -12027,6 +12041,7 @@ fn scalarOperand(s: *Sema, value: ScalarValue) !Operand {
     if (value != .integer) return error.TypeMismatch;
     const n = value.integer;
     const ty = n.ty orelse return .{ .literal = n.number };
+    if (ty.isWordPair()) return error.UnsupportedExpression;
     return Operand.typed(ty, try s.add(try s.constant(n.number, ty)));
 }
 
@@ -13074,7 +13089,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
         }
         return .{ .record_type = ty };
     }
-    if (e.factory) |f| if (try f.boundType(p, index)) |ty| return .{ .type_value = p.typeValue(ty) };
+    if (e.factory) |f| if (try f.memberType(p, index)) |ty| return .{ .type_value = ty };
     return null;
 }
 
@@ -13629,6 +13644,8 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
 }
 
 fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
+    if (value == .integer) if (value.integer.ty) |ty| if (ty.isWordPair())
+        return .{ .wide = try s.wideOperand(.{ .integer = .{ .literal = value.integer.number } }, ty) };
     return switch (value) {
         .undefined_default => .undefined_value,
         .void_value => .void_value,
@@ -32650,7 +32667,24 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
     const body = decl.value_body orelse return error.UnsupportedExpression;
     const init_inst = (try owner.result(body)).toIndex() orelse return error.TypeMismatch;
-    const literal = try s.readStruct(owner, init_inst);
+    const direct = if (owner.tag(init_inst) == .block) null else try s.readStruct(owner, init_inst);
+    const declared = if (decl.type_body) |annotation| blk: {
+        if (annotation.len != 2 or try owner.result(annotation) != annotation[0].toRef()) return error.TypeMismatch;
+        if (direct) |literal| if (literal.ty != index.toRef() and !try factory.isSelf(owner, literal.ty)) return error.TypeMismatch;
+        break :blk annotation[0].toRef();
+    } else (direct orelse return error.UnsupportedExpression).ty;
+    const root: Files.Decl = .{ .file = file, .decl = decl, .symbol = e.prefix, .enclosing = e, .instance = &.{} };
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = e, .call = &reached };
+    const record = try factory.selfType(s.symbols, owner, declared, &params) orelse return error.TypeMismatch;
+    // An edit to the initializer need not change the record layout.
+    try s.visit(reached.items);
+    const literal = direct orelse {
+        if (body.len != 2 or body[0] != init_inst) return error.UnsupportedExpression;
+        // The same block has a different value for each specialization.
+        const value = try s.evaluation.evaluate(s, root, init_inst, .{ .record = .{ .ty = record, .local = false } });
+        return .{ .record = .{ .ty = record, .ptr = try s.materializeRecord(value.result.record) } };
+    };
     // Only replay literal initializers. A call or a block here would need
     // comptime evaluation, even if its result never reaches a field.
     for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
@@ -32664,19 +32698,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
         },
         else => return error.UnsupportedExpression,
     };
-    const declared = if (decl.type_body) |annotation| blk: {
-        if (annotation.len != 2 or try owner.result(annotation) != annotation[0].toRef()) return error.TypeMismatch;
-        if (literal.ty != index.toRef() and !try factory.isSelf(owner, literal.ty)) return error.TypeMismatch;
-        break :blk annotation[0].toRef();
-    } else literal.ty;
-    var reached: std.ArrayList(Files.Namespace) = .empty;
-    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = e, .call = &reached };
-    const record = try factory.selfType(s.symbols, owner, declared, &params) orelse return error.TypeMismatch;
-    // Like a factory call, re-evaluate the member on edits even when its
-    // value changes without changing the record layout.
-    try s.visit(reached.items);
-    const result = try s.emitLiteral(.{ .file = file, .decl = decl, .symbol = e.prefix, .enclosing = e, .instance = &.{} }, record, literal, depth, &.{});
-    return result;
+    return s.emitLiteral(root, record, literal, depth, &.{});
 }
 
 fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, literal: aggregate.StructInit, depth: u32, calls: []const Inst.Index) !Local {
@@ -34091,6 +34113,7 @@ fn readStructOrRef(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.Struct
 // A literal needs a value layout. Pointer casts to the same sibling can
 // keep their incomplete identity without materializing a local record.
 fn literalElement(s: *Sema, ty: Inst.Ref) !Program.Element {
+    if (s.contextual_record) |ctx| if (ty == ctx.target) return .{ .record = ctx.ty };
     return s.recordElement(ty) catch |err| {
         if (err != error.UnsupportedSignature and err != error.ExpectedName) return err;
         const p = &s.file.program;

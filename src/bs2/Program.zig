@@ -5944,13 +5944,20 @@ pub const Factory = struct {
 
     fn capturedType(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Inst.Ref {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
-        if (p.tag(body[0]) == .decl_val) return f.boundType(p, try f.signatureMember(p, body[0].toRef()) orelse return null);
+        if (p.tag(body[0]) == .decl_val) {
+            const member = try f.signatureMember(p, body[0].toRef()) orelse return null;
+            return f.boundType(p, try memberInitializer(p, member) orelse return null);
+        }
         return f.typeCapture(p, body[0]);
     }
 
-    pub fn memberType(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Ref {
-        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
-        return f.boundType(p, idx);
+    pub fn memberType(f: *const Factory, p: *const Program, idx: Inst.Index) !?TypeValue {
+        const init_inst = try memberInitializer(p, idx) orelse return null;
+        if (generic.captureSlot(p.zir, init_inst)) |slot| {
+            const arg = try f.capture(p, slot);
+            if (arg == .type_arg and arg.type_arg == .layout_int and f.pointee == null) return arg.type_arg;
+        }
+        return p.typeValue(try f.boundType(p, init_inst) orelse return null);
     }
 
     pub fn memberInitializer(p: *const Program, idx: Inst.Index) !?Inst.Index {
@@ -5969,8 +5976,7 @@ pub const Factory = struct {
         return if (arg == .function) arg.function else error.ExpectedFunction;
     }
 
-    pub fn boundType(f: *const Factory, p: *const Program, idx: Inst.Index) !?Inst.Ref {
-        const block = try memberInitializer(p, idx) orelse return null;
+    fn boundType(f: *const Factory, p: *const Program, block: Inst.Index) !?Inst.Ref {
         if (p.tag(block) != .block) return f.typeCapture(p, block);
 
         // Only fold a pure width comparison. No other work in the condition

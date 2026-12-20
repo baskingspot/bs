@@ -387,8 +387,9 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .scalar(base + 8, .qword, len));
                 continue;
             }
-            const width = if (ty == .array) (try ty.array.scalar()).storage() else try ty.storage();
-            const count = if (ty == .array) ty.array.count() else 1;
+            const pairs = ty == .array and ty.array.elem == .wide_integer and ty.array.elem.wide_integer.ty.isWordPair();
+            const width: ir.Width = if (pairs) .qword else if (ty == .array) (try ty.array.scalar()).storage() else try ty.storage();
+            const count = if (pairs) ty.array.count() * 2 else if (ty == .array) ty.array.count() else 1;
             if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
             const size = @backingInt(width) / 8;
             for (0..count) |j| {

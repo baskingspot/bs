@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory constant blocks mutate local arrays before returning a record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Words(comptime T: type, comptime bits: usize) type {
+        \\    return extern struct {
+        \\        const Self = @This();
+        \\        const Mask = T;
+        \\        const width = @bitSizeOf(Mask);
+        \\        const count = (bits + width - 1) / width;
+        \\        const padding = width * count - bits;
+        \\        const last = ~@as(Mask, 0) >> padding;
+        \\        items: [count]Mask,
+        \\        pub const filled: Self = make: {
+        \\            var a: [count]Mask = @splat(~@as(Mask, 0));
+        \\            if (count > 0) a[count - 1] = last;
+        \\            break :make .{ .items = a };
+        \\        };
+        \\    };
+        \\}
+        \\fn read(comptime W: type) u8 {
+        \\    var w = W.filled;
+        \\    _ = &w;
+        \\    return
+    ;
+    const start = "; } export fn start() u8 { return read(Words(";
+    try tests.checkSource(&s, source ++ " w.items[1]" ++ start ++ "u8, 11)); }", "start", 7);
+    try tests.checkSource(&s, source ++ " w.items[1]" ++ start ++ "u8, 13)); }", "start", 31);
+    try tests.checkSource(&s, source ++ " w.items[0]" ++ start ++ "u8, 11)); }", "start", 255);
+    try tests.checkSource(&s, source ++ " w.items.len" ++ start ++ "u8, 0)); }", "start", 0);
+    try tests.checkSource(&s, source ++ " @intCast(w.items[1] >> 64)" ++ start ++ "u128, 197)); }", "start", 31);
+}
+
 test "a type parameter reads a factory record literal with array fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
