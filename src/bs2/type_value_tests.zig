@@ -6101,7 +6101,9 @@ test "a fallible sibling result copies a partially filled array of imported reco
     };
     try tests.checkFiles(&session, &files, "start", 49);
     files[1].bytes = "pub const Item = struct { x: usize, bytes: []const u8 = undefined };";
-    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+    try tests.checkFiles(&session, &files, "start", 49);
+    files[1].bytes = "pub const Item = struct { x: usize, bytes: []const u8 };";
+    try testing.expectError(error.MissingMember, session.beginFiles(&files, "start"));
 }
 
 test "a fallible record return preserves inline union storage and undefined elements" {

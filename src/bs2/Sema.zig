@@ -42376,6 +42376,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
+        if (field.ty == .slice and field.default_body != null and try s.files.by_path.get(record.file).?.program.undefinedDefault(field.default_body.?)) {
+            if (overridden) continue;
+            // A different default need not change the descriptor layout.
+            try s.visit(&.{});
+            try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = 16 }, usize_type));
+            initialized += 1;
+            continue;
+        }
         // Field decoding checks that these defaults are null.
         if (optionalSentinelBytes(field.ty)) {
             if (overridden) continue;

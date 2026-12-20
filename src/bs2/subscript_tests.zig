@@ -162,6 +162,22 @@ test "tuple borrows a returned record slice from its enclosing namespace" {
     , "start", 42);
 }
 
+test "undefined slice defaults stay uninitialized until the descriptor is written" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Feature = struct { name: []const u8 = undefined, n: u8 };
+        \\fn read(n: u8) u8 {
+    ;
+    const tail =
+        \\    return r.n + @as(u8, @intCast(r.name.len));
+        \\}
+        \\export fn start() u8 { return comptime read(40); }
+    ;
+    try tests.checkSource(&s, head ++ "var r: Feature = .{ .n = n }; r.name = \"ab\";" ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "const r: Feature = .{ .n = n };" ++ tail, "start"));
+}
+
 test "imported extern record array literals initialize packed fields and defaults" {
     var s = Session.init(gpa);
     defer s.deinit();
