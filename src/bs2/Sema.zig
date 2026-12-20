@@ -11956,13 +11956,27 @@ const LayoutQuery = struct {
 
     fn conditionalLayout(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?PointerLayout {
         const s = q.sema;
-        const path = try s.importPath(ref) orelse return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const ns = s.files.bind(.alias, s.arena, q.file, path, &reached, &origin) catch |err| switch (err) {
-            error.ExpectedNamespace, error.UnsupportedSignature => return null,
-            else => return err,
-        } orelse return null;
+        const ns = if (try s.importPath(ref)) |path| blk: {
+            break :blk s.files.bind(.alias, s.arena, q.file, path, &reached, &origin) catch |err| switch (err) {
+                error.ExpectedNamespace, error.UnsupportedSignature => return null,
+                else => return err,
+            } orelse return null;
+        } else blk: {
+            const e = s.caller.enclosing orelse return null;
+            if (q.file != s.file or e.source != null or e.factory != null) return null;
+            const program = &q.file.program;
+            if (program.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+            const target: names.Path = .decl(try program.declName(ref));
+            const scope = try namespace.lexicalScope(&program.zir, &program.decls, e.owner, target) orelse return null;
+            const member = s.files.memberType(s.arena, q.file, scope, target, &reached, &origin) catch |err| switch (err) {
+                error.ExpectedNamespace, error.UnsupportedSignature => return null,
+                else => return err,
+            };
+            const child = namespace.structIndex(&member.file.program.zir, member.ref) orelse return null;
+            break :blk member.container(s.files, child);
+        };
         const p = &s.files.by_path.values()[ns.file].program;
         if (namespace.structIndex(&p.zir, ns.container.toRef()) == null) return null;
         const nested_extern = ns.parent != .main_struct_inst and p.zir.getStructDecl(ns.container).layout == .@"extern";
@@ -12418,21 +12432,8 @@ const LayoutQuery = struct {
             if (q.file == q.sema.file and p.tag(i) == .decl_val)
                 if (try nestedSelf(q.sema, ref)) |ns| return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
             const sibling = q.sema.siblingType(i) catch |err| {
-                if (err == error.UnsupportedSignature and p.tag(i) == .field_ptr_load)
+                if (err == error.UnsupportedSignature and (p.tag(i) == .field_ptr_load or p.tag(i) == .decl_val))
                     return try q.conditionalShape(ref, depth) orelse err;
-                // A sibling with its own nested union can have a layout even
-                // when siblingRecord cannot represent it as a value.
-                if (err == error.UnsupportedSignature and q.file == q.sema.file and p.tag(i) == .decl_val) {
-                    const e = q.sema.caller.enclosing orelse return err;
-                    if (e.source != null or e.factory != null) return err;
-                    var reached: std.ArrayList(Files.Namespace) = .empty;
-                    var origin: Files.Origin = .empty;
-                    const member = try q.sema.files.memberType(q.sema.arena, q.file, e.container(), .decl(try p.declName(ref)), &reached, &origin);
-                    const child = namespace.structIndex(&member.file.program.zir, member.ref) orelse return err;
-                    if (!try needsFieldLookup(&member.file.program, child, .layout)) return err;
-                    try q.sema.visit(reached.items);
-                    return .{ .layout = try PointerLayout.nestedLayout(q.sema, member.container(q.sema.files, child), depth), .bits = null };
-                }
                 return err;
             };
             if (sibling) |ty| if (ty == .record_type) return q.recordLayout(ty.record_type.record);
@@ -12645,9 +12646,9 @@ const LayoutQuery = struct {
                 // have a bit size. Let their packed layout supply it.
                 if (record) |r| if (r.reified != null or !isPacked(p, r.inst.toRef())) return q.recordLayout(r);
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
-                if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val and p.decls.contains(try p.declName(ref))) {
+                if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val) {
                     if (try q.conditionalShape(ref, depth)) |info| return info;
-                    if (try q.sema.nominalLocal(ref)) |local| {
+                    if (p.decls.contains(try p.declName(ref))) if (try q.sema.nominalLocal(ref)) |local| {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
@@ -12655,7 +12656,7 @@ const LayoutQuery = struct {
                             if (ty.file != q.file or ty.file.program.zir.getStructDecl(ty.index).field_default_body_lens != null)
                                 if (try q.sema.tryImportRecord(ref)) |r| return q.recordLayout(r);
                         }
-                    }
+                    };
                 }
             },
             else => {},
@@ -19945,8 +19946,13 @@ const NamedParams = struct {
 
     fn scopedPointerIdentity(params: *NamedParams, ref: Inst.Ref, scope: ?names.Container) !Program.Element {
         var fields: [names.max_fields][]const u8 = undefined;
-        const target = try names.read(&params.file.program.zir, ref, null, &fields);
-        if (try params.containerIdentity(target, scope)) |elem| return elem;
+        const p = &params.file.program;
+        const target = try names.read(&p.zir, ref, null, &fields);
+        const enclosing = if (scope != null and scope.?.scope == .file)
+            try namespace.lexicalScope(&p.zir, &p.decls, scope.?.owner, target) orelse scope
+        else
+            scope;
+        if (try params.containerIdentity(target, enclosing)) |elem| return elem;
         // Scalars and arrays depend on the alias value, not a container identity.
         return switch (try params.signatureType(ref)) {
             .integer => |int| if (int.bits() <= 64) .{ .scalar = .{ .integer = int } } else error.UnsupportedSignature,
@@ -28675,6 +28681,10 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     value.slice_ptr.writable = true;
                     return value;
                 }
+                if (value == .incomplete_pointer and flags.const_cast) {
+                    value.incomplete_pointer.writable = true;
+                    return value;
+                }
                 if (value != .sequence) return error.TypeMismatch;
                 if (value.sequence.array_ptr) {
                     _ = try value.sequence.arrayInfo(s);
@@ -34394,6 +34404,14 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
     }
     if (value == .tuple_storage and ty.child.incomplete == null and !ty.writable() and ty.alignment == null and s.evaluation.depth == 0) {
         return .{ .incomplete_pointer = .{ .ptr = value.tuple_storage.ptr, .identity = null, .writable = false, .local = true } };
+    }
+    if (flags.ptr_cast and value == .sequence and value.sequence.array_ptr and value.sequence.elem.same(.byte)) {
+        const ptr = value.sequence.many(s);
+        if (ty.writable() and !ptr.writable and !flags.const_cast) return error.TypeMismatch;
+        const ns = s.incomplete_types.get(ty.child.incomplete.?) orelse return error.UnsupportedSignature;
+        const required = if (ty.alignment) |a| a.toByteUnits() else (try PointerLayout.nestedLayout(s, ns, depth)).alignment;
+        try s.checkParentAlignment(ptr.ptr, alignmentBytes(ptr.elem, ptr.alignment), required, flags.align_cast);
+        return .{ .incomplete_pointer = .{ .ptr = ptr.ptr, .identity = ty.child.incomplete, .writable = ty.writable(), .local = ptr.local_storage, .alignment = ty.alignment } };
     }
     var addr = try FieldAddress.fromLocal(value);
     if (pointerElement(addr.elem) and !flags.ptr_cast) return error.TypeMismatch;
@@ -43341,7 +43359,12 @@ fn observedEnum(s: *Sema, file: *const Files.File, inst: Inst.Index, name: []con
         try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(name) orelse return error.UnsupportedSignature));
     } else if (std.mem.cutScalar(u8, name, ':')) |parts| {
         const p = &file.program;
-        try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(parts[0]) orelse return error.UnsupportedSignature));
+        const root = p.decls.getIndex(parts[0]) orelse blk: {
+            var components: [64][]const u8 = undefined;
+            const path = try namespace.containerPath(&p.zir, inst, &components);
+            break :blk p.decls.getIndex(path.names[0]) orelse return error.UnsupportedSignature;
+        };
+        try s.reads.append(s.arena, .declSource(p, root));
     } else {
         if (try s.rootEnum(name)) |ty| return ty;
         return try s.namedEnum(.decl(name), false) orelse error.TypeMismatch;
@@ -52033,6 +52056,7 @@ const PointerLayout = struct {
                     const elem = arg.inline_struct.declared;
                     if (elem.schema().captures.len == 0) continue;
                     const owner = (outer orelse return error.UnsupportedCapture).field_scope orelse return error.UnsupportedCapture;
+                    factory.scratch_receiver = outer.?.scratch_receiver;
                     factory.field_scope = .{
                         .owner = outer,
                         .prefix = try s.symbols.print(":field:{d}:{s}:{s}", .{ owner.prefix.len, owner.prefix, factory.field_scope.?.prefix }),
@@ -52169,14 +52193,14 @@ const PointerLayout = struct {
                     else => unreachable,
                 };
             }
-            if (f.sibling_factory) |alias| {
+            if (f.sibling_factory) |alias| if (!alias.layout.factory.?.scratch_receiver) {
                 if (f.underaligned or (mode == .global and layout.factory == null)) return error.UnsupportedSignature;
                 ty = .{ .record = try alias.receiver(s, layout.factory) };
                 // A method result can project a type from this exact specialization.
                 if (layout.factory) |factory| if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
                     try factory.members.put(s.symbols, try p.declName(f.raw.ty), ty.record);
                 };
-            }
+            };
             // Value copies and borrow checks need the same specialized fields as method calls.
             if (mode == .value and !f.underaligned) if (f.specialization) |spec| {
                 ty = .{ .record = try spec.receiver(s) };
@@ -53946,7 +53970,7 @@ const PointerLayout = struct {
     fn forwardedLayout(s: *Sema, wrapper: Files.Decl, info: frontend.Zir.FnInfo, inner: Program.generic.Call, arg: Program.Argument, destination: ?*Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const target, var factory = try forwardedFactory(s, wrapper, info, inner, arg, reached);
         const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.path).?, factory.owner, null);
-        if (borrowsEnum(factory.args)) return scratchLayout(s, ns, &factory, reached);
+        if (borrowsEnum(factory.args)) return scratchLayout(s, ns, &factory, null, reached);
         try checkFactory(&target.program.zir, factory.owner);
         if (arg == .type_arg and arg.type_arg == .single_pointer) {
             const ptr = arg.type_arg.single_pointer;
@@ -53957,15 +53981,24 @@ const PointerLayout = struct {
         return specializedFields(s, ns, enclosing.factory.?, destination, reached);
     }
 
-    // Scratch identities cannot name a method receiver or a queued test.
-    // Only the dimensions escape this query.
-    fn scratchLayout(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, reached: *std.ArrayList(Files.Namespace)) !Layout {
+    // A borrowed method expands in this analysis. Never publish its scratch
+    // identity in a containing record or use it to queue a test.
+    fn scratchLayout(s: *Sema, ns: Files.Namespace, factory: *Program.Factory, output: ?*?*const Field.SiblingFactory, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const zir = &s.files.by_path.values()[ns.file].program.zir;
         if (factory.scope != .checked) try checkFactory(zir, factory.owner);
         if (s.files.is_test) for (zir.typeDecls(factory.owner)) |member| switch (zir.getDeclaration(member).kind) {
             .@"test", .decltest, .unnamed_test => return error.UnsupportedSignature,
             else => {},
         };
+        if (output) |out| {
+            const borrowed = try s.arena.create(Program.Factory);
+            borrowed.* = factory.*;
+            borrowed.scratch_receiver = true;
+            const alias = try s.arena.create(Field.SiblingFactory);
+            alias.* = .{ .ns = ns, .layout = try factoryFields(s, ns, borrowed, reached) };
+            out.* = alias;
+            return alias.layout.layout;
+        }
         return (try factoryFields(s, ns, factory, reached)).layout;
     }
 
@@ -54048,7 +54081,10 @@ const PointerLayout = struct {
             const ns: Files.Namespace = .init(s.files.by_path.getIndex(target.file.path).?, factory.owner, null);
             for (instance) |arg| if (arg == .inline_enum or (arg == .type_arg and arg.type_arg == .single_pointer)) {
                 if (output != .direct and output != .sibling) return error.UnsupportedSignature;
-                const scratch = try scratchLayout(s, ns, &factory, reached);
+                if (output == .sibling and output.sibling != null) factory.field_scope = .{
+                    .prefix = try s.arena.print(":field:{d}:{s}:{d}", .{ file.path.len, file.path, @backingInt(i) }),
+                };
+                const scratch = try scratchLayout(s, ns, &factory, if (output == .sibling) output.sibling else null, reached);
                 return scratch;
             };
             const enclosing = try s.factoryScope(target.file, factory);
@@ -72694,7 +72730,7 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
 }
 
 fn factoryMethodScope(s: *Sema, file: *const Files.File, factory: Program.Factory, site: Inst.Index) !Program.Enclosing {
-    if (!borrowsEnum(factory.args)) return s.factoryScope(file, factory);
+    if (!factory.scratch_receiver and !borrowsEnum(factory.args)) return s.factoryScope(file, factory);
     const borrowed = try s.arena.create(Program.Factory);
     borrowed.* = factory;
     return (try s.borrowedMethod(file, borrowed, site)).factory.*;
@@ -74176,9 +74212,10 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (try s.erasedFunction(arg, alignment)) |ptr| return .{ .ptr = ptr };
     }
 
-    if (elem == .incomplete and elem.incomplete == null and p.tag(address) == .extended and p.data(address).extended.opcode == .ptr_cast_no_dest) {
+    if (elem == .incomplete and p.tag(address) == .extended and p.data(address).extended.opcode == .ptr_cast_no_dest) {
         const value = try s.infer(arg, depth + 1, null);
-        if (value != .slice_ptr) return error.TypeMismatch;
+        if (value == .incomplete_pointer) return s.incompleteRecordAddress(value.incomplete_pointer, elem, writable, optional, alignment);
+        if (elem.incomplete != null or value != .slice_ptr) return error.TypeMismatch;
         return value.slice_ptr.erase(s, writable, optional, alignment);
     }
     if (elem == .incomplete and p.tag(address) == .decl_ref) {
@@ -76440,7 +76477,7 @@ fn borrowedMethod(s: *Sema, file: *const Files.File, factory: *Program.Factory, 
         .owner = factory.owner,
         .factory = factory,
         .factory_file = file,
-        .element_owner = factory.parent,
+        .element_owner = if (factory.field_scope) |field| field.owner else factory.parent,
     };
     // A nested element's captures belong to the factory declaring the
     // element, not the generic container whose method we are expanding.
@@ -77323,7 +77360,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                             break :blk parent;
                         };
                         if (outer.parent != null or outer.origin == .local) break :blk null;
-                        if (borrowsScope(outer) and !borrowsEnum(outer.args)) break :blk null;
+                        if (borrowsScope(outer) and !outer.scratch_receiver and !borrowsEnum(outer.args)) break :blk null;
                         parent.* = try s.factoryMethodScope(file, outer.*, i);
                         break :blk parent;
                     } else null;
@@ -84632,6 +84669,7 @@ const RecordAttributes = struct {
         return switch (arg) {
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
+            .inline_enum => |e| .{ .enum_type = e },
             .inline_union => |u| blk: {
                 if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedCapture;
                 try s.visit(&.{});

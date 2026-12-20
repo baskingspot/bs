@@ -1903,6 +1903,51 @@ test "a defaulted factory receiver can borrow layout storage even with scalar ar
     }, "start", 42);
 }
 
+test "a sibling factory field borrows its enum for a method call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("cell.zig");
+        \\const Outer = struct {
+        \\    const Key = enum(u8) { x = 25 };
+        \\    const Map = lib.Cell(Key, u8, true);
+        \\    map: Map,
+        \\    fn check(arg: *Outer) u8 { return arg.map.get(.x); }
+        \\};
+        \\export fn start() u8 { var o: Outer = undefined; return o.check(); }
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\const lib = @import("list.zig");
+        \\pub fn Cell(comptime K: type, comptime V: type, comptime add: bool) type {
+        \\    return struct {
+        \\        const Entry = struct { key: K };
+        \\        const List = lib.List(Entry);
+        \\        list: List,
+        \\        pub fn get(self: *@This(), k: K) V {
+        \\            self.list.size = if (add) 17 else 0;
+        \\            return self.list.view().count() + @backingInt(k);
+        \\        }
+        \\    };
+        \\}
+        },
+        .{ .path = "list.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        size: u8,
+        \\        pub const View = struct {
+        \\            size: u8,
+        \\            pub fn count(self: View) u8 {
+        \\                return self.size * @sizeOf(@FieldType(T, "key"));
+        \\            }
+        \\        };
+        \\        pub fn view(self: @This()) View { return .{ .size = self.size }; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

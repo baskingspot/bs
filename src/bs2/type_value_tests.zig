@@ -9508,6 +9508,61 @@ test "undefined qualified tagged union local receives a payload through its addr
     , "start", 42);
 }
 
+test "sibling extern layout honors field alignment through imports" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\const Table = struct {
+        \\    const Entry = extern struct {
+        \\        value: data.Word align(1), tag: u8,
+        \\        const Offset = enum(u8) {
+        \\            _,
+        \\            fn end() u8 { return @offsetOf(Entry, "tag") + @sizeOf(Entry); }
+        \\        };
+        \\    };
+        \\    fn score(n: u8) u8 { return n * @alignOf(Entry) + Entry.Offset.end(); }
+        \\};
+        \\export fn start() u8 { return Table.score(33); }
+        },
+        .{ .path = "data.zig", .bytes =
+        \\pub const Word = u32;
+        },
+    }, "start", 42);
+}
+
+test "nested enum method returns a pointer to its enclosing record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Table = @import("api.zig").Table;
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 13, 42 };
+        \\    const off: Table.Entry.Offset = @fromBackingInt(1);
+        \\    return off.get(&data).value;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Table = struct {
+        \\    pub const Entry = extern struct {
+        \\        value: u8,
+        \\        pub const Offset = enum(u32) {
+        \\            _,
+        \\            pub fn get(off: Offset, data: []u8) *Entry {
+        \\                return @constCast(getConst(off, data));
+        \\            }
+        \\            fn getConst(off: Offset, data: []const u8) *const Entry {
+        \\                return @ptrCast(@alignCast(data[@backingInt(off)..][0..@sizeOf(Entry)]));
+        \\            }
+        \\        };
+        \\    };
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "imported options carry a nullable record in a tagged payload" {
     var s = Session.init(gpa);
     defer s.deinit();
