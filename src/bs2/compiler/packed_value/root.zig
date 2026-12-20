@@ -50,13 +50,25 @@ test "packed pointer range fits the host including its last bit" {
 
 pub const Layout = struct {
     overlay: bool,
-    bits: ?u16 = null,
+    // Keep the exact sum of all ZIR fields (u32 count, u16 widths) until
+    // finish distinguishes a backing mismatch from an oversized inference.
+    bits: ?u64 = null,
 
-    pub fn place(l: *Layout, ty: Int) !u16 {
+    pub fn place(l: *Layout, ty: Int) !u64 {
         const offset = if (l.overlay) 0 else l.bits orelse 0;
         if (l.overlay and l.bits != null and l.bits.? != ty.bits()) return error.TypeMismatch;
-        l.bits = std.math.add(u16, offset, ty.bits()) catch return error.Overflow;
+        l.bits = offset + ty.bits();
         return offset;
+    }
+
+    /// Check even the first variant against an explicit backing. Wait for
+    /// a real field so an explicit backing cannot make an empty union valid.
+    pub fn variant(l: *Layout, ty: Int, backing: ?Int) !void {
+        std.debug.assert(l.overlay);
+        if (l.bits == null) if (backing) |int| {
+            _ = try l.place(int);
+        };
+        _ = try l.place(ty);
     }
 
     pub fn finish(l: Layout, backing: ?Int) !Int {
@@ -66,9 +78,23 @@ pub const Layout = struct {
             if (ty.bits() != bits) return error.TypeMismatch;
             return ty;
         }
-        return Int.init(.unsigned, bits);
+        return Int.init(.unsigned, std.math.cast(u16, bits) orelse return error.Overflow);
     }
 };
+
+test "packed struct widths count every bit before checking the backing" {
+    const max = try Int.init(.unsigned, 65535);
+    var layout: Layout = .{ .overlay = false };
+    try testing.expectEqual(0, try layout.place(max));
+    try testing.expectEqual(max, try layout.finish(null));
+    const signed = try Int.init(.signed, 65535);
+    try testing.expectEqual(signed, try layout.finish(signed));
+    try testing.expectEqual(65535, try layout.place(max));
+    try testing.expectEqual(131070, try layout.place(try Int.init(.unsigned, 1)));
+    try testing.expectEqual(131071, layout.bits.?);
+    try testing.expectError(error.Overflow, layout.finish(null));
+    try testing.expectError(error.TypeMismatch, layout.finish(max));
+}
 
 /// Split a projection at word boundaries in both the backing and the field.
 /// Reads and writes use the same pieces in opposite directions.
@@ -224,9 +250,9 @@ test "all field patterns agree with Zig including signed boundaries" {
     const x = try Int.init(.signed, 3);
     const y = try Int.init(.unsigned, 1);
     const z = try Int.init(.unsigned, 4);
-    const a = try layout.place(x);
-    const b = try layout.place(y);
-    const c = try layout.place(z);
+    const a: u16 = @intCast(try layout.place(x));
+    const b: u16 = @intCast(try layout.place(y));
+    const c: u16 = @intCast(try layout.place(z));
     const backing = try layout.finish(try Int.init(.signed, @bitSizeOf(P)));
     for (0..256) |n| {
         const p: P = @bitCast(@as(u8, @intCast(n)));
@@ -253,6 +279,9 @@ test "union width comes from every variant, including zero-bit variants" {
     var u: Layout = .{ .overlay = true };
     try testing.expectError(error.EmptyUnion, u.finish(null));
     const signed = try Int.init(.signed, 13);
+    try testing.expectError(error.EmptyUnion, u.finish(signed));
+    try testing.expectError(error.TypeMismatch, u.variant(try Int.init(.unsigned, 12), signed));
+    u = .{ .overlay = true };
     try testing.expectEqual(0, try u.place(signed));
     try testing.expectEqual(0, try u.place(signed.magnitude()));
     try testing.expectEqual(signed.magnitude(), try u.finish(null));

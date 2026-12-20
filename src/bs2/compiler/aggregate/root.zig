@@ -18,6 +18,44 @@ pub const Field = struct {
     default_body: ?[]const Inst.Index,
 };
 
+pub const Unpackable = enum { comptime_only, pointer, slice, inferred_tag, non_packed_struct, non_packed_union, other };
+
+/// Reject only types whose representation is known from the operand.
+/// A computed type still needs the caller's normal resolution.
+pub fn unpackable(zir: *const Zir, ref: Inst.Ref) ?Unpackable {
+    const i = ref.toIndex() orelse return switch (ref) {
+        .type_type, .comptime_int_type, .comptime_float_type, .null_type, .undefined_type, .enum_literal_type => .comptime_only,
+        .anyerror_type, .noreturn_type => .other,
+        .ptr_usize_type, .ptr_const_comptime_int_type, .manyptr_u8_type, .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type, .manyptr_const_slice_const_u8_type, .manyptr_const_type_type => .pointer,
+        .slice_const_u8_type, .slice_const_u8_sentinel_0_type, .slice_const_slice_const_u8_type, .slice_const_type_type => .slice,
+        else => null,
+    };
+    const inst = zir.instructions.get(@backingInt(i));
+    return switch (inst.tag) {
+        .ptr_type => if (inst.data.ptr_type.size == .slice) .slice else .pointer,
+        .optional_type => blk: {
+            const child = inst.data.un_node.operand;
+            const idx = child.toIndex() orelse break :blk if (unpackable(zir, child) == .pointer) .pointer else .other;
+            const elem = zir.instructions.get(@backingInt(idx));
+            if (elem.tag != .ptr_type) break :blk .other;
+            const ptr = elem.data.ptr_type;
+            break :blk if (ptr.size == .slice or ptr.size == .c or ptr.flags.is_allowzero) .other else .pointer;
+        },
+        .array_type, .array_type_sentinel, .vector_type, .error_union_type, .func, .func_fancy => .other,
+        .extended => switch (inst.data.extended.opcode) {
+            .struct_decl => if (zir.getStructDecl(i).layout == .@"packed") null else .non_packed_struct,
+            .union_decl => if (zir.getUnionDecl(i).kind.layout() == .@"packed") null else .non_packed_union,
+            .enum_decl => blk: {
+                const body = zir.getEnumDecl(i).tag_type_body orelse break :blk .inferred_tag;
+                const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+                break :blk if (last.tag == .break_inline and last.data.@"break".operand == .noreturn_type) .other else null;
+            },
+            else => null,
+        },
+        else => null,
+    };
+}
+
 /// A missing field answers a presence query but fails a type query.
 /// Both use the same logical tuple index, including zero-sized fields.
 pub const Query = struct {
@@ -522,6 +560,24 @@ fn lower(source: [:0]const u8) !Zir {
 fn value(zir: *const Zir, decl: Inst.Index) Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     return zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
+}
+
+test "packed fields require a bit representation, not just a known size" {
+    var zir = try lower(
+        \\const A = packed struct { bits: u8 };
+        \\const B = extern struct { bits: u8 };
+        \\const C = packed union { bits: u8 };
+        \\const D = enum { a, b };
+        \\const E = enum(u1) { a, b };
+        \\const F = enum(noreturn) {};
+        \\const G = ?*u8;
+        \\const H = []u8;
+        \\const I = [1]u8;
+    );
+    defer zir.deinit(testing.allocator);
+    const expected = [_]?Unpackable{ null, .non_packed_struct, null, .inferred_tag, null, .other, .pointer, .slice, .other };
+    for (zir.getStructDecl(.main_struct_inst).decls, expected) |decl, issue|
+        try testing.expectEqual(issue, unpackable(&zir, value(&zir, decl).toRef()));
 }
 
 test "only the owning local can consume an arm's result coercion" {

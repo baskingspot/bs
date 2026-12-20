@@ -8,6 +8,57 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed backing width points to the declaration even through a C parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Foo = packed struct(u32) {
+        \\    x: u1,
+        \\};
+        \\fn bar(_: Foo) callconv(.c) void {}
+        \\pub export fn entry() u8 {
+        \\    bar(.{ .x = 0 });
+        \\    return 0;
+        \\}
+    , "entry"));
+    const d = s.diagnostic orelse return error.MissingDiagnostic;
+    try testing.expectEqualStrings("backing integer bit width does not match total bit width of fields", d.reason.lowering);
+    try testing.expectEqual(1, d.location.line);
+    try testing.expectEqual(20, d.location.column);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("backing integer 'u32' has bit width '32'", d.notes[0].message);
+    try testing.expectEqual(1, d.notes[0].location.line);
+    try testing.expectEqual(27, d.notes[0].location.column);
+    try testing.expectEqualStrings("struct fields have total bit width '1'", d.notes[1].message);
+    try testing.expectEqual(d.location, d.notes[1].location);
+}
+
+test "packed layout diagnostics follow edits to the backing and fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Word = i31;\nconst P = packed ";
+    const tail = ";\nexport fn start() usize { return @bitSizeOf(P); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "struct(Word) { x: u4, y: u24, z: u4 }" ++ tail, "start"));
+    try testing.expectEqualStrings("backing integer 'i31' has bit width '31'", s.diagnostic.?.notes[0].message);
+    try testing.expectEqualStrings("struct fields have total bit width '32'", s.diagnostic.?.notes[1].message);
+    try tests.checkSource(&s, head ++ "struct(Word) { x: u3, y: u24, z: u4 }" ++ tail, "start", 31);
+    try testing.expectError(error.Overflow, s.begin(head ++ "struct { a: u65535, b: u65535, c: bool }" ++ tail, "start"));
+    try testing.expectEqualStrings("packed struct bit width '131071' exceeds maximum bit width of 65535", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "struct(void) {}" ++ tail, "start"));
+    try testing.expectEqualStrings("expected backing integer type, found 'void'", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "struct(u0) {}" ++ tail, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "union(Word) { a: u32, b: i31 }" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("field bit width does not match backing integer", d.reason.lowering);
+    try testing.expectEqualStrings("field type 'u32' has bit width '32'", d.notes[0].message);
+    try testing.expectEqualStrings("backing integer 'i31' has bit width '31'", d.notes[1].message);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(head ++ "union { a: *const u32 }" ++ tail, "start"));
+    try testing.expectEqualStrings("pointers cannot be directly bitpacked", s.diagnostic.?.notes[0].message);
+    try tests.checkSource(&s, head ++ "union { a: Word, b: u31 }" ++ tail, "start", 31);
+    try tests.checkSource(&s, head ++ "union { a: enum(u128) { x, y }, b: u128 }" ++ tail, "start", 128);
+    try testing.expect(s.diagnostic == null);
+}
+
 test "local extern type arguments preserve unaligned packed fields across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -8641,6 +8641,7 @@ const ScalarWalk = struct {
     local: ?Inst.Index = null,
     default_record: ?*const Program.Record = null,
     packed_default: ?Inst.Index = null,
+    packed_layout_only: bool = false,
     captures: ?struct { file: *const Files.File, factory: *const Program.Factory } = null,
     named_type: bool = false,
     // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
@@ -9812,12 +9813,8 @@ const LayoutQuery = struct {
             break :blk (try q.sema.unionType(q.file, owner)).union_type.tag.?;
         } else null;
         if (decl.field_align_body_lens != null and decl.kind.layout() != .auto) return error.UnsupportedUnionAlignment;
+        if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape(try q.packedBits(owner, null)) };
         if (decl.field_names.len == 0) return error.EmptyUnion;
-        const backing: ?Int = if (decl.kind.layout() == .@"packed" and decl.arg_type_body != null) blk: {
-            const ty = p.typeValue(try p.scalarBody(decl.arg_type_body.?));
-            break :blk if (ty == .layout_int) ty.layout_int else try ty.integer();
-        } else null;
-        var overlay: PackedLayout = .{ .overlay = true };
         var payload: Layout.UnionPayload = .{};
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
@@ -9833,7 +9830,7 @@ const LayoutQuery = struct {
                 // A field can name an alias in the union's own namespace.
                 if (q.scalar == null and q.file == q.sema.file) if (ref.toIndex()) |i| {
                     const needs_resolution = switch (p.tag(i)) {
-                        .decl_val, .block, .as_node => decl.kind.layout() != .@"packed",
+                        .decl_val, .block, .as_node => true,
                         else => Program.generic.captureSlot(p.zir, i) != null,
                     };
                     if (needs_resolution) {
@@ -9877,13 +9874,8 @@ const LayoutQuery = struct {
                     } else variant.layout_only = child.layout;
                 }
             }
-            if (decl.kind.layout() == .@"packed") {
-                const bits = child.bits orelse return error.NoBitSize;
-                _ = try overlay.place(try Int.init(.unsigned, std.math.cast(u16, bits) orelse return error.Overflow));
-            }
             payload.add(child.layout, if (field.align_body) |body| try q.sema.unionFieldAlignment(q.file, owner, body) else null);
         }
-        if (decl.kind.layout() == .@"packed") return .{ .bits = q.integerShape((try overlay.finish(backing)).bits()) };
         const abi = backend.target(q.sema.files.abi, q.sema.files.cpu);
         return .{ .storage = try payload.finish(&abi, decl.kind.layout() == .auto, decl.field_names.len, if (explicit_tag) |e| e.tag else null) };
     }
@@ -10586,7 +10578,9 @@ const LayoutQuery = struct {
                     }
                 }
                 const record = if (q.scalar == null and q.sema.file == q.file) try q.sema.bodyRecord(i) else try p.recordType(i);
-                if (record) |r| return q.recordLayout(r);
+                // Empty packed records can use ordinary storage, but still
+                // have a bit size. Let their packed layout supply it.
+                if (record) |r| if (r.reified != null or !isPacked(p, r.inst.toRef())) return q.recordLayout(r);
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
                 if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val and p.decls.contains(try p.declName(ref))) {
                     if (try q.conditionalShape(ref, depth)) |info| return info;
@@ -10686,6 +10680,9 @@ const LayoutQuery = struct {
     fn packedBits(q: LayoutQuery, inst: Inst.Index, name: ?[]const u8) !u16 {
         var local: ScalarWalk = .{};
         const walk = if (q.scalar) |ctx| ctx.walk else &local;
+        const previous = walk.packed_layout_only;
+        walk.packed_layout_only = true;
+        defer walk.packed_layout_only = previous;
         const layout = try q.sema.packedLayout(.{ .file = q.file, .ref = inst.toRef() }, walk, 0);
         // Even a same-file enum can change independently of the record.
         if (local.named_type) try q.sema.visit(local.reached.items);
@@ -16455,7 +16452,7 @@ const NamedParams = struct {
         if (ty.integer.bits() > 64) return error.UnsupportedDeclaration;
         var layout: PackedLayout = .{ .overlay = false };
         _ = try layout.place(ty.integer);
-        _ = try layout.finish(backing);
+        _ = try s.finishPacked(params.file, p.zir.getStructDecl(f.owner).src_node, layout, backing);
         try s.visit(walk.reached.items);
         return .{ .scalar = .{ .integer = ty.integer } };
     }
@@ -19641,7 +19638,7 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         const members = try s.arena.alloc(PackedType.Field, labels.len);
         for (members, labels, ty.fields.values()) |*member, name, payload| {
             const field = try s.packedField(s.file, payload, &walk, 0);
-            member.* = .{ .name = name, .slot = .{ .ty = field, .offset = try bits.place(field.carrier()) }, .default = null };
+            member.* = .{ .name = name, .slot = .{ .ty = field, .offset = @intCast(try bits.place(field.carrier())) }, .default = null };
         }
         const backing = try bits.finish(null);
         const record = try s.arena.create(PackedType);
@@ -33996,6 +33993,17 @@ const PackedField = union(enum) {
             .record => |r| r.carrier,
         };
     }
+
+    fn spelling(f: PackedField, s: *Sema, fallback: []const u8) ![]const u8 {
+        return switch (f) {
+            .void_value => "void",
+            .boolean => "bool",
+            .integer => |ty| std.enums.tagName(Int, ty) orelse s.typeSpelling(.{ .layout_int = ty }),
+            .float => |width| s.typeSpelling(.{ .ref = floatRef(width) }),
+            .extended_float => |ref| s.typeSpelling(.{ .ref = ref }),
+            .tag, .record => fallback,
+        };
+    }
 };
 
 fn specializedPacked(s: *Sema, file: *const Files.File, scope: Program.Enclosing, walk: *ScalarWalk, depth: u32) !PackedType {
@@ -34035,12 +34043,14 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             walk.named_type = true;
             break :blk try s.packedDefinition(file, ref, walk);
         };
+        if (def.reified_int) |int| return .{ .integer = int };
         if (isPacked(&def.file.program, def.ref)) return .{ .record = try s.packedLayout(def, walk, depth + 1) };
         const owner = def.ref.toIndex() orelse return s.packedField(def.file, def.ref, walk, depth);
         const target = &def.file.program;
+        if (target.tag(owner) == .int_type) return s.packedField(def.file, def.ref, walk, depth);
         if (target.tag(owner) != .extended or target.data(owner).extended.opcode != .enum_decl or target.zir.getEnumDecl(owner).tag_type_body == null) return error.UnsupportedDeclaration;
         const e = try s.fileEnum(def.file, owner, def.enum_name);
-        _ = try e.runtimeTag();
+        if (!walk.packed_layout_only) _ = try e.runtimeTag();
         return .{ .tag = e };
     }
     return .{ .integer = try scalar.integer() };
@@ -35175,11 +35185,151 @@ fn packedInput(s: *Sema, ty: PackedType, ref: Inst.Ref, stores: ?*aggregate.Stor
     return s.packedRecordOperand(ty, ref);
 }
 
+fn computedPackedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!PackedField {
+    const ty = if (file == s.file and isTypeQuery(&file.program, ref.toIndex().?))
+        try s.boundType(ref)
+    else blk: {
+        const value = try s.scalarExpr(file, ref, walk, depth + 1, baseline);
+        if (value != .type_value) return error.TypeMismatch;
+        break :blk value.type_value;
+    };
+    if (ty == .ref) return s.packedField(file, ty.ref, walk, depth);
+    return .{ .integer = if (ty == .layout_int) ty.layout_int else try ty.integer() };
+}
+
 fn packedBacking(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32) !?Int {
     const p = &file.program;
-    const body = (if (p.data(i).extended.opcode == .union_decl) p.zir.getUnionDecl(i).arg_type_body else p.zir.getStructDecl(i).backing_int_type_body) orelse return null;
-    const ty = try s.packedField(file, try p.scalarBody(body), walk, depth);
-    return if (ty == .integer) ty.integer else error.TypeMismatch;
+    const overlay = p.data(i).extended.opcode == .union_decl;
+    const body = (if (overlay) p.zir.getUnionDecl(i).arg_type_body else p.zir.getStructDecl(i).backing_int_type_body) orelse return null;
+    const node = if (overlay) p.zir.getUnionDecl(i).src_node else p.zir.getStructDecl(i).src_node;
+    var buf: [2]Ast.Node.Index = undefined;
+    const arg = p.tree.fullContainerDecl(&buf, node).?.ast.arg.unwrap().?;
+    const operand = try p.result(body);
+    const name = if (aggregate.unpackable(&p.zir, operand) == null) blk: {
+        const ref = try s.selectedTypeOperand(file, try p.scalarResult(body, operand), walk, depth, arg);
+        const query = if (ref.toIndex()) |idx| p.tag(idx) == .reify_int or isTypeQuery(p, idx) else false;
+        const ty = if (query) try s.computedPackedField(file, ref, walk, depth, arg) else try s.packedField(file, ref, walk, depth);
+        if (ty == .integer) return ty.integer;
+        break :blk try ty.spelling(s, p.tree.getNodeSource(arg));
+    } else p.tree.getNodeSource(arg);
+    const msg = try s.evaluation.symbols.print("expected backing integer type, found '{s}'", .{name});
+    s.report(file, p.tree.nodeToSpan(arg), .{ .lowering = msg });
+    return error.TypeMismatch;
+}
+
+fn packedFieldNode(tree: *const Ast, owner: Ast.Node.Index, index: usize) Ast.Node.Index {
+    var buf: [2]Ast.Node.Index = undefined;
+    var n: usize = 0;
+    for (tree.fullContainerDecl(&buf, owner).?.ast.members) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        if (n == index) return field.ast.type_expr.unwrap().?;
+        n += 1;
+    }
+    unreachable;
+}
+
+fn checkPackedField(s: *Sema, file: *const Files.File, owner: Inst.Index, node: Ast.Node.Index, index: usize, body: []const Inst.Index) !void {
+    const p = &file.program;
+    var ref = p.result(body) catch return;
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .decl_val => ref = (try declaredContainer(p, .{ .owner = owner, .scope = .file }, ref) orelse return).toRef(),
+        .extended => if (Program.generic.captureSlot(p.zir, i)) |slot| {
+            const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
+            if (capture != .instruction) return;
+            ref = capture.instruction.toRef();
+        },
+        .block_inline => ref = p.result(p.blockBody(i)) catch return,
+        else => {},
+    };
+    const issue = aggregate.unpackable(&p.zir, ref) orelse return;
+    const tree = &p.tree;
+    const expr = packedFieldNode(tree, node, index);
+    const span = tree.nodeToSpan(expr);
+    const arena = s.evaluation.symbols;
+    const kind = if (p.data(owner).extended.opcode == .union_decl) "union" else "struct";
+    const name = if (namespace.containerIndex(&p.zir, ref)) |decl| s.containerName(file, decl) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => tree.getNodeSource(expr),
+    } else tree.getNodeSource(expr);
+    const msg = try arena.print("packed {s}s cannot contain fields of type '{s}'", .{ kind, name });
+    var d = sourceDiagnostic(file, span, .{ .lowering = msg });
+    const why = switch (issue) {
+        .comptime_only => "comptime-only types have no bit-packed representation",
+        .pointer => "pointers cannot be directly bitpacked",
+        .slice => "slices do not have a bit-packed representation",
+        .inferred_tag => "integer tag type of enum is inferred",
+        .non_packed_struct => "non-packed structs do not have a bit-packed representation",
+        .non_packed_union => "non-packed unions do not have a bit-packed representation",
+        .other => "type does not have a bit-packed representation",
+    };
+    const site = if (issue == .inferred_tag) tree.nodeToSpan(p.zir.getEnumDecl(ref.toIndex().?).src_node) else span;
+    var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    try notes.append(arena, sourceNote(&d, file, site, why));
+    const extra: ?Diagnostic.Note = switch (issue) {
+        .pointer => sourceNote(&d, file, span, "consider using 'usize' and '@intFromPtr'"),
+        .inferred_tag => sourceNote(&d, file, site, "consider explicitly specifying the integer tag type"),
+        .non_packed_struct => sourceNote(&d, file, tree.nodeToSpan(p.zir.getStructDecl(ref.toIndex().?).src_node), "struct declared here"),
+        .non_packed_union => sourceNote(&d, file, tree.nodeToSpan(p.zir.getUnionDecl(ref.toIndex().?).src_node), "union declared here"),
+        else => null,
+    };
+    if (extra) |note| try notes.append(arena, note);
+    d.notes = notes.items;
+    s.diagnostic = d;
+    return error.UnsupportedDeclaration;
+}
+
+fn backingWidthNote(s: *Sema, d: *const Diagnostic, file: *const Files.File, node: Ast.Node.Index, ty: Int) !Diagnostic.Note {
+    const tree = &file.program.tree;
+    var buf: [2]Ast.Node.Index = undefined;
+    const arg = tree.fullContainerDecl(&buf, node).?.ast.arg.unwrap().?;
+    const name = std.enums.tagName(Int, ty) orelse try s.typeSpelling(.{ .layout_int = ty });
+    return sourceNote(d, file, tree.nodeToSpan(arg), try s.evaluation.symbols.print("backing integer '{s}' has bit width '{d}'", .{ name, ty.bits() }));
+}
+
+fn packedVariants(s: *Sema, file: *const Files.File, node: Ast.Node.Index, layout: *PackedLayout, backing: ?Int, members: []const PackedType.Field) !void {
+    for (members, 0..) |member, index| layout.variant(member.slot.ty.carrier(), backing) catch |err| {
+        const tree = &file.program.tree;
+        const arena = s.evaluation.symbols;
+        const expr = packedFieldNode(tree, node, index);
+        const span = tree.nodeToSpan(expr);
+        var d = sourceDiagnostic(file, span, .{ .lowering = if (backing != null) "field bit width does not match backing integer" else "field bit width does not match earlier field" });
+        const other = if (backing) |int| try s.backingWidthNote(&d, file, node, int) else blk: {
+            const first = packedFieldNode(tree, node, 0);
+            const name = try members[0].slot.ty.spelling(s, tree.getNodeSource(first));
+            break :blk sourceNote(&d, file, tree.nodeToSpan(first), try arena.print("other field type '{s}' has bit width '{d}'", .{ name, layout.bits.? }));
+        };
+        const ty = member.slot.ty;
+        d.notes = try arena.dupe(Diagnostic.Note, &.{
+            sourceNote(&d, file, span, try arena.print("field type '{s}' has bit width '{d}'", .{ try ty.spelling(s, tree.getNodeSource(expr)), ty.carrier().bits() })),
+            other,
+            sourceNote(&d, file, span, "all fields in a packed union must have the same bit width"),
+        });
+        s.diagnostic = d;
+        return err;
+    };
+}
+
+fn finishPacked(s: *Sema, file: *const Files.File, node: Ast.Node.Index, layout: PackedLayout, backing: ?Int) !Int {
+    return layout.finish(backing) catch |err| {
+        const tree = &file.program.tree;
+        const span = tree.nodeToSpan(node);
+        const arena = s.evaluation.symbols;
+        const total = layout.bits orelse 0;
+        switch (err) {
+            error.TypeMismatch => {
+                var d = sourceDiagnostic(file, span, .{ .lowering = "backing integer bit width does not match total bit width of fields" });
+                d.notes = try arena.dupe(Diagnostic.Note, &.{
+                    try s.backingWidthNote(&d, file, node, backing.?),
+                    sourceNote(&d, file, span, try arena.print("struct fields have total bit width '{d}'", .{total})),
+                });
+                s.diagnostic = d;
+            },
+            error.EmptyUnion => s.report(file, span, .{ .lowering = "packed union has no fields" }),
+            error.Overflow => s.report(file, span, .{ .lowering = try arena.print("packed struct bit width '{d}' exceeds maximum bit width of 65535", .{total}) }),
+            else => return err,
+        }
+        return err;
+    };
 }
 
 fn packedLayout(s: *Sema, def: TypeDefinition, walk: *ScalarWalk, depth: u32) !PackedType {
@@ -35221,7 +35371,6 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
     const p = &def.file.program;
     if (decl.field_align_body_lens != null) return error.UnsupportedDeclaration;
     if (if (overlay) decl.field_value_body_lens != null else decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
-    const backing = try s.packedBacking(def.file, def.extended().?, walk, depth);
     // Queue.reach runs file container checks, including a check querying
     // its own layout. Unreached local declarations still need validation.
     const member_scope: names.Scope = for (walk.reached.items) |ns| {
@@ -35232,7 +35381,8 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
     var fields = decl.iterateFields();
     while (fields.next()) |field| {
         const body = if (overlay) field.type_body orelse return error.UnsupportedUnionType else field.type_body;
-        var ref = try packedTypeBody(p, body);
+        try s.checkPackedField(def.file, def.extended().?, decl.src_node, field.idx, body);
+        var ref = try s.selectedTypeOperand(def.file, try packedTypeBody(p, body), walk, depth, decl.fields_baseline_src_node);
         if (ref.toIndex()) |idx| if (p.tag(idx) == .extended and p.data(idx).extended.opcode == .closure_get and walk.factory(def.file) == null) {
             const capture = decl.captures[p.data(idx).extended.small].unwrap();
             ref = switch (capture) {
@@ -35255,24 +35405,28 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
             }
         };
         const computed = source != ref and ref.toIndex() != null and error_flow.isCall(p.tag(ref.toIndex().?));
-        const ty: PackedField = if (computed or (ref.toIndex() != null and p.tag(ref.toIndex().?) == .reify_int)) blk: {
+        const query = if (ref.toIndex()) |i| p.tag(i) == .reify_int or isTypeQuery(p, i) else false;
+        const ty: PackedField = if (computed or query) blk: {
             // A computed alias needs its declaration for comptime evaluation.
             // Inline widths also resolve siblings in the declaring container.
             const previous = walk.container;
             defer walk.container = previous;
             if (walk.factory(def.file) == null) walk.container = container;
-            const value = try s.scalarExpr(def.file, if (computed) source else ref, walk, depth + 1, decl.fields_baseline_src_node);
-            if (value != .type_value) return error.TypeMismatch;
-            const int = value.type_value;
-            break :blk .{ .integer = if (int == .layout_int) int.layout_int else try int.integer() };
+            break :blk try s.computedPackedField(def.file, if (computed) source else ref, walk, depth, decl.fields_baseline_src_node);
         } else try s.packedField(def.file, ref, walk, depth);
+        // Keep counting oversized records for the diagnostic. No field
+        // offsets escape until finish has accepted the total.
+        const offset = if (overlay) 0 else std.math.cast(u16, try layout.place(ty.carrier())) orelse continue;
         members[field.idx] = .{
             .name = p.zir.nullTerminatedString(field.name),
-            .slot = .{ .ty = ty, .offset = try layout.place(ty.carrier()) },
+            .slot = .{ .ty = ty, .offset = offset },
             .default = if (overlay) null else field.default_body,
         };
     }
-    const int = try layout.finish(backing);
+    // Zig diagnoses an unpackable field before inspecting the backing type.
+    const backing = try s.packedBacking(def.file, def.extended().?, walk, depth);
+    if (overlay) try s.packedVariants(def.file, decl.src_node, &layout, backing, members);
+    const int = try s.finishPacked(def.file, decl.src_node, layout, backing);
     return .{ .def = def, .carrier = try Int.init(.unsigned, int.bits()), .backing = int, .fields = members, .overlay = overlay, .baseline = decl.fields_baseline_src_node };
 }
 
