@@ -437,6 +437,20 @@ pub const Decl = struct {
         try writeScalar(writer, array.ty.elem);
     }
 
+    pub fn reifiedArgument(arena: Allocator, info: *const Program.StructFields.Reified) !Program.Argument.RecordType {
+        if (info.storage != .record) return error.UnsupportedSignature;
+        const site = info.site;
+        var name: Io.Writer.Allocating = .init(arena);
+        try name.writer.print(":reified:{d}:{s}:{d}:", .{ site.file.path.len, site.file.path, @backingInt(site.inst) });
+        for (info.fields) |field| {
+            if (field.ty != .scalar or field.alignment != null or field.default != null) return error.UnsupportedSignature;
+            try name.writer.print("{d}:{s}=", .{ field.name.len, field.name });
+            try writeType(&name.writer, field.ty.scalar);
+            try name.writer.writeByte(';');
+        }
+        return .{ .record = info.storage.record, .symbol = try name.toOwnedSlice() };
+    }
+
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {

@@ -55,14 +55,24 @@ test "type factory folds a computed label without retaining a runtime address" {
 test "Struct reads names from a populated comptime array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try tests.checkSource(&s,
+    const make =
         \\fn Make(comptime n: usize) type {
         \\    var names: [n][]const u8 = undefined;
         \\    for (&names, 0..) |*name, i| name.* = if (i == 0) "left" else "right";
         \\    return @Struct(.@"extern", null, &names, &@splat(u32), &@splat(.{}));
         \\}
-        \\export fn start() usize { return @sizeOf(Make(2)); }
+        \\
+    ;
+    try tests.checkSource(&s, make ++
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() usize { return size(Make(2)); }
     , "start", 8);
+    try tests.checkSource(&s, make ++
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct { fn size() usize { return @sizeOf(T) / @sizeOf(@FieldType(T, "left")); } };
+        \\}
+        \\export fn start() usize { return Wrap(Make(1)).size() * 10 + Wrap(Make(2)).size(); }
+    , "start", 12);
 }
 
 test "computed array result rebuilds fixed tuple fields in the dimension graph" {

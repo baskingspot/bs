@@ -9838,7 +9838,10 @@ const LayoutQuery = struct {
         const ty = if (q.scalar != null) try q.resolveType(ref, depth + 1) else blk: {
             // Here a call is the queried type, never an argument result location.
             if (ref.toIndex()) |call| if (error_flow.isCall(p.tag(call))) try s.bindLocal(ref);
-            const local = try s.typeBinding(ref);
+            var local = try s.typeBinding(ref);
+            if (local == .record_type) {
+                if (local.record_type.record.reified) |info| local = .{ .struct_type = .{ .reified = info } };
+            }
             if (s.nominalIdentity(local)) |owner| {
                 if (owner.pointer_mutable != null) return error.TypeMismatch;
                 if (query.kind == .field_type and local == .struct_type and local.struct_type == .declared) {
@@ -63572,12 +63575,12 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .record_type => |r| .{ .record_type = r },
         .tagged_type => |u| .{ .inline_union = .{ .file = s.files.by_path.get(u.tagged.?.file).?, .index = u.inst, .storage = u } },
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
-        .struct_type => |fields| if (returns_names or fields == .tuple or fields == .anonymous or fields == .declared)
+        .struct_type => |fields| if (returns_names or fields != .record)
             .{ .inline_struct = fields }
-        else if (fields == .record) blk: {
+        else blk: {
             const named = try s.recordTypeArgument(fields.record.ty) orelse break :blk .{ .inline_struct = fields };
             break :blk .{ .record_type = named };
-        } else error.TypeMismatch,
+        },
         .enum_type => |e| .{ .inline_enum = e },
         .type_value => |value| .{ .type_arg = value },
         else => error.TypeMismatch,
@@ -73571,6 +73574,10 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             try child.freezeNominal(&factory);
             for (factory.args, 0..) |arg, index| {
                 if (arg == .fixed and decl.instance[index] == .inline_local) continue;
+                if (arg == .inline_struct and arg.inline_struct == .reified) {
+                    frozen[index] = .{ .record_type = try Files.Decl.reifiedArgument(s.symbols, arg.inline_struct.reified) };
+                    continue;
+                }
                 if (arg == .inline_local) {
                     const local = named.inline_locals[index].*;
                     frozen[index] = if (local == .record) try child.factoryOptions(local.record) else try factoryUnionArg(local);
