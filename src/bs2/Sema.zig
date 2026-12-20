@@ -54417,20 +54417,44 @@ fn factoryFieldAddress(s: *Sema, record: *const Program.Record, index: usize, rh
     return s.recordAddress(rhs, ty.elem, ty.writable, false, null, 0);
 }
 
-fn targetFieldType(s: *Sema, owner: *const Program.Record, index: usize, intermediate: bool) !Program.Record.FieldType {
-    const ty = owner.fields[index].ty;
-    if (!intermediate or ty != .layout_only) return s.fieldValueType(owner, ty, .access);
+const FieldTarget = struct {
+    base: Inst.Ref,
+    ptr: ir.Ref,
+    offset: u32,
+    record: ?*const Program.Record,
+    ty: Program.Record.FieldType,
+    pointer_only: bool = false,
+    enumeration: ?*const Enum = null,
+    direct_index: ?usize = null,
+    projected_union: ?*const PointerLayout.TaggedUnion = null,
+    error_payload: ?*const Program.Record = null,
+    optional_callback: ?*const Program.Signature = null,
+    pointer_owner: ?Files.Namespace = null,
+    optional_error_field: ?*const PointerField = null,
 
-    // Project existing storage without evaluating defaults or rebinding the writer.
-    const field = try PointerLayout.recordMember(s, owner, index);
-    if (field.underaligned) return error.TypeMismatch;
-    if (field.tagged_union != null) return ty;
-    if (field.nested) |ns| return .{ .record = try PointerLayout.valueRecord(s, ns, null) orelse return error.TypeMismatch };
-    if (field.value == .record) return field.value;
-    return .{ .record = field.factory orelse field.array_view orelse return error.TypeMismatch };
-}
+    fn member(s: *Sema, target: FieldTarget, index: usize, intermediate: bool) !FieldTarget {
+        const owner = target.record.?;
+        var result = target;
+        if (!intermediate or target.ty != .layout_only) {
+            result.ty = try s.fieldValueType(owner, target.ty, .access);
+            return result;
+        }
+        // Project existing storage without evaluating defaults. The declaring
+        // record owns the union layout even when it is itself a projection.
+        const field = try PointerLayout.recordMember(s, owner, index);
+        if (field.underaligned) return error.TypeMismatch;
+        if (field.tagged_union) |u| {
+            result.projected_union = u;
+        } else if (field.nested) |ns| {
+            result.ty = .{ .record = try PointerLayout.valueRecord(s, ns, null) orelse return error.TypeMismatch };
+        } else if (field.value == .record) {
+            result.ty = field.value;
+        } else result.ty = .{ .record = field.factory orelse field.array_view orelse return error.TypeMismatch };
+        return result;
+    }
+};
 
-fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null, error_payload: ?*const Program.Record = null, optional_callback: ?*const Program.Signature = null, pointer_owner: ?Files.Namespace = null, optional_error_field: ?*const PointerField = null } {
+fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_named) return null;
@@ -54457,8 +54481,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             // A nested write projects the active payload in place. It cannot
             // change the union's active field or bypass its safety tag.
             if (!intermediate) return error.TypeMismatch;
-            const field = try PointerLayout.recordMember(s, target.record orelse return error.TypeMismatch, target.direct_index orelse return error.TypeMismatch);
-            const u = field.tagged_union orelse return error.TypeMismatch;
+            const u = target.projected_union orelse return error.TypeMismatch;
             const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(target.ptr, target.offset), .writable = true };
             const payload = try s.unionMember(slot, name);
             if (payload != .record) return error.UnsupportedUnionType;
@@ -54520,7 +54543,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             }
             if (f.ty != .tag and f.ty != .slice and f.ty != .record and f.ty != .tagged and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
         }
-        return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.targetFieldType(ty, index, intermediate) };
+        const projected = try FieldTarget.member(s, .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = f.ty }, index, intermediate);
+        return projected;
     };
     if (obj == .union_slot or obj == .union_value) {
         const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, ref.toIndex().?, name) orelse return error.TypeMismatch;
@@ -54604,7 +54628,8 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     if (obj == .cursor and f.ty != .scalar and f.ty != .tag) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
-    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.targetFieldType(r.ty, index, intermediate), .direct_index = index };
+    const direct = try FieldTarget.member(s, .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = f.ty, .direct_index = index }, index, intermediate);
+    return direct;
 }
 
 // A catch breaking out of the initializer stores the error in the outer
