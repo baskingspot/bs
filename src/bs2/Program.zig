@@ -8036,8 +8036,13 @@ pub const Signature = struct {
                     return sig.setElement(index, try resolver.factoryPointee(i));
                 if (@TypeOf(resolver) != @TypeOf(null) and !param.optional and try sig.siblingArrayParameter(index, p, i.toRef(), sig.passing[index], resolver)) return;
                 if (p.tag(i) != .field_ptr_load) {
-                    const self = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.selfType(i.toRef(), index == 0) else null;
-                    if (self orelse try p.recordType(i)) |record| return sig.setElement(index, .{ .record = record });
+                    if (@TypeOf(resolver) != @TypeOf(null)) {
+                        if (try resolver.selfType(i.toRef(), index == 0)) |record| return sig.setElement(index, .{ .record = record });
+                        // A nested receiver can have a nominal identity before
+                        // its sibling field types have a file-local layout.
+                        if (!ptr.many) if (try resolver.nestedSelfPointer(i.toRef())) |elem| return sig.setElement(index, elem);
+                    }
+                    if (try p.recordType(i)) |record| return sig.setElement(index, .{ .record = record });
                 }
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const elem = try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;

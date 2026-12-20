@@ -8,6 +8,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "generic pointer receivers resolve the nested declaration before the file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Outer = struct {
+        \\    const Info = struct { delta: u32 };
+        \\    const Decode = struct {
+        \\        info: Info,
+        \\        n: u32,
+        \\        fn bump(self: *
+    ;
+    const tail =
+        \\, comptime amount: u32) void { self.n += amount; }
+        \\    };
+        \\};
+        \\fn apply(d: *Outer.Decode) void { d.bump(7); }
+        \\export fn start() u32 {
+        \\    var d: Outer.Decode = .{ .info = .{ .delta = 5 }, .n = 30 };
+        \\    apply(&d);
+        \\    return d.n + d.info.delta;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Decode" ++ tail, "start", 42);
+    const other = "const Decode = struct { n: u32 };";
+    try testing.expectError(error.Lowering, s.begin(other ++ head ++ "Decode" ++ tail, "start"));
+    try testing.expectEqualStrings("ambiguous reference", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, other ++ head ++ "@This()" ++ tail, "start", 42);
+}
+
 test "record factory result joins runtime field types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
