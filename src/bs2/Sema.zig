@@ -43250,19 +43250,24 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
         const n = try s.tagMember(s.file, ty, try literalName(p, ref)) orelse return error.MissingMember;
         return s.add(try s.constant(n, ty.tag));
     }
+    const value = if (tag == .call) try s.enumCall(i, depth + 1, ty) else try s.platformEnumValue(i, ref) orelse try s.inferEnumField(ty, ref, depth + 1);
+    const local = try s.enumValue(i, ty, value);
+    if (local != .enum_value) return error.TypeMismatch;
+    return local.enum_value.ref;
+}
+
+fn inferEnumField(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !Local {
+    const p = &s.file.program;
     // The conversion and its nested @intCast share the field's result type.
     const previous = s.contextual_enum;
     defer s.contextual_enum = previous;
-    if (tag == .from_backing_int) {
+    if (ref.toIndex()) |i| if (p.tag(i) == .from_backing_int) {
         const target = p.storeOperands(i).lhs;
         if (target.toIndex()) |idx| if (p.tag(idx) == .struct_init_field_type or p.tag(idx) == .elem_type) {
             s.contextual_enum = .{ .target = target, .ty = ty };
         };
-    }
-    const value = if (tag == .call) try s.enumCall(i, depth + 1, ty) else try s.platformEnumValue(i, ref) orelse try s.infer(ref, depth + 1, null);
-    const local = try s.enumValue(i, ty, value);
-    if (local != .enum_value) return error.TypeMismatch;
-    return local.enum_value.ref;
+    };
+    return s.infer(ref, depth, null);
 }
 
 fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index, default_owner: ?Inst.Ref) anyerror!Number {
@@ -45577,7 +45582,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             const value: ?Local = if (operand == .null_value) null else if (literalName(&s.file.program, operand)) |name|
                 .{ .enum_literal = name }
             else |_|
-                try s.infer(operand, depth + 1, null);
+                try s.inferEnumField(e, operand, depth + 1);
             try s.storeOptional(ptr, offset, try s.optionalEnumOperand(s.baseline, e, value));
         },
         .tag => try s.storeTag(ptr, offset, try s.fieldEnum(record.?, ty), operand, depth),

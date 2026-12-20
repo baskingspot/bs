@@ -1236,6 +1236,21 @@ test "backing conversions widen before checking sparse enum tags" {
     , "start", 65529);
 }
 
+test "backing conversions infer the payload of an optional enum field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum(u16) { one = 1, _ };
+        \\const Item = struct { mode: ?Mode = null };
+        \\fn convert(n: u32) u16 {
+        \\    var item = Item{};
+        \\    item.mode = @fromBackingInt(@intCast(n));
+        \\    return @backingInt(item.mode.?);
+        \\}
+        \\export fn start() u16 { return convert(513); }
+    , "start", 513);
+}
+
 test "backing conversions leave undefined packed storage writable" {
     var s = Session.init(gpa);
     defer s.deinit();
