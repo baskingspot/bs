@@ -11,6 +11,109 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflected dispatch finds a generic method on an anonymous declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\fn write(v: anytype) u8 {
+        \\    if (@import("check.zig").hasFn(@TypeOf(v), "count")) return v.count(@as(u8, 7));
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    return write(struct {
+        \\        n: u8,
+        \\        pub fn count(self: @This(), x: anytype) u8 { return self.n + x; }
+        \\    }{ .n = 35 });
+        \\}
+        },
+        .{ .path = "check.zig", .bytes =
+        \\pub inline fn hasFn(comptime T: type, comptime name: []const u8) bool {
+        \\    if (!@hasDecl(T, name)) return false;
+        \\    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "nested write follows a pointer in a shallow record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Writer = struct { bytes: []u8, end: usize };
+        \\const Storage = union { x: u32, y: u32 };
+        \\const Stream = struct { pad: []Storage, writer: *Writer };
+        \\const Raw = struct { pad: []u32, writer: *Writer };
+        \\fn reset(w: *Stream) void { w.writer.end = 42; }
+        \\fn edit(raw: *anyopaque) void {
+        \\    const stream: *Stream = @ptrCast(@alignCast(raw));
+        \\    reset(stream);
+        \\}
+        \\export fn start() usize {
+        \\    var bytes: [3]u8 = undefined;
+        \\    var writer: Writer = .{ .bytes = &bytes, .end = 9 };
+        \\    var pad = [_]u32{1};
+        \\    var stream: Raw = .{ .pad = &pad, .writer = &writer };
+        \\    edit(&stream);
+        \\    return writer.end;
+        \\}
+    , "start", 42);
+}
+
+test "reflected dispatch receives optional and defaulted slice fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(v: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(v)).@"struct";
+        \\    if (info.field_types[0] != ?[]const u8) return 1;
+        \\    if (v.prefix) |prefix| return prefix.len;
+        \\    return v.text.len;
+        \\}
+        \\export fn start() usize {
+        \\    const T = struct { prefix: ?[]const u8 = null, text: []const u8 = "abc" };
+        \\    return size(T{}) + size(T{ .prefix = "0123456789" }) * 4;
+        \\}
+    , "start", 43);
+}
+
+test "reflected dispatch breaks past a braced exhaustion return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 8, long = 10, _ };
+        \\fn size(v: E) u8 {
+        \\    inline for (@typeInfo(E).@"enum".field_names) |name| {
+        \\        if (v == @field(E, name)) break;
+        \\    } else {
+        \\        return @backingInt(v);
+        \\    }
+        \\    return @intCast(@tagName(v).len);
+        \\}
+        \\export fn start() u8 { return size(.a) + size(.long) + size(@fromBackingInt(37)); }
+    , "start", 42);
+}
+
+test "reflected dispatch on a forwarded tuple with a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(v: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(v)).@"struct";
+        \\    var sum: usize = 0;
+        \\    inline for (info.field_names, info.field_types) |name, T| {
+        \\        if (T == usize) sum += @field(v, name) else sum += @field(v, name).len;
+        \\    }
+        \\    return sum;
+        \\}
+        \\fn pass(v: anytype) usize { return size(v); }
+        \\export fn start() usize {
+        \\    const T = struct { []const u8, usize };
+        \\    return pass(T{ "abc", 39 });
+        \\}
+    , "start", 42);
+}
+
 test "optional type names retain wide integer widths and signedness" {
     var s = Session.init(gpa);
     defer s.deinit();

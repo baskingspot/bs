@@ -1361,6 +1361,7 @@ fn knownTag(value: Local) ?KnownTag {
 const TupleValue = struct {
     values: []const Local,
     fields: ?[]const TupleField = null,
+    types_only: ?[]const TupleField = null,
     inferred: bool = false,
     address: ?*const TupleStorage = null,
 };
@@ -4972,7 +4973,7 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
         field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
     }
     if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
-    return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
+    return .{ .tuple = .{ .values = values, .fields = local.tuple.fields, .types_only = local.tuple.types_only } };
 }
 
 fn captureLiteral(s: *Sema, base: ir.Ref, kind: Dependency.Kind) !ir.Ref {
@@ -7936,8 +7937,12 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
                     element.* = try s.loadTupleField(field.indirect, element.integer.value.ref);
                 }
             }
-            const fields = if (recover_fields) try s.inferredTupleFields(tuples[index]) else null;
-            try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index], .fields = fields } });
+            const fields = try s.inferredTupleFields(tuples[index]);
+            try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{
+                .values = tuples[index],
+                .fields = if (recover_fields) fields else null,
+                .types_only = if (recover_fields) null else fields,
+            } });
         }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
             const local = s.locals.getPtr(param.toRef()).?;
@@ -10620,6 +10625,17 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     if (try s.nominalType(def.file, ref, walk)) |ty| return .{ .nominal = ty };
     walk.reached.shrinkRetainingCapacity(mark);
     const types: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = walk, .baseline = field.payload.baseline } };
+    if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+        const child = try p.typeOperand(p.data(i).un_node.operand);
+        if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .slice) {
+            const ty = try types.resolveType(child, depth + 1);
+            if (ty != .pointer) return error.UnsupportedExpression;
+            const ptr = ty.pointer;
+            const local = try s.arena.create(Local);
+            local.* = .{ .optional_pointer_type = try .init(try scalarTypeValue(.{ .integer = ptr.child }), ptr.size, ptr.attrs, ptr.sentinel) };
+            return .{ .resolved = local };
+        };
+    };
     if (try types.singlePointer(ref, depth)) |one| {
         const ptr = try types.singleReflection(one, depth);
         if (ptr.runtimeType()) |ty| return .{ .ty = ty };
@@ -40757,6 +40773,10 @@ fn typeMethodScope(s: *Sema, ty: Program.Argument.RecordType) !CallScope {
     return s.argumentMethodScope(s.files.by_path.get(ty.record.file).?, ty);
 }
 
+fn callerLocalRecord(ty: Program.Argument.RecordType) bool {
+    return std.mem.startsWith(u8, ty.symbol, ":local:") or std.mem.startsWith(u8, ty.symbol, ":anonymous:");
+}
+
 fn argumentMethodScope(s: *Sema, file: *const Files.File, ty: Program.Argument.RecordType) !CallScope {
     const decl = file.program.zir.getStructDecl(ty.record.inst);
     const scope = try s.symbols.create(Program.Enclosing);
@@ -40782,7 +40802,7 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
             if (arg != .inferred_record or arg.inferred_record.ty.record != record) continue;
             const decl = file.program.zir.getStructDecl(record.inst);
             if (decl.captures.len != 0) break;
-            if (decl.name_strategy != .anon and !std.mem.startsWith(u8, arg.inferred_record.ty.symbol, ":local:")) break;
+            if (decl.name_strategy != .anon and !callerLocalRecord(arg.inferred_record.ty)) break;
             return s.argumentMethodScope(file, arg.inferred_record.ty);
         }
     };
@@ -40794,7 +40814,7 @@ fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
         // A forwarded local has no ordinal in the generic body. Only the
         // original caller can supply its symbol and any captured bindings.
         if (structure.captures.len == 0) if (s.forwardedRecord(.{ .record = record })) |ty| {
-            if (std.mem.startsWith(u8, ty.symbol, ":local:")) return s.argumentMethodScope(file, ty);
+            if (callerLocalRecord(ty)) return s.argumentMethodScope(file, ty);
         };
         // A selector arm has no direct declaration path. Only its enclosing
         // alias can name it, and that alias must select this exact struct.
@@ -47382,7 +47402,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const zir = &ty.file.program.zir;
         if (ty.pointer_mutable == null) if (try names.findMember(zir, .file, zir.typeDecls(ty.index), name)) |member| {
             if (namespace.method(zir, member) != null) {
-                const scope = if (obj == .record_type and std.mem.startsWith(u8, obj.record_type.symbol, ":local:") and namespace.captures(zir, ty.index).len == 0)
+                const scope = if (obj == .record_type and callerLocalRecord(obj.record_type) and namespace.captures(zir, ty.index).len == 0)
                     try s.argumentMethodScope(ty.file, obj.record_type)
                 else
                     try s.containerMethodScope(ty.file.path, ty.index);
@@ -56382,6 +56402,17 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             const layout = try PointerLayout.resolve(s, ns, 0);
             const record = try layout.materialize(s, ns, .value);
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .{ .record = record } };
+        };
+        if (intermediate and value == .layout_only) if (try f.loadRecordPointer(s, ptr, ref)) |child| {
+            if (child != .incomplete_pointer) return error.UnsupportedSignature;
+            const pointee_ptr = child.incomplete_pointer;
+            if (!pointee_ptr.writable or ptr.optional or f.field.raw.fixed or f.field.underaligned) return error.TypeMismatch;
+            const id = pointee_ptr.identity orelse return error.UnsupportedSignature;
+            if (id.extended.opcode != .struct_decl) return error.UnsupportedSignature;
+            const ns = s.incomplete_types.get(id) orelse return error.UnsupportedSignature;
+            const layout = try PointerLayout.resolve(s, ns, 0);
+            const record = try layout.materialize(s, ns, .value);
+            return .{ .base = base, .ptr = pointee_ptr.ptr, .offset = 0, .record = null, .ty = .{ .record = record } };
         };
         return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = try f.valueType(s) };
     }
@@ -70512,7 +70543,11 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .is_volatile = false, .optional = false, .alignment = null } } };
     if (local == .optional_record) return .{ .optional_record_type = local.optional_record.ty };
     if (local == .anonymous) return .{ .struct_type = .{ .anonymous = local.anonymous.ty } };
-    if (local == .tuple) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple.values.len, .fields = local.tuple.fields } } };
+    if (local == .tuple) return .{ .struct_type = .{ .tuple = .{
+        .count = local.tuple.values.len,
+        .fields = local.tuple.fields,
+        .types_only = local.tuple.types_only,
+    } } };
     if (local == .tuple_storage) return .{ .struct_type = .{ .tuple = .{ .count = local.tuple_storage.fields.len, .fields = local.tuple_storage.fields } } };
     if (local != .record) return null;
     const record = local.record.ty;
@@ -82093,7 +82128,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
                     },
                 }
             }
-            try child.locals.put(child.arena, param.toRef(), .{ .tuple = .{ .values = elements, .fields = tuples[index].fields } });
+            try child.locals.put(child.arena, param.toRef(), .{ .tuple = .{ .values = elements, .fields = tuples[index].fields, .types_only = tuples[index].types_only } });
             continue;
         }
         if (!sig.runtime(index)) continue;
@@ -85991,7 +86026,7 @@ fn structInfoList(s: *Sema, info: Program.StructFields, name: []const u8) !Local
     if (!attrs and !std.mem.eql(u8, name, "field_types")) return error.UnsupportedExpression;
     if (info.declaration()) |d| return .{ .record_fields = .{ .owner = d, .record = if (info == .record) info.record.ty else null, .attrs = attrs } };
     if (info == .reified) return .{ .reified_fields = .{ .fields = info.reified.fields, .attrs = attrs } };
-    const fields = if (info == .tuple) info.tuple.fields else info.anonymous.fields;
+    const fields = if (info == .tuple) info.tuple.fields orelse (if (attrs) null else info.tuple.types_only) else info.anonymous.fields;
     return .{ .tuple_fields = .{ .fields = fields orelse return error.UnsupportedExpression, .attrs = attrs } };
 }
 

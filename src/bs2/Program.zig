@@ -1557,10 +1557,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             try context.?.fieldType(p, arena, f, resolver)
         else if (p.sliceField(f.type_body, f.ty) catch return null) |slice| blk: {
             if (f.default_body) |body| {
-                if (slice == .sentinel_slice) {
-                    if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
-                } else if (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte) and context == null) {
-                    if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
+                if (slice == .sentinel_slice or (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte))) {
+                    if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+                    if (p.tag(body[0]) != .str and !(slice == .slice and context == null and p.tag(body[0]) == .decl_val)) return null;
                 } else if (context == null or slice != .many) return null;
             }
             break :blk slice;
@@ -5124,7 +5123,13 @@ pub const Anonymous = struct {
 
 // Names-only projections (including generic tuples) have no type identity.
 pub const StructFields = union(enum) {
-    tuple: struct { count: usize, fields: ?[]const TupleField = null },
+    tuple: struct {
+        count: usize,
+        fields: ?[]const TupleField = null,
+        // Runtime arguments retain field types even when their comptime
+        // defaults (and therefore tuple type identity) have been erased.
+        types_only: ?[]const TupleField = null,
+    },
     anonymous: Anonymous,
     record: struct { file: *const Files.File, ty: *const Record, symbol: ?[]const u8 = null },
     declared: Declaration,
