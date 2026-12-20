@@ -59,6 +59,27 @@ test "switch on a reflected error union payload type" {
     , "start", 42);
 }
 
+test "a switch capture supplies the start and length of an optional slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Span = struct { off: u32, len: u32 };
+        \\const Range = union(enum) { none, some: Span };
+        \\fn range(n: u32) Range {
+        \\    return switch (n) { 0 => .none, else => .{ .some = .{ .off = n, .len = 2 } } };
+        \\}
+        \\fn get(n: u32, bytes: []const u8) ?[]const u8 {
+        \\    return switch (range(n)) { .none => null, .some => |p| bytes[p.off..][0..p.len] };
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(0, "abc") != null) return 1;
+        \\    const bytes = get(1, "a*!b") orelse return 2;
+        \\    if (bytes.len != 2) return 3;
+        \\    return bytes[0];
+        \\}
+    , "start", 42);
+}
+
 test "nested switch selects a void tag alongside a record payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -158,6 +158,25 @@ test "comptime callback matches a named record by value and identity" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "a generic method keeps its captured enum parameter type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum(u16) { first = 300, second = 342 };
+        \\fn Table(comptime K: type) type {
+        \\    return struct {
+        \\        pub fn lookup(base: anytype, key: K) u8 {
+        \\            if (key == .first) return 0;
+        \\            return @intCast(@backingInt(key) - base);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Table(Key).lookup(@as(u16, 300), Key.second);
+        \\}
+    , "start", 42);
+}
+
 test "dependent slice output through a generic pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

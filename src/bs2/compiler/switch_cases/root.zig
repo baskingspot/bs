@@ -1559,7 +1559,7 @@ const Reader = struct {
             .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
-            .slice_start, .slice_end => if (source != i.toRef()) return error.UnsupportedExpression,
+            .slice_start, .slice_end, .slice_length => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
             .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (r.mode != .return_expression) {
                 const init = value.toIndex() orelse return error.UnsupportedExpression;

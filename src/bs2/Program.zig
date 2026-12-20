@@ -8639,6 +8639,10 @@ pub const Signature = struct {
                     if (!param.optional) if (generic.captureSlot(p.zir, i)) |slot| if (resolver.enclosing) |scope| if (scope.factory) |f| {
                         const captured = try f.capture(p, slot);
                         if (captured == .type_arg and captured.type_arg == .pointer) return sig.pointerParameter(index, captured.type_arg.pointer);
+                        if (captured == .inline_enum) {
+                            resolver.enums[index] = captured.inline_enum;
+                            break :blk .{ .integer = try captured.inline_enum.runtimeTag() };
+                        }
                         if (f.nominal == null and f.pointee == null and captured == .type_arg and captured.type_arg == .small)
                             break :blk try captured.type_arg.scalar();
                         if (captured == .inline_struct and captured.inline_struct == .declared) {
@@ -11621,7 +11625,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 if (p.zir.getStructDecl(resolver.enclosing.?.owner).layout == .@"packed") break :blk try resolver.resolve(&sig, index, ref, &passing);
                 break :blk identity;
             }
-            if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| switch (sibling) {
+            if (p.tag(i) == .decl_val) if (try resolver.siblingType(ref, .pointer)) |sibling| switch (sibling) {
                 .record => break :blk .{ .record = sibling.record },
                 .union_type => break :blk try resolver.pointerIdentity(ref),
                 .vector => |v| if (!c_abi) {

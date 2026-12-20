@@ -12985,6 +12985,7 @@ const LayoutQuery = struct {
                         const item = namespace.captures(&p.zir, factory.owner)[slot].unwrap();
                         if (item != .decl_val) switch (try factory.capture(p, slot)) {
                             .record_type => |r| return q.recordLayout(r.record),
+                            .inline_enum => |e| return q.integerShape(e.tag.bits()),
                             .inline_struct => |t| if (t == .declared and t.declared.schema().layout != .@"packed") {
                                 var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
                                 return q.recordLayout((try params.capturedStruct(t.declared.file, t.declared.inst)).record);
@@ -20996,6 +20997,10 @@ pub const NamedParams = struct {
     }
 
     pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?NamedType {
+        return params.siblingType(ref, .value);
+    }
+
+    pub fn siblingType(params: *NamedParams, ref: Inst.Ref, use: enum { value, pointer }) !?NamedType {
         const e = params.enclosing orelse return null;
         const p = &params.file.program;
         if (try params.nestedRecord(ref)) |record| return .{ .record = record };
@@ -21004,7 +21009,7 @@ pub const NamedParams = struct {
             if (parent.source == null and parent.factory == null) {
                 var outer = params.*;
                 outer.enclosing = parent.*;
-                return outer.siblingResult(ref);
+                return outer.siblingType(ref, use);
             }
         };
         if (e.source != null and sibling != null and isPacked(p, e.owner.toRef())) {
@@ -21069,7 +21074,9 @@ pub const NamedParams = struct {
             const s = params.sema;
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const record = try params.siblingLayout(index, &reached) orelse return err;
-            if (!try copyableResult(s, record)) return err;
+            // A pointer parameter passes an address, even when the pointee
+            // contains fields whose borrows prevent a by-value copy.
+            if (use == .value and !try copyableResult(s, record)) return err;
             if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
             return .{ .record = record };
         } orelse {
@@ -25292,7 +25299,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             break :init;
         };
         if (p.data(inst).extended.opcode == .struct_decl and s.locals.contains(s.recordSource(operand))) {
-            const record = try p.recordType(inst) orelse return error.UnsupportedUnionType;
+            const record = try s.unionRecord(owner.file, owner.owner, inst);
             const source = try s.recordOperand(operand, record, depth + 1);
             payload.* = if (source.writer != null) try s.recordCopy(source) else .{ .record = source };
             break :init;
@@ -25316,7 +25323,7 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
             break :blk literal.fields;
         };
         if (p.data(inst).extended.opcode == .struct_decl) {
-            const record = try p.recordType(inst) orelse return error.UnsupportedUnionType;
+            const record = try s.unionRecord(owner.file, owner.owner, inst);
             payload.* = try s.recordInit(.{ .record = record }, children, stores, depth + 1);
         } else {
             if (p.data(inst).extended.opcode != .union_decl) return error.TypeMismatch;

@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a union argument initializes a nested record with a qualified enum and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Owner = struct {
+        \\    pub const File = struct { pub const Offset = enum(u32) { _ }; };
+        \\    pub const Diagnostic = union(enum) {
+        \\        none, problem: Detail,
+        \\        pub const Detail = struct { offset: File.Offset, err: anyerror };
+        \\    };
+        \\    fn check(d: Diagnostic) u8 {
+        \\        if (d.problem.err != error.Busy) return 1;
+        \\        return @intCast(@backingInt(d.problem.offset));
+        \\    }
+        \\    pub fn report(off: File.Offset) u8 {
+        \\        return check(.{ .problem = .{ .offset = off, .err = error.Busy } });
+        \\    }
+        \\};
+        \\export fn start() u8 { return Owner.report(@fromBackingInt(42)); }
+    , "start", 42);
+}
+
 test "a tagged union retains a caught error from a qualified error set" {
     var s = Session.init(gpa);
     defer s.deinit();

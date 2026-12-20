@@ -5,6 +5,43 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory constants use the captured enum backing layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Limits(comptime Key: type) type {
+        \\    return struct {
+        \\        const capacity = 64 / @max(1, @sizeOf(Key));
+        \\        pub fn count() u8 { return capacity; }
+        \\    };
+        \\}
+        \\const A = enum(u16) { one, _ };
+        \\const B = enum(u64) { two, _ };
+        \\export fn start() u8 {
+        \\    return Limits(A).count() + Limits(B).count() + 2;
+        \\}
+    , "start", 42);
+}
+
+test "a pointer to a sibling record needs no copy of its union field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Owner = struct {
+        \\    pub const Item = struct {
+        \\        code: u8,
+        \\        handle: union { word: u64, number: u32 },
+        \\    };
+        \\    pub fn set(item: *Item, code: u8) void { item.code = code; }
+        \\};
+        \\export fn start() u8 {
+        \\    var item: Owner.Item = undefined;
+        \\    Owner.set(&item, 42);
+        \\    return item.code;
+        \\}
+    , "start", 42);
+}
+
 test "a union payload record uses its narrow integer alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
