@@ -65,6 +65,35 @@ test "a file container supplies the result type for a dot call in a generic func
     }, "answer", 42);
 }
 
+test "typed local copies an aligned array field of a factory instance" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime n: usize) type {
+        \\    return struct {
+        \\        data: [n]u32 align(16),
+        \\        fn read(self: *@This()) u32 {
+        \\            var copy:
+    ;
+    const tail =
+        \\u32 = self.data;
+        \\            self.data[0] = 15;
+        \\            copy[1] = 20;
+        \\            if (self.data[0] != 15 or copy[1] != 20) return 0;
+        \\            return copy[0] + self.data[1];
+        \\        }
+        \\    };
+        \\}
+        \\const Pair = Box(2);
+        \\export fn start() u32 {
+        \\    var box: Pair = .{ .data = .{ 12, 30 } };
+        \\    return box.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[2]" ++ tail, "start", 42);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ "[3]" ++ tail, "start"));
+}
+
 test "factory captures a wide integer of a dependent type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

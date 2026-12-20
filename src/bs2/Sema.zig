@@ -41438,7 +41438,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 const array = try s.checkArrayValue(ty, bound);
                 return array;
             }
-        } else if (arithmetic_result or p.tag(i) == .load or p.tag(i) == .abs or p.tag(i) == .as_node or p.tag(i) == .array_cat) {
+        } else if (arithmetic_result or p.tag(i) == .load or p.tag(i) == .field_ptr_load or p.tag(i) == .abs or p.tag(i) == .as_node or p.tag(i) == .array_cat) {
             const array = try s.arrayInitializer(ty, rhs);
             return array;
         }
