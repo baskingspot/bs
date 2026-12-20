@@ -24574,7 +24574,8 @@ fn namedEnum(s: *Sema, path: names.Path, probe: bool) !?*const Enum {
 fn fileNamedEnum(s: *Sema, file: *const Files.File, path: names.Path, probe: bool) !?*const Enum {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const def = s.typeDefinition(file, path, &reached) catch |err| {
-        if (probe and err != error.OutOfMemory) return null;
+        // A selector may need another import before we know the owner is an enum.
+        if (probe and err != error.OutOfMemory and err != error.MissingFile) return null;
         return err;
     };
     const index = def.extended() orelse return null;

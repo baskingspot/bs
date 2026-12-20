@@ -1423,6 +1423,33 @@ test "large reflected enum tags check the full integer before selecting a field"
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = enum(i200){zero = 0, min = -(1 << 199)}; export fn start() u8 { const e: Other = @fromBackingInt(0); return if (e == E.zero) 42 else 1; }", "start"));
 }
 
+test "qualified members and returns use the enum selected by an imported optional type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const M = @import("mode.zig");
+        \\const Alias = M.Mode;
+        \\fn pick(flag: bool) M.Mode { return if (flag) .low else .alias; }
+        \\fn other() Alias { return .high; }
+        \\export fn start() u16 {
+        \\    if (!M.Mode.enabled or pick(false) != other()) return 0;
+        \\    return @backingInt(pick(true)) + @backingInt(pick(false));
+        \\}
+        },
+        .{ .path = "mode.zig", .bytes =
+        \\const config = @import("config.zig");
+        \\pub const Mode = config.override orelse enum(u16) {
+        \\    low = 3, high = 39, _,
+        \\    pub const enabled = true;
+        \\    pub const alias: @This() = .high;
+        \\};
+        },
+        .{ .path = "config.zig", .bytes = "pub const override: ?type = null;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "callback and implementation share the enum selected by a null optional type" {
     var s = Session.init(gpa);
     defer s.deinit();

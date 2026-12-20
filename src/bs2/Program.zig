@@ -9506,7 +9506,13 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
             return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
         }
     }
-    if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
+    // Record and factory probes only understand target predicates. Let
+    // resolveResult evaluate selectors that need declaration values.
+    const record = p.resultRecord(ref, resolver, context) catch |err| switch (err) {
+        error.UnsupportedExpression => if (@TypeOf(resolver) != @TypeOf(null)) null else return err,
+        else => return err,
+    };
+    if (record) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
     const resolved = resolver.resolveResult(ref, wrapper) catch |err| {
         // A result slot can use the producer's variant layouts even when a
