@@ -261,6 +261,7 @@ pub const RecordOutput = struct {
     pub const Word = struct {
         offset: u32,
         width: ir.Width,
+        // For a relocated global this is the byte offset from its base.
         bits: u64,
         bytes: ?[]const u8,
         global: ?*const Sema.Binding = null,
@@ -413,15 +414,20 @@ pub const RecordOutput = struct {
                 ty = .{ .scalar = payload };
             }
             const sentinel = ty == .sentinel_slice and ty.sentinel_slice.end == .zero_byte;
-            if (sentinel) {
-                if (ty.sentinel_slice.optional and try mem.load(address + base, 8) == 0) {
-                    try out.words.append(arena, .scalar(base, .qword, 0));
-                    continue;
-                }
-                ty = .{ .slice = .{ .elem = .byte, .writable = false } };
+            // Mutable receiver snapshots only support whole byte strings,
+            // not relocated optional payloads across successive calls.
+            if (ty == .slice and ty.slice.optional and graph.file_initializer == null) return error.UnsupportedBody;
+            const nullable_slice = if (sentinel) ty.sentinel_slice.optional else ty == .slice and ty.slice.optional;
+            if (nullable_slice and try mem.load(address + base, 8) == 0) {
+                // A null slice has no initialized length. Materialize a complete
+                // descriptor for consumers that load both words before testing it.
+                try out.words.append(arena, .scalar(base, .qword, 0));
+                try out.words.append(arena, .scalar(base + 8, .qword, 0));
+                continue;
             }
+            if (sentinel) ty = .{ .slice = .{ .elem = .byte, .writable = false } };
             if (ty == .slice) {
-                if (ty.slice.writable or ty.slice.optional or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
+                if (ty.slice.writable or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 if (graph.outputs.result == .records) {
                     try storage.string(graph, address + base, base, sentinel);
                     continue;
@@ -430,8 +436,15 @@ pub const RecordOutput = struct {
                 if (len > remaining.*) return error.NoSpaceLeft;
                 remaining.* -= len;
                 const ptr = try mem.load(address + base, 8);
-                const bytes = try readBytes(arena, mem, ptr, len);
-                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = bytes, .poison = false });
+                var word = Word.scalar(base, .qword, 0);
+                if (ty.slice.optional) {
+                    const str = try graph.freezeString(arena, ptr, len);
+                    const binding = try arena.create(Sema.Binding);
+                    binding.* = parent.inlineData(.{ .string = .{ .literal = str.base } });
+                    word.global = binding;
+                    word.bits = str.start;
+                } else word.bytes = try readBytes(arena, mem, ptr, len);
+                try out.words.append(arena, word);
                 try out.words.append(arena, .scalar(base + 8, .qword, len));
                 continue;
             }
@@ -874,19 +887,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             if (len > max_values / @max(1, stride)) return error.NoSpaceLeft;
             break :blk .{ .enum_slice = .{ .ty = slice.ty, .len = len, .bytes = try readBytes(parent.symbols, &graph.mem, bits, len * stride) } };
         },
-        .string => |slot| blk: {
-            const len = try graph.mem.load(slots[slot], 8);
-            // Only immutable inputs survive evaluation. Preserve the backing
-            // string even for an empty suffix at its terminator.
-            var it = graph.strings.iterator();
-            while (it.next()) |entry| {
-                const offset = bits -% entry.key_ptr.*;
-                const bytes = entry.value_ptr.*;
-                if (offset >= bytes.len or len >= bytes.len - offset) continue;
-                break :blk .{ .string = .{ .base = try parent.arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len } };
-            }
-            return error.UnsupportedBody;
-        },
+        .string => |slot| .{ .string = try graph.freezeString(parent.arena, bits, try graph.mem.load(slots[slot], 8)) },
         .optional_bytes => |slot| blk: {
             if (bits == 0) break :blk .{ .optional_bytes = null };
             const len = try graph.mem.load(slots[slot], 8);
@@ -1090,6 +1091,19 @@ const Graph = struct {
             slot.* = .{ .offset = @intCast(i * 8), .target = .{ .named = child } };
         }
         return .{ .bytes = bytes, .alignment = 8, .slots = slots };
+    }
+
+    // Only immutable inputs survive evaluation. Preserve the backing
+    // string even for an empty suffix at its terminator.
+    fn freezeString(g: *const Graph, arena: Allocator, ptr: u64, len: usize) !Program.Argument.String {
+        var it = g.strings.iterator();
+        while (it.next()) |entry| {
+            const offset = ptr -% entry.key_ptr.*;
+            const bytes = entry.value_ptr.*;
+            if (offset >= bytes.len or len >= bytes.len - offset) continue;
+            return .{ .base = try arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len };
+        }
+        return error.UnsupportedBody;
     }
 
     fn freezeTable(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {

@@ -5093,14 +5093,15 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
     // Copying a borrowed slice would silently change its address. A named
     // literal can own its string bytes in the same immutable allocation.
     if (!initializer.local and record.ty.hasBorrow(.slice)) {
-        if (!initializer.named_storage or p.tag(value) != .struct_init) return error.UnsupportedSignature;
-        const literal = try s.readStruct(p, value);
+        const literal = if (initializer.named_storage and p.tag(value) == .struct_init) try s.readStruct(p, value) else null;
         for (record.ty.fields) |*field| {
             var view = record.ty.*;
             view.fields = field[0..1];
             if (!view.hasBorrow(.slice)) continue;
+            // RecordOutput checks the actual optional payload after execution.
+            if (field.ty == .slice and field.ty.slice.optional) continue;
             if (field.ty != .slice and field.ty != .sentinel_slice) return error.UnsupportedSignature;
-            for (literal.fields) |item| {
+            for ((literal orelse return error.UnsupportedSignature).fields) |item| {
                 if (!std.mem.eql(u8, item.name, field.name)) continue;
                 if (item.operand == .null_value and field.ty == .sentinel_slice and field.ty.sentinel_slice.optional) break;
                 if (p.tag(item.operand.toIndex() orelse return error.UnsupportedSignature) != .str) return error.UnsupportedSignature;
@@ -17311,7 +17312,7 @@ fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutpu
         else if (word.bytes) |bytes|
             try s.dataAddress(s.inlineData(.{ .string = .{ .literal = bytes } }))
         else if (word.global) |global|
-            try s.materializeGlobal(global)
+            try s.fieldPtr(try s.materializeGlobal(global), @intCast(word.bits))
         else
             try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } });
         _ = try s.add(.{ .width = word.width, .kind = .{ .store = .{ .ptr = dest, .offset = word.offset, .value = v } } });

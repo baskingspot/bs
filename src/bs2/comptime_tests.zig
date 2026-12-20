@@ -2183,6 +2183,41 @@ test "comptime expression: catch unreachable runs the call and traps on error" {
     try testing.expectEqualStrings("caught unexpected error 'Bad'", s.diagnostic.?.reason.lowering);
 }
 
+test "a file initializer evaluates before freezing optional slice fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const R = struct { n: u8, tail: ?[]const u8 = null };
+        \\fn parse(text: []const u8) !R {
+        \\    if (text.len == 0) return error.Empty;
+        \\    var result = R{ .n = text[0] };
+        \\    if (text.len > 1) result.tail = text[1..];
+        \\    return result;
+        \\}
+        \\fn read() R { return parse("
+    ;
+    const tail =
+        \\") catch unreachable; }
+        \\const value: R = read();
+        \\export fn start() u8 {
+        \\    const v = value;
+        \\    return if (v.tail == null) v.n else v.tail.?[0];
+        \\}
+    ;
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ tail, "start"));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings(
+        \\root.zig:8:38: error: caught unexpected error 'Empty'
+        \\root.zig:3:37: note: error returned here
+        \\root.zig:9:22: note: called at comptime here
+        \\
+    , text.written());
+    try tests.checkSource(&s, head ++ "x" ++ tail, "start", 'x');
+    try tests.checkSource(&s, head ++ "abc" ++ tail, "start", 'b');
+}
+
 test "comptime catch lists failed returns before the still active calls" {
     var s = Session.init(gpa);
     defer s.deinit();
