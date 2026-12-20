@@ -6866,7 +6866,7 @@ fn anonymousVariable(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
     return null;
 }
 
-fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
+fn blockField(s: *Sema, i: Inst.Index, field: Inst.Field) anyerror!?Local {
     const p = &s.file.program;
     const base = field.lhs.toIndex() orelse return null;
     var scope = s.caller.enclosing;
@@ -6884,6 +6884,13 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
         .sibling => |index| p.zir.getDeclaration(index),
         .missing => return null,
     };
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    if (binding == .sibling and scope.?.factory != null) {
+        if (try s.factoryRecordBlock(scope.?, decl)) |value| {
+            const member = try s.recordMember(value.record, name, field.lhs, i.toRef());
+            return member;
+        }
+    }
     const root = try aggregateBlock(p, decl, .struct_init_anon) orelse return null;
     const owner = if (binding == .file) s.file.declaration(binding.file) else blk: {
         const e = scope.?;
@@ -6892,7 +6899,6 @@ fn blockField(s: *Sema, field: Inst.Field) anyerror!?Local {
         break :blk member;
     };
     const shape = try s.blockAggregate(owner, root);
-    const name = p.zir.nullTerminatedString(field.field_name_start);
     const index = try aggregate.Assignment.namedIndex(shape.labels orelse return error.TypeMismatch, name);
     const value = try s.tupleDefault(shape.fields[index]);
     return value;
@@ -6949,7 +6955,7 @@ fn projectedArray(s: *Sema, bound: Files.Decl) !?Program.Array {
 
 fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     const p = &s.file.program;
-    if (try s.blockField(field)) |value| return value;
+    if (try s.blockField(i, field)) |value| return value;
     const owner = s.namespaceOwner(field.lhs) orelse nested: {
         if (s.exported_members.count() == 0) return null;
         const base = field.lhs.toIndex() orelse return null;
@@ -17067,7 +17073,7 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
         }
         if (p.tag(i) == .field_ptr_load) {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-            if (try s.blockField(field)) |value| return value;
+            if (try s.blockField(i, field)) |value| return value;
             if (e.factory) |factory| {
                 var walk: ScalarWalk = .specialization(s.file, factory);
                 // A sibling factory can supply an aggregate, not just a scalar.
@@ -17754,10 +17760,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (bound.index) |index| try s.checkRuntimeInitializer(bound.file.declaration(index));
         try comptime_reference.check(s, bound.file, bound.decl);
     }
-    // A sibling can project a comptime integer wider than ScalarValue.
+    // Resolve siblings in the same specialization as qualified member reads.
     if (s.caller.enclosing) |scope| {
         if (scope.factory != null and bound.file == s.file and bound.owner == scope.owner and bound.factory == null and bound.field == null) {
-            if (try s.capturedMember(i, scope, bound.decl)) |value| {
+            if (try s.factoryRecordBlock(scope, bound.decl) orelse try s.capturedMember(i, scope, bound.decl)) |value| {
                 try s.visit(walk.reached.items);
                 return value;
             }
@@ -93722,6 +93728,17 @@ fn optionMember(s: *Sema, i: Inst.Index, fields: []const Program.Option, name: [
     return error.MissingMember;
 }
 
+fn factoryRecordBlock(s: *Sema, scope: Program.Enclosing, decl: Program.Decl) !?Local {
+    const file = scope.factory_file orelse s.file;
+    const p = &file.program;
+    const body = decl.value_body orelse return null;
+    if (decl.kind != .@"const" or body.len != 2 or p.tag(body[0]) != .block) return null;
+    const ty = if (decl.type_body) |annotation| try p.result(annotation) else blockLocalType(p, body[0]) orelse return null;
+    if (!try scope.factory.?.isSelf(p, ty)) return null;
+    const value = try s.factoryLiteral(&s.file.program, scope, p.zir.nullTerminatedString(decl.name), 0);
+    return value;
+}
+
 fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Program.Decl) !?Local {
     const file = scope.factory_file orelse s.file;
     const p = &file.program;
@@ -94252,9 +94269,9 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
                 return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
             },
             .struct_init, .struct_init_empty, .struct_init_empty_result => return s.factoryLiteral(&s.file.program, scope, name, 0),
-            .block, .call => {
-                const result_type = if (decl.type_body) |annotation| try owner.result(annotation) else blockLocalType(owner, init_inst);
-                if (result_type) |ty| if (try f.isSelf(owner, ty)) return s.factoryLiteral(&s.file.program, scope, name, 0);
+            .block => if (try s.factoryRecordBlock(scope, decl)) |value| return value,
+            .call => if (decl.type_body) |annotation| {
+                if (try f.isSelf(owner, try owner.result(annotation))) return s.factoryLiteral(&s.file.program, scope, name, 0);
             },
             else => {},
         };

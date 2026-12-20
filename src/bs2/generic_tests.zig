@@ -5196,6 +5196,39 @@ test "factory constant blocks infer the record from a mutable local across edits
     try tests.checkSource(&s, source ++ " 16; } };", "start", 19);
 }
 
+test "factory methods return sibling record blocks with inferred and declared types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime Writer: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        data: [2]u8,
+        \\        pub fn read() Self { return initial; }
+        \\        pub fn last() u8 { return initial.data[1]; }
+        \\        const initial
+    ;
+    const suffix =
+        \\ = init: {
+        \\            var b: Self = undefined;
+        \\            Writer.fill(&b.data);
+        \\            break :init b;
+        \\        };
+        \\    };
+        \\}
+        \\const Ops = struct {
+        \\    fn fill(out: *[2]u8) void { out[0] = 7; out[1] = 35; }
+        \\};
+        \\const B = Box(Ops);
+        \\export fn start() u8 {
+        \\    const b = B.read();
+        \\    return b.data[0] + B.last();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ ": Self" ++ suffix, "start", 42);
+}
+
 test "factory constant blocks mutate local arrays before returning a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
