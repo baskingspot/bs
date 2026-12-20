@@ -249,6 +249,59 @@ test "inline type switch groups bind the selected field list" {
     , "start", 42);
 }
 
+test "generic tuple results preserve extended signed zero and the adjacent tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn make(comptime T: type, positive: bool) struct { T, E } {
+        \\    return .{ if (positive) 0.0 else -0.0, .b };
+        \\}
+        \\fn take(x: anytype) bool {
+        \\    return @as(u128, @bitCast(x[0])) == 1 << 127 and x[1] == .b;
+        \\}
+        \\export fn start() u8 {
+        \\    return @intFromBool(take(make(f128, false)) and !take(make(f128, true)));
+        \\}
+    , "start", 1);
+}
+
+test "@Int width reads the bit size of a named integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Limb = u19;
+        \\export fn start() u8 {
+        \\    const S = @Int(.signed, @bitSizeOf(Limb));
+        \\    return @bitSizeOf(S) + @as(u8, @intFromBool(@as(S, -1) < 0));
+        \\}
+    , "start", 20);
+}
+
+test "generic swap updates the pointer and length of both slice variables" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn run(a: []u8, b: []u8) u8 {
+        \\    var x = a;
+        \\    var y = b;
+        \\    swap([]u8, &x, &y);
+        \\    if (x.len != 1 or y[0] != 1) return 0;
+        \\    return x[0] + @as(u8, @intCast(y.len));
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    var b = [_]u8{40};
+        \\    return run(&a, &b);
+        \\}
+    , "start", 42);
+}
+
 test "generic pointer parameters preserve nonbuiltin integer widths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

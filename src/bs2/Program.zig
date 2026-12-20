@@ -4658,7 +4658,7 @@ pub const Result = union(enum) {
         return switch (r) {
             .wide => |int| .{ .size = if (int.isWordPair()) 8 else wordBytes(int), .alignment = 8 },
             .extended => .{ .size = 8, .alignment = 8 }, // high word
-            .optional_wide => .{ .size = 16, .alignment = 8 },
+            .optional_wide => |payload| .{ .size = @intCast(payload.child().indirectStride()), .alignment = 8 },
             .error_wide => |e| .{ .size = @intCast(e.payload.child().indirectStride()), .alignment = 8 },
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
@@ -5021,6 +5021,7 @@ pub const TupleField = struct {
 
     pub fn layout(field: TupleField) !Layout {
         if (field.fixed != null or field.ty.is(.void_type) or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
+        if (field.ty.extendedFloat()) return Record.wide_layout;
         if (field.ty == .tuple_enum) return (Scalar{ .integer = field.ty.tuple_enum.tag }).layout();
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
@@ -6429,7 +6430,10 @@ pub const Factory = struct {
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.platform());
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
-                if (try resolver.memberInteger(f, field.ty)) |ty| return .{ .scalar = .{ .integer = ty } };
+                if (try resolver.memberInteger(f, field.ty)) |ty| {
+                    if (ty.isWordPair()) return .{ .wide = ty };
+                    return .{ .scalar = .{ .integer = ty } };
+                }
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
                 if (try f.memberRecord(arena, p, key, resolver)) |r| return .{ .record = r };
@@ -9142,7 +9146,7 @@ pub const Signature = struct {
             };
             return;
         }
-        if (spec.wrapper != .optional) if (sig.boundType(p, spec.result)) |bound| {
+        if (sig.boundType(p, spec.result)) |bound| {
             if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and bound == .record_array) {
                 sig.result = .{ .array = try resolver.recordArrayResult(bound.record_array) };
                 return;
@@ -9163,10 +9167,14 @@ pub const Signature = struct {
                 return;
             }
             if (bound.indirectInt()) |int| {
-                sig.result = if (spec.wrapper == .plain) .{ .wide = int } else .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } };
+                sig.result = switch (spec.wrapper) {
+                    .plain => .{ .wide = int },
+                    .fallible => .{ .error_wide = .{ .payload = .{ .integer = int }, .errors = set } },
+                    .optional => .{ .optional_wide = .{ .integer = int } },
+                };
                 return;
             }
-        };
+        }
         if (spec.wrapper == .plain and spec.result == .reify_int) {
             const int = try p.reifiedInt(spec.result, sig);
             sig.result = if (int.bits() > 64) .{ .wide = int } else .{ .scalar = .{ .integer = int } };

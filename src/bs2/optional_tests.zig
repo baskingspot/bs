@@ -35,6 +35,23 @@ test "a statement switch captures payloads from an optional union field" {
     , "start", 42);
 }
 
+test "generic optional returns preserve all five words through signed negation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn maybe(comptime T: type, present: bool) ?T {
+        \\    if (!present) return null;
+        \\    return @as(T, (1 << 256) + 3);
+        \\}
+        \\export fn start() u8 {
+        \\    if (maybe(i258, false) != null) return 1;
+        \\    const n = maybe(i258, true) orelse return 2;
+        \\    if (-n != -(1 << 256) - 3) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "an immediate tuple borrows an optional capture with recursive record links" {
     var s = Session.init(gpa);
     defer s.deinit();

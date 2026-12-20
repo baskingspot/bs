@@ -310,6 +310,29 @@ test "labeled catch switch arm joins its value and its assignment" {
     , "start", 42);
 }
 
+test "catch switch joins both words of a recovered integer and the handler's writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ok: bool) error{Bad, Overflow}!u113 {
+        \\    if (!ok) return error.Overflow;
+        \\    return (1 << 100) + 5;
+        \\}
+        \\fn run(ok: bool) u8 {
+        \\    var x: u8 = 2;
+        \\    const n = read(ok) catch |err| switch (err) {
+        \\        error.Bad => unreachable,
+        \\        error.Overflow => blk: {
+        \\            x += 3;
+        \\            break :blk 1 << 101;
+        \\        },
+        \\    };
+        \\    return @as(u8, @intCast(n >> 100)) + @as(u8, @truncate(n)) + x;
+        \\}
+        \\export fn start() u8 { return @intFromBool(run(true) == 8 and run(false) == 7); }
+    , "start", 1);
+}
+
 test "a wider catch switch recovery sets the joined integer width" {
     var s = Session.init(gpa);
     defer s.deinit();

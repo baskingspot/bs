@@ -2011,6 +2011,25 @@ test "a constant record needs every array element known to fold its flag" {
     try testing.expectError(error.ComptimeError, s.begin(head ++ "x" ++ tail, "start"));
 }
 
+test "a comptime method reads a captured record's splat slice for an array length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = struct {
+        \\    values: []const usize,
+        \\    flag: bool,
+        \\    fn size(self: Info, n: usize) usize {
+        \\        return self.values[self.values.len - 1] + n + @intFromBool(self.flag);
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const info: Info = .{ .values = &@as([64]usize, @splat(39)), .flag = true };
+        \\    const buf: [info.size(2)]u8 = undefined;
+        \\    return buf.len;
+        \\}
+    , "start", 42);
+}
+
 test "record constants preserve typed arrays and the backing of a splat slice" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5382,6 +5401,46 @@ test "a raised branch quota pays for repeated loop headers" {
     try tests.checkSource(&s, source ++ "@setEvalBranchQuota(20001);" ++ tail, "start", 42);
     try testing.expectError(error.BranchQuotaExceeded, s.begin(source ++ "@setEvalBranchQuota(20000);" ++ tail, "start"));
     try testing.expectEqual(20000, s.diagnostic.?.reason.branch_quota);
+}
+
+test "nested folds in an inline call spend quota only on the executed path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn cost() comptime_int {
+        \\    var i: usize = 0;
+        \\    while (i < 600) : (i += 1) {}
+        \\    return 7;
+        \\}
+        \\inline fn costly(comptime T: type) T { return cost(); }
+        \\fn choose(comptime T: type, n: usize) T {
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\    if (i ==
+    ;
+    const suffix =
+        \\    ) return costly(T);
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return @intFromFloat(comptime choose(Float, 600)); }
+        \\const Float =
+    ;
+    inline for (.{ " f32;", " f128;" }) |ty| {
+        try tests.checkSource(&s, prefix ++ " 0" ++ suffix ++ ty, "start", 42);
+        try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ " 600" ++ suffix ++ ty, "start"));
+    }
+}
+
+test "a comptime expression returns both words of a negated extended float" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn identity(x: f128) f128 { return x; }
+        \\export fn start() u8 {
+        \\    const n = comptime -identity(0x1.0000000000000000000000000001p0);
+        \\    return @intFromBool(n == -0x1.0000000000000000000000000001p0);
+        \\}
+    , "start", 1);
 }
 
 test "a declaration shares the backwards branch quota and can only raise it" {

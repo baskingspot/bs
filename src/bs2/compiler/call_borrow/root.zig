@@ -166,7 +166,7 @@ test "cursor word agrees with forward tracking of writes and exposure" {
                 .boundary => blk: {
                     blocks[count] = .{ .end = n, .exit = .{ .jump = .{ .target = @intCast(count + 1), .value = 0 } } };
                     count += 1;
-                    break :blk .comptime_branch;
+                    break :blk .{ .comptime_branch = 0 };
                 },
             } };
             n += 1;

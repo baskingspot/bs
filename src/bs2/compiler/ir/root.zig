@@ -797,8 +797,8 @@ pub const Value = struct {
         trace_restore: Ref,
         /// Record this site on nonzero failure, regardless of operand width.
         trace_push: Ref,
-        /// Charge an expanded call or unrolled repeat on the executed path.
-        comptime_branch,
+        /// Charge one expanded call or unrolled repeat, plus this many nested folds.
+        comptime_branch: u32,
         /// Raise the shared quota only if execution reaches this directive.
         comptime_quota: u32,
         /// Mark storage undefined and return dst. Only native Debug code chooses a byte pattern.
@@ -1897,8 +1897,11 @@ pub const Function = struct {
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
                     .syscall, .client_request, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
-                    .comptime_branch => blk: {
-                        try budget.chargeBranch();
+                    .comptime_branch => |nested| blk: {
+                        if (budget.branches) |counter| {
+                            if (nested >= counter.left) return error.BranchQuotaExceeded;
+                            counter.left -= nested + 1;
+                        }
                         break :blk 0;
                     },
                     .comptime_quota => |requested| blk: {

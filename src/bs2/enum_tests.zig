@@ -70,6 +70,33 @@ test "a union method resolves a sibling enum's self-qualified tag alias" {
     , "start", 42);
 }
 
+test "for over an enum array preserves explicit tags in element order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { big = 7, little = 3 };
+        \\export fn start() u8 {
+        \\    const values = [_]E{ .little, .big };
+        \\    var n: u8 = 0;
+        \\    for (values) |e| n = n * 10 + @backingInt(e);
+        \\    return n;
+        \\}
+    , "start", 37);
+}
+
+test "tuple argument coercion retains enum fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { a, b };
+        \\fn take(x: struct { f32, E }) bool { return x[0] == 2 and x[1] == .b; }
+        \\export fn start() u8 {
+        \\    const pair = .{ @as(f32, 2), E.b };
+        \\    return @intFromBool(take(pair));
+        \\}
+    , "start", 1);
+}
+
 test "enum methods use sibling namespace constants as switch bounds" {
     var s = Session.init(gpa);
     defer s.deinit();

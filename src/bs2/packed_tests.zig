@@ -8,6 +8,69 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "bitcast to an imported packed specialization keeps its enum captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Bits(comptime width: u16) type {
+        \\    return packed struct {
+        \\        low: @Int(.unsigned, width),
+        \\        high: Tag,
+        \\        pub const Tag = enum(@Int(.unsigned, width)) { zero = 0, max = (1 << width) - 1, _ };
+        \\    };
+        \\}
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn high(bits: u16) u8 {
+        \\    const Pair = @import("lib.zig").Bits(8);
+        \\    const pair: Pair = @bitCast(bits);
+        \\    return @backingInt(pair.high);
+        \\}
+        \\export fn start() u8 { return high(0x2a13); }
+    };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+}
+
+test "packed bitcast from f128 exposes the fraction as a two-word integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: f128) u8 {
+        \\    const View = packed struct { fraction: u112, exponent: u15, negative: bool };
+        \\    const v: View = @bitCast(x);
+        \\    if (!v.negative or v.exponent != 16384) return 1;
+        \\    const significand = @as(u113, 1 << 112) | v.fraction;
+        \\    const rebuilt = View{ .negative = true, .exponent = 16384, .fraction = @truncate(significand) };
+        \\    if (@as(f128, @bitCast(rebuilt)) != -2.5) return 2;
+        \\    return @intCast(significand >> 110);
+        \\}
+        \\export fn start() u8 { return read(-2.5); }
+    , "start", 5);
+}
+
+test "nested factory member integer keeps both words through a field cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bits(comptime width: u16) type {
+        \\    const bits = width - 1;
+        \\    return packed struct {
+        \\        x: @Int(.unsigned, width),
+        \\        pub const Inner = struct {
+        \\            fraction: Fraction,
+        \\            pub const Fraction = @Int(.unsigned, bits);
+        \\        };
+        \\    };
+        \\}
+        \\fn run(n: u113) u8 {
+        \\    const R = Bits(113);
+        \\    const val: R.Inner = .{ .fraction = @truncate(n) };
+        \\    return @intCast(val.fraction >> 103);
+        \\}
+        \\export fn start() u8 { return run((1 << 112) + (42 << 103)); }
+    , "start", 42);
+}
+
 test "a noinline generic returns a local packed type across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
