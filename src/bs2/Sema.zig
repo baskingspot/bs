@@ -34849,6 +34849,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             // The field projection already produced the many pointer. The
             // dereference cancels & in (&p.ptr).*, not the pointer itself.
             if (local == .slice_ptr and p.tag(operand.toIndex().?) == .field_ptr) return local;
+            if (local == .scalar_ptr and !s.locals.contains(operand) and error_flow.isCall(p.tag(operand.toIndex().?))) return local;
             if (local == .pointer or local == .incomplete_pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr or local == .pointer_word or local == .address_slot) break :blk local;
             if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
                 var slots = local.vector_ptr.slots;
@@ -53691,8 +53692,9 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         _ = try s.storeDescriptor(target.descriptor, 0, store.rhs, 0);
         return true;
     }
-    if (target == .pointer) {
-        if (!target.pointer.writable) return error.TypeMismatch;
+    if (target == .pointer or (target == .scalar_ptr and p.tag(lhs) == .ref_deref)) {
+        const writable = if (target == .pointer) target.pointer.writable else target.scalar_ptr.writable;
+        if (!writable) return error.TypeMismatch;
         try s.storeElement(store, target);
         return true;
     }
@@ -84299,11 +84301,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             };
         }
         if (g.result == .prototype) break :result .function;
-        if (g.result == .pointer and g.result.pointer.child != .parameter) {
-            if (g.result.pointer.child == .ref) break :result .descriptor_symbol;
-            if (instance[g.result.pointer.child.type_of] != .function) return error.UnsupportedSignature;
-            break :result .function;
-        }
+        if (g.result == .pointer) switch (g.result.pointer.child) {
+            .parameter, .computed => break :result .emitted,
+            .ref => break :result .descriptor_symbol,
+            .type_of => |slot| {
+                if (instance[slot] != .function) return error.UnsupportedSignature;
+                break :result .function;
+            },
+            else => return error.UnsupportedSignature,
+        };
         if (inlineFloatPeer(g.result, instance)) |v| {
             named.vector_result = v;
             break :result .vector;

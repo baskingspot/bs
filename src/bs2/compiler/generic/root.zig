@@ -407,7 +407,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
         result.error_parameter = set_param;
         return result;
     }
-    const result: Type = result: {
+    var result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
         if (try computedSlice(zir, func, body, params, captures)) |slice| break :result slice;
         // Resolve the reflected result after binding the callback in the callee.
@@ -528,7 +528,9 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
     if (result == .pointer) {
         const child = result.pointer.child;
         if (result.pointer.many or (result.pointer.aligned != null and !info.inferred_error_set)) return error.UnsupportedSignature;
-        if (child != .parameter and !(info.inferred_error_set and child == .named)) {
+        if (!info.inferred_error_set and child == .named and tags[@backingInt(child.named)] == .call) {
+            result.pointer.child = .{ .computed = try directCall(zir, body[0 .. body.len - 2], child.named.toRef(), params) };
+        } else if (child != .parameter and !(info.inferred_error_set and child == .named)) {
             if (result.pointer.writable or info.inferred_error_set) return error.UnsupportedSignature;
             if (child != .type_of and !(child == .ref and child.ref == .slice_const_u8_type)) return error.UnsupportedSignature;
         }

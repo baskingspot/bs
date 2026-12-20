@@ -9258,6 +9258,14 @@ pub const Signature = struct {
             sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };
             return;
         }
+        if (spec.wrapper == .plain and spec.result == .pointer and spec.result.pointer.child == .computed) {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+            const ptr = spec.result.pointer;
+            const child = try resolver.computedResult(decl, ptr.child.computed, sig.instance);
+            if (child != .scalar) return error.UnsupportedSignature;
+            sig.result = .{ .single = .scalar(child.scalar, .forSingle(ptr.writable, false)) };
+            return;
+        }
         if (spec.result == .pointer and (spec.result.pointer.child == .parameter or spec.result.pointer.child == .named)) {
             const ptr = spec.result.pointer;
             if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;

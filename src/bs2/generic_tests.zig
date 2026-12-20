@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed pointer result keeps the selected field type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Access(comptime Fields: type) type {
+        \\    return struct {
+        \\        const Key = enum { flag, number };
+        \\        fn Field(comptime key: Key) type {
+        \\            return @typeInfo(Fields).@"struct".field_types[@backingInt(key)];
+        \\        }
+        \\        pub fn ptr(p: [*]align(@alignOf(Fields)) u8, comptime key: Key) *Field(key) {
+        \\            return @ptrCast(@alignCast(p));
+        \\        }
+        \\        pub fn read(p: [*]align(@alignOf(Fields)) const u8, comptime key: Key) *const Field(key) {
+        \\            return @ptrCast(@alignCast(p));
+        \\        }
+        \\    };
+        \\}
+        \\export fn probe() u8 {
+        \\    const A = Access(struct { flag: bool, number: u32 });
+        \\    var bytes: [8]u8 align(4) = undefined;
+        \\    A.ptr(&bytes, .flag).* = true;
+        \\    const number: *u32 = A.ptr(bytes[4..],
+    ;
+    const tail =
+        \\);
+        \\    number.* = 0x12345629;
+        \\    const flag: *const bool = A.read(&bytes, .flag);
+        \\    return @as(u8, @truncate(number.*)) + @intFromBool(flag.*);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ ".number" ++ tail, "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ ".flag" ++ tail, "probe"));
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ ".number); A.read(&bytes, .flag).* = false; return @truncate(number.*); }", "probe"));
+}
+
 test "generic many pointer alignment follows the captured record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
