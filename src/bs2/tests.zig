@@ -4550,6 +4550,28 @@ test "nested loops seed fresh counters from each row and expand inline updates i
     };
 }
 
+test "inline for writes named fields of a local record across runtime iterations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { a: usize, b: usize };
+        \\fn fill(limit: usize) usize {
+        \\    var r: R = .{ .a = 8, .b = 12 };
+        \\    var i: usize = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        inline for (@typeInfo(R).@"struct".field_names, 0..) |name, j| {
+        \\            if (i == j) @field(r, name) = 20 + i;
+        \\        }
+        \\    }
+        \\    return r.a * 2 + r.b;
+        \\}
+        \\export fn start() usize {
+        \\    if (fill(0) != 28 or fill(1) != 52) return 0;
+        \\    return fill(2);
+        \\}
+    , "start", 61);
+}
+
 test "inline ranges rebind captures and locals, carrying only outer effects" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

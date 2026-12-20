@@ -56465,6 +56465,9 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
     if (tag == .field_ptr_named and snapshot == .none) {
         // The inline loop binds the name later. Prove the parent borrow now.
         const field = try p.namedField(store.lhs.toIndex().?);
+        if (s.locals.get(field.object)) |obj| {
+            if (obj == .record and obj.record.writable(field.object)) return .ignore;
+        }
         if (s.loopBorrowedField(field.object)) return .ignore;
     }
     // A pointer capture isn't bound until the header defines its index.
