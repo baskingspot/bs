@@ -8366,6 +8366,11 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
 
 fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Record.Tagged {
     var i = ref.toIndex() orelse return null;
+    if (@TypeOf(resolver) != @TypeOf(null) and names.isThis(&p.zir, ref)) if (resolver.enclosing) |e| {
+        if (p.data(e.owner).extended.opcode == .union_decl and e.factory == null) {
+            return try resolver.declaredTagged(resolver.file, "", e.owner);
+        }
+    };
     if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
         const tagged = try p.taggedField("", i);
         return tagged;

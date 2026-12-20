@@ -7,6 +7,29 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "guarded block writes join with an inferred integer break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u16) u16 {
+        \\    var extra: u16 = 3;
+        \\    const count = b: {
+        \\        if (n < 4) {
+        \\            @branchHint(.unlikely);
+        \\            extra = 17;
+        \\            break :b 0;
+        \\        }
+        \\        const len = n - 4;
+        \\        extra += 2;
+        \\        break :b len;
+        \\    };
+        \\    return count + extra;
+        \\}
+        \\export fn start() u16 { return pick(3) * 2 + pick(305); }
+    ;
+    try tests.checkSource(&s, source, "start", 340);
+}
+
 test "conditional tags assigned to a union field require single-value payloads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

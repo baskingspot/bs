@@ -6701,12 +6701,13 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
     return s.valueBody(inst, statements, s.file.program.blockBody(inst), result, depth);
 }
 
-fn captureBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
+fn guardedValueBreak(tree: Ast, stmts: []const Ast.Node.Index) ?Ast.full.If {
     if (stmts.len < 2 or tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
     const branch_ast = tree.fullIf(stmts[0]) orelse return null;
-    if (branch_ast.payload_token == null or branch_ast.error_token != null) return null;
+    if (branch_ast.error_token != null) return null;
     var buf: [2]Ast.Node.Index = undefined;
     const arm = tree.blockStatements(&buf, branch_ast.ast.then_expr) orelse &.{branch_ast.ast.then_expr};
+    if (branch_ast.payload_token == null and arm.len <= 1) return null;
     return if (arm.len != 0 and tree.nodeTag(arm[arm.len - 1]) == .@"break") branch_ast else null;
 }
 
@@ -6730,7 +6731,7 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
     s.value_block = inst;
     s.value_base = s.deferred.items.len;
     const p = &s.file.program;
-    if (captureBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
+    if (guardedValueBreak(p.tree, statements)) |branch_ast| for (body, 0..) |check, pos| {
         if (p.tag(check) != .ensure_result_used) continue;
         const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != statements[0]) return error.UnsupportedBody;
@@ -6762,7 +6763,8 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         };
         const taken = s.variables;
         var pointer_value = if (left == .incomplete_pointer and !left.incomplete_pointer.optional) try OptionalSingle.fromLocal(left) else null;
-        const ty, const a = if (pointer_value) |addr| .{ Program.Scalar{ .integer = usize_type }, addr.ptr } else try s.localWord(left);
+        var peers: LoopValue = .{ .depth = depth, .arg_type = null };
+        const a = if (pointer_value) |addr| addr.ptr else try peers.join(s, left);
         const yes = try s.endArm(a);
         try s.beginElse(edge.runtime);
         const right = blk: {
@@ -6782,10 +6784,9 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
                 addr.local_storage = addr.local_storage or other.local_storage;
                 break :blk other.ptr;
             }
-            const peer, const b = try s.localWord(value);
-            if (!std.meta.eql(ty, peer)) return error.TypeMismatch;
-            break :blk b;
+            break :blk try peers.join(s, value);
         };
+        const ty: Program.Scalar = if (pointer_value != null) .{ .integer = usize_type } else try peers.resolveLiterals(s);
         const no = try s.endArm(right);
         var plan = try assignment_join.plan(incoming, taken, s.variables);
         s.variables = incoming;
@@ -6794,7 +6795,10 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
         try s.bindConst(inst.toRef(), if (pointer_value) |*addr| ptr: {
             addr.ptr = joined;
             break :ptr addr.payload();
-        } else .typed(ty, joined));
+        } else val: {
+            peers.ref = joined;
+            break :val peers.result();
+        });
         return s.locals.get(inst.toRef());
     };
     // A labeled then block can break to the outer value on success and
@@ -61122,6 +61126,12 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
+            if (obj == .union_type) {
+                const ty = s.nominalIdentity(obj) orelse return error.UnsupportedExpression;
+                scope = try s.containerMethodScope(ty.file.path, ty.index);
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, buf);
+            }
             if (obj == .record_type or obj == .type_address) {
                 const ty = if (obj == .record_type) obj.record_type else obj.type_address;
                 const record = ty.record;
@@ -73017,7 +73027,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return value;
         };
         const loop = p.tree.fullFor(effect) != null or p.tree.fullWhile(effect) != null;
-        if (binding or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or captureBreak(p.tree, stmts) != null or (arg_type != null and arg_type.? == .boolean))
+        if (binding or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or (arg_type != null and arg_type.? == .boolean))
             return s.scopedValueBlock(i, all, depth);
         const prefix = stmts[0 .. stmts.len - 2];
         for (prefix) |stmt| if (p.tree.nodeTag(stmt) != .simple_var_decl or p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return error.UnsupportedExpression;

@@ -6617,13 +6617,18 @@ test "fallible factory results carry a union argument and a file-level pointer" 
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Owner = struct { n: u8 };
-        \\const Item = union(enum) { float: f64, extra: Owner, code: u8 };
+        \\const Item = union(enum) {
+        \\    float: f64, extra: Owner, code: u8,
+        \\    pub fn init(fail: anytype) error{Bad}!@This() {
+        \\        if (fail) return error.Bad;
+        \\        return .{ .code = 42 };
+        \\    }
+        \\};
         \\fn Box(comptime T: type) type { return struct { value: T }; }
         \\fn Owned(comptime T: type) type { return struct { owner: *Owner, value: T }; }
         \\fn missing(comptime T: type) error{Bad}!Owned(T) { return error.Bad; }
         \\fn item(comptime T: type, fail: bool) error{Bad}!T {
-        \\    if (fail) return error.Bad;
-        \\    return .{ .code = 42 };
+        \\    return T.init(fail);
         \\}
         \\fn make(comptime T: type, fail: bool) error{Bad}!Box(T) {
         \\    return .{ .value = try item(T, fail) };
