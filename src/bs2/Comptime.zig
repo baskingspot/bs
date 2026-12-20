@@ -71,7 +71,7 @@ pub const Result = union(enum) {
     field_names: Program.StructFields,
     field_types: []const Program.TupleField,
     aggregate: Aggregate,
-    array: struct { elem: Program.Element, len: u32, bytes: []const ?u8 },
+    array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, bytes: []const ?u8 },
     records: Program.Array,
     enum_slice: struct { ty: *const Enum, len: usize, bytes: []const u8 },
     table_slice: struct { elem: Program.Element, table: constant_data.Table },
@@ -535,7 +535,7 @@ pub const Outputs = struct {
         string: ir.Ref,
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
-        array: struct { elem: Program.Element, len: u32, size: u32 },
+        array: struct { elem: Program.Element, len: u32, sentinel: ?u64 = null, size: u32 },
         records: struct { ty: *const Program.Record, size: u32 },
         enum_slice: struct { ty: *const Enum, len: ir.Ref },
         table_slice: struct { elem: Program.Element, len: ir.Ref },
@@ -543,7 +543,7 @@ pub const Outputs = struct {
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
 
-    pub fn setArray(out: *Outputs, elem: Program.Element, len: usize) !void {
+    pub fn setArray(out: *Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
         switch (elem) {
             .vector => {},
             .enumeration => |ty| _ = try ty.runtimeTag(),
@@ -551,9 +551,9 @@ pub const Outputs = struct {
             .wide_integer => if (!elem.wide_integer.ty.isWordPair()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
-        const size = (try elem.layout().array(len)).size;
+        const size = (try elem.layout().array(try Program.Array.storageCount(len, sentinel))).size;
         if ((size == 0 and elem != .enumeration) or size > max_values) return error.NoSpaceLeft;
-        out.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .size = @intCast(size) } };
+        out.result = .{ .array = .{ .elem = elem, .len = @intCast(len), .sentinel = sentinel, .size = @intCast(size) } };
     }
 };
 
@@ -1002,7 +1002,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
                 .enumeration => |ty| .{ .enumeration = try parent.resultEnum(ty) },
                 else => arr.elem,
             };
-            break :blk .{ .array = .{ .elem = elem, .len = arr.len, .bytes = bytes } };
+            break :blk .{ .array = .{ .elem = elem, .len = arr.len, .sentinel = arr.sentinel, .bytes = bytes } };
         },
         .records => |arr| blk: {
             const count = @divExact(arr.size, arr.ty.layout.size);

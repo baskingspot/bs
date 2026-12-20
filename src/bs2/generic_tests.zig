@@ -389,6 +389,52 @@ test "generic factory result depends on a string literal pointer type" {
     , "start", 'c');
 }
 
+test "generic results preserve extern union storage at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, n: u32) T {
+        \\    var x: T = undefined;
+        \\    x.b = n;
+        \\    return x;
+        \\}
+        \\export fn start() u32 {
+        \\    const U = extern union { a: u8, b: u32 };
+        \\    const x = make(U, 43);
+        \\    const y = comptime make(U, 513);
+        \\    if (y.b != 513 or y.a != 1) return 0;
+        \\    return x.b;
+        \\}
+    , "start", 43);
+}
+
+test "generic array results keep the sentinel outside the logical length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fill(comptime T: type, n: u8) T { return @splat(n); }
+        \\export fn start() u32 {
+        \\    const a = fill([3:7]u8, 11);
+        \\    const b = comptime fill([3:9]u8, 13);
+        \\    if (a.len != 3 or a[2] != 11 or a[3] != 7) return 0;
+        \\    if (b.len != 3 or b[2] != 13) return 1;
+        \\    return b[3];
+        \\}
+    , "start", 9);
+}
+
+test "generic null results support optional single and C pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn none(comptime T: type) T { return null; }
+        \\export fn start() u32 {
+        \\    if (none(?*u8) != null or none([*c]u16) != null) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "a nested factory result keeps the captured enum pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

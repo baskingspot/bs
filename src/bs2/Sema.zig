@@ -3329,7 +3329,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                             .sentinel_bits = ptr.array_sentinel,
                         }, ptr.array_len.?, 0);
                         if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
-                        try outputs.setArray(ptr.child, try Program.Array.storageCount(ptr.array_len.?, ptr.array_sentinel));
+                        try outputs.setArray(ptr.child, try Program.Array.storageCount(ptr.array_len.?, ptr.array_sentinel), null);
                         outputs.returned = true;
                         try s.endReturn(seq.ptr);
                         return s.finish(.qword);
@@ -3343,7 +3343,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                             result.* = .{ .direct = .{ .array = .{ .elem = elem, .len = @intCast(len), .bytes = &.{} } } };
                         } else {
                             if (s.values.items[seq.ptr].kind != .comptime_snapshot) return error.UnsupportedBody;
-                            try outputs.setArray(elem, len);
+                            try outputs.setArray(elem, len, null);
                         }
                         outputs.returned = true;
                         try s.endReturn(seq.ptr);
@@ -3440,16 +3440,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
             try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
             return s.finish(.qword);
         }
-        if (block_value != null and value == .union_slot and value.union_slot.ty.kind == .@"extern") {
-            const slot = value.union_slot;
-            // An extern union has no active member to serialize. Preserve the
-            // entire allocation in target byte order, including trailing bytes.
-            if (slot.ty.reified()) return error.UnsupportedUnionLayout;
-            if (slot.storage.layout.size > Comptime.max_values) return error.NoSpaceLeft;
-            result.* = .{ .extern_union = .{ .owner = slot.ty.owner, .size = slot.storage.layout.size } };
-            try s.endReturn(slot.ptr);
-            return s.finish(.qword);
-        }
+        if (block_value != null and value == .union_slot) break :blk .{ .union_slot = value.union_slot };
         if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
             if (block_value != null and seq.array_ptr and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
@@ -3459,8 +3450,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
                 view.alignment = seq.alignment;
                 break :blk .{ .emitted = .{ .ty = .{ .single = view }, .value = seq.ptr } };
             }
-            if (!seq.array or seq.sentinel != null) return error.UnsupportedExpression;
-            try parent.arrayOutput(outputs, seq.elem, try seq.fixedLen(s));
+            if (!seq.array) return error.UnsupportedExpression;
+            try parent.arrayOutput(outputs, seq.elem, try seq.fixedLen(s), seq.sentinel);
             try s.endReturn(seq.ptr);
             return s.finish(.qword);
         }
@@ -3480,6 +3471,16 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
+    if (call == .union_slot and call.union_slot.ty.kind == .@"extern") {
+        const slot = call.union_slot;
+        // An extern union has no active member to serialize. Preserve the
+        // entire allocation in target byte order, including trailing bytes.
+        if (slot.ty.reified() or slot.ty.file != parent.file) return error.UnsupportedUnionLayout;
+        if (slot.storage.layout.size > Comptime.max_values) return error.NoSpaceLeft;
+        result.* = .{ .extern_union = .{ .owner = slot.ty.owner, .size = slot.storage.layout.size } };
+        try s.endReturn(slot.ptr);
+        return s.finish(.qword);
+    }
     if (call == .inline_vector and (call.inline_vector == .float_vector or call.inline_vector == .bool_lanes)) {
         const lanes = call.inline_vector;
         result.* = .{ .vector = (try vectorTypeValue(vectorLen(lanes), s.vectorElement(lanes).scalar)).vector };
@@ -3567,7 +3568,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
         }
         result.* = .{ .record = record };
     } else if (emitted.ty == .array) {
-        try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len);
+        try parent.arrayOutput(outputs, emitted.ty.array.elem, emitted.ty.array.len, emitted.ty.array.sentinel);
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
         result.* = .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
@@ -9377,6 +9378,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const ptrs = if (validation) |v| aggregate.Stores.components(&p.zir, v) else &.{};
                     if (ptrs.len != array.len) return error.ArrayLengthMismatch;
                     if (try s.storeArrayElements(s.return_ptr.?, array.elem, ptrs, &components, depth)) return error.UnsupportedBody;
+                    if (array.sentinel) |bits| try s.storeSentinel(s.return_ptr.?, array.elem, array.len, bits);
                 } else if (result.taggedPayload()) |tagged| {
                     const v = validation orelse return error.TypeMismatch;
                     if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
@@ -18054,7 +18056,7 @@ fn materializeArray(s: *Sema, a: @FieldType(Comptime.Result, "array")) !Emitted 
     // A vector's trailing ABI padding need not have been written.
     for (a.bytes, bytes, 0..) |cell, *b, j| b.* = cell orelse if (j % stride >= used) 0 else return error.Uninitialized;
     const ptr = try s.frozenArrayAddress(elem, bytes);
-    return .{ .ty = .{ .array = .{ .elem = elem, .len = a.len } }, .value = ptr };
+    return .{ .ty = .{ .array = .{ .elem = elem, .len = a.len, .sentinel = a.sentinel } }, .value = ptr };
 }
 
 fn enumTable(s: *Sema, a: @FieldType(Comptime.Result, "enum_slice")) !Sequence {
@@ -18381,6 +18383,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         .elem = value.emitted.ty.array.elem,
         .ptr = value.emitted.value,
         .len = try s.coerce(.{ .literal = value.emitted.ty.array.len }, usize_type),
+        .sentinel = value.emitted.ty.array.sentinel,
         .array = true,
     } };
     if (value.emitted.ty == .record) return .{ .record = value.emitted.recordValue() };
@@ -48727,8 +48730,9 @@ fn sliceElement(s: *Sema, elem: Program.Element) !Program.Element {
 
 // A named record's fields can have layouts allocated by the temporary
 // interpreter graph. Resolve the declaration again in the caller's storage.
-fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len: usize) !void {
-    if (elem != .record) return outputs.setArray(elem, len);
+fn arrayOutput(s: *Sema, outputs: *Comptime.Outputs, elem: Program.Element, len: usize, sentinel: ?u64) !void {
+    if (elem != .record) return outputs.setArray(elem, len, sentinel);
+    if (sentinel != null) return error.UnsupportedExpression;
     const record = elem.record;
     if (!record.fileOwned()) return error.UnsupportedBody;
     const index = s.files.by_path.getIndex(record.file) orelse return error.UnsupportedSignature;
@@ -66074,7 +66078,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.arrayPayload()) |array| {
         if (result == .error_array and result.error_array.wrapper == .optional_union and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
-        try s.copyArray(s.return_ptr.?, array.elem, array.len, null, ref, depth + 1);
+        try s.copyArray(s.return_ptr.?, array.elem, array.len, array.sentinel, ref, depth + 1);
         return s.endAggregateReturn(result);
     }
     if (result == .const_record_ptr) return s.endReturn(try s.staticRecordAddress(result.const_record_ptr, false, ref, depth));
@@ -72503,6 +72507,7 @@ const Emitted = struct {
             .elem = array.elem,
             .ptr = if (call.ty == .error_array) call.result_ptr.? else call.value,
             .len = try s.coerce(.{ .literal = array.len }, usize_type),
+            .sentinel = array.sentinel,
             .array = true,
             .local_storage = true,
         } };
@@ -79940,7 +79945,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Resolve a computed result once before choosing a folded value or a runtime ABI.
     if (kind == .emitted and computed == null) if (spec) |g| {
         if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
-        if (named.packed_result) |ty| {
+        if (g.wrapper == .plain and g.result == .parameter and instance[g.result.parameter] == .inline_local and named.inline_locals[g.result.parameter].* == .union_type) {
+            const ty = named.inline_locals[g.result.parameter].union_type;
+            if (ty.kind != .@"extern") return error.UnsupportedSignature;
+            named.union_result = .{ .named = ty };
+            sig.result = .plain_void;
+        } else if (named.packed_result) |ty| {
             if (g.wrapper == .optional) {
                 if (ty != .record) return error.UnsupportedSignature;
                 sig.result = .{ .scalar = .{ .optional = .{ .integer = ty.carrier() } } };

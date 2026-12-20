@@ -4384,7 +4384,7 @@ pub const Result = union(enum) {
     }
 
     pub fn fromSlice(ptr: pointer.Info) Result {
-        assert(ptr.size == .slice);
+        assert(ptr.size == .slice or ptr.size == .c);
         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
     }
 
@@ -4426,6 +4426,7 @@ pub const Result = union(enum) {
     pub const ArrayPayload = struct {
         elem: Element,
         len: u32,
+        sentinel: ?u64 = null,
 
         pub fn fixed(a: FixedArray) ArrayPayload {
             return .{ .elem = .{ .scalar = a.elem }, .len = a.len };
@@ -4438,11 +4439,12 @@ pub const Result = union(enum) {
         }
 
         pub fn same(a: ArrayPayload, b: ArrayPayload) bool {
-            return a.len == b.len and a.elem.same(b.elem);
+            return a.len == b.len and a.sentinel == b.sentinel and a.elem.same(b.elem);
         }
 
         fn layout(a: ArrayPayload) Layout {
-            return a.elem.layout().array(a.len) catch unreachable;
+            const count = Array.storageCount(a.len, a.sentinel) catch unreachable;
+            return a.elem.layout().array(count) catch unreachable;
         }
     };
 
@@ -8815,7 +8817,7 @@ pub const Signature = struct {
                 break :blk try resolver.computedResult(decl, spec.result.type_call, sig.instance);
             } else blk: {
                 const ptr = result_ptr.?;
-                if (ptr.size == .slice) break :blk .fromSlice(ptr);
+                if (ptr.size == .slice or (ptr.size == .c and spec.wrapper == .plain)) break :blk .fromSlice(ptr);
                 if (ptr.size != .many or spec.wrapper != .optional or (ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
                 sig.result = .{ .optional_single = .{
                     .child = .{ .scalar = .{ .integer = ptr.child } },
@@ -8945,8 +8947,19 @@ pub const Signature = struct {
             return;
         }
         if (spec.wrapper != .optional) if (sig.boundType(p, spec.result)) |bound| {
-            if (spec.wrapper == .plain and bound == .array and bound.array.sentinel == null) {
+            if (spec.wrapper == .plain and bound == .array) {
                 sig.result = .{ .array = .fixed(bound.array.ty) };
+                sig.result.array.sentinel = bound.array.sentinel;
+                return;
+            }
+            if (spec.wrapper == .plain and bound == .single_pointer and bound.single_pointer.optional and bound.single_pointer.child == .scalar) {
+                const ptr = bound.single_pointer;
+                sig.result = .{ .optional_single = .{
+                    .child = .{ .scalar = ptr.child.scalar },
+                    .passing = try pointer.Passing.forSingle(ptr.writable, ptr.is_volatile).qualified(ptr.allow_zero),
+                    .alignment = ptr.alignment,
+                    .nested = false,
+                } };
                 return;
             }
             if (bound.indirectInt()) |int| {
