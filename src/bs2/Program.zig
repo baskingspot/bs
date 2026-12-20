@@ -10426,6 +10426,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .extended => switch (p.data(i).extended.opcode) {
             .this, .float_op_result_ty, .round_op_ty, .round_op, .min_multi, .max_multi, .closure_get, .std_lang_value => {},
             .struct_decl => if (p.zir.getStructDecl(i).decls.len != 0) return error.UnsupportedExpression,
+            .enum_decl => if (p.zir.getEnumDecl(i).decls.len != 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         },
         .reify_int, .type_info => {},

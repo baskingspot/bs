@@ -9,6 +9,52 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "file field switch binds a constant union payload for the array length and default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Buffer = @import("Buffer.zig");
+        \\export fn start() u8 {
+        \\    const b: Buffer = .{};
+        \\    return @intCast(b.bytes.len + b.bytes[1]);
+        \\}
+    };
+    const debug = "switch (@import(\"builtin\").mode) { .debug, .safe => true, .fast, .small => false }";
+    inline for (.{ "9", "24", "25", "25" }, .{ debug, debug, debug, "false" }, .{ 9, 10, 11, 21 }) |bits, enabled, expected| {
+        const buffer: Session.Source = .{ .path = "Buffer.zig", .bytes =
+            \\bytes: switch (policy) {
+            \\    .fixed => |n| [(n + 7) >> 3]u8,
+            \\    .off => [4]u8,
+            \\} = switch (policy) {
+            \\    .fixed => @splat(7),
+            \\    .off => @splat(17),
+            \\},
+            \\const policy: @TypeOf(hint) = if (enabled) hint else .off;
+            \\const hint: union(enum) { fixed: usize, off } = .{ .fixed =
+        ++ bits ++ " }; const enabled = " ++ enabled ++ ";" };
+        try helpers.checkFiles(&s, &.{ root, buffer }, "start", expected);
+    }
+}
+
+test "file field selects an anonymous enum and replays its conditional default" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("Choice.zig");
+        \\export fn start() u8 {
+        \\    const b: Choice = .{};
+        \\    return if (b.mode == .high) 37 else 12;
+        \\}
+    };
+    inline for (.{ ".high", ".low" }, .{ 37, 12 }) |value, expected| {
+        const choice: Session.Source = .{ .path = "Choice.zig", .bytes =
+            \\const active = switch (@import("builtin").mode) { .debug, .safe => true, .fast, .small => false };
+            \\mode: if (active) enum { low, high } else void = if (active)
+        ++ value ++ " else {}," };
+        try helpers.checkFiles(&s, &.{ root, choice }, "start", expected);
+    }
+}
+
 test "an imported factory method rebinds its caller-local record across successive edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8860,6 +8860,7 @@ const ScalarWalk = struct {
     container: ?names.Container = null,
     layout_depth: u32 = 0,
     tag_owner: ?*const Enum = null,
+    payload: ?struct { file: *const Files.File, capture: Inst.Ref, value: ScalarValue } = null,
     local: ?Inst.Index = null,
     default_record: ?*const Program.Record = null,
     packed_default: ?Inst.Index = null,
@@ -12081,6 +12082,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     if (walk.layout_depth + depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const p = &file.program;
+    if (walk.payload) |payload| if (payload.file == file and payload.capture == ref) return payload.value;
     if (ref == .void_value) return .void_value;
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
@@ -13311,11 +13313,20 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         }
     };
     const default = field.default_body.?;
-    const initializer = try p.scalarBody(if (field.ty == .tag or field.ty == .optional_tag or field.ty == .tagged) try p.invariantBody(default) else default);
     var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
         .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
     };
     walk.default_record = record;
+    const initializer = switch (field.ty) {
+        .tag, .optional_tag, .tagged => blk: {
+            if ((try p.result(default)).toIndex()) |i| if (p.tag(i) == .block) {
+                var depth: u32 = 0;
+                break :blk try s.selectedOperand(file, try p.scalarBody(default), &walk, &depth, record.baseline);
+            };
+            break :blk try p.scalarBody(try p.invariantBody(default));
+        },
+        else => try p.scalarBody(default),
+    };
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
         .tuple_enum_pointer => unreachable,
@@ -39554,7 +39565,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 const file = s.files.by_path.get(record.file).?;
                 const p = &file.program;
                 const a = field.ty.array;
-                const rhs = body[body.len - 2];
+                var rhs = body[body.len - 2];
                 if (try aggregate.typedInitializer(&p.zir, rhs)) |literal| {
                     const baseline = p.zir.getStructDecl(record.inst).fields_baseline_src_node;
                     const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;
@@ -39567,6 +39578,21 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     if (a.len == 0) continue;
                     try s.clearOptionalRecords(try s.fieldPtr(ptr, offset + field.offset), try a.elem.layout().array(a.len));
                     continue;
+                }
+                if (p.tag(rhs) == .switch_block) {
+                    var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file } };
+                    const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = record.baseline } };
+                    try p.checkSelector(body, rhs);
+                    const arm = try PointerLayout.unionArm(q, rhs, depth) orelse return error.UnsupportedBody;
+                    try s.visit(walk.reached.items);
+                    const cast = (try p.result(arm)).toIndex() orelse return error.UnsupportedBody;
+                    if (p.tag(cast) != .as_node) return error.UnsupportedBody;
+                    rhs = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data.operand.toIndex() orelse return error.UnsupportedBody;
+                    if (p.tag(rhs) != .splat) return error.UnsupportedBody;
+                    for (arm) |step| switch (p.tag(step)) {
+                        .splat_op_result_ty, .int, .negate, .as_node, .splat, .@"break" => {},
+                        else => return error.UnsupportedBody,
+                    };
                 }
                 if (p.tag(rhs) == .splat and a.elem == .scalar and a.elem.scalar == .integer) {
                     const operand = p.splatOperand(p.storeOperands(rhs).rhs);
@@ -46754,6 +46780,62 @@ const PointerLayout = struct {
         return .{ .ref = ref };
     }
 
+    // A switch prong's payload is represented by the switch instruction itself.
+    // Keep it on this field's scalar walk until the selected dimension is read.
+    fn unionArm(q: LayoutQuery, root: Inst.Index, depth: u32) !?[]const Inst.Index {
+        const p = &q.file.program;
+        const block = p.zir.getSwitchBlock(root);
+        const subject = block.main_operand.toIndex() orelse return null;
+        if (p.tag(subject) != .decl_val) return null;
+        const s = q.sema;
+        const walk = q.scalar.?.walk;
+        const scope = walk.container;
+        defer walk.container = scope;
+        const bound = try s.bindConstant(q.file, .decl(try p.declName(block.main_operand)), walk, null);
+        var level = depth;
+        if (bound.file != q.file or bound.decl.kind != .@"const") return null;
+        var annotation = bound.decl.type_body orelse return null;
+        if (annotation.len != 2) return null;
+        var source = bound;
+        var value = try s.selectedInitializer(bound, walk, &level);
+        if (p.tag(annotation[0]) == .typeof_builtin) {
+            const arg = try p.scalarBody(p.blockBody(annotation[0]));
+            const hint = try s.bindConstant(q.file, .decl(try p.declName(arg)), walk, null);
+            if (hint.file != q.file or hint.decl.kind != .@"const") return error.UnsupportedExpression;
+            annotation = hint.decl.type_body orelse return error.UnsupportedExpression;
+            if (value.toIndex()) |i| if (p.tag(i) == .decl_val) {
+                if (!std.mem.eql(u8, try p.declName(value), try p.declName(arg))) return error.TypeMismatch;
+                source = hint;
+                value = try s.selectedInitializer(hint, walk, &level);
+            };
+        }
+        if (annotation.len != 2 or p.tag(annotation[0]) != .extended or p.data(annotation[0]).extended.opcode != .union_decl) return null;
+        const ty = try s.namedUnion(q.file, annotation[0]);
+        if (ty.kind != .tagged or block.has_continue) return error.UnsupportedExpression;
+        const i = value.toIndex() orelse return error.TypeMismatch;
+        const active, const payload = if (p.tag(i) == .decl_literal) blk: {
+            const index = ty.fields.getIndex(try literalName(p, value)) orelse return error.MissingMember;
+            if (ty.fields.values()[index] != .void_type) return error.TypeMismatch;
+            break :blk .{ index, ScalarValue.void_value };
+        } else blk: {
+            var scratch: [1]aggregate.InitField = undefined;
+            const literal = try aggregate.structInit(&p.zir, i, &scratch);
+            if (literal.fields.len != 1) return error.TypeMismatch;
+            const field = literal.fields[0];
+            const index = ty.fields.getIndex(field.name) orelse return error.MissingMember;
+            const scalar = try Program.Scalar.fromRef(ty.fields.values()[index]);
+            break :blk .{ index, try s.scalarInitializer(q.file, field.operand, scalar, walk, level + 1, source.decl.src_node) };
+        };
+        const sel = try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, active, null);
+        if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
+        if (sel.capture == .by_val) {
+            if (sel.whole_union or sel.capture_items.len > 1) return error.UnsupportedExpression;
+            walk.payload = .{ .file = q.file, .capture = (block.payload_capture_placeholder.unwrap() orelse root).toRef(), .value = payload };
+        }
+        if (try p.breakTarget(sel.body[sel.body.len - 1]) != root) return error.UnsupportedExpression;
+        return sel.body;
+    }
+
     // Evaluate the selector, not the selected type. A named arm must still
     // go through storage in the declaring file, including on replay.
     fn fieldType(q: LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
@@ -46781,7 +46863,11 @@ const PointerLayout = struct {
         }
         if (p.tag(root) != .block and p.tag(root) != .switch_block) return f.ty;
         const ctx = q.scalar.?;
-        return q.sema.selectedTypeOperand(q.file, try p.scalarBody(f.type_body), ctx.walk, depth, ctx.baseline);
+        var operand = try p.scalarBody(f.type_body);
+        if (p.tag(root) == .switch_block) if (try unionArm(q, root, depth)) |arm| {
+            operand = try p.scalarBody(arm);
+        };
+        return q.sema.selectedTypeOperand(q.file, operand, ctx.walk, depth, ctx.baseline);
     }
 
     fn externPacked(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, field: ?*Field, depth: u32) !Layout {
@@ -46931,7 +47017,7 @@ const PointerLayout = struct {
                 }
             } else if (tag == .array_type) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
-                const array = try p.arrayType(try p.scalarBody(f.type_body));
+                const array = try p.arrayType(if (f.ty == original) try p.scalarBody(f.type_body) else f.ty);
                 const scope = walk.container;
                 if (ns.parent != .main_struct_inst) if ((try p.typeOperand(array.len)).toIndex()) |bound| {
                     if (p.tag(bound) == .decl_val)
