@@ -39120,17 +39120,19 @@ const PointerCast = struct {
         };
         const child = if (data != null) s.locals.get(i.toRef()) else null;
         const generic = if (child != null and child.? == .record_type) child.?.record_type.record else null;
-        if (data != null and (generic != null or q.file.program.tag(i) == .decl_val)) {
+        const qualified = q.file.program.tag(i) == .field_ptr_load;
+        if (data != null and (generic != null or qualified or q.file.program.tag(i) == .decl_val)) {
             const seq = data.?;
             var params: NamedParams = .{ .sema = s, .file = q.file, .enclosing = s.caller.enclosing };
-            const elem: Program.Element = if (generic) |ty| .{ .record = ty } else if (local) |owner| blk: {
-                if (namespace.structIndex(&q.file.program.zir, owner.toRef()) == null) return null;
+            const elem: Program.Element = if (generic) |ty| .{ .record = ty } else if (qualified or local != null) blk: {
+                if (local) |owner| if (namespace.structIndex(&q.file.program.zir, owner.toRef()) == null) return null;
                 break :blk try params.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
             } else if (s.caller.context(s.symbols) != null) blk: {
                 const sibling = try s.siblingType(i) orelse return null;
                 if (sibling != .record_type) return null;
                 break :blk .{ .record = sibling.record_type.record };
             } else try params.nestedSelfPointer(i.toRef()) orelse return null;
+            if (elem != .record and elem != .incomplete) return null;
             if (one.allow_zero or one.is_volatile) return error.UnsupportedExpression;
             if (one.alignment) |a| if (a.toByteUnits() != try s.pointeeAlignment(elem)) return error.UnsupportedExpression;
             try cast.checkRecordBytes(s, seq, elem, one.writable);

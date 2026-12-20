@@ -3643,6 +3643,41 @@ test "casting a byte slice to a record checks the data address and retains const
     }
 }
 
+test "byte pointer casts follow an imported record alias and retain source qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const types = @import("types.zig");
+        \\fn read(bytes: []
+    ;
+    const tail =
+        \\u8) u32 {
+        \\    const pair = @as(*types.Pair, @ptrCast(bytes.ptr));
+        \\    return pair.right;
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes: [8]u8 align(8) = .{ 9, 0, 1, 0, 42, 0, 0, 0 };
+        \\    return read(&bytes);
+        \\}
+    ;
+    const types =
+        \\const Wide = extern struct { left: u32, right: u32 };
+        \\const Narrow = extern struct { left: u16, right: u16 };
+        \\pub const Pair =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "align(8) " ++ tail },
+        .{ .path = "types.zig", .bytes = types ++ "switch (@sizeOf(usize)) { 8 => Wide, else => Narrow };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = types ++ "Narrow;";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[0].bytes = head ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "align(8) const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "aligned many byte pointers borrow record storage without gaining write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
