@@ -1521,6 +1521,35 @@ test "returning a method's success slice checks which storage survived the call"
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "an inline caller checks the storage of a method's success slice" {
+    const head =
+        \\export fn start() u8 {
+        \\    var dst = [_]u8{ 17, 8 };
+        \\    const result = outer(&dst) catch return 1;
+        \\    return result[0];
+        \\}
+        \\fn outer(dst: []u8) ![]u8 {
+        \\    return transform(dst);
+        \\}
+        \\inline fn transform(dst: []u8) ![]u8 {
+        \\    var tmp = [_]u8{ 9, 42 };
+        \\    const view = View{ .bytes = &tmp };
+        \\    const formatted = try view.render(dst);
+        \\    return formatted;
+        \\}
+        \\const View = struct {
+        \\    bytes: []u8,
+        \\    fn render(view: View, dst: []u8) error{Empty}![]u8 {
+        \\        if (view.bytes.len == 0) return error.Empty;
+        \\        dst[0] = view.bytes[1];
+        \\        return
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ " dst; } };", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " view.bytes; } };", "start"));
+}
+
 test "an expanded call rechecks an arena handle store on replay" {
     const root =
         \\const std = @import("std");

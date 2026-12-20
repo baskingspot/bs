@@ -59730,7 +59730,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
         if (s.query_depth == 0 and s.evaluation.depth == 0) {
-            if (s.inline_depth == 0) {
+            if (s.inline_depth == 0 or call.ty == .error_slice) {
                 if (call.binding) |index| s.bindings.items[index].try_split = edge.runtime;
             }
             if (call.stderr_lock) |lock| s.bindings.items[lock.clear].stderr_loan = .{
