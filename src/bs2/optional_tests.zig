@@ -74,6 +74,26 @@ test "a generic update initializes and then borrows an optional record field" {
     , "start", 42);
 }
 
+test "intCast takes the payload type of an optional variable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn pick(n: usize) u16 {
+        \\    var result: ?u16 = null;
+        \\    if (n != 0) result = @intCast(
+    ;
+    const tail =
+        \\);
+        \\    return result orelse 7;
+        \\}
+        \\export fn start() u16 {
+        \\    return pick(0) + pick(512);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "n" ++ tail, "start", 519);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "n == 1" ++ tail, "start"));
+}
+
 test "truncate takes the payload type of an optional field" {
     var s = Session.init(gpa);
     defer s.deinit();

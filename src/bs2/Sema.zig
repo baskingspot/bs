@@ -75703,6 +75703,7 @@ fn localScalar(s: *const Sema, target: Program.TypeValue) !Program.Scalar {
 }
 
 fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
+    if (target == .optional and target.optional == .integer and target.optional.integer == arg_type) return target.optional.integer;
     if (target != .ref) return target.integer();
     const ref = target.ref;
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
