@@ -10,6 +10,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "publishing a nested counter does not publish the neighboring slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Reader = struct { bytes: []u8, seek: usize };
+        \\const Wrapper = struct { input: *Reader, buffer: []u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 5, 7 };
+        \\    var input = Reader{ .bytes = &data, .seek = 35 };
+        \\    var w = Wrapper{ .input = &input, .buffer = &data };
+        \\    var out = [_]u8{0};
+        \\    read(&w, &out);
+        \\    return @intCast(saved + out[0]);
+        \\}
+        \\fn read(w: *Wrapper, out: []u8) void {
+        \\    w.buffer = out;
+        \\    out[0] = w.input.bytes[1];
+        \\    saved =
+    ;
+    try tests.checkSource(&s, source ++ "35; }", "start", 42);
+    try tests.checkSource(&s, source ++ "w.input.seek; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "@intFromPtr(w.input.bytes.ptr); }", "start"));
+}
+
 test "compound update of a wide integer field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

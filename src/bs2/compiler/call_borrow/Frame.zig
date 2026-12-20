@@ -50,7 +50,7 @@ const Offset = enum(u32) {
     zero = 0,
     any = 0xffff0000,
     direct,
-    deep,
+    deep, // Two or more loads after widening paths of different depths.
     deeper,
     _,
 
@@ -318,6 +318,8 @@ const local = result + 1;
 const loan: u32 = 1 << 31;
 const Address = struct {
     base: Ref,
+    // One load uses via alone. Two use first then via, so a counter
+    // in a nested record need not borrow every pointer beside it.
     via: Offset = .direct,
     offset: Offset = .zero,
     first: Offset = .direct,
@@ -384,7 +386,7 @@ const Write = struct {
     // original word's start, or the caller could miss a pointer fragment.
     fn loaded(w: *const Write, offset: Offset) Address {
         const stride: i32 = @intCast(offset.stride(.zero));
-        if (stride == 0 or offset == .any or @backingInt(w.from.via) >= 0x10000) return w.from;
+        if (stride == 0 or offset == .any or w.from.first != .direct or @backingInt(w.from.via) >= 0x10000) return w.from;
         const field = init(w.from.via, w.from);
         if (field.block != w.block or field.words != w.words) return w.from;
         if (@mod(w.from.via.residue(), stride) != offset.residue()) return w.from;
@@ -429,7 +431,7 @@ fn write(a: Allocator, list: *Memory, offset: Offset, from: Address, variant: ?u
             if ((old.from.via != from.via or old.from.first != from.first) and siblings <= 4) continue;
             const before = old.from;
             if (before.first != from.first) old.from.first = .any;
-            if (before.via != from.via) old.from.via = .any;
+            if (before.via != from.via) old.from.via = if (from.first == .direct) .any else .deep;
             if (before.offset != from.offset) old.from.offset = .any;
             return !old.from.eql(before);
         }
@@ -631,7 +633,7 @@ const Scan = struct {
             _ = try insert(s.scratch, into, if (p.base == outside) .{ .base = outside } else .{
                 .base = p.base,
                 .first = if (p.first == .direct) p.via else p.first,
-                .via = if (p.via == .direct) p.offset else if (p.first == .direct) .deep else .deeper,
+                .via = if (p.first == .direct) p.offset else .deeper,
                 .numeric_field = numeric_field,
             });
             return;
@@ -719,7 +721,11 @@ const Scan = struct {
         var i: Slot = @intCast(hash >> (32 - @bitSizeOf(Slot)));
         while (s.effect_slots[i] != 0) : (i +%= 1) {
             const old = &s.summary.effects.items[s.effect_slots[i] - 1];
-            if (old.to.base == e.to.base and old.from.base == e.from.base and old.to.via == e.to.via and old.from.via == e.from.via and std.meta.eql(old.requires, e.requires)) break;
+            if (old.to.base == e.to.base and old.from.base == e.from.base and
+                old.to.via == e.to.via and old.from.via == e.from.via and
+                (old.to.first == .direct) == (e.to.first == .direct) and
+                (old.from.first == .direct) == (e.from.first == .direct) and
+                std.meta.eql(old.requires, e.requires)) break;
         }
         return &s.effect_slots[i];
     }
@@ -734,7 +740,7 @@ const Scan = struct {
         if (to.base == outside and from.base == outside) return;
         // Advancing a descriptor in place creates no second copy. Decide
         // while both fields are known, before a caller widens their offsets.
-        const in_place = to.base == from.base and to.via == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
+        const in_place = to.base == from.base and to.via == .direct and from.first == .direct and to.offset == from.via and @backingInt(to.offset) < 0x10000;
         const e: Effect = .{ .to = to, .from = from, .requires = s.requires, .address_store = s.current.refinement != .in_place and !in_place and !from.numeric_field };
         const slot = s.effectSlot(e);
         if (slot.* != 0) {
@@ -794,13 +800,15 @@ const Scan = struct {
             if (p.first != .direct) {
                 s.intermediate.clearRetainingCapacity();
                 try s.read(&s.intermediate, actual.shift(p.first), false);
-                var children = s.intermediate.items;
-                if (p.via == .deeper) {
-                    s.children.clearRetainingCapacity();
-                    for (children) |child| try s.read(&s.children, child.shift(.any), false);
-                    children = s.children.items;
+                switch (p.via) {
+                    .deep => for (s.intermediate.items) |child| try s.descendants(into, child, p.numeric_field),
+                    .deeper => {
+                        s.children.clearRetainingCapacity();
+                        for (s.intermediate.items) |child| try s.read(&s.children, child.shift(.any), false);
+                        for (s.children.items) |child| try s.descendants(into, child, p.numeric_field);
+                    },
+                    else => for (s.intermediate.items) |child| try s.read(into, child.shift(p.via), p.numeric_field),
                 }
-                for (children) |child| try s.descendants(into, child, p.numeric_field);
             } else if (p.via == .direct) {
                 try into.append(s.scratch, actual);
             } else try s.read(into, actual.shift(p.via), p.numeric_field);
