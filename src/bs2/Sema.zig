@@ -5656,7 +5656,10 @@ pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Compt
             // Anonymous initializers take their type from the field or declaration.
             if (!initializer.local) switch (p.tag(t)) {
                 .struct_init_field_type, .array_init_elem_type, .declaration => {},
-                else => if (try p.recordType(t) != ty) return error.TypeMismatch,
+                else => {
+                    const actual = try s.literalElement(literal.ty);
+                    if (actual != .record or !actual.record.sameType(ty)) return error.TypeMismatch;
+                },
             };
             break :blk (try s.recordInit(.{ .record = ty }, literal.fields, null, 0)).record;
         },
@@ -5949,12 +5952,21 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             const name = bound.field orelse return err;
             const owner = &bound.file.program;
             if (receiver) |out| if (bound.owner) |container| if (bound.decl.type_body == null) {
-                const enclosing: Program.Enclosing = .{ .owner = container, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(container) }), .factory = null, .source = null };
-                var root: Files.Decl = .init(bound.file, bound.decl, try enclosing.memberSymbol(s.symbols, owner.zir.nullTerminatedString(bound.decl.name)));
-                root.enclosing = enclosing;
-                const value = try s.callInitializer(root) orelse return err;
+                const initializer = (try owner.result(bound.decl.value_body.?)).toIndex() orelse return err;
+                const value = if (owner.tag(initializer) == .struct_init) literal: {
+                    var base = bound;
+                    base.field = null;
+                    break :literal try s.recordConstant(base, &walk) orelse return err;
+                } else call: {
+                    const enclosing: Program.Enclosing = .{ .owner = container, .prefix = try s.symbols.print("{s}:{d}", .{ bound.file.path, @backingInt(container) }), .factory = null, .source = null };
+                    var root: Files.Decl = .init(bound.file, bound.decl, try enclosing.memberSymbol(s.symbols, owner.zir.nullTerminatedString(bound.decl.name)));
+                    root.enclosing = enclosing;
+                    const result = try s.callInitializer(root) orelse return err;
+                    try s.visit(walk.reached.items);
+                    break :call result;
+                };
+                if (value != .record) return err;
                 out.* = value.record;
-                try s.visit(walk.reached.items);
                 origin.* = .empty;
                 return s.resolve(.decl(name), try s.constantMethodScope(value.record.ty), reached, origin, null);
             };

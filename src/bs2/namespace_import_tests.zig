@@ -385,6 +385,27 @@ test "methods read record constants through imported type aliases across edits" 
     }
 }
 
+test "a member literal receives methods after an imported field constant changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const Counter = struct {
+        \\    const T = @import("units.zig").Unit;
+        \\    x: T,
+        \\    pub const initial = Counter{ .x = T.one };
+        \\    fn next(self: Counter) u8 { return self.x.n[0] + 1; }
+        \\};
+        \\export fn start() u8 { return Counter.initial.next(); }
+    ;
+    const head = "pub const Unit = struct { n: [2]u8, pub const one = Unit{ .n = .{ ";
+    inline for (.{ .{ "41", 42 }, .{ "10", 11 } }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "units.zig", .bytes = head ++ edit[0] ++ ", 7 } }; };" },
+        }, "start", edit[1]);
+    }
+}
+
 test "nested methods read lexical constants across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

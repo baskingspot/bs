@@ -1529,7 +1529,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     }
                     const nested = try files.selectedBody(scratch, p, found.value_body orelse return error.ExpectedNamespace, reached);
                     if (kind == .projection and rest + 2 == fields.len) {
-                        if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init_anon or p.tag(value) == .call or p.tag(value) == .field_call)
+                        if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init or p.tag(value) == .struct_init_anon or p.tag(value) == .call or p.tag(value) == .field_call)
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
                     }
                     // Replace the member with its imported path, retaining
