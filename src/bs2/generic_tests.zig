@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic array pointer takes its length from the struct field names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { n: usize, str: []const u8, ready: bool };
+        \\fn mark(comptime T: type, seen: *[@typeInfo(T).@"struct".field_names.len]bool) void {
+        \\    seen[seen.len - 1] = true;
+        \\}
+        \\export fn start() u8 {
+        \\    var flags = [_]bool{ false, false, false };
+        \\    mark(Row, &flags);
+        \\    if (flags[0] or flags[1]) return 1;
+        \\    return if (flags[2]) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "a fallible generic result preserves the slice type and writable storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

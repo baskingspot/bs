@@ -804,6 +804,10 @@ pub fn typeInfoMember(zir: Zir, i: Inst.Index, kind: []const u8, name: []const u
     const load = zir.instructions.get(@backingInt(i));
     if (load.tag != .field_ptr_load) return null;
     const member = zir.extraData(Inst.Field, load.data.pl_node.payload_index).data;
+    return typeInfoField(zir, member, kind, name);
+}
+
+pub fn typeInfoField(zir: Zir, member: Inst.Field, kind: []const u8, name: []const u8) ?Inst.Ref {
     const owner = zir.instructions.get(@backingInt(member.lhs.toIndex() orelse return null));
     if (owner.tag != .field_ptr or !std.mem.eql(u8, zir.nullTerminatedString(member.field_name_start), name)) return null;
     const field = zir.extraData(Inst.Field, owner.data.pl_node.payload_index).data;

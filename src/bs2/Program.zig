@@ -7124,6 +7124,17 @@ pub const Signature = struct {
                 const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
                 if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) {
                     const owner = field.lhs.toIndex() orelse return error.UnsupportedSignature;
+                    if (p.tag(owner) == .field_ptr) {
+                        const member = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
+                        const ty = generic.typeInfoField(p.zir, member, "struct", "field_names") orelse return error.UnsupportedSignature;
+                        const param = ty.toIndex() orelse return error.UnsupportedSignature;
+                        const arg = instance[std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature];
+                        return switch (arg) {
+                            .record_type => |r| r.record.fields.len,
+                            .inline_struct => |fields| fields.len(),
+                            else => error.UnsupportedSignature,
+                        };
+                    }
                     if (p.tag(owner) != .ref) return error.UnsupportedSignature;
                     const param = p.data(owner).un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
                     const arg = instance[std.mem.findScalar(Inst.Index, params, param) orelse return error.UnsupportedSignature];
@@ -7201,6 +7212,7 @@ pub const Signature = struct {
             break :blk try resolver.namedDimension(array.len);
         } else try dimension(sig.instance, p, array.params, array.len, 0);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
+        if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null) and array.mode != .value) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
             if (ty == .integer) return sig.arrayParameter(index, try .init(ty.integer, len), array.mode);
