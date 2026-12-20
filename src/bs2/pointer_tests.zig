@@ -34,6 +34,31 @@ test "a returned factory view points to a sibling record with methods" {
     , "start", 513);
 }
 
+test "factory methods take mutable and const pointers to a sibling record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Item = struct {
+        \\            value: T,
+        \\            pub fn init(value: T) Item { return .{ .value = value }; }
+        \\        };
+        \\        pub const Copy = struct {
+        \\            pub fn apply(dst: *Item, src: *const Item) void { dst.value = src.value; }
+        \\        };
+        \\    };
+        \\}
+        \\const Rows = Table(u16);
+        \\export fn start() u16 {
+        \\    var dst = Rows.Item.init(9);
+        \\    const src = Rows.Item.init(514);
+        \\    Rows.Copy.apply(&dst, &src);
+        \\    return dst.value;
+        \\}
+    , "start", 514);
+}
+
 test "specialized function takes a pointer to a fixed array of records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

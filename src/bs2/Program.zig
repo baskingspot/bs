@@ -12333,6 +12333,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             break :blk child;
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
             if (context) |c| if (ref.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+                if (!c_abi) if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
+                    break :blk .{ .record = record };
                 const arg = try c.factory.capture(p, slot);
                 if (arg == .type_arg) switch (arg.type_arg) {
                     .ref, .small => break :blk try Factory.capturedElement(arg),
