@@ -66630,6 +66630,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 // A user's comptime usize can have the same zero initializer.
                 const node = ungroup(p.tree, statements[count]);
                 if (p.tree.fullFor(node) != null or p.tree.nodeTag(node) == .assign_destructure) continue;
+                if (iteration.assignmentCounter(p.tree, p.zir, s.baseline, node, inst)) continue;
                 const declaration = p.tree.nodeTag(node) == .simple_var_decl;
                 if (declaration and !debug_binding and p.tree.fullFor(p.tree.simpleVarDecl(node).ast.init_node.unwrap().?) != null) continue;
                 count += 1;

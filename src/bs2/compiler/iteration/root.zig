@@ -521,6 +521,15 @@ pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     return store.rhs == .zero_usize and (z.tag(alloc) == .alloc or z.tag(alloc) == .alloc_comptime_mut) and z.data(alloc).un_node.operand == .usize_type;
 }
 
+// A for expression initializes its private index before the store that
+// consumes the assignment. A user's comptime usize can also start at zero.
+pub fn assignmentCounter(tree: Ast, zir: Zir, baseline: Node, stmt: Node, inst: Inst.Index) bool {
+    if (tree.nodeTag(stmt) != .assign) return false;
+    const z: Reader = .{ .zir = zir };
+    const source = z.data(inst).pl_node.src_node.toAbsolute(baseline);
+    return source == ungroup(tree, tree.nodeData(stmt).node_and_node[1]) and tree.fullFor(source) != null and isCounter(zir, z.bin(inst));
+}
+
 /// AstGen folds a statement's ensure_result_used into the call flags.
 pub fn callStatement(zir: Zir, inst: Inst.Index) bool {
     const z: Reader = .{ .zir = zir };
@@ -771,6 +780,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         }
         const stmt = ungroup(tree, statements[n]);
         var block_buf: [2]Node = undefined;
+        if (tag == .store_node and scope == .runtime_body and assignmentCounter(tree, zir, scope.runtime_body, stmt, inst)) continue;
         if (tag == .store_to_inferred_ptr) {
             if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;

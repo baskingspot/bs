@@ -5745,6 +5745,25 @@ test "a generic predicate receives nested slices through ordinary calls and lite
     , "start", 10);
 }
 
+test "a loop over a slice tail assigns the inner for result on break and exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(rows: []const []const u8) usize {
+        \\    var n: usize = 0;
+        \\    var special = false;
+        \\    for (rows[1..]) |row| {
+        \\        special = for (row) |c| {
+        \\            if (c == 'x') break true;
+        \\        } else row.len == 0;
+        \\        if (special) n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize { return count(&.{ "x", "ax", "ab", "" }); }
+    , "start", 2);
+}
+
 test "nested slice calls preserve independent access to slots and bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
