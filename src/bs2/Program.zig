@@ -3003,7 +3003,6 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
         if (ptr.elem != annotation[0].toRef()) return null;
         break :blk .{ .record = try p.argumentRecord(try p.declName(ptr.elem)) orelse return null };
     } else .{ .scalar = .{ .integer = intType(ptr.elem) catch return null } };
-    if (!optional and address == .null_value) return error.TypeMismatch;
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 

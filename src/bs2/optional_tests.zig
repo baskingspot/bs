@@ -9,6 +9,59 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional pointer diagnostics distinguish typed payloads, null addresses and cast operands" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var dst: ?*const anyopaque = null;
+        \\    dst = @as(?u32, 42);
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("expected type '?*const anyopaque', found '?u32'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("optional type child 'u32' cannot cast into optional type child '*const anyopaque'", s.diagnostic.?.notes[0].message);
+
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const bad: *const u32 = null;
+        \\export fn start() usize { return @sizeOf(@TypeOf(bad)); }
+    , "start"));
+    try testing.expectEqual(1, s.diagnostic.?.location.line);
+    try testing.expectEqual(25, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("expected type '*const u32', found '@TypeOf(null)'", s.diagnostic.?.reason.lowering);
+
+    const prefix = "const p: ?*const u16 = null;\nexport fn start() u8 {\n    ";
+    const suffix = " return 0; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = @as(*const u64, @alignCast(@ptrCast(p)));" ++ suffix, "start"));
+    try testing.expectEqual(45, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("null pointer casted to type '*const u64'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = @volatileCast(@constCast(true));" ++ suffix, "start"));
+    try testing.expectEqual(34, s.diagnostic.?.location.column);
+    try testing.expectEqualStrings("expected pointer type, found 'bool'", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const q: ?*u64 = @constCast(@ptrCast(p)); _ = q;" ++ suffix, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("@ptrCast increases pointer alignment", d.reason.lowering);
+    try testing.expectEqual(22, d.location.column);
+    try testing.expectEqual(42, d.notes[0].location.column);
+    try testing.expectEqualStrings("'?*const u16' has alignment '2'", d.notes[0].message);
+    try testing.expectEqualStrings("'?*u64' has alignment '8'", d.notes[1].message);
+    try testing.expectEqualStrings("use @alignCast to assert pointer alignment", d.notes[2].message);
+
+    try tests.checkSource(&s,
+        \\const p: ?*const u8 = null;
+        \\export fn start() u8 {
+        \\    var erased: ?*const anyopaque = undefined;
+        \\    erased = p;
+        \\    const aligned: ?*f32 = @ptrCast(@alignCast(@addrSpaceCast(@constCast(@volatileCast(p)))));
+        \\    if (aligned != null or erased != null) return 1;
+        \\    var n: u8 = 42;
+        \\    const v: *const volatile u8 = &n;
+        \\    return @constCast(@volatileCast(v)).*;
+        \\}
+    , "start", 42);
+}
+
 test "optional tuple peers retain their type through generic arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

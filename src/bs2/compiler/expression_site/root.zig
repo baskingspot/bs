@@ -21,6 +21,10 @@ pub fn instruction(zir: Zir, baseline: Ast.Node.Index, ref: Inst.Ref) ?Ast.Node.
         .un_node => inst.data.un_node.src_node,
         .pl_node => inst.data.pl_node.src_node,
         .node => inst.data.node,
+        .extended => switch (inst.data.extended.opcode) {
+            .ptr_cast_full => zir.extraData(Inst.BinNode, inst.data.extended.operand).data.node,
+            else => return null,
+        },
         else => return null,
     };
     return if (offset == .zero) null else offset.toAbsolute(baseline);
