@@ -377,8 +377,19 @@ test "float conversion diagnostics distinguish result, operand and runtime failu
         \\export fn h() void { _ = destination; }
         \\const Choice = enum { green };
         \\export fn j() void { _ = @min(0, Choice.green); }
+        \\export fn k(x: u32) void { _ = @as(i16, @floatFromInt(x)); }
+        \\export fn l() void { _ = @as(comptime_int, @floatFromInt(2)); }
+        \\export fn m(x: i32) void { _ = @as(u8, @floatCast(x)); }
+        \\export fn n(x: f32) void { _ = @as(i16, @intCast(x)); }
+        \\export fn o(x: u32) void { _ = @as(comptime_int, @intCast(x)); }
+        \\export fn p(x: i32) void { _ = @as(comptime_int, @truncate(x)); }
+        \\export fn q(x: u32) i8 { return @truncate(x); }
+        \\export fn r() u16 { return @truncate(@as(i32, -2)); }
+        \\export fn t() void { _ = @as(u4, @truncate(@as(i32, undefined))); }
+        \\export fn u(x: u32) void { _ = @as(bool, @intCast(x)); }
+        \\export fn v(x: u32) void { _ = @as(bool, @floatFromInt(x)); }
     ));
-    var buf: [1024]u8 = undefined;
+    var buf: [2048]u8 = undefined;
     var w = Io.Writer.fixed(&buf);
     var i: usize = 0;
     while (s.diagnosticAt(i)) |d| : (i += 1) try d.write(&w);
@@ -395,6 +406,18 @@ test "float conversion diagnostics distinguish result, operand and runtime failu
         \\obj.zig:9:24: error: expected type 'f16', found 'f32'
         \\obj.zig:12:40: error: expected number, found 'obj.Choice'
         \\obj.zig:11:16: note: enum declared here
+        \\obj.zig:13:41: error: expected float result type, found 'i16'
+        \\obj.zig:14:44: error: expected float result type, found 'comptime_int'
+        \\obj.zig:15:40: error: expected float or vector type, found 'u8'
+        \\obj.zig:16:50: error: expected integer or vector, found 'f32'
+        \\obj.zig:17:59: error: unable to cast runtime value to 'comptime_int'
+        \\obj.zig:18:60: error: unable to resolve comptime value
+        \\obj.zig:18:60: note: value casted to 'comptime_int' must be comptime-known
+        \\obj.zig:19:43: error: expected signed integer type, found 'u32'
+        \\obj.zig:20:38: error: expected unsigned integer type, found 'i32'
+        \\obj.zig:21:44: error: expected unsigned integer type, found 'i32'
+        \\obj.zig:22:42: error: expected integer or vector, found 'bool'
+        \\obj.zig:23:42: error: expected float result type, found 'bool'
         \\
     , w.buffered());
 }

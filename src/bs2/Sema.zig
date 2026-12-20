@@ -59,6 +59,7 @@ const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
+const NumericCast = @import("types").NumericCast;
 const Unary = @import("types").Unary;
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
@@ -14753,7 +14754,7 @@ fn floatPropagatesUndefined(s: *const Sema, tag: Inst.Tag) bool {
     };
 }
 
-fn undefinedInt(ty: Program.TypeValue) !Int {
+fn concreteInt(ty: Program.TypeValue) !Int {
     return if (ty == .layout_int) ty.layout_int else ty.integer();
 }
 
@@ -14809,18 +14810,18 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (tag == .negate or tag == .bit_not or tag == .bit_reverse or tag == .byte_swap) {
         const ty = try s.undefinedType(p.data(i).un_node.operand, depth + 1) orelse return null;
         if (tag == .negate) return if (concreteFloat(ty)) .{ .undef = ty } else null;
-        const int = undefinedInt(ty) catch return null;
+        const int = concreteInt(ty) catch return null;
         if (tag == .byte_swap and int.bits() % 8 != 0) return error.UnsupportedExpression;
         return .{ .undef = ty };
     }
     if (tag == .truncate) {
         const cast = p.storeOperands(i);
         const source = try s.undefinedType(cast.rhs, depth + 1) orelse return null;
-        const from = try undefinedInt(source);
         const target = try s.boundType(cast.lhs);
-        const to = try undefinedInt(target);
+        try s.checkNumericCast(i, target, .{ .undef = source });
+        _ = try concreteInt(source);
+        const to = try concreteInt(target);
         if (to.bits() == 0) return null;
-        if (from.signedness() != to.signedness()) return error.UnsupportedTruncate;
         return .{ .undef = target };
     }
     if (s.floatPropagatesUndefined(tag)) {
@@ -14848,9 +14849,9 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         if (left == null and right == null) return null;
         // With one defined operand, AND and OR can determine some bits.
         if ((tag == .bit_and or tag == .bit_or) and (left == null or right == null)) return null;
-        var ty = try undefinedInt(left orelse right.?);
+        var ty = try concreteInt(left orelse right.?);
         if (left != null and right != null) {
-            const rhs = try undefinedInt(right.?);
+            const rhs = try concreteInt(right.?);
             if (tag != .shl_sat) ty = try ty.peer(rhs);
         } else {
             const other = try s.bindingValue(if (left == null) bin.lhs else bin.rhs, depth + 1);
@@ -14875,11 +14876,13 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (p.tag(i) == .float_from_int or p.tag(i) == .float_cast or p.tag(i) == .int_cast) {
         const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const source = try s.undefinedType(cast.rhs, depth + 1) orelse return null;
+        const target = try s.boundType(cast.lhs);
+        try s.checkNumericCast(i, target, .{ .undef = source });
         const from = try source.scalar();
         const expected: std.meta.Tag(Program.Scalar) = if (p.tag(i) == .float_cast) .float else .integer;
         if (from != expected) return error.TypeMismatch;
         const ty: Program.Scalar = if (p.tag(i) == .int_cast)
-            .{ .integer = try s.castType(try s.boundType(cast.lhs), null) }
+            .{ .integer = try s.castType(target, null) }
         else
             .{ .float = try s.floatType(cast.lhs, null) orelse return error.TypeMismatch };
         return .{ .undef = try scalarTypeValue(ty) };
@@ -22162,7 +22165,7 @@ fn indirectCast(s: *Sema, value: Local, to: Int, checked: bool) !Local {
         else => return error.TypeMismatch,
     };
     if (!checked and to == Program.zero_bit) return .{ .integer = .typed(to, try s.add(try s.constant(0, to))) };
-    if (!checked and from.signedness() != to.signedness()) return error.UnsupportedTruncate;
+    if (!checked and !from.canTruncateTo(to)) return error.UnsupportedTruncate;
     if (value != .packed_words) {
         if (s.comptimeInteger(value)) |n| {
             const result = if (checked) n else try n.truncated(s.arena, to);
@@ -22220,7 +22223,7 @@ fn indirectCast(s: *Sema, value: Local, to: Int, checked: bool) !Local {
 fn wideCast(s: *Sema, value: Local, to: Int, checked: bool) !Wide {
     if (value == .wide) {
         const x = value.wide;
-        if (!checked and x.ty.signedness() != to.signedness()) return error.UnsupportedTruncate;
+        if (!checked and !x.ty.canTruncateTo(to)) return error.UnsupportedTruncate;
         if (x.ty.canCoerceTo(to)) return s.wideOperand(value, to);
         if (!checked) return s.maskPair(to, x.lo, x.hi);
 
@@ -22238,7 +22241,7 @@ fn wideCast(s: *Sema, value: Local, to: Int, checked: bool) !Wide {
     if (value == .integer) {
         const input = value.integer;
         if (!checked) {
-            if (input == .value and input.value.ty.signedness() != to.signedness()) return error.UnsupportedTruncate;
+            if (input == .value and !input.value.ty.canTruncateTo(to)) return error.UnsupportedTruncate;
             if (input == .literal) {
                 const mask = (@as(Literal, 1) << @intCast(to.bits())) - 1;
                 const low = input.literal & mask;
@@ -23477,51 +23480,60 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
     return s.inferOperand(ref, depth, expected);
 }
 
-fn checkFloatCast(s: *Sema, i: Inst.Index, target: Program.TypeValue, ref: Inst.Ref, value: Local) !void {
+fn numericKind(ty: Program.TypeValue) ?NumericCast.Kind {
+    if (ty.is(.comptime_float_type)) return .comptime_float;
+    if (ty.is(.comptime_int_type)) return .comptime_int;
+    if (ty.is(.bool_type)) return .other;
+    if (concreteFloat(ty)) return .float;
+    return .{ .integer = concreteInt(ty) catch return null };
+}
+
+fn checkNumericCast(s: *Sema, i: Inst.Index, target: Program.TypeValue, operand: ?Local) !void {
     const p = &s.file.program;
-    const Cast = float_coercion.Cast;
-    const op: Cast = switch (p.tag(i)) {
+    const op: NumericCast = switch (p.tag(i)) {
         .float_from_int => .float_from_int,
         .int_from_float => .int_from_float,
         .float_cast => .float_cast,
+        .int_cast => .int_cast,
+        .truncate => .truncate,
         else => unreachable,
     };
-    const to: Cast.Kind = switch (target) {
-        .small, .layout_int => .integer,
-        .ref => |ty| switch (ty) {
-            .comptime_float_type => .comptime_float,
-            .comptime_int_type => .comptime_int,
-            .bool_type => .other,
-            else => if (target.extendedFloat() or Program.floatWidth(ty) != null) .float else if ((Program.intType(ty) catch null) != null) .integer else return,
-        },
-        else => return,
+    const to = numericKind(target) orelse return;
+    const node = p.data(i).pl_node.src_node;
+    const value = operand orelse {
+        const expected = op.result(to) orelse return;
+        return s.typeDiagnostic(node.toAbsolute(s.baseline), "expected {s}, found '{s}'", .{ expected, try s.typeSpelling(target) }, &.{});
     };
-    const from: Cast.Kind = switch (value) {
+    const from: NumericCast.Kind = switch (value) {
         .float, .extended_float, .extended_pair => .float,
         .float_literal => .comptime_float,
-        .integer => |n| if (n == .literal) .comptime_int else .integer,
-        .wide, .wide_int => .integer,
+        .integer, .wide, .wide_int, .spill => if (typedInteger(value)) |ty| .{ .integer = ty } else .comptime_int,
+        .packed_words => .{ .integer = multiwordType(value) orelse return },
+        .undef => |ty| numericKind(ty) orelse return,
         .boolean, .type_value, .pointer, .scalar_ptr => .other,
         else => return,
     };
-    const known = switch (from) {
+    const known = if (to != .comptime_int and to != .comptime_float) true else switch (from) {
         .float => s.knownFloat(value) != null,
         .integer => s.runtimeInteger(value) == null,
         else => true,
     };
     const issue = op.check(to, from, known) orelse return;
-    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
-    if (issue == .result) return s.typeDiagnostic(node, "expected {s} type, found '{s}'", .{ issue.result, try s.typeSpelling(target) }, &.{});
-    var buf: [2]Ast.Node.Index = undefined;
-    const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
+    if (issue == .result) return s.typeDiagnostic(node.toAbsolute(s.baseline), "expected {s}, found '{s}'", .{ issue.result, try s.typeSpelling(target) }, &.{});
+    const arg = s.builtinArg(node, 0);
     return switch (issue) {
         .result => unreachable,
         .operand => |expected| blk: {
-            const found = try s.projectionOperand(ref, value) orelse return error.TypeMismatch;
-            break :blk s.typeDiagnostic(args[0], "expected {s} type, found '{s}'", .{ expected, try s.typeSpelling(found) }, &.{});
+            const found = if (value.extendedType()) |ty| Program.TypeValue{ .ref = ty } else try s.projectionOperand(p.storeOperands(i).rhs, value) orelse return error.TypeMismatch;
+            break :blk s.typeDiagnostic(arg, "expected {s}, found '{s}'", .{ expected, try s.typeSpelling(found) }, &.{});
         },
-        .runtime_cast => s.typeDiagnostic(args[0], "unable to cast runtime value to 'comptime_float'", .{}, &.{}),
-        .needs_int, .needs_float => s.typeDiagnostic(args[0], "unable to resolve comptime value", .{}, &.{if (issue == .needs_int) "value casted to 'comptime_int' must be comptime-known" else "value casted to 'comptime_float' must be comptime-known"}),
+        .signedness => {
+            const message = try s.evaluation.scratch.print("expected {s} integer type, found '{f}'", .{ @tagName(to.integer.signedness()), diagnosticInt(from.integer) });
+            s.report(s.file, p.tree.nodeToSpan(arg), .{ .lowering = message });
+            return error.UnsupportedTruncate;
+        },
+        .runtime_cast => s.typeDiagnostic(arg, "unable to cast runtime value to '{s}'", .{@tagName(to)}, &.{}),
+        .needs_int, .needs_float => s.typeDiagnostic(arg, "unable to resolve comptime value", .{}, &.{if (issue == .needs_int) "value casted to 'comptime_int' must be comptime-known" else "value casted to 'comptime_float' must be comptime-known"}),
     };
 }
 
@@ -23678,22 +23690,24 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 return s.castLanes(input, lane, v.len);
             }
             if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
-            if (target != .ref) break :blk false;
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
                 if (tag == .bitcast) {
                     try BitCastType.checkAt(.{ .extended = target.ref }, s, s.file, s.baseline, i, s.bitCastSource(operand));
                     return s.extendedBits(target.ref, operand);
                 }
-                try s.checkFloatCast(i, target, cast.rhs, operand);
+                try s.checkNumericCast(i, target, operand);
                 if (tag == .float_from_int and target.extendedFloat()) return s.extendedFromInt(target.ref, operand);
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
                 return s.castToExtended(target.ref, input);
             }
-            const width = try s.floatType(target.ref, expected) orelse break :blk false;
+            const width = (if (target == .ref) try s.floatType(target.ref, expected) else null) orelse {
+                if (tag != .bitcast) try s.checkNumericCast(i, target, null);
+                break :blk false;
+            };
             const value = try s.infer(cast.rhs, depth + 1, null);
-            if (tag != .bitcast) try s.checkFloatCast(i, .{ .ref = floatRef(width) }, cast.rhs, value);
+            if (tag != .bitcast) try s.checkNumericCast(i, .{ .ref = floatRef(width) }, value);
             if (tag == .float_from_int) return .{ .float = try s.floatFromInteger(value, width, true) };
             if (tag == .bitcast) try BitCastType.checkAt(.{ .float = width }, s, s.file, s.baseline, i, s.bitCastSource(value));
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
@@ -23726,15 +23740,19 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             const target = try s.boundType(cast.lhs);
             if (tag == .int_from_float) {
                 const value = try s.infer(cast.rhs, depth + 1, null);
-                try s.checkFloatCast(i, target, cast.rhs, value);
+                try s.checkNumericCast(i, target, value);
                 return s.intFromFloat(target, arg_type, value, null);
             }
             if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
-            if (target.is(.comptime_int_type))
-                return s.integerResult(target, arg_type, try s.comptimeInteger(try s.infer(cast.rhs, depth + 1, null)));
+            if (target.is(.comptime_int_type)) {
+                const value = try s.infer(cast.rhs, depth + 1, null);
+                try s.checkNumericCast(i, target, value);
+                return s.integerResult(target, arg_type, try s.comptimeInteger(value));
+            }
             const ty = if (target == .layout_int) target.layout_int else if (arg_type != null and arg_type.?.bits() > 64) try s.castType(target, arg_type) else break :blk false;
             if (ty.bits() <= 64) break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
+            try s.checkNumericCast(i, .{ .layout_int = ty }, value);
             if (ty.bits() > 128 or value == .spill or multiwordType(value) != null) return s.indirectCast(value, ty, tag == .int_cast);
             return .{ .wide = try s.wideCast(value, ty, tag == .int_cast) };
         },
@@ -25775,7 +25793,7 @@ fn wideVectorCast(s: *Sema, dest: Program.Vector, value: Local, checked: bool) !
     };
     if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
     const to = if (dest.lane == .layout_int) dest.lane.layout_int else try vectorInteger(dest);
-    if (!checked and to.bits() != 0 and src.lane.layout_int.signedness() != to.signedness()) return error.UnsupportedTruncate;
+    if (!checked and !src.lane.layout_int.canTruncateTo(to)) return error.UnsupportedTruncate;
     if (src.lane.layout_int == to) return value;
     if (value == .vector_arg and dest.lane == .layout_int) {
         const lanes = try s.arena.alloc(Number, dest.len);
@@ -25828,7 +25846,7 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
         if (value.integerVector() and dest.lane == .layout_int) {
             const from = vectorInt(value);
             const to = dest.lane.layout_int;
-            if (tag == .truncate and from.signedness() != to.signedness()) return error.UnsupportedTruncate;
+            if (tag == .truncate and !from.canTruncateTo(to)) return error.UnsupportedTruncate;
             if (from.canCoerceTo(to)) return s.coerceVector(value, dest);
             // Only signed-to-unsigned widening needs a range check.
             const unsigned = try vectorTypeValue(dest.len, .{ .integer = from.magnitude() });
@@ -31761,7 +31779,7 @@ fn arrayInitFailure(s: *Sema, node: Ast.Node.Index, src: Program.Array, dst: Pro
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
     if (to.ptr.kind == .c and cast == null and (value == .integer or value == .wide or value == .wide_int or value == .spill)) {
         const name = try to.name(s.arena);
-        const from = cIntegerType(value) orelse return s.typeDiagnostic(node, "expected type '{s}', found 'comptime_int'", .{name}, &.{});
+        const from = typedInteger(value) orelse return s.typeDiagnostic(node, "expected type '{s}', found 'comptime_int'", .{name}, &.{});
         const note = try narrowing(from, if (from.signedness() == .signed) .isize else usize_type).narrowing.note(s.evaluation.scratch);
         return s.typeDiagnostic(node, "expected type '{s}', found '{f}'", .{ name, diagnosticInt(from) }, &.{note});
     }
@@ -57291,6 +57309,10 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     try s.checkPayloadTest(condition);
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
         .compile_error => return s.compileError(cmp),
+        .int_cast, .truncate, .int_from_float, .float_from_int, .float_cast => {
+            try s.checkNumericCast(cmp, try s.boundType(p.storeOperands(cmp).lhs), null);
+            return error.UnsupportedCondition;
+        },
         .merge_error_sets => {
             _ = try s.infer(condition, depth + 1, null);
             return error.UnsupportedCondition;
@@ -70208,7 +70230,7 @@ fn cAddress(s: *Sema, n: Operand) !ir.Ref {
     return s.coerce(n, if (signed) try Int.init(.signed, 64) else usize_type);
 }
 
-fn cIntegerType(value: Local) ?Int {
+fn typedInteger(value: Local) ?Int {
     return switch (value) {
         .integer => |n| if (n == .value) n.value.ty else null,
         .wide => |n| n.ty,
@@ -70255,7 +70277,7 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     var ptr = switch (value) {
         .integer, .wide, .wide_int, .spill => {
             if (!passing.isC()) return error.TypeMismatch;
-            const from = cIntegerType(value);
+            const from = typedInteger(value);
             const word: Int = if (from != null and from.?.signedness() == .signed) .isize else usize_type;
             const address = if (value == .integer and value.integer == .value) try s.cAddress(value.integer) else blk: {
                 const n = s.comptimeInteger(value) catch return error.TypeMismatch;
@@ -74855,13 +74877,21 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const rhs = try s.expression(bin.rhs, depth + 1, null);
             return s.arithmetic(.{ .inst = i }, p.tag(i), lhs, rhs) catch |err| return s.divisionFailure(s.file, s.baseline, i, err);
         },
+        .float_from_int, .float_cast => {
+            try s.checkNumericCast(i, try s.boundType(p.storeOperands(i).lhs), null);
+            return error.UnsupportedExpression;
+        },
         .int_cast, .truncate, .bitcast => |tag| {
             const cast = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
             if (tag != .bitcast and target.is(.comptime_int_type)) return s.integerOperand(ref, try s.infer(ref, depth, null));
-            const to = try s.castType(target, arg_type);
+            const to = s.castType(target, arg_type) catch |err| {
+                if (tag != .bitcast) try s.checkNumericCast(i, target, null);
+                return err;
+            };
             if (tag == .bitcast) return s.integerBitCast(i, to, depth + 1);
             const value = try s.infer(cast.rhs, depth + 1, null);
+            try s.checkNumericCast(i, .{ .small = to }, value);
             if (tag == .int_cast and value.integerVector()) {
                 const node = d.pl_node.src_node.toAbsolute(s.baseline);
                 var buf: [2]Ast.Node.Index = undefined;
@@ -75136,7 +75166,7 @@ fn checkUndefinedLanes(s: *Sema, node: Ast.Node.Offset, tag: Inst.Tag, lhs: Inst
         const child = v.lane.child();
         if (concreteFloat(child)) {
             if (s.floatPropagatesUndefined(tag)) continue;
-        } else if ((undefinedInt(child) catch continue).bits() == 0) continue;
+        } else if ((concreteInt(child) catch continue).bits() == 0) continue;
         first = .{ .lane = lane, .side = side };
     }
     const failure = first orelse return;

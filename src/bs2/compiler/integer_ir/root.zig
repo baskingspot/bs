@@ -77,7 +77,7 @@ pub fn convert(e: ir.Emitter, input: Operand, to: Int, mode: Conversion) !ir.Ref
     const width = ir.Width.forBits(bits).?;
     if (mode == .truncate) {
         if (bits == 0) return e.add(try constant(0, to));
-        if (input == .value and input.value.ty.signedness() != to.signedness()) return error.UnsupportedTruncate;
+        if (input == .value and !input.value.ty.canTruncateTo(to)) return error.UnsupportedTruncate;
     }
     if (input.known(e.values.items)) |n| {
         if (mode == .truncate) {

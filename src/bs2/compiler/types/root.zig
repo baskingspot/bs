@@ -31,6 +31,64 @@ test "declared alignment coerces to u29 before checking the byte count" {
     }
 }
 
+pub const NumericCast = enum {
+    float_cast,
+    float_from_int,
+    int_from_float,
+    int_cast,
+    truncate,
+
+    pub const Kind = union(enum) { integer: Int, float, comptime_int, comptime_float, other };
+    pub const Issue = union(enum) { result: []const u8, operand: []const u8, signedness, runtime_cast, needs_int, needs_float };
+
+    pub fn result(op: NumericCast, to: Kind) ?[]const u8 {
+        return switch (op) {
+            .int_cast, .truncate, .int_from_float => if (to == .integer or to == .comptime_int) null else if (op == .int_from_float) "integer result type" else "integer or vector",
+            .float_cast, .float_from_int => if (to == .float or to == .comptime_float) null else if (op == .float_cast) "float or vector type" else "float result type",
+        };
+    }
+
+    pub fn check(op: NumericCast, to: Kind, from: Kind, known: bool) ?Issue {
+        if (op.result(to)) |expected| return .{ .result = expected };
+        switch (op) {
+            .int_cast, .truncate, .float_from_int => {
+                if (from != .integer and from != .comptime_int)
+                    return .{ .operand = if (op == .float_from_int) "integer type" else "integer or vector" };
+                if (op == .truncate and to == .integer and from == .integer and !from.integer.canTruncateTo(to.integer)) return .signedness;
+            },
+            // An untyped integer literal can be used directly as a float.
+            .float_cast, .int_from_float => if (from != .float and from != .comptime_float and from != .comptime_int)
+                return .{ .operand = if (op == .float_cast) "float or vector type" else "float type" },
+        }
+        if (known) return null;
+        if (to == .comptime_int) return if (op == .int_cast) .runtime_cast else .needs_int;
+        if (to == .comptime_float) return if (op == .float_cast) .runtime_cast else .needs_float;
+        return null;
+    }
+};
+
+test "numeric casts check the result before the operand and preserve comptime requirements" {
+    const Cast = NumericCast;
+    const unsigned: Cast.Kind = .{ .integer = .usize };
+    const signed: Cast.Kind = .{ .integer = .isize };
+    try testing.expectEqualStrings("integer result type", Cast.check(.int_from_float, .float, unsigned, false).?.result);
+    try testing.expectEqualStrings("float or vector type", Cast.check(.float_cast, .comptime_float, unsigned, true).?.operand);
+    try testing.expect(Cast.check(.float_cast, .float, .comptime_int, true) == null);
+    try testing.expect(Cast.check(.float_cast, .comptime_float, .float, false).? == .runtime_cast);
+    try testing.expect(Cast.check(.int_from_float, .comptime_int, .float, false).? == .needs_int);
+    try testing.expect(Cast.check(.float_from_int, .comptime_float, unsigned, false).? == .needs_float);
+    try testing.expect(Cast.check(.float_from_int, .comptime_float, unsigned, true) == null);
+    try testing.expect(Cast.check(.int_from_float, unsigned, .float, false) == null);
+    try testing.expect(Cast.check(.truncate, .comptime_int, signed, false).? == .needs_int);
+    try testing.expect(Cast.check(.int_cast, .comptime_int, signed, false).? == .runtime_cast);
+    for ([_]bool{ false, true }) |known| {
+        try testing.expect(Cast.check(.int_cast, unsigned, signed, known) == null);
+        try testing.expect(Cast.check(.truncate, unsigned, signed, known).? == .signedness);
+        try testing.expect(Cast.check(.truncate, signed, unsigned, known).? == .signedness);
+        try testing.expect(Cast.check(.truncate, .{ .integer = try Int.init(.unsigned, 0) }, signed, known) == null);
+    }
+}
+
 pub const Unary = enum {
     negate,
     negate_wrap,
@@ -509,6 +567,10 @@ pub const Int = enum(i18) {
     pub fn canCoerceTo(src: Int, dst: Int) bool {
         if (src.signedness() == dst.signedness()) return src.bits() <= dst.bits();
         return src.signedness() == .unsigned and src.bits() < dst.bits();
+    }
+
+    pub fn canTruncateTo(src: Int, dst: Int) bool {
+        return dst.bits() == 0 or src.signedness() == dst.signedness();
     }
 
     /// All bits starting at `first` must equal the source sign (sign_fill)
