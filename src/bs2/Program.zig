@@ -7963,10 +7963,15 @@ pub const Signature = struct {
             sig.result = .{ .error_tagged = .{ .payload = tagged, .errors = set, .optional = true } };
             return;
         }
-        if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
+        if (spec.result == .pointer and (spec.result.pointer.child == .parameter or spec.result.pointer.child == .named)) {
             const ptr = spec.result.pointer;
             if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;
-            const elem: Element = switch (sig.instance[ptr.child.parameter]) {
+            const elem: Element = if (ptr.child == .named) blk: {
+                const i = ptr.child.named;
+                if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                break :blk try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature;
+            } else switch (sig.instance[ptr.child.parameter]) {
                 .record_type => |ty| .{ .record = ty.record },
                 .type_arg => |ty| .{ .scalar = .{ .integer = try ty.integer() } },
                 else => return error.UnsupportedSignature,

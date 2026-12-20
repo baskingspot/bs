@@ -1089,6 +1089,25 @@ test "a generic method takes a writable slice of its captured enum" {
     , "start", 42);
 }
 
+test "fallible generic returns a pointer to a named record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct { n: u8 };
+        \\fn add(p: *Cell, T: type) !*Cell {
+        \\    if (p.n == 0) return error.Empty;
+        \\    p.n += @sizeOf(T);
+        \\    return p;
+        \\}
+        \\export fn start() u8 {
+        \\    var cell = Cell{ .n = 39 };
+        \\    const p = add(&cell, u16) catch return 0;
+        \\    p.n += 1;
+        \\    return cell.n;
+        \\}
+    , "start", 42);
+}
+
 test "fallible generic single pointers preserve errors and borrows" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

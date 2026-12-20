@@ -463,8 +463,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
     if (result == .pointer) {
         const child = result.pointer.child;
         if (result.pointer.many or (result.pointer.aligned != null and !info.inferred_error_set)) return error.UnsupportedSignature;
-        if (child != .parameter and (result.pointer.writable or info.inferred_error_set)) return error.UnsupportedSignature;
-        if (child != .parameter and child != .type_of and !(child == .ref and child.ref == .slice_const_u8_type)) return error.UnsupportedSignature;
+        if (child != .parameter and !(info.inferred_error_set and child == .named)) {
+            if (result.pointer.writable or info.inferred_error_set) return error.UnsupportedSignature;
+            if (child != .type_of and !(child == .ref and child.ref == .slice_const_u8_type)) return error.UnsupportedSignature;
+        }
     }
     return .{
         .params = buf[0..params.len],
