@@ -5,6 +5,33 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nested field alias selects a namespace by switch then if" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const builtin = @import("builtin");
+        \\const os = builtin.os.tag;
+        \\const A = struct { n: u8, fn init() A { return .{ .n = 42 }; } };
+        \\const B = struct { other: u32 };
+        \\const Wrapper = struct {
+        \\    const Inner = switch (os) {
+        \\        .linux => if (!builtin.link_libc or builtin.abi == .musl and builtin.link_mode == .static) A else B,
+        \\        else => B,
+        \\    };
+        \\    inner: Inner,
+        \\    fn init() Wrapper {
+        \\        if (Inner == A) return .{ .inner = Inner.init() };
+        \\        unreachable;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const w = Wrapper.init();
+        \\    return w.inner.n;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "captured struct methods use the imported file or nested namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -41430,7 +41430,9 @@ fn siblingRecordAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *S
     _ = try namespace.siblingDecl(&p.zir, scope, path) orelse return null;
     var origin: Files.Origin = .empty;
     const ns = s.files.bindScoped(.alias, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
-        error.ExpectedNamespace => return null,
+        // Files can select target predicates, but only the specialized
+        // layout walk knows the value of a captured factory parameter.
+        error.ExpectedNamespace, error.UnsupportedExpression => return null,
         else => return err,
     } orelse return null;
     const owner = s.files.by_path.values()[ns.file];
@@ -72440,7 +72442,11 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (peer == .void_type or peer == .noreturn_type or s.fieldTypePeer(peer)) {
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
-    if (peer.toIndex()) |i| if (isTypeQuery(p, i) or Program.generic.captureSlot(p.zir, i) != null) {
+    // A sibling alias can select a file struct. Its bare name only resolves
+    // in the enclosing namespace, not in the file's scalar lookup.
+    const sibling = if (ref.toIndex()) |i| p.tag(i) == .decl_val and s.caller.enclosing != null and
+        try s.caller.lookup(try p.declName(ref)) == .sibling else false;
+    if (peer.toIndex()) |i| if ((sibling and p.tag(i) == .decl_val) or isTypeQuery(p, i) or Program.generic.captureSlot(p.zir, i) != null) {
         // Only commit the walk for a struct. Other types have their own
         // replayable observations in the ordinary operand path below.
         var walk: ScalarWalk = .lexical(s);

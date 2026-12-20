@@ -4441,7 +4441,9 @@ test "layout follows a conditional sibling alias to a captured record or void" {
         \\fn Box(comptime Context: type, comptime skip: bool) type {
         \\    return struct {
         \\        const Selected = if (skip) void else Context;
-        \\        fn size(_: @This()) usize { return @sizeOf(Selected); }
+        \\        const Index = if (skip) u32 else void;
+        \\        const width = @sizeOf(Index);
+        \\        fn size(_: @This()) usize { return @sizeOf(Selected) + width; }
         \\    };
         \\}
         \\const C = struct { x: u64 };
@@ -4450,7 +4452,7 @@ test "layout follows a conditional sibling alias to a captured record or void" {
         \\    const b: Box(C, true) = .{};
         \\    return a.size() + 3 * b.size();
         \\}
-    , "start", 8);
+    , "start", 20);
 }
 
 test "a specialized factory field uses its own declaration literal default" {

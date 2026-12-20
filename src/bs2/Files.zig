@@ -1363,7 +1363,7 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     scope = null;
                     continue;
                 }
-                const body = decl.value_body orelse return error.ExpectedNamespace;
+                const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
                 const ref = try p.result(body);
                 try checkAlias(p, body[0 .. body.len - 1], ref);
                 const alias = try names.read(&p.zir, ref, null, fields[0..rest]);
