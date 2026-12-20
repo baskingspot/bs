@@ -52690,7 +52690,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             const ty = (try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field, .value)).record;
             const f = ty.fields[try ty.fieldIndex(name)];
             if (f.fixed) return error.UnsupportedBody;
-            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context) return error.UnsupportedBody;
+            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or f.ty != .slice)) return error.UnsupportedBody;
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = target.ptr, .offset = target.offset } } });
             return .{ .base = target.base, .ptr = ptr, .offset = f.offset, .record = ty, .ty = f.ty };
         }
@@ -53731,7 +53731,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 break :blk ptr.local_storage;
             } else try s.storeSliceField(field.ptr, field.offset, field.ty, store.rhs, 0);
             const root = s.locals.getPtr(field.base).?;
-            if (root.* == .incomplete_pointer) {
+            // The record holding a pointer cannot own a borrow stored in its pointee.
+            if (root.* != .record or root.record.ptr != field.ptr) {
                 if (local) return error.UnsupportedBody;
                 s.retention.stores_descriptor = true;
                 return;

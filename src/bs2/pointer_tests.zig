@@ -241,6 +241,23 @@ test "publishing a nested counter does not publish the neighboring slice" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "@intFromPtr(w.input.bytes.ptr); }", "start"));
 }
 
+test "a slice stored through a pointer field belongs to the pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Value = struct { bytes: []u8 };
+        \\const Entry = struct { v: *Value };
+        \\export fn start() usize {
+        \\    var v = Value{ .bytes = &.{} };
+        \\    var buf = [_]u8{ 8, 40 };
+        \\    write(.{ .v = &v }, &buf);
+        \\    return v.bytes[1] + v.bytes.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn write(e: Entry, xs: []u8) void { e.v.bytes = xs.ptr[0..xs.len]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn write(e: Entry, _: []u8) void { var tmp = [_]u8{ 0, 1 }; e.v.bytes = &tmp; }", "start"));
+}
+
 test "writing one slice to two fields leaves a third field independent" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
