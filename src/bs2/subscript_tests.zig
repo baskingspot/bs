@@ -1170,6 +1170,23 @@ test "expanded operation stores keep both tags and reject borrowed descriptors" 
     try testing.expectError(error.UnsupportedBody, s.begin(head[0..end] ++ "[0..0]" ++ head[end..start] ++ forward, "start"));
 }
 
+test "assign a reflected union field to a slice element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Data = union { a: u32, b: u64 };
+        \\const Node = struct { data: Data };
+        \\fn put(items: []Data, elem: Node) void {
+        \\    items[1] = @field(elem, "data");
+        \\}
+        \\export fn start() u32 {
+        \\    var items: [2]Data = undefined;
+        \\    put(&items, .{ .data = .{ .a = 42 } });
+        \\    return items[1].a;
+        \\}
+    , "start", 42);
+}
+
 test "mutable ordinary union slices check the declaration, writer and active member" {
     var s = Session.init(gpa);
     defer s.deinit();

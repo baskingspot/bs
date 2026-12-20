@@ -40,6 +40,31 @@ test "integer constructor infers the width cast in an inline range" {
     , "start", 14);
 }
 
+test "reflected fields resolve sibling types in the declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    const Index = enum(u32) { a = 7, b = 31 };
+        \\    const Data = struct { n: Index, m: u32 };
+        \\};
+        \\fn sum(extra: anytype) u32 {
+        \\    const info = @typeInfo(@TypeOf(extra)).@"struct";
+        \\    var result: u32 = 0;
+        \\    inline for (info.field_names, info.field_types) |name, T| {
+        \\        const data: u32 = switch (T) {
+        \\            Node.Index => @backingInt(@field(extra, name)),
+        \\            u32 => @field(extra, name),
+        \\            else => @compileError("unexpected"),
+        \\        };
+        \\        result += data;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return @intCast(sum(Node.Data{ .n = .b, .m = 11 })); }
+    , "start", 42);
+}
+
 test "conditional union field initializer binds the optional payload only when present" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -43,6 +43,62 @@ test "a tagged result capture preserves byte slice mutability" {
     try testing.expectError(error.UnsupportedBody, s.compile("const Token = union(enum) { end, bytes: []const u8 };" ++ tail, "start"));
 }
 
+test "switch aliases union tuple fields only with matching enum children" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const E = enum(u32) { a, b, c };
+        \\const Other = enum(u32) { a, b, c };
+        \\const Data = union { left: struct { E, E }, right: struct { u32,
+    ;
+    const tail =
+        \\ } };
+        \\fn set(p: *Data, n: u8) void {
+        \\    const ptr = switch (n) {
+        \\        1 => &p.left[0],
+        \\        2 => &p.right[1],
+        \\        else => unreachable,
+        \\    };
+        \\    ptr.* = .c;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Data{ .left = .{ .a, .b } };
+        \\    var b = Data{ .right = .{ 42, .a } };
+        \\    set(&a, 1);
+        \\    set(&b, 2);
+        \\    if (a.left[1] != .b or a.left[0] != .c or b.right[1] != .c) return 1;
+        \\    return @intCast(b.right[0]);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " E" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
+}
+
+test "switch borrows tuple fields in a slice without copying the union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u32) { a, b, c };
+        \\const Data = union { left: struct { E, E }, right: struct { u32, E } };
+        \\fn set(p: []Data, n: u8, e: E) void {
+        \\    const ptr = switch (n) {
+        \\        1 => &p[0].left[0],
+        \\        2 => &p[0].right[1],
+        \\        else => unreachable,
+        \\    };
+        \\    ptr.* = e;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]Data{Data{ .left = .{ .a, .b } }};
+        \\    var b = [_]Data{Data{ .right = .{ 42, .a } }};
+        \\    set(&a, 1, .c);
+        \\    set(&b, 2, .c);
+        \\    if (a[0].left[1] != .b or a[0].left[0] != .c or b[0].right[1] != .c) return 1;
+        \\    return @intCast(b[0].right[0]);
+        \\}
+    , "start", 42);
+}
+
 test "while switch can continue before a terminal unreachable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

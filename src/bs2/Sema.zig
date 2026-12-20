@@ -1750,12 +1750,12 @@ const Local = union(enum) {
     }
 
     fn pointerPeer(local: Local) bool {
-        return local == .pointer or local.sequencePeer();
+        return local == .pointer or local == .enum_slot or local.sequencePeer();
     }
 
     fn addressBits(local: Local) ir.Ref {
         return switch (local) {
-            inline .pointer, .slice_ptr, .sequence => |v| v.ptr,
+            inline .pointer, .enum_slot, .slice_ptr, .sequence => |v| v.ptr,
             else => unreachable,
         };
     }
@@ -9526,6 +9526,21 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
     const previous = walk.container;
     defer walk.container = previous;
     walk.container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+    // Reflection can run outside the namespace that declared the field.
+    if (ref.toIndex()) |i| if (p.tag(i) == .decl_val and walk.container != null) {
+        const name = try p.declName(ref);
+        if (try names.lookup(&p.zir, &p.decls, walk.container, name) == .missing) {
+            var stack: [64]Inst.Index = undefined;
+            if (namespace.ancestry(&p.zir, .main_struct_inst, owner, &stack, .lexical)) |chain| {
+                var parents = std.mem.reverseIterator(chain[0 .. chain.len - 1]);
+                while (parents.next()) |parent| {
+                    if (try names.findMember(&p.zir, .file, p.zir.typeDecls(parent), name) == null) continue;
+                    walk.container = .{ .owner = parent, .scope = .file };
+                    break;
+                }
+            }
+        }
+    };
     const mark = walk.reached.items.len;
     if (try s.nominalType(def.file, ref, walk)) |ty| return .{ .nominal = ty };
     walk.reached.shrinkRetainingCapacity(mark);
@@ -22668,7 +22683,7 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
         .struct_init, .union_init => try s.aggregateInit(i, 0, null),
         .call, .field_call => try s.lowerCall(i, 0),
         .decl_literal => Local{ .enum_literal = try literalName(p, rhs) },
-        .deref, .elem_ptr_load, .field_ptr_load, .enum_literal, .load, .optional_payload_safe => try s.infer(rhs, 0, null),
+        .deref, .elem_ptr_load, .field_ptr_load, .field_ptr_named_load, .enum_literal, .load, .optional_payload_safe => try s.infer(rhs, 0, null),
         else => return error.UnsupportedUnionValue,
     };
     if (value == .tagged_field) return .{ .union_slot = try s.taggedSlot(ty, value.tagged_field) };
@@ -30633,6 +30648,7 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
                 if (address) |slot| {
                     const ty = slot.ty.fields.get(name) orelse return error.MissingMember;
                     if (slot.ty.arrayPayload(ty)) return try slot.field(s, name, base);
+                    if (ty.toIndex()) |i| if (isTupleDecl(&slot.ty.file.program, i)) return try slot.field(s, name, base);
                 }
             }
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.readVariant(inst, obj, name);
@@ -33046,10 +33062,20 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, use:
         if (use != .borrow and !base.qualified_address.peer.facts.writable) return error.TypeMismatch;
         return .{ .integer = try s.volatileElement(base.qualified_address, target.rhs, depth) };
     }
-    if (base == .record and base.record.ty.kind == .tuple and use == .store) {
-        if (!base.record.writable(target.lhs)) return error.TypeMismatch;
+    if (base == .record and base.record.ty.kind == .tuple and (use == .store or use == .borrow)) {
         const fields = base.record.ty.fields;
         const field = &fields[try s.tupleIndex(target.rhs, depth, fields.len)];
+        if (use == .borrow) {
+            if (field.fixed or field.ty != .tag) return error.TypeMismatch;
+            return .{ .enumeration = .{
+                .ty = try s.fieldEnum(base.record.ty, field.ty),
+                .ptr = try s.fieldPtr(base.record.ptr, field.offset),
+                .writable = base.record.writable(target.lhs),
+                .alignment = base.record.ty.fieldPointer(base.record.field_alignment, field.*),
+                .local_storage = base.record.local_projection or base.record.borrow == .none,
+            } };
+        }
+        if (!base.record.writable(target.lhs)) return error.TypeMismatch;
         if (field.fixed or (field.ty != .scalar and field.ty != .optional_record)) return error.UnsupportedBody;
         return .{ .tuple_field = .{ .ptr = base.record.ptr, .field = field } };
     }
@@ -44487,6 +44513,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node)
             return (try s.recordElementAddress(seq, lhs, start) orelse return error.UnsupportedBody).value();
         if (seq.elem == .packed_record and op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(seq, lhs, start) };
+        if (seq.elem == .union_storage and seq.elem.union_storage.ordinary_file != null and op == .elem_ptr_node) {
+            var slot = try s.sequenceUnionSlot(seq);
+            slot.ptr = try s.elementPtr(seq, start);
+            slot.writable = slot.writable and writableElement(seq, lhs);
+            return .{ .union_slot = slot };
+        }
         return s.elementValue(seq, start, i.toRef());
     }
     const many = base == .slice_ptr;
@@ -62644,6 +62676,13 @@ const PointerPeer = struct {
 
     fn from(s: *Sema, value: Local) !PointerPeer {
         if (value == .qualified_address) return value.qualified_address.peer;
+        if (value == .enum_slot) {
+            const p = value.enum_slot;
+            return .{
+                .elem = .{ .enumeration = p.ty },
+                .facts = .{ .kind = .single, .writable = p.writable, .alignment = p.alignment, .local_storage = p.local_storage },
+            };
+        }
         if (value == .pointer) {
             const p = value.pointer;
             return .{
@@ -62697,6 +62736,13 @@ const PointerPeer = struct {
     }
 
     fn addressValue(peer: PointerPeer, ptr: ir.Ref) Local {
+        if (peer.facts.kind == .single and peer.elem == .enumeration) return .{ .enum_slot = .{
+            .ptr = ptr,
+            .ty = peer.elem.enumeration,
+            .writable = peer.facts.writable,
+            .alignment = peer.facts.alignment,
+            .local_storage = peer.facts.local_storage,
+        } };
         if (peer.facts.kind == .single) return .{ .pointer = .{
             .ptr = ptr,
             .ty = peer.elem.scalar.integer,
