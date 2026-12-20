@@ -122,6 +122,28 @@ test "factory aliases project a nested result from a type call" {
     , "start", 42);
 }
 
+test "a nested pointer writes the declared enum without changing its neighbor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Tag = enum(u6) { small = 1, large = 37, _ };
+        \\const Other = enum(u6) { large = 37, _ };
+        \\const Item = struct { prefix: u8, tag: Tag };
+        \\const Entry = struct { item: *Item };
+        \\fn set(entry: Entry, tag:
+    ;
+    const tail =
+        \\) void { entry.item.tag = tag; }
+        \\export fn start() u8 {
+        \\    var item = Item{ .prefix = 5, .tag = .small };
+        \\    set(.{ .item = &item }, .large);
+        \\    return item.prefix + @backingInt(item.tag);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Tag" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "start"));
+}
+
 test "assignment through a mutable pointer supplies the enum to both branches" {
     var s = Session.init(gpa);
     defer s.deinit();

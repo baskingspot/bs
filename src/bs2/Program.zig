@@ -2436,7 +2436,8 @@ pub const Record = struct {
                 .relocate, .cast => if (!a.elem.same(.byte)) return false,
                 .many => if (a.elem != .scalar and a.elem != .row) return false,
             },
-            .tag, .packed_record => if (!moving) return false,
+            .tag => if (use == .read_only) return false,
+            .packed_record => if (!moving) return false,
             .optional_record => |child| if (!moving or !child.scalarFields()) return false,
             .record_pointer => |ptr| switch (use) {
                 .read_only => return false,

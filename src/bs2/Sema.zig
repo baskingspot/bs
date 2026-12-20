@@ -57171,7 +57171,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             const ty = (try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field, .value)).record;
             const f = ty.fields[try ty.fieldIndex(name)];
             if (f.fixed) return error.UnsupportedBody;
-            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or f.ty != .slice)) return error.UnsupportedBody;
+            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or (f.ty != .slice and f.ty != .tag))) return error.UnsupportedBody;
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = target.ptr, .offset = target.offset } } });
             return .{ .base = target.base, .ptr = ptr, .offset = f.offset, .record = ty, .ty = f.ty };
         }
@@ -77210,7 +77210,7 @@ const CallArguments = struct {
         if (proof.required.count() != 1) return .none;
         // A copied handle can receive local bytes even on a loop back edge.
         // Check the resolved frame when the result cannot carry a borrow out.
-        if (a.lendsBytes(result)) return .frame;
+        if (a.lendsBytes(s, result)) return .frame;
         if (result != .plain_void and result != .error_void) return .none;
         // A copied handle can lend its local context to another handle.
         // When records account for every local borrow, follow their storage
@@ -77409,9 +77409,18 @@ const CallArguments = struct {
         return true;
     }
 
-    fn lendsBytes(a: *const CallArguments, result: Program.Result) bool {
+    fn lendsBytes(a: *const CallArguments, s: *const Sema, result: Program.Result) bool {
         if (a.local.table or a.local.writable_table or a.local_scalar or a.local_bytes.count() == 0) return false;
-        if (!a.local_bytes.subsetOf(a.read_only_bytes)) return false;
+        // The frame tracks local allocations and loads through descriptors.
+        // A byte view of an incoming pointer still needs lentByteInput.
+        var writable = a.local_bytes.differenceWith(a.read_only_bytes).iterator(.{});
+        while (writable.next()) |slot| {
+            if (result != .plain_void) return false;
+            switch (s.values.items[a.inputs[slot]].kind) {
+                .alloc, .load => {},
+                else => return false,
+            }
+        }
         if (result.recordPayload()) |record| {
             if (record.publishesBorrow()) return false;
         } else if (result != .plain_void and result != .error_void) return false;

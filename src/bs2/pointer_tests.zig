@@ -3453,6 +3453,11 @@ test "a many byte pointer can address records with mutable slices and scalar row
         \\const Item = struct { bytes: []u8, unused: void, stack: [1][8]usize };
         \\fn distance(bytes: [*]
     ;
+    const tagged =
+        \\const Tag = enum(u6) { small, large, _ };
+        \\const Item = struct { bytes: []u8, stack: [8]usize, tag: Tag };
+        \\fn distance(bytes: [*]
+    ;
     const tail =
         \\u8, off: usize) usize {
         \\    const ptr: [*]Item = @ptrCast(@alignCast(bytes + off));
@@ -3465,6 +3470,8 @@ test "a many byte pointer can address records with mutable slices and scalar row
     ;
     try tests.checkSource(&s, head ++ tail, "start", 32);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+    try tests.checkSource(&s, tagged ++ tail, "start", 32);
+    try testing.expectError(error.TypeMismatch, s.begin(tagged ++ "const " ++ tail, "start"));
 }
 
 test "a nested receiver retains its alignment in a many-byte view" {
@@ -6852,6 +6859,37 @@ test "an owned context borrowing local bytes may consume a second local slice" {
         \\    r.buf = more;
         \\}
     , "start"));
+}
+
+test "an expanded handle may mutate local bytes but its callback cannot retain them" {
+    const head =
+        \\const Sink = struct { saved: []u8 };
+        \\const Handle = struct {
+        \\    ptr: *anyopaque,
+        \\    callback: *const fn (*anyopaque, []u8) void,
+        \\    inline fn apply(h: Handle, bytes: []u8) void {
+        \\        h.callback(h.ptr, bytes);
+        \\    }
+        \\};
+        \\fn run(h: Handle) u8 {
+        \\    var bytes = [_]u8{40};
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) h.apply(&bytes);
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .saved = &.{} };
+        \\    return run(.{ .ptr = &sink, .callback = update });
+        \\}
+        \\fn update(ptr: *anyopaque, bytes: []u8) void {
+        \\    const sink: *Sink = @ptrCast(@alignCast(ptr));
+        \\    if (sink.saved.len == 0) bytes[0] += 1;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "sink.saved = bytes; }", "start"));
+    try tests.checkSource(&s, head ++ "}", "start", 42);
 }
 
 test "appendSlice may copy local words but cannot publish the slice through its handle" {
