@@ -33204,8 +33204,7 @@ fn factoryLiteral(s: *Sema, source: *const Program, e: Program.Enclosing, name: 
     for (body[0 .. body.len - 1]) |inst| switch (owner.tag(inst)) {
         .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_ref_ty, .struct_init_empty_ref_result, .int, .int_big, .negate, .float, .float128 => {},
-        .splat, .splat_op_result_ty, .as_node => {},
-        .decl_val => if (inst.toRef() != literal.ty) return error.UnsupportedExpression,
+        .splat, .splat_op_result_ty, .as_node, .decl_val, .bit_not => {},
         .extended => switch (owner.data(inst).extended.opcode) {
             .this, .closure_get => {},
             else => return error.UnsupportedExpression,
@@ -57445,6 +57444,7 @@ fn vectorElementNote(s: *Sema, file: *const Files.File, span: Ast.Span, index: u
 
 fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref, source: ?OverflowSite.Source) !Operand {
     if (ty == Program.zero_bit) switch (operation) {
+        .bit_and, .bit_or, .xor => return .typed(ty, lhs),
         .add_wrap, .sub_wrap, .mul_wrap => {
             if (flag) |out| out.* = lhs;
             return .typed(ty, lhs);

@@ -5,6 +5,15 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "bitwise operations preserve zero-bit integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn combine(x: u0, y: u0) u8 { return ((x & y) | x) ^ y; }
+        \\export fn start() u8 { return combine(0, 0); }
+    , "start", 0);
+}
+
 test "root arithmetic replays both imports and recovers the last committed reader" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

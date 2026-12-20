@@ -2859,6 +2859,23 @@ test "packed factory fields can have zero, one or two words" {
     , "start", 56);
 }
 
+test "packed factory constants complement a sibling integer at its captured width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime n: u16) type {
+        \\    return packed struct(Word) {
+        \\        const Self = @This();
+        \\        const Word = @Int(.unsigned, n);
+        \\        word: Word,
+        \\        pub const initial: Self = .{ .word = ~@as(Word, 0) };
+        \\    };
+        \\}
+        \\fn count(comptime T: type) u8 { const a = T.initial; return @popCount(a.word); }
+        \\export fn start() u8 { return count(Box(0)) + count(Box(5)) + count(Box(127)); }
+    , "start", 132);
+}
+
 test "packed factory methods follow edits to the captured width and initial value" {
     var s = Session.init(gpa);
     defer s.deinit();
