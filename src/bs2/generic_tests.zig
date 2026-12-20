@@ -9935,6 +9935,26 @@ test "forwarded factories keep the defining file and callback across edits" {
     try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ equal } }, "start", 73);
 }
 
+test "a forwarded factory alias captures a callback beside an enum type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn wrap(comptime V: type) type { return withEql(V, equal); }
+        \\fn withEql(comptime V: type, comptime eql: fn ([]const u8, []const u8) bool) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        const Self = @This();
+        \\        pub fn init() Self { return .{ .n = if (eql("a", "b")) @sizeOf(V) else 0 }; }
+        \\    };
+        \\}
+        \\const E = enum { a, b };
+        \\const A = wrap(E);
+        \\export fn probe() u8 { const a = A.init(); return a.n; }
+    ;
+    try tests.checkSource(&s, source ++ "\nfn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }", "probe", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "\nfn equal(a: []const u8, b: []const u8) u8 { return @intFromBool(a.len == b.len); }", "probe"));
+}
+
 test "forwarded and direct factory records agree only for the same callback" {
     const source =
         \\fn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }

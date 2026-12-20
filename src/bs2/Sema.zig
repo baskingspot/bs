@@ -4833,7 +4833,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             };
             if (bound) |t| if (t.params.len == 2) {
                 const factory = try t.forwardedInstance(s, root.file, null, r.initializer, reached);
-                const e = try s.factoryScope(t.file, factory);
+                const e = try s.factoryMethodScope(t.file, factory, r.initializer);
                 origin.* = .empty;
                 return s.resolve(.decl(r.path[last]), .{ .factory = &e }, reached, origin, null);
             };
@@ -16608,6 +16608,14 @@ fn factoryAlias(s: *Sema, file: *const Files.File, ref: Inst.Ref, reached: *std.
 
 fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory) anyerror!Program.Enclosing {
     try checkFactoryArgs(factory.args);
+    try s.checkFactoryCaptures(file, factory);
+    // The binder uses scratch storage. Only the current snapshot owns the specialization.
+    var f = factory;
+    f.args = try Program.Argument.clone(s.symbols, f.args);
+    return s.factoryScope(file, f);
+}
+
+fn checkFactoryCaptures(s: *Sema, file: *const Files.File, factory: Program.Factory) anyerror!void {
     for (factory.args, factory.params, 0..) |arg, param, pos| {
         if (arg != .enum_arg and arg != .null_enum and arg != .function) continue;
         const p = &file.program;
@@ -16625,10 +16633,6 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
         if (ty != .enum_type) return error.TypeMismatch;
         if (arg == .enum_arg and !ty.enum_type.fields.contains(arg.enum_arg)) return error.MissingMember;
     }
-    // The binder uses scratch storage. Only the current snapshot owns the specialization.
-    var f = factory;
-    f.args = try Program.Argument.clone(s.symbols, f.args);
-    return s.factoryScope(file, f);
 }
 
 fn parameterUnion(s: *Sema, param: Inst.Index, arg: Program.Argument.UnionArg, enclosing: ?Program.Enclosing) anyerror!Local {
@@ -17240,7 +17244,7 @@ const NamedParams = struct {
         const target = try PointerLayout.bindFactory(s, params.file, scope, i, &reached);
         const ty = try PointerLayout.BoundFactory.elementType(target.argument, s, params.file, scope, i, &reached);
         if (target.params.len == 2) {
-            // bindFactory followed a wrapper returning Factory(T, null).
+            // The wrapper supplies the second argument in its own namespace.
             const arg: Program.Argument = if (ty.ref.toIndex() != null) blk: {
                 const inst = namespace.structIndex(&ty.file.program.zir, ty.ref) orelse return error.UnsupportedSignature;
                 const ns = ty.container(s.files, inst);
@@ -17248,8 +17252,7 @@ const NamedParams = struct {
                 break :blk try s.namedRecordArgument(ns, record);
             } else .{ .type_arg = ty.file.program.typeValue(ty.ref) };
             try s.visit(reached.items);
-            const args = try s.symbols.dupe(Program.Argument, &.{ arg, .null_enum });
-            const specialized = try s.factoryScope(target.file, .init(.{ .file = target.index }, target.owner, target.params, args));
+            const specialized = try s.factoryScope(target.file, try target.specialize(s, arg));
             return .{ .record = try s.factoryLayout(&specialized) };
         }
         if (target.params.len != 1) return error.UnsupportedSignature;
@@ -46620,10 +46623,19 @@ const PointerLayout = struct {
         owner: Inst.Index,
         params: []const Inst.Index,
         argument: []const Inst.Index,
+        callback: ?*const Program.Argument.Callback = null,
 
         fn forwardedInstance(target: BoundFactory, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Factory {
             const arg = try forwardedArgument(target.argument, s, file, scope, i, reached);
-            return .init(.{ .file = target.index }, target.owner, target.params, try Program.Argument.forCall(s.evaluation.symbols, &.{ arg, .null_enum }));
+            return target.specialize(s, arg);
+        }
+
+        fn specialize(target: BoundFactory, s: *Sema, arg: Program.Argument) !Program.Factory {
+            const fixed: Program.Argument = if (target.callback) |cb| .{ .function = cb } else .null_enum;
+            const args = try Program.Argument.forCall(s.evaluation.symbols, &.{ arg, fixed });
+            const factory: Program.Factory = .init(.{ .file = target.index }, target.owner, target.params, args);
+            if (target.callback != null) try s.checkFactoryCaptures(target.file, factory);
+            return factory;
         }
 
         fn forwardedArgument(body: []const Inst.Index, s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.Argument {
@@ -46704,17 +46716,15 @@ const PointerLayout = struct {
         return .{ .name = p.zir.nullTerminatedString(c.data.field_name_start), .inst = b[3], .start = c.end, .count = c.data.flags.args_len, .params = &.{} };
     }
 
-    // Follow a tail return of namespace.Factory(T, null). The type argument
-    // still belongs to the original caller; both captures belong to Factory.
+    // The type comes from the caller, the fixed argument from the wrapper.
     fn forwarded(s: *Sema, file: *const Files.File, info: frontend.Zir.FnInfo, argument: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !BoundFactory {
         const p = &file.program;
         const b = info.body;
         const call = try tailCall(p, info);
         if (call.count != 2) return error.UnsupportedSignature;
-        for ([_]Inst.Ref{ info.param_body[0].toRef(), .null_value }, 0..) |expected, pos| {
-            const arg = call.argument(p.zir, pos);
-            if (arg.len != 1 or try Program.generic.operand(p.zir, b[3], arg[0]) != expected) return error.UnsupportedSignature;
-        }
+        const first = call.argument(p.zir, 0);
+        if (first.len != 1 or try Program.generic.operand(p.zir, b[3], first[0]) != info.param_body[0].toRef()) return error.UnsupportedSignature;
+        const fixed = call.argument(p.zir, 1);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, b[1].toRef(), if (p.tag(call.inst) == .field_call) call.name else null, &fields);
         var origin: Files.Origin = .empty;
@@ -46724,8 +46734,15 @@ const PointerLayout = struct {
         const decl = callee.decls.values()[target.index];
         const sig = try callee.genericSignature(decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
         const params = sig.params;
-        if (params.len != 2 or !params[0].is_comptime or !params[0].isTypeArgument() or !params[1].is_comptime or !params[1].optional) return error.UnsupportedSignature;
+        if (params.len != 2 or !params[0].is_comptime or !params[0].isTypeArgument() or !params[1].is_comptime) return error.UnsupportedSignature;
         var inner = callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
+        if (params[1].ty == .prototype and !params[1].optional) {
+            const cb = try s.files.factoryCallback(s.arena, file, fixed, reached);
+            const saved = try s.evaluation.symbols.create(Program.Argument.Callback);
+            saved.* = cb.*;
+            return .{ .file = target.file, .index = target.index, .owner = callee.returnedOwner(inner) orelse return error.UnsupportedSignature, .params = inner.param_body[0..2], .argument = argument, .callback = saved };
+        }
+        if (!params[1].optional or fixed.len != 1 or try Program.generic.operand(p.zir, b[3], fixed[0]) != .null_value) return error.UnsupportedSignature;
         const opt = (try callee.parameterType(inner.param_body[1])).toIndex() orelse return error.UnsupportedSignature;
         if (callee.tag(opt) != .optional_type) return error.UnsupportedSignature;
         if (try s.namedType(target.file, callee.data(opt).un_node.operand, reached) != .enum_type) return error.TypeMismatch;
@@ -63231,13 +63248,16 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
     const ns = p.zir.getStructDecl(owner);
     const factory: Program.Factory = .init(.{ .file = index }, owner, info.param_body[0..args.len], args);
     for (0..ns.captures.len) |slot| _ = try factory.capture(p, @intCast(slot));
-    const scope = if (borrowsEnum(args)) blk: {
-        const borrowed = try s.arena.create(Program.Factory);
-        borrowed.* = factory;
-        break :blk (try s.borrowedMethod(file, borrowed, owner)).factory.*;
-    } else try s.factoryScope(file, factory);
+    const scope = try s.factoryMethodScope(file, factory, owner);
     const member = try names.findMember(&p.zir, scope.container().scope, ns.decls, method.name) orelse return error.UnknownFunction;
     return s.bindMethod(file, scope, member);
+}
+
+fn factoryMethodScope(s: *Sema, file: *const Files.File, factory: Program.Factory, site: Inst.Index) !Program.Enclosing {
+    if (!borrowsEnum(factory.args)) return s.factoryScope(file, factory);
+    const borrowed = try s.arena.create(Program.Factory);
+    borrowed.* = factory;
+    return (try s.borrowedMethod(file, borrowed, site)).factory.*;
 }
 
 // A generic callback has no runtime signature until the body calls it.
