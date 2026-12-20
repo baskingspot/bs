@@ -34955,9 +34955,10 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
     };
     if (value == .sequence and value.sequence.array and !s.locals.contains(rhs)) {
         const tag = s.file.program.tag(rhs.toIndex().?);
-        if (!error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val and tag != .block) return error.UnsupportedBody;
-        // A block may select an existing const array, even one on the stack.
-        if (tag == .block or !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
+        // Fields and block results can alias existing storage even on the stack.
+        const snapshot = tag == .block or tag == .field_ptr_load or tag == .field_ptr_named_load;
+        if (!snapshot and !error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
+        if (snapshot or !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
         try s.bindMutableAggregate(dest, value);
         return null;
     }

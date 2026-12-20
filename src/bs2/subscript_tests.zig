@@ -7587,6 +7587,35 @@ test "array parameters give nested literals their shape and evaluate each lane o
     , "main", 3);
 }
 
+test "inferred mutable array snapshots a record field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const Set = struct { ints: [2]usize }; fn check(set: *";
+    const suffix =
+        \\Set) u8 {
+        \\    var old = set.ints;
+        \\    set.ints[0] = 13;
+        \\    old[1] = 17;
+        \\    return @intCast(old[0] + set.ints[1] + old[1]);
+        \\}
+        \\export fn start() u8 {
+        \\    var set = Set{ .ints = .{ 5, 7 } };
+        \\    return check(&set);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 29);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const " ++ suffix, "start"));
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var set = struct { ints: [2]usize }{ .ints = .{ 5, 7 } };
+        \\    var old = @field(set, "ints");
+        \\    set.ints[0] = 13;
+        \\    old[1] = 17;
+        \\    return @intCast(old[0] + set.ints[1] + old[1]);
+        \\}
+    , "start", 29);
+}
+
 test "a named array copy survives writes through the original pointer" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
