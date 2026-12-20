@@ -16923,6 +16923,13 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
             if (try s.blockField(field)) |value| return value;
             if (e.factory) |factory| {
                 var walk: ScalarWalk = .specialization(s.file, factory);
+                // A sibling factory can supply an aggregate, not just a scalar.
+                // Borrowed captures must stay in the current evaluation.
+                if (!borrowsScope(factory)) if (try s.siblingFactoryScope(s.file, e.container(), factory, p.zir.getDeclaration(member), &walk.reached)) |scope| {
+                    try s.visit(walk.reached.items);
+                    const local = try s.loadLocalMember(i, field.lhs, .{ .factory = &scope }, path.fields[0]);
+                    return local;
+                };
                 if (try s.factoryProjection(s.file, i, &walk, 0)) |value| {
                     try s.visit(walk.reached.items);
                     const local = try s.scalarLocal(value);

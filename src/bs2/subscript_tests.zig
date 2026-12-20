@@ -5771,6 +5771,38 @@ test "binary mapping selects the cell method instead of the batch method" {
     , "start", 32);
 }
 
+test "a factory alias supplies a mutable copy of a nested record splat" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cell = struct {
+        \\    values: [2]u32,
+        \\    const initial: Cell = .{ .values = @splat(7) };
+        \\};
+        \\fn Batch(comptime n: u8) type {
+        \\    return struct {
+        \\        items: [n]Cell,
+        \\        const Self = @This();
+        \\        const initial: Self = .{ .items = @splat(.initial) };
+        \\    };
+        \\}
+        \\fn Maker(comptime n: u8) type {
+        \\    return struct {
+        \\        const Output = Batch(n);
+        \\        fn make() Output {
+        \\            var result = Output.initial;
+        \\            result.items[1].values[0] = 3;
+        \\            return result;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const result = Maker(3).make();
+        \\    return result.items[1].values[0] * 10 + result.items[2].values[1];
+        \\}
+    , "start", 37);
+}
+
 test "slice callbacks read captured words after their slots change" {
     var s = Session.init(gpa);
     defer s.deinit();
