@@ -11,6 +11,28 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous method result captures the factory array size" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { size: usize };
+        \\fn Page(comptime opts: Options) type {
+        \\    return struct {
+        \\        pub fn read(data: [opts.size]u8) !struct { bytes: [opts.size]u8 } {
+        \\            return .{ .bytes = data };
+        \\        }
+        \\    };
+        \\}
+        \\const A = Page(.{ .size = 3 });
+        \\const B = Page(.{ .size = 2 });
+        \\export fn start() u8 {
+        \\    const a = A.read(.{1,2,3}) catch unreachable;
+        \\    const b = B.read(.{4,5}) catch unreachable;
+        \\    return a.bytes[2] + b.bytes[1];
+        \\}
+    , "start", 8);
+}
+
 test "nested factory method array sizes follow captured options" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -21183,19 +21183,29 @@ pub const NamedParams = struct {
         const formals = p.zir.getFnInfo(func).param_body[0..args.len];
         const keys = try arena.alloc(Inst.Index, container.captures.len);
         const values = try arena.alloc(Program.Argument, keys.len);
-        for (container.captures, keys, values) |capture, *key, *value| {
+        var outer: ?*const Program.Factory = null;
+        var count: usize = 0;
+        for (container.captures) |capture| {
             const item = capture.unwrap();
+            if (item == .nested) {
+                const enclosing = params.enclosing orelse return error.UnsupportedCapture;
+                outer = enclosing.factory orelse return error.UnsupportedCapture;
+                continue;
+            }
             if (item != .instruction) return error.UnsupportedCapture;
-            key.* = item.instruction;
-            value.* = args[std.mem.findScalar(Inst.Index, formals, key.*) orelse return error.UnsupportedCapture];
-            if (value.* != .type_arg) return error.UnsupportedCapture;
+            keys[count] = item.instruction;
+            values[count] = args[std.mem.findScalar(Inst.Index, formals, item.instruction) orelse return error.UnsupportedCapture];
+            if (values[count] != .type_arg) return error.UnsupportedCapture;
+            count += 1;
         }
         const scope = if (params.enclosing) |e| e.prefix else params.file.path;
         const prefix = try arena.print(":signature:{d}:{s}:{s}:{d}", .{ scope.len, scope, p.zir.nullTerminatedString(decl.name), args.len });
         var parent: Files.Decl = .init(params.file, decl, prefix);
-        try parent.instantiate(arena, values);
+        try parent.instantiate(arena, values[0..count]);
         const factory = try arena.create(Program.Factory);
-        factory.* = .init(.{ .local = .{ .prefix = parent.symbol, .source = parent.source(), .signature_slot = args.len } }, owner, keys, values);
+        factory.* = .init(.{ .local = .{ .prefix = parent.symbol, .source = parent.source(), .signature_slot = args.len } }, owner, keys[0..count], values[0..count]);
+        factory.parent = outer;
+        if (outer != null) return factory.resolveLayout(arena, p, params);
         return factory.layout(arena, p);
     }
 
