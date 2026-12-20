@@ -5649,8 +5649,8 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                     const i = ref.toIndex() orelse continue;
                     if (p.tag(i) != .ptr_type) continue;
                     const ptr = p.data(i).ptr_type;
-                    if (ptr.size != .slice) continue;
                     const elem = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+                    if (ptr.size != .slice and !(ptr.size == .one and elem == .comptime_int_type)) continue;
                     if (elem != .comptime_int_type and elem != .type_type) continue;
                 }
             }

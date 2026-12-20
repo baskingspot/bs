@@ -3586,7 +3586,9 @@ test "comptime slice stores require known bytes and control flow" {
     const head = "fn collect(fmt: []const u8) u8 { comptime var literal: []const u8 = \"a\"; ";
     const tail = "return literal[0]; } export fn main() u8 { return collect(\"xy\"); }";
     try testing.expectError(error.RuntimeArgument, s.begin(head ++ "literal = literal ++ fmt[1..2];" ++ tail, "main"));
-    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "if (fmt.len != 0) literal = \"b\";" ++ tail, "main"));
+    try testing.expectError(error.ComptimeStore, s.begin(head ++ "if (fmt.len != 0) literal = \"b\";" ++ tail, "main"));
+    try testing.expectEqualStrings("store to comptime variable depends on runtime condition", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("runtime condition here", s.diagnostic.?.notes[0].message);
 }
 
 test "scalar declaration saves a labeled break before cleanup and binds the switch operand" {

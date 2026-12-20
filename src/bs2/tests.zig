@@ -5161,7 +5161,7 @@ test "inline while preserves comptime integers and emits each runtime call" {
         \\    return n;
         \\}
     , "answer", 123);
-    try testing.expectError(error.UnsupportedBody, s.begin(
+    try testing.expectError(error.ComptimeStore, s.begin(
         \\export fn answer() u8 { return choose(true); }
         \\fn choose(flag: bool) u8 {
         \\    comptime var n = 1;
@@ -5169,6 +5169,8 @@ test "inline while preserves comptime integers and emits each runtime call" {
         \\    return n;
         \\}
     , "answer"));
+    try testing.expectEqualStrings("store to comptime variable depends on runtime condition", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("runtime condition here", s.diagnostic.?.notes[0].message);
 }
 
 test "comptime writes after a runtime join stay in the declaring scope" {
@@ -5182,8 +5184,11 @@ test "comptime writes after a runtime join stay in the declaring scope" {
             \\fn run(flag: bool) usize {
             \\    comptime var i
         ++ ty ++ " = 0;\n";
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "if (flag) return 0 else { i += 1; } return i; }", "answer"));
-        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "while (flag) { i += 1; } return i; }", "answer"));
+        try testing.expectError(error.ComptimeStore, s.begin(prefix ++ "if (flag) return 0 else { i += 1; } return i; }", "answer"));
+        try testing.expectEqual(5, s.diagnostic.?.notes[0].location.column);
+        try testing.expectError(error.ComptimeStore, s.begin(prefix ++ "while (flag) { i += 1; } return i; }", "answer"));
+        try testing.expectEqual(8, s.diagnostic.?.notes[0].location.column);
+        try testing.expectEqualStrings("runtime condition here", s.diagnostic.?.notes[0].message);
         try s.begin(prefix ++
             \\    var x: usize = 0;
             \\    inline while (i < 2) : (i += 1) {
@@ -5194,6 +5199,93 @@ test "comptime writes after a runtime join stay in the declaring scope" {
         , "answer");
         s.cancel();
     }
+}
+
+test "comptime stores in a non-inline loop need a reached body or step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn answer() u8 { comptime var x: u8 = 2;\n";
+    const tail = " return x; }";
+    inline for (.{ "while (x < 4) : (x += 1) {}", "while (x < 4) { x += 1; break; }" }) |loop| {
+        try testing.expectError(error.ComptimeStore, s.begin(head ++ loop ++ tail, "answer"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("cannot store to comptime variable in non-inline loop", d.reason.lowering);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(std.mem.findScalar(u8, loop, '+').? + 1, d.location.column);
+        try testing.expectEqualStrings("non-inline loop here", d.notes[0].message);
+        try testing.expectEqual(1, d.notes[0].location.column);
+    }
+    try checkSource(&s, head ++ "while (x > 4) { x += 1; }" ++ tail, "answer", 2);
+    try checkSource(&s, head ++ "while (x < 4) : (x += 1) { break; }" ++ tail, "answer", 2);
+    try checkSource(&s, head ++ "inline while (x < 4) : (x += 1) {}" ++ tail, "answer", 4);
+}
+
+test "comptime stores in known switch arms retain the enclosing runtime condition" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeStore, s.begin(
+        \\export fn answer() u8 { return run(true); }
+        \\fn run(flag: bool) u8 {
+        \\    comptime var n = 2;
+        \\    if (flag) {
+        \\        switch (n) { 2 => n = 4, else => unreachable }
+        \\    }
+        \\    return n;
+        \\}
+    , "answer"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(5, d.location.line);
+    try testing.expectEqual(29, d.location.column);
+    try testing.expectEqual(4, d.notes[0].location.line);
+    try testing.expectEqual(9, d.notes[0].location.column);
+}
+
+test "comptime stores through calls inherit runtime conditions only for outer cells" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const helpers =
+        \\fn bump(p: *comptime_int) void { if (p.* == 2) p.* += 3; }
+        \\fn relay(p: *comptime_int) void { bump(p); }
+        \\export fn answer() u8 { return run(true); }
+        \\fn run(flag: bool) u8 {
+        \\
+    ;
+    try testing.expectError(error.ComptimeStore, s.begin(helpers ++
+        \\    comptime var n = 2;
+        \\    if (flag) { comptime relay(&n); }
+        \\    return n;
+        \\}
+    , "answer"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("store to comptime variable depends on runtime condition", d.reason.lowering);
+    try testing.expectEqual(1, d.location.line);
+    try testing.expectEqual(3, d.notes.len);
+    try testing.expectEqual(6, d.notes[0].location.line);
+    try testing.expectEqual(2, d.notes[1].location.line);
+    try testing.expectEqual(6, d.notes[2].location.line);
+    for (d.notes[1..]) |note| try testing.expectEqualStrings("called at comptime here", note.message);
+    try testing.expectError(error.ComptimeStore, s.begin(helpers ++
+        \\    comptime var n = 2;
+        \\    while (true) { comptime bump(&n); break; }
+        \\    return if (flag) n else 0;
+        \\}
+    , "answer"));
+    try testing.expectEqualStrings("non-inline loop here", s.diagnostic.?.notes[0].message);
+    try checkSource(&s, helpers ++
+        \\    comptime var n = 1;
+        \\    if (flag) { comptime bump(&n); }
+        \\    return n;
+        \\}
+    , "answer", 1);
+    try checkSource(&s, helpers ++
+        \\    if (flag) {
+        \\        comptime var n = 2;
+        \\        comptime relay(&n);
+        \\        return n;
+        \\    }
+        \\    return 0;
+        \\}
+    , "answer", 5);
 }
 
 test "while restarts a string for and carries its writes across local exits" {

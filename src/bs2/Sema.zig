@@ -1693,7 +1693,7 @@ const Local = union(enum) {
     comptime_address: ComptimeAddress,
     comptime_slice: *ComptimeSlice,
     comptime_strings: struct { value: *std.ArrayList([]const u8), runtime_depth: u32 },
-    comptime_integer: struct { value: *Number, runtime_depth: u32 },
+    comptime_integer: struct { value: *Number, runtime_depth: u32, inherited: ?StoreBarrier = null },
     comptime_function: struct { ty: *const FunctionType, value: *?Callback, runtime_depth: u32 },
     comptime_pair: *Wide,
     comptime_float_cell: struct { ty: Inst.Ref, bits: *?u128, runtime_depth: u32 },
@@ -2375,6 +2375,7 @@ discarded_binding: Inst.Ref,
 // loop step is back at the body's entry depth even if it emitted joins.
 runtime_depth: u32,
 runtime_condition: ?Ast.Node.Index = null,
+runtime_loop: ?struct { node: Ast.Node.Index, depth: u32 } = null,
 in_loop: bool,
 loop_address: ?struct { block: usize, cast: Failure } = null,
 status_read: ?linux_calls.Read,
@@ -3901,9 +3902,9 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assign(store, null);
                         continue;
                     }
-                    if (local != .comptime_integer or outer.query_depth != 0 or outer.runtime_depth != local.comptime_integer.runtime_depth or depth != 0) return error.UnsupportedBody;
+                    if (local != .comptime_integer or outer.query_depth != 0 or depth != 0) return error.UnsupportedBody;
                     for (statements) |node| if (!iteration.assignment(tree, node)) return error.UnsupportedBody;
-                    try s.locals.put(s.arena, store.lhs, .{ .comptime_integer = .{ .value = local.comptime_integer.value, .runtime_depth = s.runtime_depth } });
+                    try s.locals.put(s.arena, store.lhs, try outer.borrowInteger(local));
                 };
                 if (s.locals.get(store.lhs)) |local| switch (local) {
                     .comptime_record => |record| {
@@ -3919,6 +3920,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     .comptime_integer, .comptime_float_cell, .comptime_strings, .comptime_slice, .comptime_optional, .comptime_address, .optional_slot, .single_slot, .single_payload, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
                     else => return error.TypeMismatch,
                 };
+                try s.checkComptimeStore(stmt, store.lhs);
                 s.assign(store, null) catch |err| return s.assignmentFailure(stmt, store.lhs, err);
             },
             .call, .field_call, .builtin_call => {
@@ -9702,7 +9704,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             try s.locals.put(s.arena, ref, value);
                             continue;
                         }
-                        if (addressed_comptime) return unsupported;
                         try s.bindComptimeInteger(ref, literalNumber(value) orelse return unsupported);
                         continue;
                     }
@@ -54535,6 +54536,10 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) anyerror!?ComptimeAddress {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
+        .param, .param_comptime => {
+            const local = s.locals.get(ref) orelse return null;
+            return if (local == .comptime_integer) .{ .variable = ref } else null;
+        },
         .alloc_comptime_mut, .alloc_mut, .resolve_inferred_alloc => {
             if (s.typeCellAt(ref)) |cell| return .{ .type_cell = cell };
             if (p.tag(i) != .alloc_comptime_mut) return null;
@@ -54798,7 +54803,65 @@ pub fn runtimeStore(s: *Sema, site: Failure) !void {
     try s.runtimeOperation(site.file, site.node, tree.nodeToSpan(tree.nodeData(site.node).node_and_node[0]));
 }
 
+const StoreBarrier = struct {
+    site: Failure,
+    kind: enum { condition, loop },
+
+    const Decision = enum { allow, inherited, loop, condition };
+
+    fn decide(allocation: u32, current: u32, loop_depth: ?u32, inherited: bool) Decision {
+        if (allocation >= current) return if (inherited) .inherited else .allow;
+        return if (loop_depth == current) .loop else .condition;
+    }
+};
+
+test "comptime store decisions use only runtime edges crossed since allocation" {
+    const expect = std.testing.expectEqual;
+    try expect(.allow, StoreBarrier.decide(1, 1, 1, false));
+    try expect(.loop, StoreBarrier.decide(0, 1, 1, false));
+    try expect(.condition, StoreBarrier.decide(0, 2, 1, false));
+    try expect(.inherited, StoreBarrier.decide(0, 0, null, true));
+    try expect(.condition, StoreBarrier.decide(0, 1, null, true));
+    try expect(.loop, StoreBarrier.decide(0, 1, 1, true));
+}
+
+fn storeBarrier(s: *const Sema, allocation: u32, inherited: ?StoreBarrier) ?StoreBarrier {
+    const loop_depth = if (s.runtime_loop) |loop| loop.depth else null;
+    return switch (StoreBarrier.decide(allocation, s.runtime_depth, loop_depth, inherited != null)) {
+        .allow => null,
+        .inherited => inherited,
+        .loop => .{ .site = .{ .file = s.file, .node = s.runtime_loop.?.node }, .kind = .loop },
+        .condition => .{ .site = .{ .file = s.file, .node = s.runtime_condition orelse return null }, .kind = .condition },
+    };
+}
+
+// Expansion starts a fresh depth counter. Carry the caller's restriction
+// with the address, so a read or a skipped write is still legal.
+fn borrowInteger(s: *const Sema, local: Local) !Local {
+    if (s.query_depth != 0) return error.RuntimeArgument;
+    const cell = local.comptime_integer;
+    const barrier = s.storeBarrier(cell.runtime_depth, cell.inherited);
+    if (barrier == null and cell.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
+    return .{ .comptime_integer = .{ .value = cell.value, .runtime_depth = 0, .inherited = barrier } };
+}
+
+fn checkComptimeStore(s: *Sema, node: Ast.Node.Index, dest: Inst.Ref) !void {
+    const base = s.pointerBase(dest);
+    const barrier = if (s.locals.get(base)) |local| switch (local) {
+        .comptime_integer => |cell| s.storeBarrier(cell.runtime_depth, cell.inherited),
+        inline .comptime_float_cell, .comptime_optional, .comptime_function, .comptime_strings, .comptime_slice => |cell| s.storeBarrier(cell.runtime_depth, null),
+        else => null,
+    } else if (s.variables.get(base)) |v| s.storeBarrier(v.comptime_depth orelse return, null) else null;
+    const cause = barrier orelse return;
+    const loop = cause.kind == .loop;
+    s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = if (loop) "cannot store to comptime variable in non-inline loop" else "store to comptime variable depends on runtime condition" });
+    const site = cause.site;
+    try s.addNote(&s.diagnostic.?, site.file, conditionSpan(site.file.program.tree, site.node), if (loop) "non-inline loop here" else "runtime condition here");
+    return error.ComptimeStore;
+}
+
 fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Program.Result, depth: u32) !bool {
+    try s.checkComptimeStore(node, store.lhs);
     // A scalar local has no address evaluation to reorder across the call.
     // Only its success edge reaches assign.
     const p = &s.file.program;
@@ -54996,7 +55059,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             }
             return;
         }
-        if (s.locals.get(store.lhs)) |local| switch (local) {
+        if (s.locals.get(lhs)) |local| switch (local) {
             .record_pointer_slot => |slot| {
                 if (conditional != null) return error.UnsupportedBody;
                 if (store.rhs.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int and !s.locals.contains(store.rhs)) {
@@ -55047,7 +55110,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 return;
             },
             .comptime_integer => |cell| {
-                if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.UnsupportedBody;
+                if (conditional != null or cell.runtime_depth != s.runtime_depth or cell.inherited != null) return error.UnsupportedBody;
                 cell.value.* = try s.comptimeInteger(try s.infer(store.rhs, 0, null));
                 return;
             },
@@ -56805,6 +56868,16 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
     if (edge == .runtime and s.folded_return != null) return if (p.tag(last) == .ret_node) error.RuntimeReturn else error.RuntimeArgument;
     if (edge == .known and !edge.known) return false;
     if (p.tag(last) == .store_node) {
+        const previous = s.runtime_condition;
+        defer s.runtime_condition = previous;
+        if (edge == .runtime) {
+            s.runtime_depth += 1;
+            s.runtime_condition = p.tree.fullIf(p.data(inst).un_node.src_node.toAbsolute(s.baseline)).?.ast.cond_expr;
+        }
+        defer if (edge == .runtime) {
+            s.runtime_depth -= 1;
+        };
+        try s.checkComptimeStore(p.data(last).pl_node.src_node.toAbsolute(s.baseline), p.storeOperands(last).lhs);
         try s.assign(p.storeOperands(last), if (edge == .runtime) .{ .split = edge.runtime } else null);
         return false;
     }
@@ -58181,6 +58254,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const expr = p.tree.fullWhile(stmt).?.ast.then_expr;
         break :stmts p.tree.blockStatements(&buf, expr) orelse &.{expr};
     };
+    const previous_loop = s.runtime_loop;
+    defer s.runtime_loop = previous_loop;
+    const outer_condition = s.runtime_condition;
+    defer s.runtime_condition = outer_condition;
+    if (syntax) |loop| {
+        s.runtime_condition = loop.ast.inputs[0];
+    } else if (p.tree.fullWhile(stmt)) |loop| s.runtime_condition = loop.ast.cond_expr;
     if (each == null) {
         const last = p.tag(parts[0][parts[0].len - 1]);
         ends_return = updates.return_start != null;
@@ -58193,18 +58273,18 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 defer s.runtime_depth -= 1;
                 if (try s.lowerArm(block, .{ .statements = statements }, parts[0], result, 0, null) != null) return error.UnsupportedBody;
                 try s.afterGuard(edge.runtime);
-            } else if (edge.known) return s.lowerStatements(statements, parts[0], result, 1);
+            } else if (edge.known) {
+                s.runtime_depth += 1;
+                defer s.runtime_depth -= 1;
+                s.runtime_loop = .{ .node = stmt, .depth = s.runtime_depth };
+                return s.lowerStatements(statements, parts[0], result, 1);
+            }
             if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
             return false;
         }
     }
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    const outer_condition = s.runtime_condition;
-    defer s.runtime_condition = outer_condition;
-    if (syntax) |loop| {
-        s.runtime_condition = loop.ast.inputs[0];
-    } else if (p.tree.fullWhile(stmt)) |loop| s.runtime_condition = loop.ast.cond_expr;
     const outer_loop = s.in_loop;
     s.in_loop = true;
     defer s.in_loop = outer_loop;
@@ -58320,6 +58400,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     defer s.loop_return = outer_return;
     const end = try s.enterLoop(header, carried[0..len]);
     var poll_failure: ?[2]ir.Ref = null;
+    // A synthetic live flag for break does not make the source condition runtime.
+    var known_condition = always;
     var edge = if (updates.poll) |poll| try s.pollErrorUnion(stmt, poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
         // Mixed exits use 1 for live, 0 for a local break and 2 for a label break.
         const zero = try s.coerce(.{ .literal = 0 }, byte);
@@ -58334,7 +58416,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const no = try s.endArm(zero);
         const guarded = try s.merge(live.runtime, yes, no, .byte);
         // Both paths yield false, even when the live arm has effects.
-        if (s.knownInt(.typed(byte, condition)) == 0) break :guard Edge{ .known = false };
+        if (s.knownInt(.typed(byte, condition))) |bits| {
+            if (bits == 0) break :guard Edge{ .known = false };
+            known_condition = true;
+        }
         break :guard try s.compare(.neq, guarded, zero, byte);
     } else poll: {
         if (s.inline_depth != 0) if (condition_ref.toIndex()) |i| if (p.tag(i) == .is_non_null) {
@@ -58346,6 +58431,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // The header already owns loop parameters and any condition effects.
     // Keep its guard, but never analyze the body or step of a dead loop.
     const infinite = edge == .known and edge.known;
+    if (infinite or known_condition) s.runtime_loop = .{ .node = stmt, .depth = s.runtime_depth };
     if (edge == .known) {
         edge = try s.runtimeCompare(.neq, try s.edgeValue(edge), try s.coerce(.{ .literal = 0 }, byte), byte);
         if (!infinite) {
@@ -58676,7 +58762,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     break;
                 }
                 if (p.tag(guard) == .block_comptime) {
-                    if (try s.checkBlock(s.caller, guard, node, result)) return error.UnsupportedBody;
+                    if (error_flow.callSyntax(p.tree, p.tree.nodeData(node).node)) {
+                        try s.comptimeVoidCall(node, guard);
+                    } else if (try s.checkBlock(s.caller, guard, node, result)) return error.UnsupportedBody;
                     continue;
                 }
                 if (p.tag(guard) == .switch_block_ref or p.tag(guard) == .switch_block) {
@@ -59354,7 +59442,9 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
         return .ignore;
     }
     if (s.variables.get(store.lhs)) |variable| {
-        if (variable.comptime_depth != null) return error.UnsupportedBody;
+        // The reached store diagnoses the controlling edge. Dead stores
+        // neither mutate the cell nor contribute a loop-carried value.
+        if (variable.comptime_depth != null) return .ignore;
         if (variable.ref == null) {
             if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
             return .scratch;
@@ -59456,7 +59546,11 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     const exits = edge != .advance;
     if (!exits) for (step) |inst| switch (p.tag(inst)) {
         .call, .field_call, .builtin_call => if (p.callStatement(inst)) try s.loopCall(inst),
-        .store_node => try s.assign(p.storeOperands(inst), null),
+        .store_node => {
+            const store = p.storeOperands(inst);
+            try s.checkComptimeStore(p.data(inst).pl_node.src_node.toAbsolute(s.baseline), store.lhs);
+            try s.assign(store, null);
+        },
         .ensure_result_used => {
             if (try s.boundStatement(inst)) continue;
             if (try s.lowerIf(inst, try p.ifStatement(inst), result, null)) return error.UnsupportedBody;
@@ -60613,6 +60707,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
             const yes = singleStore(p, branch_ast.ast.then_expr, cond.yes);
             const no = singleStore(p, fallback, cond.no);
             if (yes != null and no != null and yes.?.lhs == no.?.lhs) {
+                try s.checkComptimeStore(branch_ast.ast.then_expr, yes.?.lhs);
                 try s.assign(yes.?, .{ .split = edge.runtime, .fallback = no.?.rhs });
                 return false;
             }
@@ -67056,6 +67151,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     };
                 };
                 const wide: ?Int = if (s.pointerLocal(ptr)) |local| switch (local) {
+                    .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     inline .integer_slot, .comptime_pair => |slot| slot.ty,
                     .comptime_element => |elem| if (elem.array.slots == .extended) return .{ .type_value = .{ .ref = elem.array.slots.extended.ty } } else null,
                     .pointer => |addr| if (addr.ty.isWordPair()) addr.ty else null,
@@ -67070,7 +67166,6 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 else
                     .{ .layout_int = ty } };
                 if (s.locals.get(ptr)) |local| switch (local) {
-                    .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => |cell| return .{ .type_value = .{ .ref = cell.ty } },
                     .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
                         return .{ .type_value = (try s.aggregateLoadType(local)).? },
@@ -67226,7 +67321,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     const ptr = try s.resultLocationPtr(dest);
     if (s.sliceDestination(ptr)) |addr| if (addr.part == .len or (addr.part == .ptr and p.tag(dest) == .extended)) return .{ .integer = usize_type };
     if (try s.comptimeAddress(s.pointerBase(ptr))) |addr| return switch (addr) {
-        .variable => |ref| s.variables.get(ref).?.ty,
+        .variable => |ref| (s.variables.get(ref) orelse return error.UnsupportedExpression).ty,
         .field => |field| field.ty,
         .view, .bytes, .array, .type_cell, .link => error.UnsupportedExpression,
     };
@@ -73046,7 +73141,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const message = if (trace_expansion and s.evaluation.depth != 0) "called at comptime here" else "called inline here";
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), message);
         }
-        if ((err == error.MissingMember or err == error.ArrayLengthMismatch) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
+        if ((err == error.MissingMember or err == error.ArrayLengthMismatch or err == error.ComptimeStore) and s.diagnostic != null and (s.evaluation.depth != 0 or pending.kind == .comptime_record)) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");
@@ -75490,6 +75585,16 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 inline_only = true;
                 continue;
             };
+            if (param.ty == .pointer and param.ty.pointer.child == .ref and param.ty.pointer.child.ref == .comptime_int_type) {
+                const ptr = param.ty.pointer;
+                if (param.optional or !ptr.writable or ptr.many or ptr.aligned != null or op.value != null) return error.UnsupportedSignature;
+                const owner = if (s.locals.contains(arg)) s else s.outer orelse return error.TypeMismatch;
+                const local = owner.locals.get(arg) orelse return error.TypeMismatch;
+                if (local != .comptime_integer) return error.TypeMismatch;
+                instance[index] = try named.inlineLocal(index, try owner.borrowInteger(local));
+                inline_only = true;
+                continue;
+            }
             if (param.ty == .pointer and param.ty.pointer.child == .parameter) pointer_param: {
                 const ptr = param.ty.pointer;
                 const record = InlineArray.recordType(instance[ptr.child.parameter]);
