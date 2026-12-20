@@ -20526,6 +20526,13 @@ fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
     return storage;
 }
 
+fn taggedSlot(s: *Sema, ty: *const UnionType, src: @FieldType(Local, "tagged_field")) !UnionSlot {
+    if (!src.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;
+    var slot = try s.unionSlot(ty, try s.fieldPtr(src.ptr, src.offset));
+    try slot.checkSource(src);
+    return slot;
+}
+
 fn unionCopy(s: *Sema, src: UnionSlot) !Local {
     const ptr = try s.stackSpace(src.storage.layout);
     // Inactive payload bytes and record padding may be undefined.
@@ -28283,6 +28290,12 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         try s.variables.put(s.arena, dest, .{ .ty = .{ .integer = usize_type }, .error_type = slot, .ref = call.value });
         return null;
     }
+    if (value == .tagged_field) {
+        const src = value.tagged_field;
+        if (src.ty.captured or src.ty.factory != null) return error.UnsupportedBody;
+        const ty = try s.namedUnion(s.files.by_path.get(src.ty.file).?, src.ty.inst);
+        value = try s.unionCopy(try s.taggedSlot(ty, src));
+    }
     if (value == .packed_value or value == .union_value or value == .union_slot) {
         try s.bindMutableAggregate(dest, value);
         return null;
@@ -29284,10 +29297,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             const value = try s.infer(store.rhs, 0, null);
             const u = local.union_type;
             if (value == .tagged_field) {
-                const src = value.tagged_field;
-                if (!src.ty.declaredBy(u.file.path, u.owner)) return error.TypeMismatch;
-                var slot = try s.unionSlot(u, try s.fieldPtr(src.ptr, src.offset));
-                try slot.checkSource(src);
+                const slot = try s.taggedSlot(u, value.tagged_field);
                 try s.bindMutableAggregate(store.lhs, if (bound_call) try s.unionCopy(slot) else .{ .union_slot = slot });
             } else {
                 if (value != .union_value or value.union_value.ty != u) return error.TypeMismatch;

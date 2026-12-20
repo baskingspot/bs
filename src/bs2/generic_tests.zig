@@ -589,6 +589,18 @@ test "a forwarded slice exposes its union element outside the factory" {
         \\}
         \\export fn start() u8 { const v = escape() catch return 3; return @intFromBool(v == .array); }
     , "start"));
+    try tests.checkSource(&s, head ++ "A, text: []const u8" ++ aliases ++
+        \\fn change(v: Value) u8 {
+        \\    var copy = v;
+        \\    copy = Value{ .object = 12 };
+        \\    return @intFromBool(v == .array and copy == .object);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = A.init();
+        \\    a.put(Value{ .array = A.init() });
+        \\    return change(a.pop().?);
+        \\}
+    , "start", 1);
 }
 
 test "a generic method takes a writable slice of its captured enum" {
