@@ -84820,10 +84820,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                         if (t.isOpaque()) try named.rejectOpaqueResult(decl.decl, named.inline_locals[index].*);
                         const source = &t.file.program;
                         if (t.pointer_mutable == null and source.tag(t.index) == .extended and source.data(t.index).extended.opcode == .union_decl and
-                            source.zir.getUnionDecl(t.index).kind.layout() == .auto and namespace.captures(&source.zir, t.index).len == 0)
+                            source.zir.getUnionDecl(t.index).kind.layout() != .@"extern" and namespace.captures(&source.zir, t.index).len == 0)
                         {
                             const ty = try s.namedUnion(t.file, t.index);
-                            if (ty.kind == .tagged) instance[index] = try named.inlineLocal(index, .{ .union_type = ty });
+                            if (ty.kind == .tagged or ty.overlay != null) instance[index] = try named.inlineLocal(index, .{ .union_type = ty });
                         }
                     },
                     // @TypeOf on a field and field_types must give the same result slot.
@@ -85474,9 +85474,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
         if (g.wrapper == .plain and g.result == .parameter and instance[g.result.parameter] == .inline_local and named.inline_locals[g.result.parameter].* == .union_type) {
             const ty = named.inline_locals[g.result.parameter].union_type;
-            if (ty.kind != .@"extern" and ty.kind != .tagged) return error.UnsupportedSignature;
-            if (ty.kind == .tagged and (ty.reified() or ty.bare or ty.comptime_payload)) return error.UnsupportedSignature;
-            named.union_result = .{ .named = ty };
+            if (ty.overlay) |record| {
+                named.packed_result = .{ .record = record.* };
+            } else {
+                if (ty.kind != .@"extern" and ty.kind != .tagged) return error.UnsupportedSignature;
+                if (ty.kind == .tagged and (ty.reified() or ty.bare or ty.comptime_payload)) return error.UnsupportedSignature;
+                named.union_result = .{ .named = ty };
+            }
+        }
+        if (named.union_result != null) {
             sig.result = .plain_void;
         } else if (named.packed_result) |ty| {
             if (g.wrapper == .optional) {

@@ -1262,6 +1262,24 @@ test "a labeled break returns the packed value before lowering its carrier" {
     , "start", 42);
 }
 
+test "a reflected packed union result uses the packed carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type, n: u16) T {
+        \\    return @bitCast(n);
+        \\}
+        \\export fn start() u16 {
+        \\    const S = struct { u: packed union { a: u16, b: f16 } };
+        \\    var s: S = undefined;
+        \\    inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, T| {
+        \\        @field(s, name) = make(T, 0x42aa);
+        \\    }
+        \\    return s.u.a;
+        \\}
+    , "start", 0x42aa);
+}
+
 test "generic packed union arguments retain their layout and bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
