@@ -9772,6 +9772,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         if (mutable) switch (value) {
                             .record => value.record.writer = ref,
                             .sequence => value.sequence.writer = ref,
+                            .union_slot => value.union_slot.writable = true,
                             else => unreachable,
                         };
                         try s.bindConst(ref, value);
@@ -49760,7 +49761,8 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                         .sentinel = spec.sentinel,
                     } } };
                 } else null;
-                const elem = if (array == null) try s.recordElement(ty) else null;
+                const tagged = if (array == null) try s.localUnion(target) else null;
+                const elem = if (array == null and tagged == null) try s.recordElement(ty) else null;
                 if (elem) |e| if (e != .record) return error.UnsupportedExpression;
                 s.runtime_depth += 1;
                 defer s.runtime_depth -= 1;
@@ -49776,6 +49778,10 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                     s.variables = try incoming.clone(s.arena);
                     if (array != null) {
                         refs[n] = try s.arrayInitArm(i, instructions, expr, dest, target, depth + 1);
+                    } else if (tagged) |u| {
+                        const field = try s.unionInitArm(i, instructions, dest, u, depth + 1);
+                        borrows = borrows or field.borrows_local;
+                        refs[n] = field.ptr;
                     } else {
                         const record = try s.recordInitArm(i, instructions, expr, dest, ty, elem.?.record, depth + 1);
                         borrows = borrows or record.borrows_local;
@@ -49790,6 +49796,11 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
                 try s.mergeDefinitions(edge.runtime, arms[0], arms[1], &plan, &.{refs});
                 const ptr = try s.merge(edge.runtime, arms[0], arms[1], .qword);
                 if (array) |join| return .{ .local = try join.finish(s, ptr) };
+                if (tagged) |u| {
+                    var slot = try s.unionSlot(u, ptr);
+                    slot.borrows_local = borrows;
+                    return .{ .local = .{ .union_slot = slot } };
+                }
                 return .{ .local = .{ .record = .{ .ty = elem.?.record, .ptr = ptr, .borrows_local = borrows } } };
             }
             if (edge.known) break :blk .{ cond.yes, branch_node.ast.then_expr };
@@ -49849,6 +49860,32 @@ fn arrayInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.
         if (try s.lowerTry(ungroup(p.tree, expr), rhs, s.body_result, .{ .nested = depth })) return error.UnsupportedBody;
     }
     return (try s.arrayInitializer(ty, store.rhs)).sequence.ptr;
+}
+
+fn unionInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, dest: Inst.Ref, ty: *const UnionType, depth: u32) !UnionSlot {
+    const p = &s.file.program;
+    if (arm.len < 2 or try p.voidTarget(arm[arm.len - 1]) != block) return error.UnsupportedExpression;
+    const last = arm[arm.len - 2];
+    var slot = try s.unionSlot(ty, null);
+    if (p.tag(last) == .store_node) {
+        const store = p.storeOperands(last);
+        if (store.lhs != dest) return error.UnsupportedExpression;
+        const value = try s.infer(store.rhs, depth, null);
+        if (value == .tagged_field) {
+            const src = value.tagged_field;
+            try slot.checkTagged(src.ty);
+            try s.copyVariant(slot.ptr, try s.fieldPtr(src.ptr, src.offset), slot.storage.layout);
+            slot.borrows_local = src.borrows_local;
+        } else try s.storeUnion(slot, value);
+    } else {
+        if (p.tag(last) != .validate_ptr_struct_init) return error.UnsupportedExpression;
+        var components: aggregate.Stores = .empty;
+        try s.collectComponents(&components, arm[0 .. arm.len - 1]);
+        slot.writable = true;
+        try s.initUnionElement(slot, (try components.take(dest)).toIndex().?, &components);
+        slot.writable = false;
+    }
+    return slot;
 }
 
 fn recordInitArm(s: *Sema, block: Inst.Index, arm: []const Inst.Index, expr: Ast.Node.Index, dest: Inst.Ref, ty: Inst.Ref, record: *const Program.Record, depth: u32) !RecordValue {

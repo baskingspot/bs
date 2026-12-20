@@ -247,6 +247,23 @@ test "guarded block writes join with an inferred integer break" {
     try tests.checkSource(&s, source, "start", 340);
 }
 
+test "conditional union initializer selects a literal or copies a field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = union(enum) { raw: []const u8, encoded: []const u8 };
+        \\const Item = struct { path: Part };
+        \\fn read(item: Item, replace: bool) usize {
+        \\    const path: Part = if (replace) .{ .encoded = "/" } else item.path;
+        \\    return switch (path) { .raw => |v| v.len, .encoded => |v| v.len + 10 };
+        \\}
+        \\export fn start() usize {
+        \\    const item: Item = .{ .path = .{ .raw = "abc" } };
+        \\    return read(item, false) * 10 + read(item, true);
+        \\}
+    , "start", 41);
+}
+
 test "conditional tags assigned to a union field require single-value payloads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
