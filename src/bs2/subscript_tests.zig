@@ -5775,6 +5775,31 @@ test "array splats own their elements before copying and concatenation" {
     , "main", 10 + 5 + 5 + 192 + 0 + 3);
 }
 
+test "a labeled slice argument concatenates a byte view of constant splat rows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(s: []const u8) usize { return s.len + s[0] + s[3] + s[4] + s[6]; }
+        \\export fn start() usize {
+        \\    return score(blk: {
+        \\        const part = "ab";
+        \\        const buf: [3][part.len]u8 = @splat(part.*);
+        \\        const s: []const u8 = @ptrCast(&buf);
+        \\        break :blk s ++ "!";
+        \\    });
+        \\}
+    , "start", 7 + 'a' + 'b' + 'a' + '!');
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn read(part: *const [2]u8) u8 {
+        \\    const buf: [3][2]u8 = @splat(part.*);
+        \\    const s: []const u8 = @ptrCast(&buf);
+        \\    const v = s ++ "b";
+        \\    return v[2];
+        \\}
+        \\export fn start() u8 { return read("ab"); }
+    , "start"));
+}
+
 test "array splats resolve a local method's captured record parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -9302,6 +9302,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
             }
+            if (try s.immutableRowSplat(cast)) |rows| {
+                try s.locals.put(s.arena, ref, rows);
+                continue;
+            }
             const aggregate_value = s.typedAggregateAt(cast.dest_type, cast.operand, &components, init_node) catch |err| {
                 // A named function type can fail the aggregate probe before
                 // typeBinding reaches the prototype itself.
@@ -74395,6 +74399,35 @@ fn isAddress(p: *const Program, i: Inst.Index) bool {
     };
 }
 
+// A constant row repeated into a const array stays known through byte
+// views. A fixed length alone is not enough for slice concatenation.
+fn immutableRowSplat(s: *Sema, cast: Inst.As) !?Local {
+    const p = &s.file.program;
+    const op = cast.operand.toIndex() orelse return null;
+    if (p.tag(op) != .splat or s.locals.contains(cast.operand)) return null;
+    const lane = p.splatOperand(p.storeOperands(op).rhs);
+    const i = lane.toIndex() orelse return null;
+    if (p.tag(i) != .deref or s.locals.contains(lane)) return null;
+    const value = s.locals.get(p.data(i).un_node.operand) orelse return null;
+    if (value != .sequence or !value.sequence.array_ptr or !value.sequence.elem.same(.byte)) return null;
+    const ty = try p.typeOperand(cast.dest_type);
+    if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const a = try q.arraySpec(ty);
+    if (a.elem != .row or a.elem.row.sentinel != null or !a.elem.row.element().same(.byte)) return null;
+    const row = s.knownBytes(value.sequence) catch |err| switch (err) {
+        error.RuntimeArgument, error.TypeMismatch => return null,
+        else => return err,
+    };
+    if (row.len != a.elem.row.len()) return error.TypeMismatch;
+    const layout = try a.elem.layout().array(a.len);
+    if (layout.size == 0 or layout.size > Comptime.max_values * @sizeOf(u64)) return null;
+    const bytes = try s.arena.alloc(u8, layout.size);
+    for (0..a.len) |j| @memcpy(bytes[j * row.len ..][0..row.len], row);
+    const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{} } }));
+    return .{ .sequence = .{ .elem = a.elem, .ptr = ptr, .len = try s.coerce(.{ .literal = a.len }, usize_type), .array = true } };
+}
+
 // A reference to a constant splat can use immutable storage, just like an
 // array literal. Never promote a named local or evaluate a runtime lane twice.
 fn immutableSplat(s: *Sema, arg: Inst.Ref, depth: u32) !?Local {
@@ -84254,7 +84287,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
         }
         const return_guard = p.tree.nodeTag(effect) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(effect).ast.then_expr) == .@"return";
-        const binding = arg_type == null and slice == null and p.tree.fullVarDecl(effect) != null;
+        const binding = arg_type == null and p.tree.fullVarDecl(effect) != null;
         // A deferred action runs after the break operand. Lower the whole
         // scope, keeping arm-local definitions off the other edge.
         if (arg_type == null and slice == null and fallback.toIndex() != null and error_flow.isCall(p.tag(fallback.toIndex().?))) for (stmts) |stmt| {
