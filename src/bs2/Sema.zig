@@ -12581,6 +12581,19 @@ const LayoutQuery = struct {
                 if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
+                if (q.scalar) |ctx| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+                    if (ctx.walk.factory(q.file)) |factory| {
+                        const item = namespace.captures(&p.zir, factory.owner)[slot].unwrap();
+                        if (item != .decl_val) switch (try factory.capture(p, slot)) {
+                            .record_type => |r| return q.recordLayout(r.record),
+                            .inline_struct => |t| if (t == .declared and t.declared.schema().layout != .@"packed") {
+                                var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
+                                return q.recordLayout((try params.capturedStruct(t.declared.file, t.declared.inst)).record);
+                            },
+                            else => {},
+                        };
+                    }
+                };
                 if (p.tag(i) == .decl_val) if (q.scalar) |ctx| {
                     if (try q.sema.siblingRecordAlias(q.file, ref, ctx.walk)) |bound| return q.recordLayout(bound.elem.record);
                 };
@@ -28798,6 +28811,19 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     if (try factory.pointerAlias(p, try p.typeOperand(ptr.dest), &params, .result)) |alias| {
                         if (alias == .single and alias.single.child == .scalar)
                             return ptr.single(s, ref, source, alias.single.typeValue());
+                        if (alias == .single and alias.single.child == .record and ptr.flags.ptr_cast) {
+                            const target = alias.single;
+                            if (target.is_volatile or target.allow_zero) return error.UnsupportedExpression;
+                            // Erased storage supplies an address, not a length. Keep
+                            // its qualifiers for the ordinary pointer cast checks.
+                            const storage: Local = if (source == .incomplete_pointer) bytes: {
+                                const addr = source.incomplete_pointer;
+                                if (addr.optional or addr.base != null) return error.TypeMismatch;
+                                break :bytes .{ .slice_ptr = .{ .ptr = addr.ptr, .elem = .byte, .alignment = addr.alignment, .writable = addr.writable, .local_storage = addr.local } };
+                            } else if (source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.byte)) source else return error.UnsupportedExpression;
+                            const view = (try s.pointerCast(ref, .{ .elem = target.child, .passing = .forSingle(target.writable, false), .alignment = target.alignment }, storage, ptr.flags)).slice_ptr;
+                            return recordPointer(target, view.ptr, view.local_storage);
+                        }
                     }
                 };
                 if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
@@ -29020,6 +29046,25 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 if (ty.size == .one) if (try s.packedTarget(cast.operand, depth)) |ptr| {
                     return .{ .packed_ptr = try ptr.coerce(types, ty, depth) };
                 };
+                if (ty.size == .one and ty.flags.is_mutable and !ty.flags.is_volatile and !ty.flags.is_allowzero and !ty.flags.has_bit_range) {
+                    const child = p.zir.extraData(Inst.PtrType, ty.payload_index).data.elem_type;
+                    if (namespace.structIndex(&p.zir, try p.typeOperand(child))) |owner| {
+                        if (try s.bodyRecord(owner)) |record| {
+                            const one = (try types.singlePointer(cast.dest_type, depth)).?;
+                            const elem: Program.Element = .{ .record = record };
+                            const addr = try s.recordAddress(cast.operand, elem, true, false, one.alignment, depth);
+                            return (FieldAddress{
+                                .elem = elem,
+                                .ptr = addr.ptr,
+                                .writer = addr.base,
+                                .writable = true,
+                                .alignment = one.alignment,
+                                .local = addr.local,
+                                .borrows_local = addr.local,
+                            }).value();
+                        }
+                    }
+                }
             };
             if (cast.operand == .undef) if (try s.localContainer(try p.typeOperand(cast.dest_type))) |child| {
                 if (p.data(child).extended.opcode == .struct_decl) return try s.undefinedAggregate(child.toRef()) orelse error.UnsupportedSignature;
@@ -54696,6 +54741,10 @@ fn recordBorrow(elem: Program.Element, addr: ir.Ref, writable: bool, local: bool
     return (FieldAddress{ .elem = elem, .ptr = addr, .writable = writable, .local = local, .borrows_local = local }).value();
 }
 
+fn recordPointer(ty: Program.Result.Single, ptr: ir.Ref, local: bool) Local {
+    return (FieldAddress{ .elem = ty.child, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local = local, .borrows_local = local }).value();
+}
+
 const PointerField = struct {
     owner: Files.Namespace,
     offset: u32,
@@ -65531,7 +65580,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 break :casted (try cast.single(s, ref, source, single.typeValue())).sequence;
             } else s.sequenceAs(ref, dst, depth + 1) catch |err| return s.viewFailureAt(node, ref, dst, len, err);
             if (s.knownInt(.typed(usize_type, seq.len)) != len) return s.viewFailureAt(node, ref, dst, len, error.TypeMismatch);
-            if (seq.local_storage) return error.UnsupportedBody;
+            if (seq.local_storage) try s.checkReturnedSlice(seq.ptr, single.child, result == .error_single);
             break :blk seq.ptr;
         } else blk: {
             if (single.child.isOpaque()) {
@@ -65679,21 +65728,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             const base = s.locals.get(p.data(addr).un_tok.operand) orelse return error.UnsupportedBody;
             if (!base.arrayValue() or base.sequence.writer != .none or base.sequence.ptr != seq.ptr) return error.UnsupportedBody;
         } else if (seq.local_storage) {
-            // A local argument need not back the result. Require the exact
-            // success load and recheck its producer on every revision.
-            if (slice.elem != .scalar or slice.elem.scalar == .optional_context) return error.UnsupportedBody;
-            for (s.bindings.items) |*b| {
-                if (b.local_scalars != seq.ptr) continue;
-                try s.requireExternalSlice(b);
-                // A copied record may lend scratch bytes while the method
-                // writes a different slice to its hidden success slot.
-                const sig = &b.dependency.kind.call;
-                if (result == .error_slice and b.try_split != null and slice.elem.same(.byte) and
-                    sig.count != 0 and sig.runtime(0) and !sig.callbacks.isSet(0) and !sig.named_params.isSet(0) and
-                    sig.passing[0] == .value and sig.parameter(0).elem == .record)
-                    b.dependency.require_external.?.allow_frame = true;
-                break;
-            } else return error.UnsupportedBody;
+            try s.checkReturnedSlice(seq.ptr, slice.elem, result == .error_slice);
         }
         if (result == .error_slice) {
             try s.storePair(s.return_ptr.?, 0, seq.ptr, seq.len);
@@ -70336,7 +70371,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         };
         return if (call.ty == .optional_single) .{ .optional_slice = seq } else .{ .sequence = seq };
     }
-    if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);
+    if (ty.child == .incomplete or ty.child == .record) return recordPointer(ty, ptr, call.borrows_local);
     if (ty.child == .enumeration) return .{ .enum_slot = .{ .ty = ty.child.enumeration, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
     if (ty.child.scalar != .integer) return .{ .scalar_ptr = .{ .ty = ty.child.scalar, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
     return .{ .pointer = .{
@@ -70426,6 +70461,26 @@ fn requireExternalResult(s: *Sema, address: ir.Ref) !void {
     if (args[args.len - 1] != load.ptr) return error.UnsupportedBody;
     const index = call_borrow.bindingIndex(s.bindings.items, producer) orelse return error.UnsupportedBody;
     try s.requireExternalSlice(&s.bindings.items[index]);
+}
+
+// A fixed prefix and the full slice share the exact success load. Recheck
+// its producer on every revision, even when the caller's body is reused.
+fn checkReturnedSlice(s: *Sema, ptr: ir.Ref, elem: Program.Element, fallible: bool) !void {
+    if (elem != .scalar or elem.scalar == .optional_context) return error.UnsupportedBody;
+    const base = call_borrow.addressBase(s.values.items, ptr);
+    for (s.bindings.items) |*b| {
+        if (b.local_scalars != base) continue;
+        try s.requireExternalSlice(b);
+        // A copied record may lend scratch bytes while the method
+        // writes a different slice to its hidden success slot.
+        const sig = &b.dependency.kind.call;
+        if (fallible and b.try_split != null and elem.same(.byte) and
+            sig.count != 0 and sig.runtime(0) and !sig.callbacks.isSet(0) and !sig.named_params.isSet(0) and
+            sig.passing[0] == .value and sig.parameter(0).elem == .record)
+            b.dependency.require_external.?.allow_frame = true;
+        return;
+    }
+    return error.UnsupportedBody;
 }
 
 fn requireExternalSlice(s: *Sema, binding: *Binding) !void {
@@ -92665,8 +92720,16 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         var pointers: PointerPeers = .{};
         const a = try pointers.arm(s, arm_value);
         const yes = try s.endArm(a.ptr);
+        const left = s.variables;
         try second.beginElse(s, split);
-        var other = s.conditionalOperand(else_ref, depth + 1, null, slice) catch |err| {
+        const fallback = s.armOperand(else_ref);
+        const nested = if (slice == null and s.body_result != null and s.inline_depth == 0 and s.query_depth == 0) try s.returningIf(fallback) else null;
+        var other = if (nested) |cond| try s.conditionalArms(fallback.toIndex().?, s.body_result, cond, depth + 1, null, null) orelse {
+            // A comptime-selected return leaves only the first arm live.
+            s.variables = left;
+            try s.resumeJump(yes);
+            return peer_value;
+        } else s.conditionalOperand(else_ref, depth + 1, null, slice) catch |err| {
             if (slice) |target| if (target.passing.isC()) {
                 const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
                 if (p.tree.nodeTag(node) == .@"orelse") return s.viewFailureAt(p.tree.nodeData(node).node_and_node[1], s.armOperand(else_ref), target, null, err);

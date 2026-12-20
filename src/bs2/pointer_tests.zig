@@ -1316,6 +1316,25 @@ test "an expanded call rechecks an arena handle store on replay" {
     try testing.expect(s.committed.?.reused > 0);
 }
 
+test "a fixed prefix of a fallible slice retains its backing lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ptr: *anyopaque };
+        \\fn prefix(bytes: []const u8) error{Bad}!*const [2]u8 {
+        \\    var n: u32 = 7;
+        \\    const data = try select(.{ .ptr = &n }, bytes);
+        \\    return data[0..2];
+        \\}
+        \\export fn start() u8 { return (prefix("a*b") catch return 1)[1]; }
+        \\fn select(h: Handle, bytes: []const u8) error{Bad}![]const u8 {
+    ;
+    const safe = source ++ "_ = h; return bytes; }";
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "_ = bytes; const p: [*]const u8 = @ptrCast(h.ptr); return p[0..2]; }", "start"));
+    try tests.checkSource(&s, safe, "start", 42);
+}
+
 test "local handle and external slice backing have distinct lifetimes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -18718,6 +18737,21 @@ test "a checked array index cannot read the adjacent local pointer" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "self.data[i] = @intFromPtr(self); dst.* = self.data[i];" ++ tail, "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "self.data[i] = 0; dst.* = @intFromPtr(self.link);" ++ tail, "start"));
     try tests.checkSource(&s, safe, "start", 42);
+}
+
+test "explicit local record pointer types preserve writes and require alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u64 {
+        \\    const Item = struct { n: u64 };
+        \\    var item: Item align(16) = .{ .n = 1 };
+        \\    const ptr: *
+    ;
+    const tail = "Item = &item; ptr.n = 42; return item.n; }";
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "align(16) " ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(32) " ++ tail, "start"));
 }
 
 test "a generic float output slot takes its first value through a fallible call" {

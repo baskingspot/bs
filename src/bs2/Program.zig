@@ -6483,16 +6483,22 @@ pub const Factory = struct {
     }
 
     pub fn memberSlice(f: *const Factory, p: *const Program, body: []const Inst.Index, resolver: anytype) !?Result.Slice {
-        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
-        if (generic.captureSlot(p.zir, body[0])) |slot| {
-            const arg = try f.capture(p, slot);
-            if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) return Result.fromSlice(arg.type_arg.pointer).slice;
-        }
-        const alias = try f.pointerAlias(p, body[0].toRef(), resolver, .slice) orelse return null;
+        const alias = try f.memberPointer(p, body, resolver, .slice) orelse return null;
         return if (alias == .slice) alias.slice else null;
     }
 
-    pub fn pointerAlias(f: *const Factory, p: *const Program, ref: Inst.Ref, resolver: anytype, comptime use: enum { slice, result }) !?Result {
+    pub const PointerUse = enum { slice, result };
+
+    fn memberPointer(f: *const Factory, p: *const Program, body: []const Inst.Index, resolver: anytype, comptime use: PointerUse) !?Result {
+        if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+        if (generic.captureSlot(p.zir, body[0])) |slot| {
+            const arg = try f.capture(p, slot);
+            if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) return Result.fromSlice(arg.type_arg.pointer);
+        }
+        return f.pointerAlias(p, body[0].toRef(), resolver, use);
+    }
+
+    pub fn pointerAlias(f: *const Factory, p: *const Program, ref: Inst.Ref, resolver: anytype, comptime use: PointerUse) !?Result {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const idx = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(idx);
@@ -11154,10 +11160,21 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             _ = try sig.place(&layout, index);
             continue;
         }
-        if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body, resolver)) |slice| {
-            passing = slice.passing;
-            sig.alignments[index] = slice.alignment;
-            nested = slice.elem;
+        if (!external) if (context) |c| if (try c.factory.memberPointer(p, param_body, resolver, .result)) |alias| {
+            switch (alias) {
+                .slice => |slice| {
+                    passing = slice.passing;
+                    sig.alignments[index] = slice.alignment;
+                    nested = slice.elem;
+                },
+                .single => |single| {
+                    try sig.singleParameter(index, single);
+                    if (ty.data.name == .empty) sig.discarded.set(index);
+                    _ = try sig.place(&layout, index);
+                    continue;
+                },
+                else => return error.UnsupportedSignature,
+            }
         };
         if (if (external) null else try p.alignedPointer(param_body, ref, resolver)) |aligned| {
             if (decl.linkage != .normal and aligned.ty.size == .one) return error.UnsupportedSignature;

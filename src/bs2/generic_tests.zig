@@ -9689,6 +9689,78 @@ test "a factory pointer alias supplies the cast target without relaxing alignmen
     try tests.checkSource(&s, head ++ cast ++ "@alignCast(raw)" ++ tail, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ cast ++ "raw" ++ tail, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ cast ++ "@alignCast(raw)" ++ tail, "start"));
+    const record_tail =
+        \\);
+        \\            return ptr;
+        \\        }
+        \\    };
+        \\}
+        \\fn read() error{Bad}!u32 {
+        \\    const Item = struct { n: u32 };
+        \\    var item: Item align(8) = .{ .n = 42 };
+        \\    const p: *align(8) Item = try View(Item).get(&item);
+        \\    return p.n;
+        \\}
+        \\export fn start() u32 { return read() catch 1; }
+    ;
+    try tests.checkSource(&s, head ++ cast ++ "@alignCast(raw)" ++ record_tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ cast ++ "raw" ++ record_tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ cast ++ "@alignCast(raw)" ++ record_tail, "start"));
+}
+
+test "a comptime fallback can return instead of joining a runtime pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn pick(use_first: bool, a: *u32, b: *u32) error{Empty}!*u32 {
+        \\    const ptr = if (use_first) a else if (allow) b else return error.Empty;
+        \\    return ptr;
+        \\}
+        \\export fn start() u32 {
+        \\    var a: u32 = 42;
+        \\    var b: u32 = 17;
+        \\    const p = pick(
+    ;
+    const tail = ", &a, &b) catch return 9; return p.*; }";
+    try tests.checkSource(&s, "const allow = false;" ++ head ++ "true" ++ tail, "start", 42);
+    try tests.checkSource(&s, "const allow = false;" ++ head ++ "false" ++ tail, "start", 9);
+    try tests.checkSource(&s, "const allow = true;" ++ head ++ "false" ++ tail, "start", 17);
+}
+
+test "factory constants query the layout of captured local records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const width = @max(2, @sizeOf(T));
+        \\        fn size() usize { return width; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const Item = struct { n: u32 align(
+    ;
+    const tail = ") }; return View(Item).size(); }";
+    try tests.checkSource(&s, head ++ "16" ++ tail, "start", 16);
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 4);
+}
+
+test "factory pointer alias parameters retain their alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        const Ptr = *align(8) T;
+        \\        fn put(ptr: Ptr) void { ptr.* = 42; }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 align(
+    ;
+    const tail = ") = 1; View(u32).put(&n); return n; }";
+    try tests.checkSource(&s, head ++ "8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail, "start"));
 }
 
 test "fallible factory method returns an aligned array pointer" {
