@@ -14977,15 +14977,33 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         if (tag_type != null) return .{ .type_value = (try s.enumInfoField(ty, "tag_type")).type_value };
         return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
     }
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    // A captured record has a slot, not a lexical declaration path.
+    var selectors: [names.max_fields - 1][]const u8 = undefined;
+    var first = selectors.len;
+    var lhs = field.lhs;
+    while (lhs.toIndex()) |ptr| {
+        if (p.tag(ptr) != .field_ptr) break;
+        if (first == 0) return error.NameTooDeep;
+        const step = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
+        first -= 1;
+        selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
+        lhs = step.lhs;
+    }
     // A sibling type is captured by reference in the nested declaration.
     // Resolve it in the parent specialization, even when neither type needs layout.
-    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    if (field.lhs.toIndex()) |ptr| if (Program.generic.captureSlot(p.zir, ptr)) |slot| {
+    if (lhs.toIndex()) |ptr| if (Program.generic.captureSlot(p.zir, ptr)) |slot| {
         const capture = namespace.captures(&p.zir, outer.owner)[slot].unwrap();
         if (capture == .decl_ref) {
             const parent = outer.parent orelse return error.UnsupportedCapture;
             const alias = p.zir.nullTerminatedString(capture.decl_ref);
             const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
+            if (first != selectors.len) {
+                const init_inst = try Program.Factory.memberInitializer(p, index) orelse return null;
+                const param = Program.generic.captureSlot(p.zir, init_inst) orelse return null;
+                const member = try s.capturedTypeMember(file, try parent.capture(p, param), selectors[first..], p.zir.nullTerminatedString(field.field_name_start), &walk.reached);
+                return try s.resolveScalar(member, walk, depth + 1);
+            }
             const decl = p.zir.getDeclaration(index);
             const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
                 var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
@@ -15001,18 +15019,6 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
             return scalar;
         }
     };
-    // A captured record has a slot, not a lexical declaration path.
-    var selectors: [names.max_fields - 1][]const u8 = undefined;
-    var first = selectors.len;
-    var lhs = field.lhs;
-    while (lhs.toIndex()) |ptr| {
-        if (p.tag(ptr) != .field_ptr) break;
-        if (first == 0) return error.NameTooDeep;
-        const step = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
-        first -= 1;
-        selectors[first] = p.zir.nullTerminatedString(step.field_name_start);
-        lhs = step.lhs;
-    }
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
@@ -21767,6 +21773,21 @@ pub const NamedParams = struct {
         const outer = params.enclosing orelse return null;
         const parent = outer.factory orelse return null;
         return parent.memberRecord(arena, &params.file.program, name, params);
+    }
+
+    pub fn capturedNamespaceField(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!?Program.Record.FieldType {
+        const p = &params.file.program;
+        const body = field.type_body;
+        if (body.len < 4 or Program.generic.captureSlot(p.zir, body[0]) == null or p.tag(body[body.len - 3]) != .field_ptr) return null;
+        const s = params.sema;
+        var walk: ScalarWalk = .specialization(params.file, f);
+        if (try p.scalarBody(body) != field.ty) return null;
+        const value = try s.factoryProjection(params.file, field.ty.toIndex().?, &walk, 0) orelse return null;
+        if (value != .type_value) return error.TypeMismatch;
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        const ty = value.type_value;
+        if (ty == .array) return ty.array.asField();
+        return .{ .scalar = try ty.scalar() };
     }
 
     pub fn optionRecord(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!?*const Program.Record {

@@ -34,6 +34,35 @@ test "a nested method result uses a sibling record with an aliased type paramete
     try tests.checkSource(&s, source, "start", 28);
 }
 
+test "a nested field follows a factory alias into an imported namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Device = struct { pub const wire = @import("wire.zig"); };
+        \\fn Store(comptime T: type) type {
+        \\    return struct {
+        \\        pub const Source = T;
+        \\        pub const Entry = struct { data: Source.wire.Bytes };
+        \\        pub const Pair = struct {
+        \\            entry: Entry,
+        \\            pub fn make(x: u8) Pair {
+        \\                return .{ .entry = .{ .data = .{ x, 4, 7 } } };
+        \\            }
+        \\        };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const S = Store(Device);
+        \\    const pair = S.Pair.make(35);
+        \\    return pair.entry.data[0] - pair.entry.data[2];
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "wire.zig", .bytes = "const count = 3; pub const Bytes = [count]u8;" },
+    }, "start", 28);
+}
+
 test "type switch distinguishes factory captures and rejects equivalent labels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
