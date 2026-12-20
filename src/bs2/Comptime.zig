@@ -54,6 +54,7 @@ pub const Result = union(enum) {
     optional_literal: ?Number,
     optional_int: OptionalInt,
     optional_bytes: ?[]const u8,
+    string: Program.Argument.String,
     type_value: Program.TypeValue,
     reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
@@ -485,6 +486,7 @@ pub const Outputs = struct {
         extended: struct { ty: Inst.Ref, hi: ir.Ref },
         wide: struct { ty: Int, status: ir.Ref },
         optional_bytes: ir.Ref,
+        string: ir.Ref,
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
         array: struct { elem: Program.Element, len: u32, size: u32 },
@@ -865,6 +867,19 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const stride = (Program.Element{ .enumeration = slice.ty }).layout().size;
             if (len > max_values / @max(1, stride)) return error.NoSpaceLeft;
             break :blk .{ .enum_slice = .{ .ty = slice.ty, .len = len, .bytes = try readBytes(parent.symbols, &graph.mem, bits, len * stride) } };
+        },
+        .string => |slot| blk: {
+            const len = try graph.mem.load(slots[slot], 8);
+            // Only immutable inputs survive evaluation. Preserve the backing
+            // string even for an empty suffix at its terminator.
+            var it = graph.strings.iterator();
+            while (it.next()) |entry| {
+                const offset = bits -% entry.key_ptr.*;
+                const bytes = entry.value_ptr.*;
+                if (offset >= bytes.len or len >= bytes.len - offset) continue;
+                break :blk .{ .string = .{ .base = try parent.arena.dupe(u8, bytes[0 .. bytes.len - 1]), .start = offset, .len = len } };
+            }
+            return error.UnsupportedBody;
         },
         .optional_bytes => |slot| blk: {
             if (bits == 0) break :blk .{ .optional_bytes = null };

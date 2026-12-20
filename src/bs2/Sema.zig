@@ -3354,6 +3354,8 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, tuples: []const ?
         result.* = .{ .record = record };
     } else if (emitted.ty == .array) {
         try outputs.setArray(emitted.ty.array.elem, emitted.ty.array.len);
+    } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem.same(.byte)) {
+        result.* = .{ .string = emitted.result_ptr.? };
     } else if (emitted.ty == .slice and emitted.ty.slice.passing == .slice and emitted.ty.slice.elem == .enumeration) {
         result.* = .{ .enum_slice = .{ .ty = try parent.resultEnum(emitted.ty.slice.elem.enumeration), .len = emitted.result_ptr.? } };
     } else if (emitted.ty == .wide) {
@@ -12600,7 +12602,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .reflected_pointer, .field_names, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .string, .reflected_pointer, .field_names, .aggregate, .array, .records, .enum_slice, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -16417,6 +16419,13 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     if (value.result == .field_names) return .{ .field_names = value.result.field_names };
     if (value.result == .vector) return .{ .vector = value.result.vector };
     if (value.result == .optional_int) return .{ .optional_int = value.result.optional_int };
+    if (value.result == .string) {
+        const str = value.result.string;
+        var local = try s.comptimeBytes(str.base);
+        local.sequence.ptr = try s.fieldPtr(local.sequence.ptr, @intCast(str.start));
+        local.sequence.len = try s.coerce(.{ .literal = str.len }, usize_type);
+        return .{ .frozen_slice = local.sequence };
+    }
     if (value.result == .optional_bytes) return .{ .inline_optional = .{ .optional_bytes = value.result.optional_bytes } };
     if (value.result == .optional_literal) return .{ .optional_literal = value.result.optional_literal };
     if (value.result == .literal) return .{ .literal = value.result.literal };
@@ -16429,7 +16438,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .emitted = .{ .ty = .{ .wide = words.ty }, .value = ptr, .result_ptr = ptr } };
     }
     if (value.result == .array) return .{ .emitted = try s.materializeArray(value.result.array) };
-    if (value.result == .enum_slice) return .{ .enum_slice = try s.enumTable(value.result.enum_slice) };
+    if (value.result == .enum_slice) return .{ .frozen_slice = try s.enumTable(value.result.enum_slice) };
     if (value.result == .record) {
         const output = value.result.record;
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
@@ -16558,7 +16567,7 @@ fn comptimeConcat(s: *Sema, body: []const Inst.Index, result: Inst.Ref) !Local {
 }
 
 // A selected string keeps its allocation in this frame. Only follow pure
-// tests and bare values: calls and statement blocks need the interpreter.
+// tests and bare values, delegating a selected call to the interpreter.
 fn comptimeStringChoice(s: *Sema, root: Inst.Index) !?Local {
     const p = &s.file.program;
     var i = root;
@@ -16571,8 +16580,15 @@ fn comptimeStringChoice(s: *Sema, root: Inst.Index) !?Local {
         if (edge != .known) return error.RuntimeArgument;
         const arm = if (edge.known) cond.yes else cond.no;
         if (p.tag(arm[arm.len - 1]) == .compile_error) return s.compileError(arm[arm.len - 1]);
-        if (arm.len != 2 or p.tag(arm[1]) != .@"break" or (try p.result(arm)) != arm[0].toRef()) return null;
-        i = arm[0];
+        if (p.tag(arm[arm.len - 1]) != .@"break") return null;
+        i = (try p.result(arm)).toIndex() orelse return null;
+        if (p.tag(i) == .call) {
+            _ = try p.scalarBody(arm);
+            const result = try s.comptimeResult(i);
+            if (result != .frozen_slice) return error.UnsupportedBody;
+            return .{ .sequence = result.frozen_slice };
+        }
+        if (arm.len != 2 or i != arm[0]) return null;
         switch (p.tag(i)) {
             .block => continue,
             .decl_val, .str => {
@@ -16736,7 +16752,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         return .{ .tuple = .{ .fields = shape.declared orelse shape.fields, .values = values } };
     }
     if (value == .field_names) return .{ .field_names = value.field_names };
-    if (value == .enum_slice) return .{ .sequence = value.enum_slice };
+    if (value == .frozen_slice) return .{ .sequence = value.frozen_slice };
     if (value == .union_slot) return .{ .union_slot = value.union_slot };
     if (value == .packed_value) return .{ .packed_value = value.packed_value };
     if (value == .enum_value) return .{ .enum_value = value.enum_value };
@@ -66522,7 +66538,7 @@ const CallResult = union(enum) {
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
-    enum_slice: Sequence,
+    frozen_slice: Sequence,
     frozen_enums: @FieldType(Local, "frozen_enums"),
     enum_value: EnumValue,
     optional_enum: EnumValue,

@@ -2875,6 +2875,19 @@ test "recursive calls through an expanded tuple retain the caller-local speciali
     try tests.checkFiles(&s, &files, "main", 0);
 }
 
+test "comptime branch returns an immutable suffix including an empty one" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn tail(comptime text: []const u8) []const u8 { return text[1..]; }
+        \\fn get(comptime text: []const u8) u8 {
+        \\    const suffix = comptime if (text.len > 0 and text[0] == '?') tail(text) else @compileError("missing");
+        \\    return if (suffix.len == 0) 9 else suffix[0];
+        \\}
+        \\export fn start() u8 { return get("?!") + get("?"); }
+    , "start", 42);
+}
+
 test "tuple expansion preserves packed and separate optional status" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
