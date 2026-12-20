@@ -57981,7 +57981,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| {
             const tag = s.file.program.tag(rhs);
-            if (tag == .load or tag == .array_init or error_flow.isCall(tag))
+            if (tag == .load or tag == .field_ptr_load or tag == .field_ptr_named_load or tag == .array_init or error_flow.isCall(tag))
                 return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         };
     };
@@ -85376,7 +85376,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             if (sentinel != null and sentinel != base.sequence.exactSentinel(s)) return error.TypeMismatch;
             return base.sequence;
         },
-        .decl_val, .field_ptr_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
+        .decl_val, .field_ptr_load, .field_ptr_named_load, .as_node, .array_cat, .call, .field_call, .builtin_call, .switch_block => try s.infer(arg, depth, null),
         .negate, .negate_wrap, .bit_not, .bool_not => {
             const v = try s.infer(arg, depth, null);
             if (!v.hasLanes() or sentinel != null or vectorLen(v) != len or !s.vectorElement(v).same(elem)) return error.TypeMismatch;

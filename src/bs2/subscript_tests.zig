@@ -7616,6 +7616,31 @@ test "inferred mutable array snapshots a record field" {
     , "start", 29);
 }
 
+test "array reassignment from a field checks length and snapshots each iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Set = struct { ints: [2]usize };
+        \\fn check(set: *Set) u8 {
+        \\    var old = [_]usize{ 1, 2 };
+        \\    while (true) {
+        \\        if (old[0] == 5) return @intCast(old[1] + set.ints[1]);
+        \\        old =
+    ;
+    const suffix =
+        \\        set.ints[1] = 13;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var set = Set{ .ints = .{ 5, 7 } };
+        \\    return check(&set);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " set.ints;" ++ suffix, "start", 20);
+    try tests.checkSource(&s, prefix ++ " @field(set, \"ints\");" ++ suffix, "start", 20);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " (struct { a: [1]usize }{ .a = .{5} }).a;" ++ suffix, "start"));
+}
+
 test "a named array copy survives writes through the original pointer" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
