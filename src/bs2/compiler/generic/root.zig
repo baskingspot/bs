@@ -304,7 +304,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                     const expr = body[0 .. body.len - 1];
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);
-                    if (tags[@backingInt(last)] == .ptr_type and tags[@backingInt(expr[expr.len - 2])] == .array_type_sentinel)
+                    const child = if (tags[@backingInt(last)] == .ptr_type) expr[expr.len - 2] else last;
+                    if (tags[@backingInt(child)] == .array_type or tags[@backingInt(child)] == .array_type_sentinel)
                         if (try arrayExpr(zir, expr, result, params[0..i], true)) |array| break :blk .{ .array = array };
                     if (inst.tag == .param and result == last.toRef()) if (try tagMember(zir, expr, buf[0..i])) |member| break :blk member;
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {

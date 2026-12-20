@@ -11,6 +11,18 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array parameter length calls a sibling with a comptime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Page = struct {
+        \\    fn width(n: u8) usize { return @as(usize, n) + 1; }
+        \\    fn last(comptime n: u8, data: *const [width(n)]u8) u8 { return data[data.len - 1]; }
+        \\};
+        \\export fn start() u8 { return Page.last(2, &.{ 1, 2, 7 }) + Page.last(1, &.{ 4, 9 }); }
+    , "start", 16);
+}
+
 test "nested method returns an array sized by a parent factory constant" {
     var s = Session.init(gpa);
     defer s.deinit();
