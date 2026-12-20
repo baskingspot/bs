@@ -22616,3 +22616,28 @@ test "a pointer to a record can index a fixed array of read-only slices" {
         \\}
     , "start", 'c');
 }
+
+test "nested factory method returns a slice of aliased rows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = [3]u8;
+        \\fn Catalog(comptime T: type) type {
+        \\    return struct {
+        \\        const Table = struct {
+        \\            rows: [4]Row,
+        \\            fn prefix(self: *Table, n: usize) []const Row {
+        \\                return self.rows[0..n];
+        \\            }
+        \\        };
+        \\        fn read(n: T) u8 {
+        \\            var t: Table = undefined;
+        \\            t.rows[1][2] = 40;
+        \\            const view = t.prefix(n);
+        \\            return view[1][2] + @as(u8, @intCast(view.len));
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Catalog(usize).read(2); }
+    , "start", 42);
+}

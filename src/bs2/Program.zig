@@ -11349,6 +11349,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 }
                 if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and (named or qualified) and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                     const child = try resolver.signatureType(ptr.elem);
+                    if (child == .array)
+                        return .{ .slice = .{ .elem = .{ .row = .{ .leaf = child.array, .rows = null } }, .passing = ptr.passing } };
                     if (child == .enum_type) {
                         _ = try child.enum_type.runtimeTag();
                         return .{ .slice = .{ .elem = .{ .enumeration = child.enum_type }, .passing = ptr.passing } };
