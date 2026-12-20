@@ -13853,7 +13853,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                 return .{ .function = .{ .returned = try s.functionArgument(i.toRef(), 0) } };
             },
             .error_set_decl, .merge_error_sets => return .{ .error_set = try s.namedErrorSet(target) },
-            .decl_val, .field_ptr_load, .extended => {
+            .decl_val, .field_ptr_load, .extended, .block => {
                 if (owner.tag(result) == .extended and owner.data(result).extended.opcode == .opaque_decl) {
                     try s.visit(walk.reached.items);
                     return .{ .nominal_type = .{ .file = bound.file, .index = result } };
@@ -13875,7 +13875,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     error.OutOfMemory, error.MissingFile => return err,
                     else => {},
                 }
-                if (owner.tag(result) != .extended) if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
+                if (owner.tag(result) == .decl_val or owner.tag(result) == .field_ptr_load) if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
             },
             else => {},
         };

@@ -1155,6 +1155,28 @@ test "file singleton keeps the signed tag of a target-selected enum" {
     , "start", 42);
 }
 
+test "imported conditional enum type arguments follow guard edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const choice =
+        \\pub const Code = if (false) @compileError("unused") else if (small)
+        \\    enum(u8) { ok = 17, _ }
+        \\else
+        \\    enum(u32) { ok = 42, _ };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn code(comptime E: type) u32 { return @backingInt(E.ok); }
+        \\export fn start() u32 { return code(api.Code); }
+        },
+        .{ .path = "api.zig", .bytes = "const small = false;" ++ choice },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const small = true;" ++ choice;
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "conditional enum fields follow the selected declaration through aliases and edits" {
     var s = Session.init(gpa);
     defer s.deinit();
