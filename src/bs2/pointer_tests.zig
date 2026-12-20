@@ -12353,6 +12353,37 @@ test "an expanded constructor reads a record borrowing local storage" {
     try tests.checkSource(&s, source ++ "return &reader.prefix; }", "start", 39);
 }
 
+test "a mutable record returned through an expansion rechecks possible pointer replacement" {
+    const head =
+        \\const Entry = struct { n: u8 };
+        \\const Result = struct { ptr: *const Entry, count: u8 };
+        \\export fn start() u8 {
+        \\    const external = Entry{ .n = 33 };
+        \\    const out = make(.{ .ptr = &external, .count = 0 });
+        \\    return out.ptr.n + out.count;
+        \\}
+        \\fn make(in: Result) Result { return fill(in); }
+        \\inline fn fill(in: Result) Result {
+        \\    const entry = Entry{ .n = 9 };
+        \\    var out = in;
+        \\    set(&out, &entry);
+        \\    return out;
+        \\}
+        \\fn set(out: *Result, entry: *const Entry) void {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const good = head ++ "out.count = entry.n; }";
+    const bad = head ++ "out.ptr = entry; }";
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(bad, "start"));
+    var clean = Session.init(testing.allocator);
+    defer clean.deinit();
+    try testing.expectError(error.UnsupportedBody, clean.begin(bad, "start"));
+    try testing.expectEqualDeep(clean.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "a record constructor reads one snapshot and returns another across callee edits" {
     const head =
         \\const Handle = struct { ctx: ?*anyopaque };

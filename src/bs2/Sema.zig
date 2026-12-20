@@ -65672,19 +65672,23 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             };
             return err;
         };
-        if (record.borrows_local and s.inline_depth != 0 and s.evaluation.depth == 0 and s.query_depth == 0) {
-            // Carry the borrow to callResult, which checks whether this
-            // expansion shares the caller's frame and has a fresh slot.
-            s.inline_borrows_local = true;
-        } else if (record.borrows_local) {
+        if (record.borrows_local) borrow: {
             if (s.evaluation.depth != 0 or s.query_depth != 0) return error.UnsupportedBody;
+            const source = if (ref.toIndex()) |i| p.tag(i) else null;
+            const owned = source == .load and record.writer == s.recordSource(ref);
+            const link = source == .load and ty.hasBorrow(.record_address);
+            // A setter can mark an owned copy even when it only reads the
+            // other argument. Only declared inline functions share the
+            // enclosing frame. Other expansions must check their own slot.
+            if (s.inline_parent) |parent| if (!link or !owned or record.initial_borrow or parent.in_loop or p.inlineBody(s.caller.decl) == null) {
+                s.inline_borrows_local = true;
+                break :borrow;
+            };
             // A call beside another local address marks a possible link. Check
             // the writes reaching the caller's result slot on every revision.
-            const source = p.tag(ref.toIndex().?);
-            if (source == .load and ty.hasBorrow(.record_address)) {
+            if (link) {
                 if (record.initial_borrow or record.writer == null) return error.UnsupportedBody;
             } else {
-                const owned = source == .load and record.writer == s.recordSource(ref);
                 if (!owned and source != .elem_ptr_load) return error.UnsupportedBody;
                 for (ty.fields) |field| switch (field.ty) {
                     .scalar, .tag => {},
