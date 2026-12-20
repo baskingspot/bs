@@ -4172,6 +4172,21 @@ test "a runtime generic inherits the largest call-site limit with a fresh count 
     gpa.free(try s.compile(source, "start"));
 }
 
+test "file array initializers release their graph specializations independently" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\blk: {
+        \\    var buf: [1]usize = undefined;
+        \\    for (0..350) |i| buf[0] = ident(i);
+        \\    break :blk buf;
+        \\};
+    ;
+    try tests.checkSource(&s, "fn ident(n: usize) usize { return n; }" ++
+        "const a = " ++ body ++ "const b = " ++ body ++ "const c = " ++ body ++
+        "export fn start() usize { return a[0] + b[0] + c[0]; }", "start", 1047);
+}
+
 test "file array initializers neither share nor inherit a raised branch quota" {
     var s = Session.init(gpa);
     defer s.deinit();

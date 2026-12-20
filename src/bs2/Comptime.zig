@@ -150,6 +150,28 @@ pub fn restore(ctx: *Comptime, saved: Budget) void {
     ctx.branches_left = saved.left;
 }
 
+// A file array's graph dies before the next array is lowered. Charge the
+// caller for the graph, and bound its contents separately. Nested graphs
+// still draw from the same pool so recursion cannot replenish it.
+const GraphBudget = struct { remaining: usize, limit: usize, wrappers: usize };
+
+pub fn beginArray(ctx: *Comptime) !?GraphBudget {
+    if (ctx.depth != 0) return null;
+    try ctx.chargeLowering();
+    const saved: GraphBudget = .{ .remaining = ctx.remaining, .limit = ctx.lowering_limit, .wrappers = ctx.receiver_wrappers };
+    ctx.lowering_limit = 1024;
+    ctx.remaining = ctx.lowering_limit;
+    ctx.receiver_wrappers = 0;
+    return saved;
+}
+
+pub fn endArray(ctx: *Comptime, saved: ?GraphBudget) void {
+    const budget = saved orelse return;
+    ctx.remaining = budget.remaining;
+    ctx.lowering_limit = budget.limit;
+    ctx.receiver_wrappers = budget.wrappers;
+}
+
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     return .{
         .snapshots = .empty,

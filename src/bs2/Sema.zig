@@ -6090,9 +6090,14 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index, query: LayoutQuery)
     const key = .{ bound.file, root };
     if (s.arrays.get(key)) |array| return array;
     const node = bound.file.program.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node);
-    const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
-    const value = try s.evaluate(bound, root, node);
-    s.evaluation.restore(saved);
+    const value = blk: {
+        const graph_budget = try s.evaluation.beginArray();
+        defer s.evaluation.endArray(graph_budget);
+        const saved = s.evaluation.beginDeclaration(Comptime.default_quota);
+        const result = try s.evaluate(bound, root, node);
+        s.evaluation.restore(saved);
+        break :blk result;
+    };
     const array: Program.Array = switch (value.result) {
         .array => |a| .{ .elem = a.elem, .storage = .{ .snapshot = a.bytes }, .sentinel = null },
         .records => |a| a,
