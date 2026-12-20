@@ -13561,6 +13561,40 @@ test "aligned casts use the captured tuple layout of each expansion" {
     try tests.checkSource(&s, head ++ "4, 1, 2); }", "start", error.ReachedUnreachable);
 }
 
+test "generic tuple slice addresses keep the backing lifetime separate from the slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail =
+        \\fn fill(T: type, out: *T) void { put(&out[1]); }
+        \\fn get() []const u8 {
+        \\    const T = struct { u8, []const u8 };
+        \\    var t: T = undefined;
+        \\    fill(T, &t);
+        \\    return t[1];
+        \\}
+        \\export fn start() u8 { return get()[2]; }
+    ;
+    try tests.checkSource(&s, "fn put(p: anytype) void { p.* = \"ab*\"; }" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("fn put(p: anytype) void { var buf = [_]u8{ 1, 2, 42 }; p.* = &buf; }" ++ tail, "start"));
+}
+
+test "a const tuple can lend a mutable aligned slice without lending a writable slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail =
+        \\fn fill(T: type, out: *const T) void { change(&out[1]); }
+        \\export fn start() u8 {
+        \\    var buf: [2]u8 align(16) = .{ 7, 40 };
+        \\    const T = struct { u8, []align(16) u8 };
+        \\    const t: T = .{ 9, &buf };
+        \\    fill(T, &t);
+        \\    return buf[1];
+        \\}
+    ;
+    try tests.checkSource(&s, "fn change(p: anytype) void { p.*[1] += 2; }" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin("fn change(p: anytype) void { p.* = undefined; }" ++ tail, "start"));
+}
+
 test "generic tuple pointers forward writes and preserve const sources" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

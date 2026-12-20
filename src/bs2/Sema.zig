@@ -188,6 +188,8 @@ const Descriptor = struct {
     ownership: enum { owned, borrowed, returned, field } = .borrowed,
     local_storage: bool = false,
     table: ?Table = null,
+    // The tuple slot and the slice stored in it have independent lifetimes.
+    tuple_borrow: ?*bool = null,
 
     fn payload(slot: Descriptor) Local {
         var inner = slot;
@@ -1409,15 +1411,17 @@ const TupleStorage = struct {
         };
     }
 
+    fn markBorrow(s: *Sema, local: *bool) !void {
+        // An earlier load can see this store on the next iteration.
+        if (s.in_loop and !local.*) return error.UnsupportedBody;
+        local.* = true;
+    }
+
     fn write(t: TupleStorage, s: *Sema, index: usize, value: Local) !void {
         if (t.read_only) return error.TypeMismatch;
         if ((try t.fields[index].layout()).size == 0) return;
         const offset = t.offsets[index];
-        if (borrowsLocal(value)) {
-            // An earlier load can see this store on the next iteration.
-            if (s.in_loop and !t.local_slices[index]) return error.UnsupportedBody;
-            t.local_slices[index] = true;
-        }
+        if (borrowsLocal(value)) try markBorrow(s, &t.local_slices[index]);
         const scalar, const ref = switch (value) {
             .record => |r| if (t.fields[index].ty == .tuple_pointer) .{ Program.Scalar{ .integer = usize_type }, r.ptr } else return s.copyRecordFields(try s.fieldPtr(t.ptr, offset), r),
             .sequence => |seq| if (seq.array_ptr) .{ Program.Scalar{ .integer = usize_type }, seq.ptr } else return s.storePair(t.ptr, offset, seq.ptr, seq.len),
@@ -1504,6 +1508,10 @@ const TupleStorage = struct {
         return field.ty.scalar();
     }
 
+    fn fieldAlignment(t: TupleStorage, index: usize) !?std.mem.Alignment {
+        return t.layout.fieldPointer(.tuple, t.alignment, t.offsets[index], (try t.fields[index].layout()).alignment, null);
+    }
+
     fn fieldType(t: TupleStorage, index: usize) !AddressType {
         const field = t.fields[index];
         if (field.fixed != null) return error.TypeMismatch;
@@ -1511,7 +1519,7 @@ const TupleStorage = struct {
         return .{
             .elem = .{ .scalar = scalar },
             .writable = !t.read_only,
-            .alignment = t.layout.fieldPointer(.tuple, t.alignment, t.offsets[index], (try field.layout()).alignment, null),
+            .alignment = try t.fieldAlignment(index),
         };
     }
 
@@ -35246,6 +35254,18 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
         const index = try s.tupleIndex(target.rhs, depth, t.fields.len);
         const field = t.fields[index];
         if (use == .borrow) {
+            if (field.fixed == null and field.ty == .pointer and field.ty.pointer.size == .slice) {
+                const owned = t.local_slices.len != 0;
+                return .{ .slice = .{
+                    .ptr = try s.fieldPtr(t.ptr, t.offsets[index]),
+                    .child = try .fromInfo(field.ty.pointer),
+                    .alignment = try t.fieldAlignment(index),
+                    .writable = !t.read_only,
+                    .ownership = if (owned) .owned else .field,
+                    .local_storage = owned or s.mayBorrowLocal(t.ptr),
+                    .tuple_borrow = if (owned) &t.local_slices[index] else null,
+                } };
+            }
             const address = try t.project(s, index);
             const value = address.value();
             if (value == .pointer) return .{ .integer = value.pointer };
@@ -35276,6 +35296,10 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             }
             break :blk try ptr.indexed(s, target.lhs, index);
         },
+        .descriptor => |slot| if (!slot.child.optional and s.file.program.tag(target.lhs.toIndex().?) == .ref_deref)
+            (try s.loadDescriptor(slot, target.lhs)).sequence
+        else
+            return error.TypeMismatch,
         .sequence => base.sequence,
         else => return error.TypeMismatch,
     };
@@ -42642,6 +42666,7 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             }
         }
     }
+    if (slot.tuple_borrow) |local| if (seq.local_storage) try TupleStorage.markBorrow(s, local);
     try s.writeSliceField(slot.ptr, offset, seq);
     return seq.local_storage;
 }
@@ -45245,7 +45270,7 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
         .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 8, .numeric_field = true } } }),
         .writer = if (child.writable) owner else .none,
-        .local_storage = slot.local_storage,
+        .local_storage = if (slot.tuple_borrow) |local| local.* else slot.local_storage,
         .table = slot.table,
     };
     return if (child.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
