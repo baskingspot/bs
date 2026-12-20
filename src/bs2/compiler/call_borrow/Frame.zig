@@ -188,6 +188,8 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
                 break :blk .{ .op = .move, .dst = i, .src = c.dst };
             },
             .copy, .check_exact, .nonnegative, .widen, .widen_signed => |src| .{ .op = .move, .dst = i, .src = src },
+            .float_compare => continue,
+            .float_cast => |src| .{ .op = .move, .dst = i, .src = src, .offset = .any },
             .narrow => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any, .refinement = if (op.checked and op.bits <= 8) .checked_byte else .none },
             inline .narrow_signed, .unary, .shift => |op| .{ .op = .move, .dst = i, .src = op.operand, .offset = .any },
             .bounds => |b| .{ .op = .move, .dst = i, .src = b.index },

@@ -49,6 +49,24 @@ fn analyze(a: Allocator, values: []const ir.Value, args: []const ir.Ref, result:
     return try Frame.analyze(a, a, f, bindings, &.{}) orelse error.MissingFrame;
 }
 
+test "float comparison returns a boolean but a cast can still carry borrowed bits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 8, .alignment = 8 } } },
+        .{ .width = .dword, .kind = .{ .float_cast = 0 } },
+        .{ .width = .qword, .kind = .{ .float_cast = 1 } },
+        .{ .width = .byte, .kind = .{ .float_compare = .{ .lhs = 0, .rhs = 2, .op = .eq } } },
+        .{ .width = .qword, .kind = .{ .widen = 3 } },
+    };
+    for ([_]ir.Ref{ 4, 2 }) |result| {
+        const body = try analyze(a, &values, &.{}, result);
+        const summaries = try Frame.solve(a, testing.allocator, &.{.init(body, &.{})});
+        try testing.expectEqual(result == 4, summaries[0].closed());
+    }
+}
+
 test "a nested receiver returns only the selected word of the borrowed record" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
