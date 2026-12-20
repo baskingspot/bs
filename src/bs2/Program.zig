@@ -2859,8 +2859,15 @@ pub const Element = union(enum) {
         passing: pointer.Passing,
         optional: bool,
         // Each inner single pointer contributes its own writable and optional
-        // bits, nearest first. The leading 1 distinguishes *const from no layer.
+        // bits, nearest first. The terminal pair is 1 for T and 2 for ?T.
         layers: u16 = 1,
+
+        pub fn fromScalar(s: Scalar, passing: pointer.Passing, optional: bool) !Address {
+            if (s == .integer) return .{ .child = s.integer, .passing = passing, .optional = optional };
+            if (s != .optional or s.optional != .integer) return error.UnsupportedSignature;
+            _ = try optionalScalarElement(s.optional);
+            return .{ .child = s.optional.integer, .passing = passing, .optional = optional, .layers = 2 };
+        }
 
         pub fn wrap(inner: Address, passing: pointer.Passing, optional: bool) !Address {
             if (!inner.passing.isSingle() or inner.passing.isVolatile() or inner.passing.allowZero() or inner.layers > 0x3fff) return error.UnsupportedSignature;
@@ -2877,6 +2884,7 @@ pub const Element = union(enum) {
         }
 
         pub fn pointee(a: Address) Element {
+            if (a.layers == 2) return .{ .scalar = .{ .optional = .{ .integer = a.child.? } } };
             if (a.layers != 1) return .{ .address = .{
                 .child = a.child,
                 .passing = .forSingle(a.layers & 1 != 0, false),
@@ -4584,6 +4592,14 @@ pub const Result = union(enum) {
         alignment: ?std.mem.Alignment,
         array_len: ?u32,
         array_sentinel: ?u64 = null,
+        // Address-taken optionals store a separate tag. Array lanes pack it.
+        optional_slot: bool = false,
+
+        pub fn slot(child: Element, passing: pointer.Passing) Single {
+            var ptr = init(child, passing);
+            ptr.optional_slot = child == .scalar and child.scalar == .optional;
+            return ptr;
+        }
 
         pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
             return init(.{ .scalar = child }, passing);
@@ -5063,20 +5079,21 @@ pub const TypeValue = union(enum) {
             return ptr.addressElement();
         }
 
-        pub fn optionalScalar(ptr: SinglePointer) !?Result.OptionalSingle {
-            if (!ptr.optional or ptr.child != .scalar) return null;
-            return .{ .child = .{ .scalar = ptr.child.scalar }, .passing = (try ptr.addressElement()).passing, .nested = false };
+        pub fn optionalSingle(ptr: SinglePointer) !?Result.OptionalSingle {
+            if (!ptr.optional or (ptr.child != .scalar and ptr.child != .address)) return null;
+            const a = try ptr.addressElement();
+            return .{ .child = a.pointee(), .passing = a.passing, .nested = false };
         }
 
         pub fn addressElement(ptr: SinglePointer) !Element.Address {
             if (ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
-            const child: ?Int = switch (ptr.child) {
-                .address => |a| return a.wrap(.forSingle(ptr.writable, false), ptr.optional),
-                .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
-                .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
-                else => return error.UnsupportedSignature,
+            const passing: pointer.Passing = .forSingle(ptr.writable, false);
+            return switch (ptr.child) {
+                .address => |a| a.wrap(passing, ptr.optional),
+                .scalar => |s| .fromScalar(s, passing, ptr.optional),
+                .incomplete => |id| if (id == null) .{ .child = null, .passing = passing, .optional = ptr.optional } else error.UnsupportedSignature,
+                else => error.UnsupportedSignature,
             };
-            return .{ .child = child, .passing = .forSingle(ptr.writable, false), .optional = ptr.optional };
         }
     };
 
@@ -6720,7 +6737,7 @@ pub const Factory = struct {
                     const ptr = arg.type_arg.single_pointer;
                     if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
                     if (ptr.child == .scalar and field.default_body == null) {
-                        if (try ptr.optionalScalar()) |ty| return .{ .optional_single = ty };
+                        if (try ptr.optionalSingle()) |ty| return .{ .optional_single = ty };
                         const addr = try ptr.address();
                         return .{ .single = .{ .child = ptr.child.scalar, .passing = addr.passing } };
                     }
@@ -9402,6 +9419,8 @@ pub const Signature = struct {
                     break :blk array;
                 } else if (ty == .single_pointer)
                     Result.Single.init(.{ .address = try ty.single_pointer.addressElement() }, passing)
+                else if (ty == .optional)
+                    Result.Single.slot(try optionalScalarElement(ty.optional), passing)
                 else
                     Result.Single.scalar(if (ty.is(.bool_type)) .boolean else .{ .integer = try ty.integer() }, passing),
                 else => return error.UnsupportedSignature,

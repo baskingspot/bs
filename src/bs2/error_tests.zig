@@ -5647,6 +5647,37 @@ test "fallible generic optional pointers distinguish null from an error" {
     , "start"));
 }
 
+test "fallible pointer slots keep optionality on the declared layer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 42;
+        \\var slots: [1]*u8 = undefined;
+        \\fn get(T: type, present: bool) error{Bad}!T {
+        \\    if (!present) return null;
+        \\    return &slots[0];
+        \\}
+        \\export fn start() u8 {
+        \\    slots[0] = &n;
+        \\    const none = get(?**u8, false) catch return 1;
+        \\    if (none != null) return 2;
+        \\    const some = get(?**u8, true) catch return 3;
+        \\    return some.?.*.*;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn get(T: type) error{Bad}!T {
+        \\    var n: ?u8 = 42;
+        \\    const alias = &n;
+        \\    return alias;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = get(*?u8) catch return 1;
+        \\    return p.*.?;
+        \\}
+    , "start"));
+}
+
 test "generic pointer slots preserve each nested qualifier" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5665,7 +5696,7 @@ test "generic pointer slots preserve each nested qualifier" {
         \\}
         \\export fn start() u8 { slots[0] = &n; return get(**const *u8); }
     , "start", 42);
-    inline for (.{ "***u16", "**const *u8", "***const u8", "**?*u8" }) |other| {
+    inline for (.{ "***u16", "**const *u8", "***const u8", "**?*u8", "***?u8" }) |other| {
         try testing.expectError(error.TypeMismatch, s.begin(
             \\fn take(T: type, out: *T) void { _ = out; }
             \\fn check(T: type) u8 {

@@ -17548,6 +17548,17 @@ test "try defines a scalar output only on success and only with a definite store
     inline for (.{ "_ = out;", "if (fail) out.* = 35;", "out.* = undefined;", "out.* = 35; out.* = undefined;", "out.* = out.* + 1;" }) |body|
         try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
     try tests.checkSource(&s, head ++ "out.* = 36;" ++ tail, "start", 43);
+    const expanded =
+        \\}
+        \\inline fn read(fail: bool) error{Bad}!u8 {
+        \\    var value: u8 = undefined;
+        \\    try write(u8, fail, &value);
+        \\    return value;
+        \\}
+        \\export fn start() u8 { return read(false) catch return 1; }
+    ;
+    try tests.checkSource(&s, head ++ "out.* = 42;" ++ expanded, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = out;" ++ expanded, "start"));
 }
 
 test "scalar output survives a diagnostic loop and a catch that only returns errors" {
