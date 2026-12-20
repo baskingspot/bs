@@ -414,6 +414,41 @@ test "copies between borrowed tables publish the source slices" {
     , "main"));
 }
 
+test "copies from a descriptor field publish borrows without a scratch table identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const buffer =
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        fn copy(self: *@This(), dst: []T) void { @memcpy(dst, self.items); }
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, buffer ++
+        \\export fn main() u8 {
+        \\    var rows = [_][]const u8{ "a", "x*" };
+        \\    var dst = [_][]const u8{ "b", "c" };
+        \\    var buf: Buffer([]const u8) = .{ .items = &rows };
+        \\    buf.copy(&dst);
+        \\    return dst[1][1];
+        \\}
+    , "main", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(buffer ++
+        \\fn relay(out: [][]const u8) void {
+        \\    var bytes = [_]u8{42};
+        \\    var rows = [_][]const u8{&bytes};
+        \\    var buf: Buffer([]const u8) = .{ .items = &rows };
+        \\    buf.copy(out);
+        \\}
+        \\export fn main() u8 {
+        \\    var dst = [_][]const u8{"b"};
+        \\    relay(&dst);
+        \\    return dst[0][0];
+        \\}
+    , "main"));
+}
+
 test "generic copies share descriptor provenance only with the source of scratch" {
     var s = Session.init(gpa);
     defer s.deinit();

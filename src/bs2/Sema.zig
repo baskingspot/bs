@@ -48222,7 +48222,10 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             if (s.scratch_tables.getPtr(dst)) |scratch| {
                 try scratch.write(src.table);
             } else if (!seq.local_storage) {
-                if (s.scratch_tables.getPtr(src.table orelse return error.UnsupportedBody)) |scratch| {
+                // A table loaded from a field has no scratch identity. Its
+                // descriptors still escape through a nonlocal destination.
+                const source = if (src.table) |id| s.scratch_tables.getPtr(id) else null;
+                if (source) |scratch| {
                     try scratch.copyBack(dst);
                 } else {
                     if (src.local_storage) return error.UnsupportedBody;
