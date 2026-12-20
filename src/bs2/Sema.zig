@@ -46571,7 +46571,8 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const union_addr = obj != null and (obj.? == .union_slot or obj.? == .union_value);
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
             const projected = tag == .field_ptr and s.localProjection(operand) != null;
-            if (union_addr or captured != null or projected or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
+            const call = tag == .call or tag == .field_call;
+            if (union_addr or captured != null or projected or call or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
@@ -46579,6 +46580,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 else
                     try s.recordAddress(operand, elem, field.writable, field.optional, null, depth);
                 local = projected or addr.local;
+                if (call and local and s.checkParameterStore(ptr)) local = false;
                 break :blk addr.ptr;
             }
         }
@@ -46623,6 +46625,18 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
     };
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
     return local;
+}
+
+// A call can return storage unrelated to its local arguments. For a store
+// through an incoming pointer, recheck publication on the resolved graph.
+fn checkParameterStore(s: *Sema, ptr: ir.Ref) bool {
+    if (s.query_depth != 0 or s.evaluation.depth != 0) return false;
+    const values = s.values.items;
+    const dest = values[ptr].kind;
+    const base = if (dest == .binary and dest.binary.op == .add and values[dest.binary.rhs].kind == .constant) dest.binary.lhs else ptr;
+    if (base == s.return_ptr or values[base].kind != .parameter) return false;
+    if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite().?;
+    return true;
 }
 
 fn checkRecordAddress(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), item: aggregate.InitField) !void {
@@ -60139,11 +60153,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 break :blk try s.optionalSingleValue(ty, store.rhs, 0);
             };
             if (value.local_storage) {
-                // A fallible call can return storage unrelated to its local
-                // arguments. Require the resolved frame to prove the store.
-                if (!direct or s.query_depth != 0 or s.evaluation.depth != 0 or s.values.items[field.ptr].kind != .parameter or
-                    p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody) != .@"try") return error.UnsupportedBody;
-                if (s.retention.check_frame == null) s.retention.check_frame = s.debugSite().?;
+                if (!direct or p.tag(store.rhs.toIndex() orelse return error.UnsupportedBody) != .@"try" or
+                    !s.checkParameterStore(field.ptr)) return error.UnsupportedBody;
             }
             s.retention.stores_descriptor = true;
             return s.storeOptionalSingle(try s.fieldPtr(field.ptr, field.offset), value);

@@ -206,6 +206,43 @@ test "frame proof distinguishes a fallible pointer result from its stack argumen
     try testing.expectError(error.UnsupportedBody, s.compile(body ++ "return key; }", "start"));
 }
 
+test "frame proof checks a method result stored in a nested record after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Leaf = struct { n: u32 };
+        \\const Node = struct {
+        \\    leaf: Leaf,
+        \\    fn get(self: *Node) *Leaf { return &self.leaf; }
+        \\};
+        \\const View = struct { ptr: *Leaf };
+        \\const Holder = struct { header: u64, view: View, bytes: [@sizeOf(Node)]u8 };
+        \\var saved = Node{ .leaf = .{ .n = 42 } };
+        \\var published: usize = 0;
+        \\fn update(h: *Holder) !void {
+        \\    var key = Node{ .leaf = .{ .n = 17 } };
+        \\    const next = try lookup(&key);
+        \\    h.view = .{ .ptr = next.get() };
+        \\}
+        \\export fn start() u32 {
+        \\    var h: Holder = undefined;
+        \\    update(&h) catch return 0;
+        \\    return h.view.ptr.n;
+        \\}
+        \\fn lookup(key: *Node) error{Missing}!*Node {
+        \\    if (key.leaf.n == 0) return error.Missing;
+    ;
+    try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
+    inline for (.{ "return key; }", "published = @intFromPtr(key); return &saved; }" }) |edit| {
+        try testing.expectError(error.UnsupportedBody, s.begin(body ++ edit, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(body ++ edit, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, body ++ "return &saved; }", "start", 42);
+}
+
 test "borrow a writable slice descriptor without copying its bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
