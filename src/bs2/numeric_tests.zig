@@ -290,6 +290,32 @@ test "dependent integer arithmetic agrees with Zig at both word and type limits"
     , "start", error.Overflow);
 }
 
+test "bitCast packs array fields across words and preserves a partial top word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct {
+        \\    xs: [5]u32,
+        \\    fn step(self: *State) void {
+        \\        var x:
+    ;
+    const tail =
+        \\ = 0x8000000000000000000000008000000000000000;
+        \\        x ^= @bitCast(self.xs);
+        \\        self.xs = @bitCast(x);
+        \\    }
+        \\};
+        \\export fn start() u64 {
+        \\    var a = State{ .xs = .{ 40, 2, 3, 1, 7 } };
+        \\    a.step();
+        \\    if (a.xs[1] != 0x80000002 or a.xs[4] != 0x80000007) return 1;
+        \\    return a.xs[0] + 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " u160" ++ tail, "start", 42);
+    try testing.expectError(error.InvalidBitCast, s.begin(head ++ " u161" ++ tail, "start"));
+}
+
 test "bitCast changes the sign padding without changing either logical word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

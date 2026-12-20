@@ -26399,6 +26399,16 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                 const int = target.layout_int;
                 if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast) {
                     const bits = try s.infer(p.storeOperands(op).rhs, depth + 1, null);
+                    if (bits.arrayValue()) {
+                        var src = try CastBits.init(s, bits, int.bits());
+                        const bytes = Program.wordBytes(int);
+                        const ptr = try s.stackSpace(.{ .size = bytes, .alignment = 8 });
+                        for (0..bytes / 8) |index| {
+                            const width = if (index == bytes / 8 - 1) topBits(int) else 64;
+                            try s.storeWord(ptr, int, index, try src.take(s, width));
+                        }
+                        return (PackedParam{ .integer = int }).local(ptr);
+                    }
                     const src: PackedParam = switch (bits) {
                         .packed_words => |words| words.ty,
                         .wide_int => |v| .{ .integer = v.ty },
@@ -35160,7 +35170,7 @@ fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
         }
         return .{ .sequence = seq };
     }
-    if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value)) {
+    if (elem == .scalar and (input.hasLanes() or input == .bool_vector or input == .packed_value or multiwordType(input) != null)) {
         const lanes = try s.castLanes(input, elem.scalar, len);
         return .{ .sequence = try s.vectorArray(lanes) };
     }
@@ -46233,7 +46243,17 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         return true;
     };
     if (!s.locals.contains(store.rhs) and (p.tag(rhs) == .bitcast or p.tag(rhs) == .switch_block)) {
-        if (dst.sentinel != null or dst.elem != .scalar or dst.elem.scalar != .integer or dst.elem.scalar.integer != byte) return error.TypeMismatch;
+        if (dst.sentinel != null or dst.elem != .scalar or dst.elem.scalar != .integer) return error.TypeMismatch;
+        if (p.tag(rhs) == .bitcast and len * dst.elem.scalar.integer.bits() > 128) {
+            const cast = p.storeOperands(rhs);
+            const dest = cast.lhs.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(dest) != .elem_type or try s.resultLocationPtr(dest) != store.lhs) return error.TypeMismatch;
+            const input = try s.infer(cast.rhs, 0, null);
+            if (multiwordType(input) == null) return error.InvalidBitCast;
+            try s.storeVector(dst, try s.castLanes(input, dst.elem.scalar, @intCast(len)));
+            return true;
+        }
+        if (dst.elem.scalar.integer != byte) return error.TypeMismatch;
         const ty = switch (len) {
             1, 2, 4, 8, 16 => try Int.init(.unsigned, @intCast(len * 8)),
             else => return error.UnsupportedExpression,
