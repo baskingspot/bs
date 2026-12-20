@@ -1139,6 +1139,26 @@ const Reader = struct {
         return ref == array;
     }
 
+    // Sema evaluates only the result. A computed field can feed a later
+    // projection either as the container or as its runtime index.
+    fn projectionResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, source: Inst.Ref) bool {
+        var ref = initial;
+        for (users) |user| {
+            const inst = r.zir.instructions.get(@backingInt(user));
+            switch (inst.tag) {
+                .field_ptr, .field_ptr_load => if (r.zir.extraData(Inst.Field, inst.data.pl_node.payload_index).data.lhs != ref) continue,
+                .elem_ptr_node, .elem_ptr_load => {
+                    const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+                    if (bin.lhs != ref and bin.rhs != ref) continue;
+                },
+                else => continue,
+            }
+            ref = user.toRef();
+            if (ref == source) return true;
+        }
+        return false;
+    }
+
     fn vectorOperand(r: Reader, ref: Inst.Ref) !void {
         const i = ref.toIndex() orelse return;
         const inst = r.zir.instructions.get(@backingInt(i));
@@ -1525,10 +1545,7 @@ const Reader = struct {
                 if (tag != .array_init and tag != .array_init_ref and tag != .array_cat) return error.UnsupportedExpression;
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
-            .field_ptr_named => {
-                const user = r.zir.instructions.get(@backingInt(source.toIndex() orelse return error.UnsupportedExpression));
-                if (user.tag != .field_ptr or r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression;
-            },
+            .field_ptr_named => if (!r.projectionResult(i.toRef(), body[next..], source)) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
             .array_init, .array_init_ref, .array_init_anon => if (!r.arrayResult(i.toRef(), body[next..], array)) return error.UnsupportedExpression,
             .slice_start, .slice_end => if (source != i.toRef()) return error.UnsupportedExpression,

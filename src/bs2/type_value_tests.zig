@@ -7321,6 +7321,12 @@ test "a nested union switch captures a slice of its own records" {
         \\};
         \\const State = struct { table: Table, index: u8 };
         \\const Pair = struct { left: State, right: State };
+        \\fn read(pair: *Pair, comptime side: enum { left, right }) u8 {
+        \\    return switch (@field(pair, @tagName(side)).table) {
+        \\        .single => |value| value,
+        \\        .rows => |rows| rows[@field(pair, @tagName(side)).index].value,
+        \\    };
+        \\}
         \\fn step(pair: *Pair, comptime side: enum { left, right }) void {
         \\    switch (@field(pair, @tagName(side)).table) {
         \\        .single => {},
@@ -7336,6 +7342,7 @@ test "a nested union switch captures a slice of its own records" {
         \\        .left = .{ .table = .{ .single = 2 }, .index = 7 },
         \\        .right = .{ .table = .{ .rows = &rows }, .index = 1 },
         \\    };
+        \\    if (read(&pair, .left) != 2 or read(&pair, .right) != 35) return 1;
         \\    step(&pair, .left);
         \\    step(&pair, .right);
         \\    return pair.left.index + pair.right.index;
