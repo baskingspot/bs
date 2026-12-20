@@ -1555,7 +1555,7 @@ const Snapshot = struct {
         }
     }
 
-    fn frameProofs(s: *const Snapshot, scratch: Allocator) ![]const call_borrow.Frame.Summary {
+    fn frameProofs(s: *const Snapshot, scratch: Allocator, indirect: enum { resolved, unknown }) ![]const call_borrow.Frame.Summary {
         const Frame = call_borrow.Frame;
         const units = s.units.values();
         const nodes = try scratch.alloc(Frame.Node, units.len);
@@ -1602,7 +1602,7 @@ const Snapshot = struct {
                     const reloc = u.relocations[binding];
                     const target = s.units.getIndex(reloc.target) orelse continue;
                     targets.* = try scratch.dupe(usize, &.{target});
-                } else if (!uncertain and !callbacks.erased(call.shape)) {
+                } else if (indirect == .resolved and !uncertain and !callbacks.erased(call.shape)) {
                     var choices: std.ArrayList(usize) = .empty;
                     for (taken.keys()) |target| {
                         if (!units[target].retention.auto_callback) continue;
@@ -1656,7 +1656,7 @@ const Snapshot = struct {
             };
             if (u.retention.privateOutput() != null) outputs = true;
             if (u.retention.check_frame orelse u.retention.check_loans) |site| {
-                if (frames == null) frames = try s.frameProofs(scratch);
+                if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                 const frame = frames.?[index];
                 const lent = u.retention.lent_inputs;
                 const closed = if (u.retention.check_frame != null) frame.closed() else !frame.unknown and !frame.loan_escapes;
@@ -1712,7 +1712,7 @@ const Snapshot = struct {
                 // An incoming parent predates this frame. Closing the caller's
                 // stack cannot discharge the callee's obligation to its owner.
                 if (dep.recovered_inputs.count() != 0) {
-                    if (frames == null) frames = try s.frameProofs(scratch);
+                    if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                     const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
                     const published = if (target) |j| frames.?[j].published(units[j].retention.hidden_result) else call_borrow.Inputs.full;
                     if (published.intersectWith(dep.recovered_inputs).count() != 0) {
@@ -1746,7 +1746,7 @@ const Snapshot = struct {
                         s.excludesDestinations(r, callee.retention.unused_inputs, dep.require_unused)) continue;
                 };
                 if (!dep.require_view and !dep.require_control) {
-                    if (frames == null) frames = try s.frameProofs(scratch);
+                    if (frames == null) frames = try s.frameProofs(scratch, .resolved);
                     if (frames.?[index].consumes(u.retention.check_expanded != null)) continue;
                 }
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
@@ -1849,7 +1849,7 @@ const Snapshot = struct {
                 continue;
             };
             const name = s.units.keys()[i];
-            if (frames == null) frames = try s.frameProofs(scratch);
+            if (frames == null) frames = try s.frameProofs(scratch, .resolved);
             if (frames.?[i].consumes(u.retention.check_expanded != null)) continue;
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             if (live.?.contains(name)) return s.rejectRetention(session, name, site);
@@ -1861,10 +1861,17 @@ const Snapshot = struct {
         if (!expanded_calls) return;
         for (callbacks.all..callbacks.end()) |slot| graph.publish(slot);
         graph.propagate();
+        var erased: ?[]const call_borrow.Frame.Summary = null;
         for (units, 0..) |*u, i| for (u.bindings(), u.relocations) |*dep, r| {
             const site = dep.expanded_borrow orelse continue;
             if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                 if (!graph.retains(target)) continue;
+                // A helper can reach a callback without passing it the loan.
+                // Assume every indirect call saves all reachable arguments,
+                // even if today's address-taken bodies only read them.
+                if (erased == null) erased = try s.frameProofs(scratch, .unknown);
+                const frame = erased.?[i];
+                if (frame.closed() and frame.published(null).intersectWith(u.retention.lent_inputs).count() == 0) continue;
             };
             if (live == null) live = try s.runtimeSymbols(scratch, queue);
             const name = s.units.keys()[i];

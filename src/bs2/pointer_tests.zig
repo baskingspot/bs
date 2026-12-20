@@ -11332,6 +11332,31 @@ test "an expanded constructor lends a local byte slice until a helper returns it
     try tests.checkSource(&s, source ++ "_ = buf; return \"AC\"; }", "start", 74);
 }
 
+test "an expanded borrow can send a byte through a callback without lending the descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\const Message = struct { bytes: []const u8 };
+        \\const Timeout = union(enum) { none, after: u8 };
+        \\fn leaf(n: u8) u8 { return n + 1; }
+        \\export fn start() u8 { return run(leaf); }
+        \\fn run(cb: *const fn (u8) u8) u8 {
+        \\    var bytes = [_]u8{ 7, 41 };
+        \\    const h = Handle{ .ptr = null };
+        \\    var msgs = [_]Message{.{ .bytes = &bytes }};
+        \\    const timeout = Timeout{ .after = 1 };
+        \\    return read(cb, h, &msgs, timeout);
+        \\}
+        \\inline fn read(cb: *const fn (u8) u8, h: Handle, msgs: []Message, timeout: Timeout) u8 {
+        \\    _ = timeout;
+        \\    _ = h;
+        \\    return relay(cb, msgs);
+        \\}
+        \\fn relay(cb: *const fn (u8) u8, msgs: []Message) u8 { return cb(msgs[0].bytes[1]); }
+    , "start", 42);
+}
+
 test "an expanded borrow needs a closed call graph even after a helper edit" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };
