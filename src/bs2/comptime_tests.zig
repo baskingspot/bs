@@ -3793,6 +3793,43 @@ test "array block snapshots before cleanup and only reads require initialized by
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "an undefined comptime array receives writes through a slice before return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn fill(n: u8, dest: []u8) void { dest[0] = n; dest[1] = 11; }
+        \\fn make(comptime n: u8) [2]u8 {
+        \\    comptime var buf: [2]u8 = undefined;
+    ;
+    const tail =
+        \\    fill(n, &buf);
+        \\    return buf;
+        \\}
+        \\const data = make(31);
+        \\export fn start() u8 { return data[0] + data[1]; }
+    ;
+    try tests.checkSource(&s, prefix ++ tail, "start", 42);
+    try tests.checkSource(&s, prefix ++ "comptime " ++ tail, "start", 42);
+}
+
+test "a typed file array checks its computed initializer across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const make =
+        \\fn make(comptime n: u8) [3]u8 { return .{ n, n + 1, n + 2 }; }
+    ;
+    const read =
+        \\export fn start() u8 {
+        \\    var buf: [4]u8 = undefined;
+        \\    buf[0..3].* = bytes;
+        \\    return buf[2];
+        \\}
+    ;
+    try tests.checkSource(&s, make ++ "const bytes: [3]u8 = make(40);" ++ read, "start", 42);
+    try tests.checkSource(&s, make ++ "const bytes: [3]u8 = make(51);" ++ read, "start", 53);
+    try testing.expectError(error.TypeMismatch, s.begin(make ++ "const bytes: [4]u8 = make(40);" ++ read, "start"));
+}
+
 test "static array calls preserve holes and comptime record writes initialize only their field" {
     var s = Session.init(gpa);
     defer s.deinit();

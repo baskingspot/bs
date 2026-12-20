@@ -1461,6 +1461,8 @@ const Reader = struct {
                         continue;
                     }
                     if (r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) {
+                        // Sema evaluates a labeled result on the matching error edge.
+                        if ((r.mode == .catch_return or r.mode == .catch_loop) and value == i.toRef()) continue;
                         try r.voidBlock(i, nested);
                         continue;
                     }

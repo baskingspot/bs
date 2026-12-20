@@ -9439,7 +9439,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (try s.checkBlock(s.caller, block, if (trap) inner else stmt, result)) return true;
                     continue;
                 }
-                try s.comptimeVoidCall(stmt, block);
+                if (try s.comptimeVoidCall(stmt, block)) return true;
                 continue;
             }
             if (isCapture(p.tree, stmt)) {
@@ -9577,7 +9577,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const expr = (try p.result(sel.body)).toIndex() orelse return unsupported;
                     if (try p.breakTarget(sel.body[sel.body.len - 1]) != block) return unsupported;
                     if (p.tree.nodeTag(target) == .@"comptime") {
-                        try s.comptimeVoidCall(target, expr);
+                        if (try s.comptimeVoidCall(target, expr)) return true;
                     } else {
                         if (!error_flow.isCall(p.tag(expr))) return unsupported;
                         if (try s.statementCall(expr, target)) return true;
@@ -17551,18 +17551,27 @@ fn comptimeStop(p: *const Program, node: Ast.Node.Index, block: Inst.Index) bool
     return p.tag(body[0]) == .trap or (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .breakpoint);
 }
 
-fn comptimeVoidCall(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !void {
+fn comptimeVoidCall(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index) !bool {
     const p = &s.file.program;
     if (p.tag(block) == .block_comptime) {
-        if (comptimeStop(p, stmt, block)) return s.comptimeStatementResult(stmt, block);
+        if (comptimeStop(p, stmt, block)) {
+            try s.comptimeStatementResult(stmt, block);
+            return false;
+        }
         const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
         const body = p.zir.bodySlice(extra.end, extra.data.body_len);
-        if (body.len == 1 and p.tag(body[0]) == .break_inline and try s.statementOperand(stmt, p.data(body[0]).@"break".operand)) return;
-        if (try comptime_call.scalarExpression(p.tree, p.zir, stmt, block)) |root| return s.comptimeStatementResult(stmt, root);
+        if (body.len == 1 and p.tag(body[0]) == .break_inline and try s.statementOperand(stmt, p.data(body[0]).@"break".operand)) return false;
+        if (try comptime_call.scalarExpression(p.tree, p.zir, stmt, block)) |root| {
+            try s.comptimeStatementResult(stmt, root);
+            return false;
+        }
     }
     const call = try s.comptimeCall(stmt, block);
     if (call.unwrap != null) return error.TypeMismatch;
-    return s.comptimeStatementResult(stmt, call.call);
+    // A nested comptime call must see the evaluator's live mutable storage.
+    if (s.evaluation.depth != 0) return s.statementCall(call.call, stmt);
+    try s.comptimeStatementResult(stmt, call.call);
+    return false;
 }
 
 fn comptimeCall(s: *Sema, node: Ast.Node.Index, i: Inst.Index) !comptime_call.Call {
@@ -48590,7 +48599,12 @@ fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !
     var cell: ComptimeArray = .{ .runtime_depth = s.runtime_depth, .spec = spec, .contents = .{ .types = null } };
     if (spec.elem == .type_value) {
         if (rhs != .undef or s.evaluation.depth != 0) return error.UnsupportedBody;
-    } else if (rhs == .undef and s.evaluation.depth == 0 and spec.elem == .scalar and spec.elem.scalar == .integer and spec.len != 0 and spec.sentinel == null) {
+    } else if (rhs == .undef and spec.elem == .scalar and spec.elem.scalar == .integer and spec.len != 0 and spec.sentinel == null) {
+        if (s.evaluation.depth != 0) {
+            const seq = try s.arrayStorage(spec.elem, spec.len, null);
+            try s.bindMutableAggregate(ref, .{ .sequence = seq });
+            return true;
+        }
         // The address exists before any element has a value.
         cell.contents = .uninitialized;
     } else {
@@ -60005,7 +60019,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 }
                 if (p.tag(guard) == .block_comptime) {
                     if (error_flow.callSyntax(p.tree, p.tree.nodeData(node).node)) {
-                        try s.comptimeVoidCall(node, guard);
+                        if (try s.comptimeVoidCall(node, guard)) {
+                            closed = try s.closedRepeat(header);
+                            break;
+                        }
                     } else if (try s.checkBlock(s.caller, guard, node, result)) return error.UnsupportedBody;
                     continue;
                 }
@@ -62211,8 +62228,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(expr) != .block_comptime) return error.UnsupportedBody;
         if (error_flow.callSyntax(p.tree, p.tree.nodeData(target).node)) {
-            try s.comptimeVoidCall(target, expr);
-            return false;
+            return s.comptimeVoidCall(target, expr);
         }
         return s.checkBlock(s.caller, expr, target, result);
     }

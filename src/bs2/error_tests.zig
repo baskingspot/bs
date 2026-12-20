@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled catch switch writes the fallback bytes only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(n: u8, buf: []u8) error{A,B}!u3 {
+        \\    if (n == 0) return error.A;
+        \\    if (n == 1) return error.B;
+        \\    buf[0] = n;
+        \\    return 1;
+        \\}
+        \\fn run(n: u8) u8 {
+        \\    var buf: [4]u8 = undefined;
+        \\    const len = write(n, &buf) catch |e| switch (e) {
+        \\        error.A, error.B => blk: {
+        \\            buf[0..3].* = "abc".*;
+        \\            break :blk 3;
+        \\        },
+        \\    };
+        \\    return buf[len - 1];
+        \\}
+        \\export fn start() u8 { return run(0) + run(1) + run(7); }
+    , "start", 205);
+}
+
 test "loop return runs errdefer only on the failing iteration" {
     var s = Session.init(gpa);
     defer s.deinit();

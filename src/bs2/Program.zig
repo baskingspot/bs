@@ -3707,7 +3707,10 @@ pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const init_body = decl.value_body orelse return null;
     if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
-        if (decl.type_body != null) return null;
+        if (decl.type_body) |ty| {
+            const target = (p.result(ty) catch return null).toIndex() orelse return null;
+            if (p.tag(target) != .array_type) return null;
+        }
         const call = init_body[2];
         if ((p.result(init_body) catch return null) != call.toRef()) return null;
         const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
