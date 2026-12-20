@@ -543,6 +543,28 @@ test "generic operands compute an integer cast width from a call and a lower bou
     , "probe", 41);
 }
 
+test "integer widths bound a fallible comptime call in either operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn checked(n: u16) error{TooWide}!u16 {
+        \\    if (n > 64) return error.TooWide;
+        \\    return n + 1;
+        \\}
+        \\fn check(comptime T: type, comptime Floor: type, comptime Cap: type) !bool {
+        \\    const sign = @typeInfo(T).int.signedness;
+        \\    const A = @Int(sign, @max(8, try checked(@bitSizeOf(T))));
+        \\    const B = @Int(sign, @min(try checked(@bitSizeOf(T)), 8));
+        \\    return A == Floor and B == Cap;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!(check(u3, u8, u4) catch false)) return 1;
+        \\    if (!(check(i9, i10, i8) catch false)) return 2;
+        \\    return 3;
+        \\}
+    , "start", 3);
+}
+
 test "generic slice result preserves both words of integer elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

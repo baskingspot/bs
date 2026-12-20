@@ -1198,6 +1198,17 @@ pub fn optionalBytes(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) bool {
     return child == .slice and child.slice.isString();
 }
 
+fn checkTryCall(zir: Zir, body: []const Inst.Index, n: usize) Error!void {
+    if (n == 0) return error.UnsupportedSignature;
+    const call = body[n - 1];
+    const unwrap = zir.extraData(Inst.Try, zir.instructions.items(.data)[@backingInt(body[n])].pl_node.payload_index).data;
+    if (unwrap.operand != call.toRef()) return error.UnsupportedSignature;
+    switch (zir.instructions.items(.tag)[@backingInt(call)]) {
+        .call, .field_call => {},
+        else => return error.UnsupportedSignature,
+    }
+}
+
 /// AstGen wraps cast targets in a comptime block. Never skip effects
 /// before the final type expression.
 pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
@@ -1213,14 +1224,8 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
         .@"try" => {
-            if (body.len < 3) return error.UnsupportedSignature;
-            const call = body[body.len - 3];
-            const unwrap = zir.extraData(Inst.Try, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
-            if (unwrap.operand != call.toRef()) return error.UnsupportedSignature;
-            switch (tags[@backingInt(call)]) {
-                .call, .field_call => try intOperands(zir, body[0 .. body.len - 3]),
-                else => return error.UnsupportedSignature,
-            }
+            try checkTryCall(zir, body, body.len - 2);
+            try intOperands(zir, body[0 .. body.len - 3]);
         },
         .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type, .int_cast => if (body.len != 2) return error.UnsupportedSignature,
         .field_type_ref => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
@@ -1248,19 +1253,25 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             }
         },
         .field_ptr_load, .add, .sub, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
-        .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
-            .int, .int_type, .decl_val, .add, .sub, .mul => {},
-            .block => {
+        .vector_type, .min, .max => for (body[0 .. body.len - 2], 0..) |i, n| switch (tags[@backingInt(i)]) {
+            .int, .int_type, .decl_val, .add, .sub, .mul, .dbg_stmt => {},
+            .block, .@"try" => {
                 if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature;
+                if (tags[@backingInt(i)] == .@"try") try checkTryCall(zir, body, n);
                 const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
                 if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedSignature;
             },
-            .ptr_type, .optional_type, .dbg_stmt => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
+            .ptr_type, .optional_type => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => {},
             .call, .field_call => {
-                if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature;
                 const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index).data;
-                if (bin.rhs != i.toRef()) return error.UnsupportedSignature;
+                if (tags[@backingInt(last)] == .vector_type) {
+                    if (bin.rhs != i.toRef()) return error.UnsupportedSignature;
+                    continue;
+                }
+                // A following try validates both its call and its use by the extremum.
+                if (tags[@backingInt(body[n + 1])] == .@"try") continue;
+                if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedSignature;
             },
             else => return error.UnsupportedSignature,
         },

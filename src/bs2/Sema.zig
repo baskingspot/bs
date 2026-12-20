@@ -28076,7 +28076,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     if (error_flow.isCall(p.tag(root)) or p.tag(root) == .@"try")
                         break :width try s.evaluateDimension(s.caller, root, p.data(root).pl_node.src_node.toAbsolute(s.baseline));
                     if (Extrema.read(p, root)) |op| for (op.refs) |arg| {
-                        if (arg.toIndex()) |call| if (error_flow.isCall(p.tag(call)) and !s.locals.contains(arg))
+                        if (arg.toIndex()) |call| if ((error_flow.isCall(p.tag(call)) or p.tag(call) == .@"try") and !s.locals.contains(arg))
                             break :width try s.evaluateDimension(s.caller, root, op.src_node.toAbsolute(s.baseline));
                     };
                 };
