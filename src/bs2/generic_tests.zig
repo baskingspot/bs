@@ -15751,6 +15751,27 @@ test "factory methods return scalar slice element pointers through error unions"
     try testing.expectError(error.TypeMismatch, s.compile(head ++ "u8" ++ body ++ " [_]u8{0,0};" ++ call ++ " return a[1]; }", "start"));
 }
 
+test "anytype record pointers keep alignment through a second parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const S = extern struct { n: u16 };
+        \\fn read(a: anytype, b: @TypeOf(a)) u16 { return a.n + b.n; }
+        \\fn weak(p: *align(1) const S, q: *const S) u16 { return read(
+    ;
+    const tail =
+        \\); }
+        \\export fn start() u16 {
+        \\    const a = S{ .n = 13 };
+        \\    const b = S{ .n = 29 };
+        \\    return weak(&a, &b);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "p, q" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "p, p) + read(q, q" ++ tail, "start", 84);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "q, p" ++ tail, "start"));
+}
+
 test "generic pointer arguments retain explicit alignment and enum identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

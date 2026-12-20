@@ -2085,7 +2085,7 @@ const Local = union(enum) {
             .inline_array_type => |a| a.attrs orelse return error.TypeMismatch,
             .function_pointer_type => |ptr| ptr.attrs(),
             .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
-            .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false },
+            .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false, .alignment = r.alignment },
             .indirect_type => |ty| if (ty.layer == .optional) return error.TypeMismatch else .{ .is_const = !ty.writable, .is_volatile = false, .allow_zero = false },
             else => return error.TypeMismatch,
         } };
@@ -20101,9 +20101,9 @@ pub const NamedParams = struct {
         };
     }
 
-    pub fn checkCallbackPointer(params: *NamedParams, actual: *const Program.Signature, index: usize, expected: Program.Element, writable: bool) !void {
+    pub fn checkCallbackPointer(params: *NamedParams, actual: *const Program.Signature, index: usize, expected: Program.Element, writable: bool, alignment: ?std.mem.Alignment) !void {
         const got = actual.parameter(index);
-        if (got.alignment != null or (got.passing != .read_only and !(writable and got.passing == .writable))) return error.TypeMismatch;
+        if (got.alignment != alignment or (got.passing != .read_only and !(writable and got.passing == .writable))) return error.TypeMismatch;
         if (got.elem == .incomplete and expected == .record) {
             if (!params.sema.identifiesRecord(got.elem.incomplete orelse return error.TypeMismatch, expected.record)) return error.TypeMismatch;
         } else if (got.elem == .record and expected == .incomplete) {
@@ -59074,7 +59074,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                             if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
                             const ty = try s.symbols.create(Program.Argument.RecordType);
                             ty.* = ptr.ty;
-                            break :blk .{ .value = .{ .tuple_pointer = .{ .file = ty.record.file, .inst = ty.record.inst, .mutable = ptr.passing == .writable, .alignment = null, .specialization = ty } } };
+                            break :blk .{ .value = .{ .tuple_pointer = .{ .file = ty.record.file, .inst = ty.record.inst, .mutable = ptr.passing == .writable, .alignment = ptr.alignment, .specialization = ty } } };
                         },
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
@@ -70542,6 +70542,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
                 .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }),
             } } else .{ .record = .{
                 .ty = r.ty.record,
+                .field_alignment = r.alignment,
                 .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }),
                 .borrow = switch (r.passing) {
                     .read_only => .read_only,
@@ -80364,7 +80365,6 @@ const ArgumentBinding = struct {
                 }
             }
             const address = r.borrow != .none or r.writer == arg;
-            if (address and r.field_alignment != null) return error.UnsupportedSignature;
             if (address and declared_inline) ctx.inline_only.* = true;
             // A borrowed factory has no persistent type symbol. Expand
             // with a by-value snapshot unless the context is empty.
@@ -80377,6 +80377,7 @@ const ArgumentBinding = struct {
             return .{ .inferred_record = .{
                 .ty = try s.recordTypeArgument(r.ty) orelse if (address) return error.UnsupportedSignature else return .fixed,
                 .passing = if (address) .forSingle(r.writable(arg), false) else .value,
+                .alignment = if (address) r.field_alignment else null,
                 .optional = false,
             } };
         }
@@ -81562,6 +81563,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
             if (record_pointer) |ptr| {
                 sig.passing[index] = ptr.passing;
+                sig.alignments[index] = ptr.alignment;
                 sig.setElement(index, .{ .record = ptr.ty.record });
             } else if (named.record_slices[index]) |slice| {
                 inline_only = true;

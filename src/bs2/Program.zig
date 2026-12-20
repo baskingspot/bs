@@ -5500,7 +5500,7 @@ pub const Argument = union(enum) {
     // Only expanded calls need the wide payload. Keep it out of the
     // instance array retained for every specialized runtime function.
     pub const InlineOptional = struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } };
-    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing, optional: bool };
+    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing, optional: bool, alignment: ?std.mem.Alignment = null };
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
@@ -7624,7 +7624,7 @@ pub const Signature = struct {
                     .named => |n| try resolver.fileRecord(n.toRef(), .callback) orelse return error.UnsupportedSignature,
                     .capture, .computed => return error.UnsupportedSignature,
                 };
-                try resolver.checkCallbackPointer(actual, i, child, ptr.writable);
+                try resolver.checkCallbackPointer(actual, i, child, ptr.writable, null);
                 continue;
             }
             if (ty == .slice) {
@@ -7647,7 +7647,7 @@ pub const Signature = struct {
             if (ty == .type_of and sig.instance[ty.type_of] == .inferred_record) {
                 const expected = sig.instance[ty.type_of].inferred_record;
                 if (!expected.passing.isSingle()) return error.UnsupportedSignature;
-                try resolver.checkCallbackPointer(actual, i, .{ .record = expected.ty.record }, expected.passing == .writable);
+                try resolver.checkCallbackPointer(actual, i, .{ .record = expected.ty.record }, expected.passing == .writable, expected.alignment);
                 continue;
             }
             if (sig.boundPointer(ty)) |expected| {
@@ -8366,6 +8366,7 @@ pub const Signature = struct {
             if (arg.inferred_record.optional) sig.optional_pointers.set(index);
             sig.aggregate_info[index] = .{ .record = arg.inferred_record.ty.record };
             sig.passing[index] = arg.inferred_record.passing;
+            sig.alignments[index] = arg.inferred_record.alignment;
             return;
         }
         if (param.ty == .array) {
@@ -8549,6 +8550,7 @@ pub const Signature = struct {
                 if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single.ty);
                 if (source == .inferred_record and sig.passing[i].isSingle() and !param.optional) {
                     sig.passing[index] = sig.passing[i];
+                    sig.alignments[index] = sig.alignments[i];
                     if (source.inferred_record.optional) sig.optional_pointers.set(index);
                     return sig.setElement(index, .{ .record = source.inferred_record.ty.record });
                 }
@@ -8572,6 +8574,7 @@ pub const Signature = struct {
                     const ptr = ty.record_pointer_type;
                     if (ptr.optional) sig.optional_pointers.set(index);
                     sig.passing[index] = ptr.passing;
+                    sig.alignments[index] = ptr.alignment;
                     return sig.setElement(index, .{ .record = ptr.ty.record });
                 }
                 if (ty == .type_arg and ty.type_arg == .vector) {
