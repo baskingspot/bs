@@ -55356,6 +55356,17 @@ const PointerLayout = struct {
             if (mode == .value and ty == .layout_only) if (f.enumeration) |e| {
                 if (e.tag.bits() <= 64) ty = .{ .tag = .{ .file = e.key.file.path, .inst = e.key.index, .ty = e.tag, .name = "" } };
             };
+            // A local initializer needs the same optional descriptor as a
+            // global. Keep opaque elements usable for layout-only callers.
+            if (mode == .value and ty == .layout_only and !f.underaligned) if (f.raw.ty.toIndex()) |idx| {
+                if (p.tag(idx) == .optional_type) {
+                    const owner = if (ns.container == .main_struct_inst) null else ns.container;
+                    ty = globalSlice(.{ .sema = s, .file = file }, owner, f.raw.*) catch |err| switch (err) {
+                        error.OutOfMemory, error.MissingFile => return err,
+                        else => .layout_only,
+                    };
+                }
+            };
             const empty_slice_default = if (f.raw.default_body) |body| try emptySliceDefault(p, ns.container, ty, body) else false;
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
@@ -79450,9 +79461,9 @@ const CallArguments = struct {
                     for (a.records.items) |r| if (r.temporary_slot != null or (r.value_slot == null and r.address_slot == null)) return .frame;
                     return .records;
                 }
-                // A copied pointer can reach a separate local allocation.
+                // A copied pointer or slice can reach a separate local allocation.
                 // Check the whole frame, including stores through the handle.
-                if (arg.ty.?.hasBorrow(.record_address)) return .frame;
+                if (arg.ty.?.hasBorrow(.record_address) or arg.ty.?.hasBorrow(.slice)) return .frame;
             }
             if (!arg.writable and !a.local.table and !a.local.writable_table and !a.local_scalar and
                 proof.required.isSet(source) and arg.ty != null and arg.ty.?.hasBorrow(.context))

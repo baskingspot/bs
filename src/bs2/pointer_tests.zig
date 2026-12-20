@@ -12905,6 +12905,34 @@ test "an expanded loop forwards bytes but cannot publish the writer through a ha
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded writer call lends a slice in options alongside a handle" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Writer = struct { n: u8 };
+        \\const Options = struct { bytes: []const u8 };
+        \\var n: u8 = 7;
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    const h = Handle{ .ctx = &n };
+        \\    var w = Writer{ .n = 1 };
+        \\    var bytes = [_]u8{35};
+        \\    send(h, &w, .{ .bytes = &bytes }) catch return 1;
+        \\    return w.n;
+        \\}
+        \\inline fn send(h: Handle, w: *Writer, opts: Options) error{Empty}!void {
+        \\    if (opts.bytes.len == 0) return error.Empty;
+        \\    write(h, w, opts);
+        \\}
+        \\fn write(h: Handle, w: *Writer, opts: Options) void {
+        \\    const value: *u8 = @ptrCast(h.ctx);
+        \\    w.n = value.* + opts.bytes[0];
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "}", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(opts.bytes.ptr); }", "start"));
+}
+
 test "an expanded reader call lends a copied handle alongside options" {
     const prefix =
         \\const Handle = struct { ctx: *anyopaque };

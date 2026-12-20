@@ -6396,6 +6396,25 @@ test "optional byte pointers cannot escape local slice storage or discard callba
     , "start"));
 }
 
+test "selected optional record slice accepts a null initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { n: u32 };
+        \\const State = struct {
+        \\    items: if (enabled) ?[]Entry else ?noreturn,
+        \\    n: usize,
+        \\    const enabled = true;
+        \\    const init: State = .{ .items = null, .n = 42 };
+        \\};
+        \\export fn start() usize {
+        \\    const state: State = .init;
+        \\    if (state.items != null) return 1;
+        \\    return state.n;
+        \\}
+    , "start", 42);
+}
+
 test "optional record slices snapshot both words across writes and layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();
