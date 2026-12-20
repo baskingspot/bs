@@ -78009,7 +78009,7 @@ fn lendCallResult(s: *Sema, ptr: ir.Ref) !bool {
 fn tupleRecordAllowed(s: *Sema, ty: *const Program.Record, direct: bool) !bool {
     for (ty.fields, 0..) |field, index| switch (field.ty) {
         .scalar, .tag, .optional => {},
-        .single, .many, .optional_many, .descriptor_ptr, .context, .optional_context => if (!direct) return false,
+        .single, .many, .record_many, .optional_many, .descriptor_ptr, .context, .optional_context => if (!direct) return false,
         .record_pointer => |ptr| {
             if (!direct) return false;
             if (ptr.array_len != null and (ptr.array_scalar == null or ptr.writable)) return false;

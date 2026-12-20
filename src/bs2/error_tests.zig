@@ -2059,6 +2059,44 @@ test "an immediate tuple preserves a captured record's terminated byte view" {
     , "start", 'k' + 2);
 }
 
+test "error checks lend a qualified many pointer payload only on unexpected success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { pub const Row = struct { n: u8 }; };
+        \\const View = struct { rows: [*]Ns.Row };
+        \\var seen: u8 = 0;
+        \\fn failPrint(comptime fmt: []const u8, args: anytype) void {
+        \\    if (fmt[0] == 'v') seen = args[1].rows[1].n else seen = @intCast(args[0].len * 10 + args[1].len);
+        \\}
+        \\fn check(expected: anyerror, result: anytype) !void {
+        \\    if (result) |value| {
+        \\        failPrint("value", .{ @errorName(expected), value });
+        \\        return error.TestExpectedError;
+        \\    } else |err| {
+        \\        if (expected != err) {
+        \\            failPrint("error", .{ @errorName(expected), @errorName(err) });
+        \\            return error.TestUnexpectedError;
+        \\        }
+        \\    }
+        \\}
+        \\fn get(items: []Ns.Row, ok: bool) error{Empty}!View {
+        \\    if (!ok) return error.Empty;
+        \\    return .{ .rows = items.ptr };
+        \\}
+        \\export fn start() u8 {
+        \\    var rows: [2]Ns.Row = undefined;
+        \\    rows[1].n = 37;
+        \\    check(error.Empty, get(&rows, false)) catch return 1;
+        \\    if (seen != 0) return 2;
+        \\    if (check(error.No, get(&rows, false))) return 3 else |err| if (err != error.TestUnexpectedError) return 4;
+        \\    if (seen != 25) return 7;
+        \\    if (check(error.Empty, get(&rows, true))) return 5 else |err| if (err != error.TestExpectedError) return 6;
+        \\    return seen;
+        \\}
+    , "start", 37);
+}
+
 test "an immediate tuple lends a captured record with many and optional pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
