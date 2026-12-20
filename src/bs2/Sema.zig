@@ -8063,6 +8063,7 @@ pub fn analyze(s: *Sema, inputs: ?Comptime.Inputs) !ir.Function {
                 continue;
             }
             const local = s.locals.getPtr(param.toRef()) orelse continue;
+            if (args.keep_integers and local.* == .integer and result == .scalar and result.scalar == .integer) continue;
             try s.bindKnown(local, args);
         }
     }
@@ -8344,6 +8345,11 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
 }
 
 fn bindKnown(s: *Sema, local: *Local, words: Comptime.Inputs) !void {
+    if (local.* == .enum_value) {
+        const ref = local.enum_value.ref;
+        local.enum_value.ref = try s.add(.{ .width = s.values.items[ref].width, .kind = .{ .constant = words.word(ref) } });
+        return;
+    }
     if (local.* == .extended_pair) {
         const ty = local.extended_pair.ty;
         const pair = local.extended_pair.bits;

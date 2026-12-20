@@ -5106,6 +5106,46 @@ fn checkLowerings(source: [:0]const u8, expected: usize, branches: u32) !void {
     try testing.expectEqual(branches, evaluation.budget.branches.quota - evaluation.budget.branches.left);
 }
 
+test "integer helpers share lowering without sharing values or branch charges" {
+    const head =
+        \\fn mix(x: u32, comptime n: u5) u32 { return (x << n) | (x >> (32 - @as(u32, n))); }
+        \\fn sum() u32 {
+        \\    var s: u32 = 0;
+        \\    for (0..9000) |i| s +%= mix(@intCast(i), 3);
+        \\    return s;
+        \\}
+        \\export fn start() u32 {
+        \\    @setEvalBranchQuota(
+    ;
+    const tail = "); return comptime sum(); }";
+    const source = head ++ "18001" ++ tail;
+    // Wrapper, sum, first mix, probe, shared mix. No input wraps around.
+    try checkLowerings(source, 5, 18001);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 9000 * 8999 * 4);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "18000" ++ tail, "start"));
+}
+
+test "shared calls still specialize on demanded integers and enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Op = enum { take, invert };
+        \\fn read(p: *const u8, op: Op) u8 {
+        \\    const v = p.*;
+        \\    return switch (op) { .take => v, .invert => v ^ 255 };
+        \\}
+        \\fn add(comptime n: u8) u8 { return n + 1; }
+        \\fn next(x: u8) u8 { return add(x); }
+        \\fn run() u8 {
+        \\    const bytes = [_]u8{ 3, 8, 251 };
+        \\    return next(read(&bytes[0], .take)) + next(read(&bytes[1], .take)) + next(read(&bytes[2], .invert));
+        \\}
+        \\export fn start() u8 { return comptime run(); }
+    , "start", 18);
+}
+
 test "generic return type spends the caller's remaining branches through the base case" {
     const source =
         \\fn Pick(comptime n: usize) type {

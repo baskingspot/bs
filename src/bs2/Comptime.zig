@@ -103,12 +103,14 @@ pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Bindi
 // Borrowed only while lowering the suspended machine's callee. A parameter
 // can name an immutable string without making its virtual address a constant.
 pub const Inputs = struct {
+    const Slots = std.bit_set.Static(ir.max_arguments);
     words: []const u64,
     strings: *const std.AutoHashMapUnmanaged(u64, []const u8),
-    observed: *bool,
+    observed: *Slots,
+    keep_integers: bool = false,
 
     pub fn word(inputs: Inputs, slot: usize) u64 {
-        inputs.observed.* = true;
+        inputs.observed.set(slot);
         return inputs.words[slot];
     }
 
@@ -967,13 +969,18 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                 if (!record and (output != .direct or output.direct != .word or output.direct.word != .scalar or output.direct.word.scalar != .integer)) break :memo;
                 graph.pending = .{ .key = key, .left = ctx.budget.branches.left, .quota = ctx.budget.branches.quota, .log = ctx.log.text.items.len };
             }
-            const words = graph.shared.get(target) orelse call.arguments;
+            const shared = graph.shared.getPtr(target);
+            const words = if (shared) |entry| entry.key(call.arguments) else call.arguments;
             const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = words });
             if (!slot.found_existing) {
                 // The machine reuses its argument staging area on resume.
                 slot.key_ptr.words = try a.dupe(u64, call.arguments);
-                var observed = false;
-                const inputs: Inputs = .{ .words = call.arguments, .strings = &graph.strings, .observed = &observed };
+                var observed: Inputs.Slots = .empty;
+                var inputs: Inputs = .{ .words = call.arguments, .strings = &graph.strings, .observed = &observed };
+                if (shared) |entry| if (entry.probe) {
+                    entry.probe = false;
+                    inputs.keep_integers = try graph.canShare(parent, decl, inputs);
+                };
                 slot.value_ptr.* = graph.lower(parent, decl, .{ .arguments = inputs }) catch |err| {
                     // A known tag or a nested evaluation can fail while
                     // lowering the callee, before its frame exists.
@@ -992,9 +999,11 @@ fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Defin
                     }
                     return err;
                 };
-                // When Sema left every parameter in IR, even a different
-                // address can run this body with fresh interpreter slots.
-                if (!observed and words.len != 0) try graph.shared.put(a, target, slot.key_ptr.words);
+                if (words.len != 0 and (shared == null or observed.count() == 0)) try graph.shared.put(a, target, .{
+                    .words = slot.key_ptr.words,
+                    .observed = observed,
+                    .probe = observed.count() != 0 and Graph.arithmetic(slot.value_ptr.body),
+                });
             }
             const def = slot.value_ptr.*;
             // Keep room for the next suspension's staged arguments. No
@@ -1200,6 +1209,21 @@ const Graph = struct {
         arguments: Inputs,
     };
 
+    // Reuse this lowering only when every word Sema read still matches.
+    // For example a switch can specialize on an enum while the machine
+    // loads through a different pointer on every call.
+    const Shared = struct {
+        words: []const u64,
+        observed: Inputs.Slots,
+        probe: bool,
+
+        fn key(entry: Shared, args: []const u64) []const u64 {
+            var it = entry.observed.iterator(.{});
+            while (it.next()) |i| if (entry.words[i] != args[i]) return args;
+            return entry.words;
+        }
+    };
+
     arena: Allocator,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     outputs: Outputs = .{ .returned = false, .result = .{ .direct = .undefined_value } },
@@ -1209,7 +1233,7 @@ const Graph = struct {
     decls: std.array_hash_map.String(?Files.Decl) = .empty,
     factory_constants: Sema.FactoryConstants = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
-    shared: std.AutoHashMapUnmanaged(ir.Ref, []const u64) = .empty,
+    shared: std.AutoHashMapUnmanaged(ir.Ref, Shared) = .empty,
     pending: ?Memo.Pending = null,
     memo_words: ?[]const RecordOutput.Word = null,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
@@ -1460,6 +1484,35 @@ const Graph = struct {
         const slot = try g.decls.getOrPut(g.arena, decl.symbol);
         if (!slot.found_existing) slot.value_ptr.* = decl;
         return @intCast(slot.index);
+    }
+
+    fn arithmetic(body: ir.Function) bool {
+        if (body.blocks.len != 1 or body.blocks[0].exit != .ret) return false;
+        for (body.values) |v| switch (v.kind) {
+            .parameter, .constant, .binary, .shift, .call, .comptime_branch, .narrow, .widen, .copy => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    // Only probe on the second distinct call. A comptime argument or a
+    // selected arm can require a concrete integer even for a scalar helper.
+    // Keep the probe's observations private and charge all lowering work.
+    fn canShare(g: *Graph, parent: *Sema, owner: Files.Decl, inputs: Inputs) !bool {
+        const ctx = parent.evaluation;
+        try ctx.budget.chargeLowering();
+        var probe = Comptime.init(ctx.gpa, g.arena, g.arena);
+        probe.depth = ctx.depth;
+        probe.active_receivers = ctx.active_receivers;
+        probe.budget = ctx.budget;
+        defer ctx.budget.graph = probe.budget.graph;
+        var sema = Sema.init(g.arena, g.arena, parent.files, owner, &probe);
+        var observed: Inputs.Slots = .empty;
+        const body = sema.analyze(.{ .words = inputs.words, .strings = inputs.strings, .observed = &observed, .keep_integers = true }) catch |err| switch (err) {
+            error.OutOfMemory, error.BudgetExceeded => return err,
+            else => return false,
+        };
+        return observed.count() == 0 and probe.log.text.items.len == 0 and arithmetic(body);
     }
 
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
