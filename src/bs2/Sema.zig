@@ -4264,6 +4264,16 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
         return captured;
     }
     if (local == .comptime_array and local.comptime_array.slots == .numbers) return local;
+    if (local == .comptime_array and local.comptime_array.slots == .tuples and !local.comptime_array.writable) {
+        var copy = local.comptime_array;
+        const rows = &copy.slots.tuples;
+        var remaining: usize = Comptime.max_values;
+        rows.values = try s.arena.dupe(?Local, rows.values);
+        for (rows.values) |*row| {
+            if (row.*) |value| row.* = try s.captureTuple(outer, value, &remaining, 0);
+        }
+        return .{ .comptime_array = copy };
+    }
     if (local == .comptime_array and local.comptime_array.slots == .records) {
         var view = local.comptime_array;
         if (view.slots.records.outer == null) view.slots.records.outer = outer;
@@ -4571,6 +4581,14 @@ fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: 
     for (values) |*field| {
         if (field.* == .tuple or field.* == .anonymous) {
             field.* = try s.captureTuple(outer, field.*, remaining, depth + 1);
+            continue;
+        }
+        if (field.* == .enum_value) {
+            field.enum_value.ref = try s.captureWord(outer.values.items[field.enum_value.ref]);
+            continue;
+        }
+        if (field.* == .sequence and field.sequence.writer == .none and field.sequence.sentinel == null and !field.sequence.array and !field.sequence.array_ptr) {
+            field.* = try s.comptimeBytes(try outer.knownBytes(field.sequence));
             continue;
         }
         if (field.* == .sequence and field.sequence.constString()) {
@@ -26223,11 +26241,14 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
             if (s.pointerLocal(ptr)) |local| if (local == .pointer and local.pointer.ty.isWordPair()) return s.loadPointer(local.pointer);
             if (s.locals.get(ptr)) |local| {
-                if (local == .comptime_array and local.comptime_array.slots == .records and !local.comptime_array.slice) {
-                    var copy = local.comptime_array;
-                    copy.slots.records.values = try s.arena.dupe(?Local, copy.slots.records.values);
-                    return .{ .comptime_array = copy };
-                }
+                if (local == .comptime_array and !local.comptime_array.slice) switch (local.comptime_array.slots) {
+                    inline .records, .tuples => |rows, tag| {
+                        var copy = local.comptime_array;
+                        @field(copy.slots, @tagName(tag)).values = try s.arena.dupe(?Local, rows.values);
+                        return .{ .comptime_array = copy };
+                    },
+                    else => {},
+                };
                 if (local == .comptime_array and local.comptime_array.slots == .numbers and !local.comptime_array.slice) {
                     // Element stores replace immutable numbers. Only the slots need copying.
                     const values = try s.arena.dupe(Number, local.comptime_array.slots.numbers);
@@ -44940,6 +44961,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
+    if (base == .comptime_array and base.comptime_array.slots == .tuples and (op == .elem_ptr_load or op == .elem_ptr_node))
+        return base.comptime_array.read(s, try s.tupleIndex(start_ref, depth, base.comptime_array.len()));
     if (base == .comptime_array and (base.comptime_array.slots == .numbers or base.comptime_array.slots == .records)) {
         var view = base.comptime_array;
         if (op == .elem_ptr_load or (op == .elem_ptr_node and view.slots == .records))
@@ -46120,6 +46143,7 @@ const InlineArray = struct {
         types: []?Type,
         numbers: []Number,
         records: Records,
+        tuples: struct { fields: []const TupleField, values: []?Local },
     },
 
     const Records = struct {
@@ -46168,6 +46192,7 @@ const InlineArray = struct {
     fn read(a: InlineArray, s: *Sema, index: usize) !Local {
         return switch (a.slots) {
             .records => |rows| rows.read(s, index),
+            .tuples => |rows| rows.values[index] orelse error.Uninitialized,
             .numbers => |items| numberLocal(items[index]),
             else => error.UnsupportedExpression,
         };
@@ -46193,8 +46218,7 @@ const InlineArray = struct {
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
-            .records => |items| items.values.len,
-            inline .scalars, .extended => |items| items.values.len,
+            inline .records, .tuples, .scalars, .extended => |items| items.values.len,
             .numbers => |items| items.len,
             .names => |items| items.len,
             .types => |items| items.len,
@@ -46283,6 +46307,18 @@ fn bindComptimeArray(s: *Sema, ref: Inst.Ref, target: Inst.Ref, rhs: Inst.Ref) !
     const ty = (try p.typeOperand(target)).toIndex() orelse return false;
     if (p.tag(ty) != .array_type and p.tag(ty) != .array_type_sentinel) return false;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (rhs == .undef and p.tag(ty) == .array_type) {
+        const array = try p.arrayType(ty.toRef());
+        if (array.elem_type.toIndex()) |i| if (isTupleDecl(p, i)) {
+            const fields = try s.tupleType(array.elem_type) orelse return error.UnsupportedSignature;
+            const len = try query.length(array.len, 0);
+            if (len > Comptime.max_values / @max(1, fields.len)) return error.NoSpaceLeft;
+            const values = try s.arena.alloc(?Local, len);
+            @memset(values, null);
+            try s.locals.put(s.arena, ref, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .tuples = .{ .fields = fields, .values = values } } } });
+            return true;
+        };
+    }
     const spec = try query.arraySpec(ty.toRef());
     var cell: ComptimeArray = .{ .runtime_depth = s.runtime_depth, .spec = spec, .contents = .{ .types = null } };
     if (spec.elem == .type_value) {
@@ -47184,6 +47220,18 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
     const p = &s.file.program;
     const dest = aggregate.Stores.destination(&p.zir, inst);
     if (try s.fixedTarget(dest)) |target| return s.checkFixed(target.record, target.field, inst.toRef(), stores, 0);
+    if (p.tag(inst) == .validate_ptr_array_init) if (try s.inlineElement(dest)) |elem| {
+        if (!elem.array.writable or elem.array.slots != .tuples) return error.TypeMismatch;
+        if (s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
+        const rows = elem.array.slots.tuples;
+        const ptrs = aggregate.Stores.components(&p.zir, inst);
+        const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
+        for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
+        const value = try s.typedTuple(rows.fields, .{ .positional = .{ .owner = inst, .items = operands } }, null, 0);
+        for (value.tuple.values) |field| _ = try s.tupleConstant(field) orelse return error.RuntimeArgument;
+        rows.values[elem.index] = value;
+        return;
+    };
     if (p.tag(inst) == .validate_ptr_array_init) if (s.locals.get(dest)) |local| if (local == .tuple_storage or local == .optional_tuple_slot) {
         const t = if (local == .tuple_storage) local.tuple_storage else local.optional_tuple_slot.payload;
         const ptrs = aggregate.Stores.components(&p.zir, inst);
@@ -53451,6 +53499,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (!elem.array.writable) return error.TypeMismatch;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
+                .tuples => return error.UnsupportedExpression,
                 .records => |rows| try rows.write(s, elem.index, try s.infer(store.rhs, 0, null)),
                 .extended => |items| items.values[elem.index] = try s.comptimeFloatBits(items.ty, store.rhs),
                 .scalars => |items| {
@@ -66136,7 +66185,8 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
                 field.* = .{ .ty = .{ .tuple_error_set = local.error_set } };
                 continue;
             }
-            if (local == .enum_type and local.enum_type.tag == Program.zero_bit) {
+            if (local == .enum_type) {
+                _ = try local.enum_type.runtimeTag();
                 if (item.default != .none) return error.UnsupportedSignature;
                 field.* = .{ .ty = .{ .tuple_enum = local.enum_type } };
                 continue;
@@ -66256,7 +66306,7 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
         const pair = if (value == .wide) value.wide else value.extended_pair.bits;
         return .{ .bits = s.knownWide(pair) orelse return null };
     }
-    _, const ref = try s.localWord(value);
+    const ref = if (value == .enum_value) value.enum_value.ref else (try s.localWord(value))[1];
     const kind = s.values.items[ref].kind;
     return if (kind == .constant) .{ .bits = kind.constant } else null;
 }
@@ -72467,6 +72517,11 @@ const ArgumentBinding = struct {
             return named.inlineLocal(index, value);
         }
         if (param.is_comptime and value != .tuple) {
+            if (declared_inline and value == .comptime_array and value.comptime_array.slots == .tuples) {
+                value.comptime_array.writable = false;
+                ctx.inline_only.* = true;
+                return named.inlineLocal(index, value);
+            }
             if (value.arrayValue() and value.sequence.elem == .record) {
                 const seq = value.sequence;
                 if (seq.writer != .none or !try seq.knownArrayStores(s)) return error.RuntimeArgument;

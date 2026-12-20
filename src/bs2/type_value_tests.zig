@@ -8515,3 +8515,31 @@ test "qualified union annotations check the producer's declaration" {
     files[0].bytes = head ++ "Other" ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
+
+test "comptime tuple arrays store reflected names and nominal enum values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Pair = enum(u8) { small = 3, large = 37 };
+        \\export fn start() u8 { return read(Pair); }
+        \\inline fn score(comptime rows: anytype) u8 {
+        \\    comptime {
+        \\        return @backingInt(rows[1][1]) + @as(u8, @intCast(rows[0][0].len));
+        \\    }
+        \\}
+        \\fn read(T: type) u8 {
+        \\    const info = @typeInfo(T).@"enum";
+        \\    comptime var rows: [info.field_names.len]struct { []const u8, T } = undefined;
+    ;
+    const tail =
+        \\    return score(rows);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\    inline for (info.field_names, info.field_values, 0..) |name, value, i| {
+        \\        rows[i] = .{ name, @fromBackingInt(@intCast(value)) };
+        \\    }
+    ++ tail, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "rows[0] = .{ \"small\", .small };" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "rows[1] = .{ \"large\", 37 };" ++ tail, "start"));
+}
