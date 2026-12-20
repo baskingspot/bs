@@ -43011,14 +43011,14 @@ fn memoryElementName(s: *Sema, op: MemoryOp) ![]const u8 {
 fn memoryTypeName(s: *Sema, op: MemoryOp) ![]const u8 {
     const elem = try s.memoryElementName(op);
     const arena = s.evaluation.scratch;
-    if (op.kind == .array_value) return arena.print("[{d}]{s}", .{ op.len orelse return error.TypeMismatch, elem });
-    const prefix: []const u8 = switch (op.kind) {
+    if (op.facts.kind == .array_value) return arena.print("[{d}]{s}", .{ op.facts.len orelse return error.TypeMismatch, elem });
+    const prefix: []const u8 = switch (op.facts.kind) {
         .single => "*",
         .many => "[*]",
         .c => "[*c]",
         else => unreachable,
     };
-    return arena.print("{s}{s}{s}", .{ prefix, if (op.writable) "" else "const ", elem });
+    return arena.print("{s}{s}{s}", .{ prefix, if (op.facts.writable) "" else "const ", elem });
 }
 
 fn checkMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
@@ -43057,7 +43057,7 @@ fn checkMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         },
         .length => {
             s.report(s.file, call, .{ .lowering = "non-matching copy lengths" });
-            for (args, [_]u64{ dest.len.?, src.?.len.? }) |arg, len| try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(arg), try arena.print("length {d} here", .{len}));
+            for (args, [_]u64{ dest.facts.len.?, src.?.facts.len.? }) |arg, len| try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(arg), try arena.print("length {d} here", .{len}));
         },
         .alias => {
             s.report(s.file, call, .{ .lowering = "'@memcpy' arguments alias" });

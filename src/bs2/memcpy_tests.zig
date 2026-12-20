@@ -4,55 +4,8 @@ const gpa = testing.allocator;
 
 const memory = @import("memory");
 
-const MemoryOp = @import("MemoryOp.zig");
-const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
-
-test "memcpy static overlap agrees with the intersection of occupied elements" {
-    const elem: Program.Element = .{ .scalar = try .fromRef(.u16_type) };
-    for (0..7) |n| for (0..7) |a| for (0..7) |b| {
-        const dst: MemoryOp = .{ .kind = .array, .writable = true, .elem = elem, .len = n, .base = @fromBackingInt(1), .start = a };
-        var src = dst;
-        src.start = b;
-        src.writable = false;
-        var occupied: [12]bool = @splat(false);
-        @memset(occupied[a..][0..n], true);
-        const overlap = std.mem.findScalar(bool, occupied[b..][0..n], true) != null;
-        try testing.expectEqual(if (overlap) MemoryOp.Issue.alias else null, dst.check(.memcpy, src));
-        try testing.expectEqual(null, dst.check(.memmove, src));
-        src.base = @fromBackingInt(2);
-        try testing.expectEqual(null, dst.check(.memcpy, src));
-        src.base = null;
-        try testing.expectEqual(null, dst.check(.memcpy, src));
-    };
-}
-
-test "memory checks distinguish absent and dynamic lengths and reject widening copies" {
-    const bytes: MemoryOp = .{ .kind = .many, .elem = .{ .scalar = try .fromRef(.u8_type) }, .writable = true };
-    var view = bytes;
-    view.kind = .slice;
-    try testing.expectEqual(MemoryOp.Issue.no_length, bytes.check(.memset, null));
-    try testing.expectEqual(null, view.check(.memset, null));
-    try testing.expectEqual(MemoryOp.Issue.no_length, bytes.check(.memcpy, bytes));
-    try testing.expectEqual(null, view.check(.memmove, bytes));
-    try testing.expectEqual(null, bytes.check(.memcpy, view));
-    view.len = 2;
-    var other = view;
-    other.len = 3;
-    try testing.expectEqual(MemoryOp.Issue.length, view.check(.memmove, other));
-    other.elem = .{ .scalar = try .fromRef(.u16_type) };
-    try testing.expectEqual(MemoryOp.Issue.element, other.check(.memcpy, view));
-    try testing.expectEqual(MemoryOp.Issue.element, view.check(.memmove, other));
-    other.len = view.len;
-    try testing.expectEqual(MemoryOp.Issue.element, other.check(.memmove, view));
-    other.elem = .{ .scalar = try .fromRef(.i8_type) };
-    try testing.expectEqual(MemoryOp.Issue.element, view.check(.memcpy, other));
-    other.kind = .single;
-    try testing.expectEqual(MemoryOp.Issue.invalid_src, view.check(.memcpy, other));
-    view.writable = false;
-    try testing.expectEqual(MemoryOp.Issue.immutable, view.check(.memset, null));
-}
 
 test "memcpy rejects a shared global element but permits adjacent ranges" {
     var s = Session.init(gpa);

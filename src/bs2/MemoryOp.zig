@@ -1,5 +1,4 @@
-//! Check memory operations without loading either operand. In particular, a
-//! many pointer's backing allocation is a bound, not a transfer length.
+//! Read transfer facts and diagnostic types without loading either operand.
 
 const std = @import("std");
 
@@ -7,51 +6,31 @@ const frontend = @import("frontend");
 const Node = frontend.Ast.Node.Index;
 const Inst = frontend.Zir.Inst;
 const subscript = @import("subscript");
+const Transfer = @import("types").Transfer;
 
 const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
 
 const Self = @This();
-kind: enum { single, array_value, array, slice, many, c },
+facts: Transfer,
 elem: Program.Element,
-writable: bool,
-len: ?u64 = null,
-// Only allocations whose addresses Zig knows at comptime have an identity.
-base: ?Node = null,
-start: u64 = 0,
 
-pub const Issue = enum { invalid_dest, invalid_src, immutable, no_length, element, length, alias };
-
-fn indexable(op: Self) bool {
-    return op.kind != .single and op.kind != .array_value;
+fn elements(to: Program.Element, from: Program.Element) Transfer.Elements {
+    if (to.same(from)) return if (to == .scalar and to.scalar.zeroBit()) .zero_bit else .same;
+    if (to == .scalar and from == .scalar and to.scalar == .integer and from.scalar == .integer)
+        return .{ .integers = .{ .to = to.scalar.integer, .from = from.scalar.integer } };
+    return .distinct;
 }
 
-fn unbounded(op: Self) bool {
-    return op.kind == .many or op.kind == .c;
-}
-
-pub fn check(dest: Self, tag: Inst.Tag, source: ?Self) ?Issue {
-    if (!dest.indexable()) return .invalid_dest;
-    if (tag != .memset) if (source) |src| {
-        if (!src.indexable()) return .invalid_src;
+pub fn check(dest: Self, tag: Inst.Tag, source: ?Self) ?Transfer.Issue {
+    const op: Transfer.Op = switch (tag) {
+        .memset => .memset,
+        .memcpy => .memcpy,
+        .memmove => .memmove,
+        else => unreachable,
     };
-    if (!dest.writable) return .immutable;
-    if (tag == .memset) return if (dest.unbounded()) .no_length else null;
-    const src = source orelse return null;
-    if (dest.unbounded() and src.unbounded()) return .no_length;
-    if (!dest.elem.same(src.elem)) {
-        // Distinct integer names (e.g. usize and u64) may share a representation.
-        if (dest.elem != .scalar or src.elem != .scalar or dest.elem.scalar != .integer or src.elem.scalar != .integer) return .element;
-        const to = dest.elem.scalar.integer;
-        const from = src.elem.scalar.integer;
-        if (to.bits() != from.bits() or to.signedness() != from.signedness()) return .element;
-    }
-    if (dest.len != null and src.len != null and dest.len != src.len) return .length;
-    if (tag != .memcpy or dest.base == null or dest.base != src.base) return null;
-    if (dest.elem == .scalar and dest.elem.scalar.zeroBit()) return null;
-    const len = dest.len orelse src.len orelse return null;
-    const distance = @max(dest.start, src.start) - @min(dest.start, src.start);
-    return if (distance < len) .alias else null;
+    const src = source orelse return dest.facts.check(op, null, .same);
+    return dest.facts.check(op, src.facts, elements(dest.elem, src.elem));
 }
 
 fn element(p: *const Program, ref: Inst.Ref) ?Program.Element {
@@ -65,14 +44,22 @@ fn count(p: *const Program, ref: Inst.Ref) ?u64 {
 
 fn array(p: *const Program, ty: Inst.Ref, writable: bool, base: ?Node) ?Self {
     const a = p.arrayType(ty) catch return null;
-    return .{ .kind = .array, .elem = element(p, a.elem_type) orelse return null, .writable = writable, .len = count(p, a.len), .base = base };
+    return .{
+        .elem = element(p, a.elem_type) orelse return null,
+        .facts = .{
+            .kind = .array,
+            .writable = writable,
+            .len = count(p, a.len),
+            .base = if (base) |node| @backingInt(node) else null,
+        },
+    };
 }
 
 fn declared(p: *const Program, ref: Inst.Ref) ?Self {
     const ty = p.typeOperand(ref) catch return null;
     if (array(p, ty, false, null)) |a| {
         var value = a;
-        value.kind = .array_value;
+        value.facts.kind = .array_value;
         return value;
     }
     const ptr = (pointer.decode(&p.zir, ty) catch blk: {
@@ -85,9 +72,11 @@ fn declared(p: *const Program, ref: Inst.Ref) ?Self {
     const writable = mode.writableAddress() or mode.isMutableSlice();
     if (mode.isSingle()) if (array(p, ptr.elem, writable, null)) |a| return a;
     return .{
-        .kind = if (mode.isSingle()) .single else if (mode.isC()) .c else if (mode.isMany()) .many else .slice,
         .elem = element(p, ptr.elem) orelse return null,
-        .writable = writable,
+        .facts = .{
+            .kind = if (mode.isSingle()) .single else if (mode.isC()) .c else if (mode.isMany()) .many else .slice,
+            .writable = writable,
+        },
     };
 }
 
@@ -123,8 +112,8 @@ pub fn read(p: *const Program, ref: Inst.Ref, baseline: Node, in_comptime: bool,
             const addr = field.lhs.toIndex() orelse return null;
             if (p.tag(addr) != .ref) return null;
             const slice = read(p, p.data(addr).un_tok.operand, baseline, in_comptime, depth + 1) orelse return null;
-            if (slice.kind != .slice) return null;
-            return .{ .kind = .many, .elem = slice.elem, .writable = slice.writable };
+            if (slice.facts.kind != .slice) return null;
+            return .{ .elem = slice.elem, .facts = .{ .kind = .many, .writable = slice.facts.writable } };
         },
         .slice_start, .slice_end => {
             const op = subscript.read(&p.zir, i).?;
@@ -134,13 +123,13 @@ pub fn read(p: *const Program, ref: Inst.Ref, baseline: Node, in_comptime: bool,
                 else => unreachable,
             };
             var a = read(p, base, baseline, in_comptime, depth + 1) orelse return null;
-            if (a.kind != .array) return null;
+            if (a.facts.kind != .array) return null;
             const lo = count(p, start) orelse return null;
-            const limit = a.len orelse return null;
+            const limit = a.facts.len orelse return null;
             const hi = if (end == .none) limit else count(p, end) orelse return null;
             if (lo > hi or hi > limit) return null;
-            a.start += lo;
-            a.len = hi - lo;
+            a.facts.start += lo;
+            a.facts.len = hi - lo;
             return a;
         },
         else => return null,

@@ -6,9 +6,11 @@ const testing = std.testing;
 const builtin = @import("builtin");
 
 pub const Extrema = @import("Extrema.zig");
+pub const Transfer = @import("Transfer.zig");
 
 test {
     _ = Extrema;
+    _ = Transfer;
 }
 
 pub fn declaredAlignment(n: Int.Literal) !std.mem.Alignment {
