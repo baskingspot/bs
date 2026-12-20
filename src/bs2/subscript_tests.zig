@@ -10,6 +10,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "slice members distinguish values, calls and type namespaces" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() void { const x: []const u8 = \"abc\";\n";
+    inline for (.{
+        .{ "_ = x.other;", 7, "no member named 'other' in '[]const u8'" },
+        .{ "_ = &x.bad;", 8, "no member named 'bad' in '[]const u8'" },
+        .{ "_ = @field(x, \"missing\");", 15, "no member named 'missing' in '[]const u8'" },
+        .{ "x.search(1);", 2, "no field or member function named 'search' in '[]const u8'" },
+        .{ "x.len();", 2, "no field or member function named 'len' in '[]const u8'" },
+        .{ "_ = @TypeOf(x).ptr;", 15, "type '[]const u8' has no members" },
+        .{ "_ = x; _ = ([]i32).len;", 19, "type '[]i32' has no members" },
+        .{ "_ = x; _ = ([]bool).flag;", 20, "type '[]bool' has no members" },
+        .{ "_ = x; var y: []i32 = undefined; y.bad = 1;", 36, "no member named 'bad' in '[]i32'" },
+    }) |case| {
+        _ = try s.request("obj.zig", null);
+        try testing.expectError(error.MissingMember, s.supply(head ++ case[0] ++ " }"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqual(case[1], d.location.column);
+        if (comptime std.mem.startsWith(u8, case[2], "type ")) {
+            try testing.expectEqualStrings("slice values have 'len' and 'ptr' members", d.notes[0].message);
+            try testing.expectEqual(d.location, d.notes[0].location);
+        } else try testing.expectEqual(0, d.notes.len);
+    }
+    try tests.checkSource(&s, "export fn start() u8 { const x: []const u8 = \"abc\"; return x.ptr[x.len - 1]; }", "start", 'c');
+}
+
 test "array initializer diagnostics distinguish the type and the opening brace" {
     var s = Session.init(gpa);
     defer s.deinit();

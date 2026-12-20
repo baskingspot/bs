@@ -22622,7 +22622,10 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(s, i, name) orelse return error.UnsupportedUnionType;
                     return slot.field(s, name, i.toRef());
                 }
-                if (obj != .record) return error.TypeMismatch;
+                if (obj != .record) {
+                    try s.checkSliceMember(i, obj, p.zir.nullTerminatedString(field.field_name_start));
+                    return error.TypeMismatch;
+                }
                 const ty = obj.record.ty;
                 const index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start));
                 var member = ty.fields[index];
@@ -45342,7 +45345,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         const index = try TupleStorage.member(obj, name);
         return .{ .base = base, .ptr = t.ptr, .offset = t.offsets[index], .record = null, .ty = .{ .scalar = try t.writable(index) } };
     }
-    if (obj != .record) return error.TypeMismatch;
+    if (obj != .record) {
+        try s.checkSliceMember(i, obj, name);
+        return error.TypeMismatch;
+    }
     const r = obj.record;
     const index = try r.ty.fieldIndex(name);
     const f = r.ty.fields[index];
@@ -62810,6 +62816,10 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             return result;
         };
         const member = p.zir.nullTerminatedString(call.data.field_name_start);
+        if (referenceBase(p, call.data.obj_ptr) == .empty_tuple) {
+            try s.missingMethod(i, member, "@TypeOf(.{})");
+            return error.MissingMember;
+        }
         if (call_context.field_owner) |owner| if (call.data.obj_ptr.toIndex()) |addr| if (p.tag(addr) == .ref) {
             if (try p.capturedRecord(owner.inst, p.data(addr).un_tok.operand, null)) |record| {
                 scope = .{ .local = try s.localOrdinal(record.inst) };
@@ -63021,7 +63031,10 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, buf);
             }
-            if (obj != .record) return error.UnsupportedExpression;
+            if (obj != .record) {
+                try s.checkSliceMember(i, obj, member);
+                return error.UnsupportedExpression;
+            }
             for (obj.record.ty.fields) |f| {
                 if (f.ty != .callback or !std.mem.eql(u8, f.name, member)) continue;
                 const value = try s.recordField(obj.record, f, call.data.obj_ptr, i.toRef());
@@ -63092,6 +63105,7 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 target = .decl(member);
             }
         } else {
+            try s.checkSliceNamespace(i, call.data.obj_ptr);
             target = try names.readLexical(&p.zir, call.data.obj_ptr, member, &fields);
             if (try s.nestedMethod(target, i)) |nested| {
                 scope = nested;
@@ -63228,6 +63242,14 @@ fn resolveCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.ExpectedFunction, error.NameTooDeep => |failure| {
             // A file receiver's initializer may have diagnosed its own call.
             if (s.diagnostic != null) return failure;
+            if (failure == error.UnknownFunction and p.tag(i) == .field_call and receiver != null and target.start == .decl) {
+                if (s.recordOwner(receiver.?.ty)) |owner| {
+                    const container = s.containerName(owner.file, owner.index) catch |e| return if (e == error.OutOfMemory) e else failure;
+                    try s.missingMethod(i, target.start.decl, container);
+                    if (s.diagnostic != null) try s.structNote(owner);
+                    return failure;
+                }
+            }
             if (failure == error.UnknownFunction and scope == .file_namespace and namespace_receiver != null and namespace_receiver.? == .incomplete_pointer) {
                 if (try s.pointerCallback(scope.file_namespace, namespace_receiver.?.incomplete_pointer.ptr, target.start.decl)) |fp| {
                     const result = try s.indirectCall(fp, i, args, depth, call_context);
@@ -69097,6 +69119,88 @@ fn capturedSlicePointer(scope: Program.Enclosing, decl: Program.Decl) !?Local {
     return .{ .record_many = capture.record_slice };
 }
 
+fn missingMethod(s: *Sema, i: Inst.Index, name: []const u8, container: []const u8) !void {
+    const node = s.memberNode(i) orelse return;
+    s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = try s.evaluation.scratch.print("no field or member function named '{s}' in '{s}'", .{ name, container }) });
+}
+
+fn checkSliceNamespace(s: *Sema, i: Inst.Index, lhs: Inst.Ref) !void {
+    const p = &s.file.program;
+    const base = referenceBase(p, lhs);
+    const index = base.toIndex() orelse return;
+    // Inspect the binding, not the value: @TypeOf may refer to undefined
+    // storage, and probing arbitrary calls here could trigger analysis.
+    if (p.tag(index) == .typeof_builtin) {
+        const operand = try p.result(p.blockBody(index));
+        const inst = operand.toIndex() orelse return;
+        const local = s.locals.get(if (p.tag(inst) == .load) p.data(inst).un_node.operand else operand) orelse return;
+        return s.missingSliceNamespace(i, try s.sliceValueName(local) orelse return);
+    }
+    const ref = if (p.tag(index) == .decl_ref) blk: {
+        const binding = s.caller.lookup(try p.declName(base)) catch return;
+        if (binding != .file) return;
+        const decl = p.decls.values()[binding.file];
+        if (decl.kind != .@"const" or decl.type_body != null) return;
+        break :blk p.result(decl.value_body orelse return) catch return;
+    } else base;
+    const ptr = (pointer.decode(&p.zir, ref) catch return) orelse return;
+    if (!ptr.passing.isSlice()) return;
+    const child = s.typeSpelling(p.typeValue(ptr.elem)) catch |err| return if (err == error.OutOfMemory) err else {};
+    const container = try s.sliceName(ptr.passing, if (ptr.passing.terminated()) "[:0]" else "[]", child);
+    return s.missingSliceNamespace(i, container);
+}
+
+fn missingSliceNamespace(s: *Sema, i: Inst.Index, container: []const u8) !void {
+    const node = s.memberNode(i) orelse return;
+    const span = s.file.program.tree.nodeToSpan(node);
+    s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("type '{s}' has no members", .{container}) });
+    try s.addNote(&s.diagnostic.?, s.file, span, "slice values have 'len' and 'ptr' members");
+    return error.MissingMember;
+}
+
+fn sliceName(s: *Sema, passing: pointer.Passing, prefix: []const u8, child: []const u8) ![]const u8 {
+    return s.arena.print("{s}{s}{s}{s}", .{ prefix, if (passing.allowZero()) "allowzero " else "", if (passing.isMutableSlice()) "" else "const ", child });
+}
+
+fn sliceValueName(s: *Sema, obj: Local) !?[]const u8 {
+    const slice: Program.Result.Slice = switch (obj) {
+        .sequence => |seq| if (!seq.array and !seq.array_ptr) try seq.sliceType(s) else return null,
+        .cursor => |c| if (!c.optional and c.passing.isSlice()) c.sequenceType() else return null,
+        .descriptor => |d| if (!d.child.optional) .{
+            .elem = d.child.element(),
+            .passing = .forSlice(!d.child.writable, d.child.sentinel != null),
+            .sentinel_bits = d.child.sentinel,
+        } else return null,
+        else => return null,
+    };
+    if (slice.elem != .scalar or slice.alignment != null) return null;
+    const prefix = if (slice.sentinel()) |bits| blk: {
+        if (slice.elem.scalar != .integer) return null;
+        break :blk try s.arena.print("[:{d}]", .{decode(slice.elem.scalar.integer, bits)});
+    } else "[]";
+    const child = try s.typeSpelling(try scalarTypeValue(slice.elem.scalar));
+    return try s.sliceName(slice.passing, prefix, child);
+}
+
+fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void {
+    if (obj == .type_value and obj.type_value == .pointer and obj.type_value.pointer.size == .slice)
+        return s.missingSliceNamespace(i, try s.typeSpelling(obj.type_value));
+    const p = &s.file.program;
+    if (p.tag(i) != .field_call and (std.mem.eql(u8, name, "len") or std.mem.eql(u8, name, "ptr"))) return;
+    const container = try s.sliceValueName(obj) orelse return;
+    if (p.tag(i) == .field_call) {
+        try s.missingMethod(i, name, container);
+        return error.MissingMember;
+    }
+    const node = s.memberNode(i) orelse return;
+    var buf: [2]Ast.Node.Index = undefined;
+    const span = if (p.tree.nodeTag(node) == .field_access)
+        p.tree.tokenToSpan(p.tree.nodeData(node).node_and_token[1])
+    else if (p.tree.builtinCallParams(&buf, node)) |args| p.tree.nodeToSpan(args[1]) else return;
+    s.report(s.file, span, .{ .lowering = try s.evaluation.scratch.print("no member named '{s}' in '{s}'", .{ name, container }) });
+    return error.MissingMember;
+}
+
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -69327,6 +69431,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (try s.enumTarget(field.lhs)) |ty| return s.enumField(i, ty, name);
     const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse {
         const base = referenceBase(p, field.lhs);
+        try s.checkSliceNamespace(i, field.lhs);
         const empty = if (base.toIndex()) |idx| p.tag(idx) == .typeof_builtin and (p.result(p.blockBody(idx)) catch .none) == .empty_tuple else base == .empty_tuple_type;
         if (!empty) return s.rootLocal(i);
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -69555,7 +69660,10 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
     return switch (obj) {
         .record => |r| s.recordMember(r, name, lhs, i.toRef()),
         .record_reader => |r| s.recordMember(r.record, name, lhs, i.toRef()),
-        else => error.UnsupportedExpression,
+        else => {
+            try s.checkSliceMember(i, obj, name);
+            return error.UnsupportedExpression;
+        },
     };
 }
 
@@ -69660,7 +69768,7 @@ fn activeMember(s: *Sema, slot: UnionSlot, name: []const u8, site: ?Inst.Index) 
     if (slot.storage.tag_offset) |pos| {
         const tag = try s.checkActive(slot.ptr, pos, index, slot.ty.tag);
         // Only the interpreter knows which write reached this read.
-        if (s.evaluation.depth != 0 and s.query_depth == 0 and site != null) if (s.unionAccessNode(site.?)) |node| {
+        if (s.evaluation.depth != 0 and s.query_depth == 0 and site != null) if (s.memberNode(site.?)) |node| {
             try s.failures.append(s.arena, .{
                 .block = s.blocks.items.len - 1,
                 .diagnostic = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .comptime_error),
@@ -69703,7 +69811,7 @@ fn unionRecord(s: *Sema, file: *const Files.File, parent: Inst.Index, inst: Inst
     return record;
 }
 
-fn unionAccessNode(s: *Sema, i: Inst.Index) ?Ast.Node.Index {
+fn memberNode(s: *Sema, i: Inst.Index) ?Ast.Node.Index {
     const p = &s.file.program;
     const node = expression_site.instruction(p.zir, s.baseline, i.toRef()) orelse return null;
     var buf: [1]Ast.Node.Index = undefined;
@@ -69713,7 +69821,7 @@ fn unionAccessNode(s: *Sema, i: Inst.Index) ?Ast.Node.Index {
 fn unionAccessError(s: *Sema, i: Inst.Index, obj: Local, name: []const u8, err: anyerror) anyerror {
     if (s.diagnostic != null) return err;
     const ty = UnionType.of(obj) orelse return err;
-    const node = s.unionAccessNode(i) orelse return err;
+    const node = s.memberNode(i) orelse return err;
     const tree = s.file.program.tree;
     if (err == error.MissingMember and !ty.fields.contains(name) and tree.nodeTag(node) == .field_access) {
         try ty.missing(s, tree.tokenToSpan(tree.nodeData(node).node_and_token[1]), name);
