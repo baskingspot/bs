@@ -20058,6 +20058,12 @@ const NamedParams = struct {
         const owner = namespace.containerIndex(&p.zir, def.ref) orelse return null;
         switch (p.data(owner).extended.opcode) {
             .struct_decl, .opaque_decl, .union_decl => {},
+            .enum_decl => {
+                try s.visit(reached.items);
+                const e = try s.fileEnum(def.file, owner, def.prefix);
+                _ = try e.runtimeTag();
+                return .{ .enumeration = e };
+            },
             else => return error.UnsupportedSignature,
         }
         try s.visit(reached.items);
@@ -21594,10 +21600,11 @@ const NamedParams = struct {
         if (value == .record) return if (optional) .{ .optional_record = value.record } else .{ .record = value.record };
         if (value == .array and !optional) return .{ .array = .fixed(value.array) };
         if (value == .vector_array and wrapper == .plain) return .{ .array = .{ .elem = value.vector_array.element(), .len = value.vector_array.len } };
-        if (value == .packed_type and (wrapper == .plain or wrapper == .fallible) and value.packed_type.carrier.bits() <= 64) {
+        if (value == .packed_type and (wrapper == .plain or wrapper == .fallible or optional) and value.packed_type.carrier.bits() <= 64) {
             const ty = value.packed_type;
             params.packed_result = .{ .record = ty };
             if (wrapper == .fallible) return params.falliblePackedResult(null);
+            if (optional) return .{ .scalar = .{ .optional = .{ .integer = ty.carrier } } };
             return .{ .scalar = .{ .integer = ty.carrier } };
         }
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
@@ -27917,8 +27924,16 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     .alignment = ty.fieldPointer(obj.record.field_alignment, member),
                 } };
                 if (try s.nominalCell(obj.record, member, field.lhs)) |cell| {
+                    if (cell.packed_type) |record| return .{ .packed_ptr = .{
+                        .carrier = record.carrier,
+                        .slot = .{ .ty = .{ .record = record }, .offset = 0 },
+                        .ptr = cell.ptr.ptr,
+                        .writable = cell.ptr.writable,
+                        .alignment = cell.ptr.field_alignment,
+                        .borrowed = !cell.ptr.local_storage,
+                    } };
                     return .{ .enum_slot = .{
-                        .ty = cell.enumeration orelse return error.TypeMismatch,
+                        .ty = cell.enumeration.?,
                         .ptr = cell.ptr.ptr,
                         .writable = cell.ptr.writable,
                         .alignment = cell.ptr.field_alignment,
@@ -49117,6 +49132,9 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
             // A mutable pointer binding needs a load before the projection.
             // Preserve the field's enum identity through that load.
             if (address == null and s.sliceField(ref) == null) address = try s.infer(ref, depth + 1, null);
+        } else if (p.tag(i) == .elem_ptr_node or error_flow.isCall(p.tag(i))) {
+            address = try s.infer(ref, depth + 1, null);
+            if (address.?.isC()) return .{ .ptr = try s.cSingle(address.?.slice_ptr, false) };
         }
     };
     if (address) |local| switch (local) {
@@ -52115,7 +52133,7 @@ const PointerLayout = struct {
             try s.visit(reached.items);
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
             const elem: Program.Element = switch (p.data(index).extended.opcode) {
-                .enum_decl => if (use == .slice) try s.enumSliceElement(file, scope, member, index) else return null,
+                .enum_decl => if (use != .copy) try s.enumSliceElement(file, scope, member, index) else return null,
                 .union_decl => try params.unionElementType(member.file, index),
                 .struct_decl => blk: {
                     const child = member.container(s.files, index);
@@ -66008,7 +66026,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         if (result == .scalar and result.scalar == .optional) {
             // Check nominal identity before using the carrier's optional ABI.
             const payload = result.scalar.optional;
-            const value: Local = switch (try s.infer(ref, depth + 1, null)) {
+            const value: Local = if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .bitcast)
+                .typed(payload.scalar(), try s.packedRecordOperand(ty.record, ref))
+            else switch (try s.infer(ref, depth + 1, null)) {
                 .optional_packed => |v| if (ty.same(.{ .record = v.ty })) .{ .optional = .{ .ty = payload, .ref = v.ref, .status = v.status } } else return error.TypeMismatch,
                 .packed_value => |v| if (ty.same(.{ .record = v.ty })) .typed(payload.scalar(), v.ref) else return error.TypeMismatch,
                 .null_value => .null_value,
@@ -72830,6 +72850,15 @@ const CallResult = union(enum) {
     layout_factory: *const Program.Factory,
     function: *const Program.Argument.Callback,
 
+    fn packedResult(s: *Sema, ty: PackedParam, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
+        if (result.scalar != .optional) return .{ .inline_packed = ty.local(ref) };
+        return .{ .inline_packed = .{ .optional_packed = .{
+            .ty = ty.record,
+            .ref = ref,
+            .status = if (result.wideOptional()) try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr.?, .offset = 0 } } }) else null,
+        } } };
+    }
+
     fn enumResult(s: *Sema, ty: *const Enum, result: Program.Result, ref: ir.Ref, ptr: ?ir.Ref) !CallResult {
         const value: EnumValue = .{ .ty = ty, .ref = ref };
         if (result.wideOptional()) return .{ .inline_optional = .{ .indirect_optional_enum = .{
@@ -77102,14 +77131,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (codes.open) expanded.emitted.argument_codes = codes else try s.finishInferredCall(&expanded.emitted, codes);
         };
         if (pending.runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
-        if (named.packed_result) |ty| if (!sig.result.fallible()) {
-            if (sig.result.scalar == .optional) return .{ .inline_packed = .{ .optional_packed = .{
-                .ty = ty.record,
-                .ref = expanded.emitted.value,
-                .status = if (sig.result.wideOptional()) try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = expanded.emitted.result_ptr.?, .offset = 0 } } }) else null,
-            } } };
-            return .{ .inline_packed = ty.local(expanded.emitted.value) };
-        };
+        if (named.packed_result) |ty| if (!sig.result.fallible())
+            return CallResult.packedResult(s, ty, sig.result, expanded.emitted.value, expanded.emitted.result_ptr);
         // Only a declared inline function shares its caller's frame. A
         // forwarded result slot can outlive that frame, unlike a fresh one.
         if (expanded.emitted.borrows_local) {
@@ -80808,7 +80831,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         else => return error.UnsupportedSignature,
     };
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
-    if (named.packed_result) |ty| if (!sig.result.fallible()) return .{ .inline_packed = ty.local(value) };
+    if (named.packed_result) |ty| if (!sig.result.fallible()) {
+        const captured = try CallResult.packedResult(s, ty, sig.result, value, output.result_ptr);
+        return captured;
+    };
     if (named.result) |ty| if (!sig.result.fallible()) {
         const captured = try CallResult.enumResult(s, ty, sig.result, value, output.result_ptr);
         return captured;

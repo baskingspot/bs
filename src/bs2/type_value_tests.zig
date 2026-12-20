@@ -9702,6 +9702,68 @@ test "sibling extern layout honors field alignment through imports" {
     }, "start", 42);
 }
 
+test "qualified enum pointer result keeps the addressed slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Node = struct {
+        \\    const Parent = enum(u8) { none = 255, _ };
+        \\    fn parent(i: usize) *Node.Parent { return &table.slots[i]; }
+        \\};
+        \\const Table = struct { slots: [2]Node.Parent };
+        \\var table: Table = .{ .slots = undefined };
+        \\export fn start() u8 {
+        \\    const slot = Node.parent(1);
+        \\    @atomicStore(Node.Parent, Node.parent(1), @fromBackingInt(42), .monotonic);
+        \\    return @backingInt(@atomicLoad(Node.Parent, slot, .monotonic));
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "optional qualified packed result preserves the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Ipc = struct {
+        \\    const Index = packed struct(u32) { slot: u8, generation: u24 };
+        \\};
+        \\fn get(n: u32) ?Ipc.Index {
+        \\    return if (n != 0) @bitCast(n) else null;
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(0) != null) return 1;
+        \\    const i = get(0x12342a) orelse return 2;
+        \\    return i.slot;
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "atomic packed array element keeps its declared type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Cell = packed struct(u32) { low: u8, high: u24 };
+        \\const Table = struct { cells: [2]Cell, last: Cell };
+        \\var table: Table = .{ .cells = undefined, .last = undefined };
+        \\fn swap(i: usize) u8 {
+        \\    @atomicStore(Cell, &table.cells[i], .{ .low = 37, .high = 1 }, .monotonic);
+        \\    const old = @atomicRmw(Cell, &table.cells[i], .And, .{ .low = 15, .high = 0 }, .release);
+        \\    const last = &table.last;
+        \\    @atomicStore(Cell, last, old, .monotonic);
+        \\    return @atomicLoad(Cell, last, .monotonic).low + @atomicLoad(Cell, &table.cells[i], .monotonic).low;
+        \\}
+        \\export fn start() u8 {
+        \\    return swap(1);
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "nested enum method returns a pointer to its enclosing record" {
     var s = Session.init(gpa);
     defer s.deinit();

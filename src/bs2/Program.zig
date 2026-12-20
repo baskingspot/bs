@@ -10399,7 +10399,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     };
                     if ((named or qualified) and @TypeOf(resolver) != @TypeOf(null)) {
                         const elem = try resolver.nestedSelfPointer(ptr.elem) orelse try resolver.pointerIdentity(ptr.elem);
-                        if (elem == .incomplete) return .{ .single = .init(elem, ptr.passing) };
+                        if (elem == .incomplete or elem == .enumeration) return .{ .single = .init(elem, ptr.passing) };
                     }
                     const child = try p.optionalChild(ptr.elem, resolver);
                     if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };
