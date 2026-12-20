@@ -200,6 +200,7 @@ const Sequence = struct {
     // Keep runtime storage local. Only an immutable array value can use
     // its initializer to supply bytes to a nested comptime evaluation.
     initializer: ?Inst.Index = null,
+    constant_splat: bool = false,
     sentinel: ?u64 = null,
     // Coercion can erase a sentinel type without removing the backing element.
     has_endpoint: bool = false,
@@ -388,6 +389,7 @@ const Pointer = struct {
 const ScalarPointer = struct {
     ptr: ir.Ref,
     ty: Program.Scalar,
+    constant_storage: bool = false,
     remaining: u32 = 0,
     writable: bool = true,
     alignment: ?std.mem.Alignment = null,
@@ -1448,6 +1450,7 @@ const TupleStorage = struct {
 };
 
 const Local = union(enum) {
+    invalid_load: []const u8,
     descriptor_symbol: []const u8,
     record_array_address: Program.Argument.RecordSlice,
     record_slice: Program.Argument.RecordSlice,
@@ -9640,6 +9643,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (mutable and value.arrayValue() and value.sequence.elem == .address and !value.sequence.local_storage) value = try s.arrayCopy(value.sequence);
                     if (mutable and value == .sequence and value.sequence.elem != .type_value)
                         value.sequence.writer = ref;
+                    if (!mutable and value == .sequence) if (operand.toIndex()) |op| {
+                        if (p.tag(op) == .splat) value.sequence.constant_splat = s.staticInteger(p.splatOperand(p.storeOperands(op).rhs)) != null;
+                    };
                     try s.bindConst(ref, value);
                     if (aligned) |a| try s.alignAggregate(s.locals.getPtr(ref).?, a);
                     store = null;
@@ -32205,6 +32211,7 @@ fn derefBase(s: *Sema, site: Inst.Index, depth: u32) anyerror!?Local {
         }
     }
     const local = try s.localAt(ref, depth) orelse return null;
+    if (local == .invalid_load) return s.typeDiagnostic(node, "{s}", .{local.invalid_load}, &.{});
     if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
     if (local == .sequence and !local.sequence.array and try local.sequence.knownExtent(s)) return arrayAddress(local.sequence);
     if (local.isC() and (local.slice_ptr.elem == .record or local.slice_ptr.elem == .row)) {
@@ -34751,7 +34758,13 @@ fn bindAlignedScalar(s: *Sema, ref: Inst.Ref, a: AlignedLocal, v: Variable) !voi
         .writable = !a.is_const,
         .field_alignment = a.alignment,
         .local_storage = true,
-    } } else .{ .scalar_ptr = .{ .ty = v.ty, .ptr = ptr, .writable = !a.is_const, .alignment = a.alignment } };
+    } } else .{ .scalar_ptr = .{
+        .ty = v.ty,
+        .ptr = ptr,
+        .writable = !a.is_const,
+        .alignment = a.alignment,
+        .constant_storage = a.is_const and v.ref != null and s.values.items[v.ref.?].kind == .constant,
+    } };
     try s.locals.put(s.arena, ref, value);
 }
 
@@ -36041,7 +36054,54 @@ const PointerCast = struct {
         };
     }
 
+    // A cast can form a pointer beyond the readable bytes. Only a load
+    // observes the layout and bounds, and its source location is distinct.
+    fn constantView(cast: PointerCast, s: *Sema, source: Local, one: @FieldType(Program.TypeValue, "single_pointer")) !?Local {
+        if (one.optional or one.is_volatile or one.writable) return null;
+        const slice = one.child == .pointer and one.child.pointer.size == .slice;
+        if (!slice and (one.child != .scalar or one.child.scalar != .integer)) return null;
+        const elem, const alignment = switch (source) {
+            .sequence => |seq| if (seq.array_ptr and seq.elem.same(.byte) and seq.writer == .none) .{ seq.elem, seq.alignment } else return null,
+            .scalar_ptr => |ptr| if (ptr.constant_storage and ptr.ty == .float) .{ Program.Element{ .scalar = ptr.ty }, ptr.alignment } else return null,
+            else => return null,
+        };
+        const target = backend.target(s.files.abi, s.files.cpu);
+        const layout = if (slice) Layout.slice(&target) else one.child.scalar.layout();
+        const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
+        if (!cast.flags.align_cast and required > alignmentBytes(elem, alignment)) return null;
+        const containing = if (source == .sequence) blk: {
+            const seq = source.sequence;
+            const addr = try ir.baseAddress(s.values.items, seq.ptr) orelse return null;
+            const storage = s.values.items[addr.base].kind;
+            if (storage != .data and storage != .alloc) return null;
+            // Use the declaration, not the subarray length or a string
+            // literal's implicit trailing zero, to bound the read.
+            for (s.locals.values()) |local| {
+                if (local != .sequence) continue;
+                const array = local.sequence;
+                if (!array.array or array.ptr != addr.base or !array.elem.same(elem)) continue;
+                if (storage == .alloc and s.evaluation.depth == 0 and !array.constant_splat) return null;
+                if (slice) return .{ .invalid_load = try s.arena.print("comptime dereference requires '{s}' to have a well-defined layout", .{try s.typeSpelling(.{ .pointer = one.child.pointer })}) };
+                const len = try array.fixedLen(s);
+                const size = try Program.Array.storageCount(len, array.sentinel);
+                if (layout.size <= size -| addr.offset) {
+                    if (s.evaluation.depth == 0) return null;
+                    // The interpreter loads the ABI width and discards padding.
+                    return .{ .pointer = .{ .ptr = seq.ptr, .ty = one.child.scalar.integer, .field_alignment = one.alignment, .writable = false, .local_storage = seq.local_storage } };
+                }
+                const ty = try s.conversionType(elem, .{ .kind = .array, .len = len, .sentinel = array.sentinel, .writable = false });
+                break :blk try ty.child(s.arena);
+            } else return null;
+        } else blk: {
+            if (slice or layout.size <= elem.layout().size) return null;
+            break :blk try s.elementSpelling(elem);
+        };
+        const to = try s.conversionType(.{ .scalar = one.child.scalar }, .{ .kind = .single, .alignment = one.alignment, .writable = false, .allow_zero = one.allow_zero });
+        return .{ .invalid_load = try s.arena.print("dereference of '{s}' exceeds bounds of containing decl of type '{s}'", .{ try to.name(s.arena), containing }) };
+    }
+
     fn singleView(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
+        if (target == .single_pointer) if (try cast.constantView(s, source, target.single_pointer)) |view| return view;
         // A byte view includes the physical sentinel, unlike iteration.
         if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .enum_slot or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;

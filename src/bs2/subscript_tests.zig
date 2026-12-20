@@ -7951,6 +7951,31 @@ test "slice parameters cannot regain write access after a read-only borrow" {
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { var a = [_]i8{7}; set(&a); return 0; }", "main"));
 }
 
+test "comptime pointer views check the backing bytes at the load" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u32 {
+        \\    comptime {
+        \\        const a: [6]u8 = "xyABCD".*;
+        \\        const p: *const u24 = @ptrCast(@alignCast(a[
+    ;
+    const load = "..])); const n = p";
+    const suffix =
+        \\.*;
+        \\        if (n != 0x434241) @compileError("wrong bytes");
+        \\    }
+        \\    const f: f32 align(8) = 1.5;
+        \\    const bits: *const u32 = @ptrCast(&f);
+        \\    return bits.*;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "3" ++ load ++ suffix, "start"));
+    try testing.expectEqualStrings("dereference of '*const u24' exceeds bounds of containing decl of type '[6]u8'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(prefix.len + 1 + load.len, s.diagnostic.?.span.main);
+    try tests.checkSource(&s, prefix ++ "2" ++ load ++ suffix, "start", 0x3fc00000);
+}
+
 test "comptime sentinel checks use the last write and distinguish the bound from the load" {
     var s = Session.init(gpa);
     defer s.deinit();
