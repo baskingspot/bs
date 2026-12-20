@@ -326,6 +326,26 @@ test "bitCast reads nine bytes into signed and unsigned word pairs" {
     , "start", 42);
 }
 
+test "bitCast returns integer array lanes in little endian order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn join(lo: u32, hi: u32)
+    ;
+    const tail =
+        \\ {
+        \\    const pair = [2]u32{ lo, hi };
+        \\    return @bitCast(pair);
+        \\}
+        \\export fn start() u8 {
+        \\    const word = join(0x12345678, 0x9abcdef0);
+        \\    return if (word == 0x9abcdef012345678) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " u64" ++ tail, "start", 42);
+    try testing.expectError(error.InvalidBitCast, s.begin(head ++ " u65" ++ tail, "start"));
+}
+
 test "bitCast packs array fields across words and preserves a partial top word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

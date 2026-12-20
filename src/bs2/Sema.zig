@@ -20098,12 +20098,15 @@ fn bitCastInput(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     return s.infer(ref, depth, null);
 }
 
-fn byteArray(s: *const Sema, value: Local, bits: u64) !Sequence {
+fn contiguousIntegerArray(s: *const Sema, value: Local, bits: u64) !Sequence {
     if (value != .sequence or !value.sequence.array) return error.UnsupportedExpression;
     const seq = value.sequence;
-    if (seq.elem != .scalar or seq.elem.scalar != .integer or seq.elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
+    if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
+    // A direct load preserves little-endian lane order only without padding.
+    const stride = seq.elem.scalar.integer.bits();
+    if (stride == 0 or stride != seq.elem.scalar.layout().size * 8) return error.UnsupportedExpression;
     const logical = s.knownInt(.typed(usize_type, seq.len)) orelse return error.UnsupportedExpression;
-    if ((logical + @intFromBool(seq.sentinel != null)) * 8 != bits) return error.InvalidBitCast;
+    if ((logical + @intFromBool(seq.sentinel != null)) * stride != bits) return error.InvalidBitCast;
     return seq;
 }
 
@@ -20124,7 +20127,7 @@ fn wideBits(s: *Sema, input: Local, to: Int) !Local {
         },
     };
     if (input == .sequence) {
-        const seq = try s.byteArray(input, to.bits());
+        const seq = try s.contiguousIntegerArray(input, to.bits());
         // End the second load at the array boundary. Shifting away the
         // overlap also extends the high word from the logical sign bit.
         const lo = try s.wordAt(seq.ptr, 0);
@@ -20177,7 +20180,7 @@ fn integerBits(s: *Sema, input: Local, to: Int) !Operand {
         return .typed(to, input.bool_vector);
     }
     if (input == .sequence) {
-        const seq = try s.byteArray(input, to.bits());
+        const seq = try s.contiguousIntegerArray(input, to.bits());
         if (to.bits() == 0) return .typed(to, try s.coerce(.{ .literal = 0 }, to));
         const width = Program.storageWidth(to);
         if (to.bits() == @backingInt(width)) return (try s.loadScalar(seq.ptr, .{ .integer = to })).integer;
@@ -29689,7 +29692,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                 }
                 const lane = try vectorScalar(v);
                 if (input.arrayValue() and input.sequence.elem.same(.{ .scalar = .{ .integer = byte } }) and v.lane.child().is(.u8_type) and (v.len == 8 or v.len == 16)) {
-                    const seq = try s.byteArray(input, @intCast(v.len * 8));
+                    const seq = try s.contiguousIntegerArray(input, @intCast(v.len * 8));
                     return s.snapshotVector(seq.ptr, try maskWidth(v.len));
                 }
                 return s.castLanes(input, lane, v.len);
