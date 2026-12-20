@@ -5564,6 +5564,39 @@ test "a qualified callback table keeps its declaration and follows target edits"
     try tests.checkSource(&s, head ++ "Table = .{ .get = first };", "start", 37);
 }
 
+test "reassign a record pointer to an indexed global array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { _: void align(32) = {}, counts: [2]usize = @splat(1) };
+        \\const Table = struct { entries: [3]Entry, tag: u8 };
+        \\var table: Table = .{ .entries = @splat(.{}), .tag = 9 };
+        \\fn first() *Entry { return &table.entries[0]; }
+        \\fn add(p: *Entry, n: usize) usize { p.counts[1] += n; return p.counts[1]; }
+    ;
+    const source = head ++
+        \\fn pick(i: u32) u8 {
+        \\    var p = first();
+        \\    _ = add(p, 7);
+        \\    p = &table.entries[i];
+        \\    return @intCast(add(first(), 0) + add(p, 24) + table.tag);
+        \\}
+        \\export fn start() u8 {
+    ;
+    try tests.checkSource(&s, source ++ "return pick(2); }", "start", 42);
+    try tests.checkSource(&s, source ++ "return pick(3); }", "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\const Other = struct { _: void align(32) = {}, counts: [2]usize = @splat(1) };
+        \\const More = struct { entries: [3]Other };
+        \\var more: More = .{ .entries = @splat(.{}) };
+        \\export fn start() u8 { var p = first(); p = &more.entries[1]; return @intCast(add(p, 0)); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\const fixed: Table = .{ .entries = @splat(.{}), .tag = 1 };
+        \\export fn start() u8 { var p = first(); p = &fixed.entries[1]; return @intCast(add(p, 0)); }
+    , "start"));
+}
+
 test "an undefined record array tracks imported element alignment and stride across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

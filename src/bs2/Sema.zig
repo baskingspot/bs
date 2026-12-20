@@ -35571,7 +35571,9 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     }
     const address = try FieldAddress.fromLocal(value);
     if (value == .pointer and value.pointer.allow_zero and !cursor.passing.allowZero()) return error.TypeMismatch;
-    if (!address.matches(cursor.elem) or (cursor.passing.writableSingle() and !address.writable) or (address.is_volatile and !cursor.passing.isVolatile())) return error.TypeMismatch;
+    if (address.elem == .record and cursor.elem == .incomplete) {
+        try s.checkPointee(address, cursor.elem, cursor.passing.writableSingle());
+    } else if (!address.matches(cursor.elem) or (cursor.passing.writableSingle() and !address.writable) or (address.is_volatile and !cursor.passing.isVolatile())) return error.TypeMismatch;
     if (cursor.union_type == null and address.elem != .incomplete) try checkAlignment(address.elem, address.alignment, cursor.field_alignment);
     try s.storeCursorAddress(cursor, address.ptr, address.local or address.borrows_local);
 }

@@ -465,8 +465,12 @@ pub fn recordSplat(arena: Allocator, scratch: Allocator, p: *const Program, reco
     const fields = try scratch.alloc(aggregate.InitField, record.fields.len);
     const init = try p.recordFields(.{ .record = record }, operand, fields, owner);
     try writeRecord(scratch, p, p, row, record, init, null);
-    for (1..len) |i| @memcpy(bytes[i * stride ..][0..stride], row);
+    repeatFirst(bytes, stride, len);
     return .{ .elem = .{ .record = record }, .storage = .{ .evaluated = bytes }, .sentinel = null, .owner = owner };
+}
+
+fn repeatFirst(bytes: []u8, stride: usize, len: usize) void {
+    for (1..len) |i| @memcpy(bytes[i * stride ..][0..stride], bytes[0..stride]);
 }
 
 // A length-only read still checks the initializer, without allocating its storage.
@@ -1129,7 +1133,7 @@ fn writeVectorSplat(p: *const Program, bytes: []u8, v: Program.Vector, ref: Ref)
     const splat = ref.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(splat) != .splat) return error.UnsupportedExpression;
     try write(p, bytes, lane, p.splatOperand(p.storeOperands(splat).rhs));
-    for (1..v.len) |i| @memcpy(bytes[i * stride ..][0..stride], bytes[0..stride]);
+    repeatFirst(bytes, stride, v.len);
 }
 
 // A literal can supply operands from the caller while omitted fields still
@@ -1203,6 +1207,16 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             continue;
         };
         if (optionalSlice(field.ty) and body.len == 1 and try defaults.result(body) == .null_value) continue;
+        if (field.ty == .array) {
+            const a = field.ty.array;
+            if (a.elem != .scalar or a.sentinel != null or a.len == 0) return error.UnsupportedSignature;
+            const operand = defaults.literalSplat(body, try defaults.result(body)) orelse return error.UnsupportedSignature;
+            const stride = a.elem.layout().size;
+            const bytes = row[field.offset..];
+            try write(defaults, bytes, a.elem.scalar, operand);
+            repeatFirst(bytes, stride, a.len);
+            continue;
+        }
         if (field.ty != .scalar) return error.UnsupportedSignature;
         try writeField(global, defaults, row[field.offset..], field, try defaults.scalarBody(body), record);
     }
@@ -1210,7 +1224,22 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         const field = try record.initField(init, j);
         if (field.ty == .tag) continue;
         if (field.default_body == null) missing -= 1;
-        if (field.ty.globalVariant()) {
+        if (field.ty == .array_storage and item.operand != .undef) {
+            const writer = global orelse return error.UnsupportedSignature;
+            const sema = writer.sema orelse return error.UnsupportedSignature;
+            const i = item.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .splat) return error.UnsupportedSignature;
+            const array = try sema.comptimeArrayField(record, try record.fieldIndex(field.name));
+            const child = array.elem.record;
+            const stride = child.layout.size;
+            if (array.len == 0 or stride == 0) return error.UnsupportedSignature;
+            const bytes = row[field.offset..][0..field.ty.array_storage.layout.size];
+            const start = writer.addresses.items.len;
+            try writer.nested(scratch, bytes[0..stride], child, p.splatOperand(p.storeOperands(i).rhs), null, field.offset);
+            // Copying the bytes alone would drop relocations in later elements.
+            if (writer.addresses.items.len != start) return error.UnsupportedSignature;
+            repeatFirst(bytes, stride, array.len);
+        } else if (field.ty.globalVariant()) {
             try writeVariant(p, row, field, item.operand, null);
         } else if (field.ty == .optional) {
             try writeOptional(p, row[field.offset..], field.ty.optional, try p.globalOperand(item.operand));
