@@ -5,6 +5,24 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local record captures a tagged union with an optional self pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn follow(p: anytype) u32 {
+        \\    return if (p.next == p) 42 else 1;
+        \\}
+        \\export fn start() u32 {
+        \\    const U = union(enum) { const Self = @This(); n: u32, next: ?*Self };
+        \\    const R = struct { u: U };
+        \\    var r = R{ .u = U{ .next = null } };
+        \\    if (r.u.next != null) return 2;
+        \\    r.u.next = &r.u;
+        \\    return follow(r.u.next.?);
+        \\}
+    , "start", 42);
+}
+
 test "reflected local fields keep nested captures and factory identity" {
     var s = Session.init(gpa);
     defer s.deinit();

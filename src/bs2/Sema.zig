@@ -1142,10 +1142,19 @@ const UnionType = struct {
     fn optionalRecord(ty: *const UnionType, s: *Sema, field: Inst.Ref) !?Program.Result.OptionalSingle {
         const p = &ty.file.program;
         const i = field.toIndex() orelse return null;
-        if ((ty.kind != .ordinary and ty.kind != .@"extern") or p.tag(i) != .optional_type) return null;
+        if (p.tag(i) != .optional_type) return null;
         const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
         if (ptr.passing != .writable and ptr.passing != .read_only) return null;
         if (ptr.elem.toIndex() == null) return null;
+        if (ty.kind == .tagged) {
+            if (ty.reified() or namespace.captures(&p.zir, ty.owner).len != 0) return null;
+            if (!names.isThis(&p.zir, ptr.elem)) {
+                if (p.tag(ptr.elem.toIndex().?) != .decl_val) return null;
+                const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(ty.owner), try p.declName(ptr.elem)) orelse return null;
+                if (!try p.isThisAlias(member)) return null;
+            }
+            return .{ .child = .{ .incomplete = ty.identity() }, .passing = ptr.passing, .nested = false };
+        }
         var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
         const elem = try params.scopedPointerIdentity(ptr.elem, .{ .owner = ty.owner, .scope = .file });
         if (elem != .incomplete) return error.UnsupportedUnionType;
@@ -22083,7 +22092,18 @@ pub const NamedParams = struct {
         const u = try s.localUnionDecl(child);
         if (u.fields.count() > 256 or (decl.kind != .tagged_enum and decl.kind != .auto)) return error.UnsupportedSignature;
         var has_slice = false;
-        if (!u.tag_only) for (u.fields.values()) |ty| if (ty != .void_type) {
+        var has_pointer = false;
+        const variants = try s.symbols.alloc(Program.Record.Tagged.Variant, u.fields.count());
+        for (variants, u.fields.keys(), u.fields.values()) |*v, key, ty| {
+            v.* = .{ .name = key, .ty = ty };
+            if (u.tag_only or ty == .void_type) continue;
+            if (u.kind == .tagged) if (try u.optionalRecord(s, ty)) |opt| {
+                const payload = try s.symbols.create(Program.Record.FieldType);
+                payload.* = .{ .optional_single = opt };
+                v.resolved = payload;
+                has_pointer = true;
+                continue;
+            };
             if (try u.slicePayload(ty) != null) {
                 has_slice = true;
                 continue;
@@ -22095,10 +22115,8 @@ pub const NamedParams = struct {
             }
             const value = p.typeValue(ty);
             if (value != .layout_int or !value.layout_int.isWordPair()) _ = try unionScalar(p, ty);
-        };
+        }
         const storage = try s.unionStorage(u);
-        const variants = try s.symbols.alloc(Program.Record.Tagged.Variant, u.fields.count());
-        for (variants, u.fields.keys(), u.fields.values()) |*v, key, ty| v.* = .{ .name = key, .ty = ty };
         const tagged = try s.symbols.create(Program.Record.Tagged);
         tagged.* = .{
             .captured = true,
@@ -22106,8 +22124,8 @@ pub const NamedParams = struct {
             .inst = child,
             .name = name,
             .variants = variants,
-            .has_slice = has_slice,
-            .has_pointer = false,
+            .has_slice = has_slice or has_pointer,
+            .has_pointer = has_pointer,
             .has_record_pointer = false,
             .read_only_bytes = false,
             .relocatable = false,
@@ -25227,6 +25245,25 @@ fn unionScope(s: *const Sema, u: *const UnionType) ?Inst.Index {
         };
         if (cur.file != u.file) continue;
         for (cur.namespaces.items) |ns| if (ns.captures.len == 0 and namespace.declaringName(&u.file.program.zir, ns.decls, u.owner) != null) return ns.owner;
+    }
+    return null;
+}
+
+// Unwrapping a self pointer retains the declaration, not the union slot.
+// Only a capture-free declaration identifies one layout across inline calls.
+fn forwardedUnionPointer(s: *Sema, identity: *const Inst.Data, ptr: ir.Ref, local: bool) !?*const UnionSlot {
+    var scope: ?*const Sema = s;
+    while (scope) |current| : (scope = current.inline_parent) {
+        var entries = current.resolved_unions.valueIterator();
+        while (entries.next()) |item| {
+            const u = item.*;
+            if (u.identity() != identity or u.kind != .tagged or u.reified()) continue;
+            if (namespace.captures(&u.file.program.zir, u.owner).len != 0) return null;
+            const slot = try s.arena.create(UnionSlot);
+            slot.* = try s.unionSlot(u, ptr);
+            slot.borrows_local = local;
+            return slot;
+        }
     }
     return null;
 }
@@ -48891,6 +48928,13 @@ fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, name: []const u8, auto: bool)
 }
 
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    if (member.ty == .tagged and member.ty.tagged.captured and member.ty.tagged.has_pointer and std.mem.eql(u8, member.ty.tagged.file, s.file.path)) {
+        const u = try s.localUnionDecl(member.ty.tagged.inst);
+        var slot = try s.taggedSlot(u, taggedField(record, member).tagged_field);
+        slot.writable = record.writable(base);
+        slot.alignment = record.ty.fieldPointer(record.field_alignment, member);
+        return slot.parent(s);
+    }
     if (member.ty == .tag) return .{ .enum_slot = .{
         .ty = try s.fieldEnum(record.ty, member.ty),
         .ptr = try s.fieldPtr(record.ptr, member.offset),
@@ -58285,7 +58329,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
                 return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + tagged.payloadOffset(), .record = target.record, .ty = .layout_only, .optional_callback = sig };
             };
             const payload = try tagged.payload(index);
-            if (payload != .scalar) return error.UnsupportedUnionType;
+            if (payload != .scalar and payload != .optional_single) return error.UnsupportedUnionType;
             if (tagged.tag_offset) |pos| _ = try s.checkActive(target.ptr, target.offset + pos, index, null);
             target.offset += tagged.payloadOffset();
             target.ty = payload;
@@ -82750,11 +82794,14 @@ const ArgumentBinding = struct {
                 one.alignment = ptr.alignment;
                 return .{ .inferred_single = .{ .ty = one } };
             }
-            if (ptr.union_slot == null and !ptr.optional and ptr.captured == null and ptr.alignment == null) {
+            if (ptr.union_slot == null and !ptr.optional and ptr.captured == null and ptr.alignment == null) record: {
                 if (s.inline_parent) |parent| if (parent.forwardedRecord(.{ .incomplete = ptr.identity })) |r| {
                     return .{ .inferred_record = .{ .ty = r, .passing = .forSingle(ptr.writable, false), .optional = false } };
                 };
-                const ns = s.incomplete_types.get(ptr.identity.?) orelse return error.UnsupportedSignature;
+                const ns = s.incomplete_types.get(ptr.identity.?) orelse {
+                    ptr.union_slot = try s.forwardedUnionPointer(ptr.identity.?, ptr.ptr, ptr.local);
+                    break :record;
+                };
                 const file = s.files.by_path.values()[ns.file];
                 if (namespace.structIndex(&file.program.zir, ns.container.toRef()) == null) return error.UnsupportedSignature;
                 var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -90941,6 +90988,7 @@ fn variantElement(s: *Sema, file: *const Files.File, owner: Inst.Index, elem: In
 
 fn variantPointer(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !?struct { ty: Program.Result.OptionalSingle, optional: bool, array_len: ?u32 = null } {
     const v = tagged.variants[index];
+    if (v.resolved) |payload| if (payload.* == .optional_single) return .{ .ty = payload.optional_single, .optional = true };
     if (!tagged.has_pointer or v.layout_only == null) return null;
     const file = s.files.by_path.get(tagged.file).?;
     const ptr = try variantPointerType(&file.program, v.ty) orelse return null;
