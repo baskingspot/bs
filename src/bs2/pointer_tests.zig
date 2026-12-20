@@ -10,6 +10,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "specialized function takes a pointer to a fixed array of records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct {
+        \\    id: u32,
+        \\    code: u8,
+        \\    fn read(items: *const [16]Entry, index: usize, comptime last: bool) u32 {
+        \\        if (last) return items[items.len - 1].id;
+        \\        return items[index].code;
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var items: [16]Entry = undefined;
+        \\    items[3] = .{ .id = 9, .code = 5 };
+        \\    items[15] = .{ .id = 37, .code = 1 };
+        \\    return Entry.read(&items, 3, false) + Entry.read(&items, 3, true);
+        \\}
+    , "start", 42);
+}
+
 test "a reflected aligned pointer field is writable even when its pointee is const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

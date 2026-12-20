@@ -8359,12 +8359,28 @@ pub const Signature = struct {
         return resolvedDimension(instance, p, array.params, array.len, 0, resolver);
     }
 
+    fn recordArrayPointer(sig: *Signature, index: usize, record: *const Record, count: u64, mode: generic.Array.Mode, resolver: anytype) !void {
+        assert(mode != .value);
+        if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+        const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
+        _ = try record.layout.array(count);
+        const shape = try resolver.sema.symbols.create(NestedArray);
+        shape.* = .{ .elem = .{ .record = record }, .len = len };
+        sig.nested_arrays.set(index);
+        sig.aggregate_info[index] = .{ .nested_array = shape };
+        sig.passing[index] = if (mode == .read_only) .const_array else .mutable_array;
+    }
+
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
         const count = try arrayDimension(sig.instance, p, array, resolver);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         if (array.mode != .value and array.elem == .bool_type) return sig.arrayParameter(index, .{ .elem = .boolean, .len = len }, array.mode);
         if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (p.namedSignatureType(i)) {
             const ty = try resolver.signatureType(array.elem);
+            if (array.mode != .value and (ty == .record or ty == .file_record)) {
+                const record = if (ty == .record) ty.record else try resolver.fileRecord(array.elem, .value) orelse return error.UnsupportedSignature;
+                return sig.recordArrayPointer(index, record, len, array.mode, resolver);
+            }
             if (ty == .integer) return sig.arrayParameter(index, try .initMode(ty.integer, len, array.mode), array.mode);
             if (ty == .array) {
                 const shape: NestedArray = .{ .len = len, .elem = .{ .row = .{ .leaf = ty.array, .rows = null } } };
@@ -12044,13 +12060,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             if (@TypeOf(resolver) != @TypeOf(null) and param_body.len >= 2) if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 2], child, &.{})) |array| {
                 if (array.mode == .value) return error.UnsupportedSignature;
                 if (try p.resultRecord(array.elem, resolver, context)) |record| {
-                    if (record.hasBorrow(.any)) return error.UnsupportedSignature;
-                    const payload = try p.arrayPayload(array, record, resolver);
-                    const shape = try resolver.sema.symbols.create(Signature.NestedArray);
-                    shape.* = .{ .elem = payload.elem, .len = payload.len };
-                    sig.nested_arrays.set(index);
-                    sig.aggregate_info[index] = .{ .nested_array = shape };
-                    sig.passing[index] = if (array.mode == .read_only) .const_array else .mutable_array;
+                    const count = try Signature.arrayDimension(&.{}, p, array, resolver);
+                    try sig.recordArrayPointer(index, record, count, array.mode, resolver);
                 } else try sig.fixedArrayParameter(index, p, array, resolver);
                 sig.optional_pointers.set(index);
                 if (ty.data.name == .empty) sig.discarded.set(index);
