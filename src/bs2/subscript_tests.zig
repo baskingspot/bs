@@ -902,6 +902,31 @@ test "referenced inferred array literals snapshot runtime elements in slice fiel
     }, "start", 42);
 }
 
+test "qualified factory methods resolve slice elements in their specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const rows = @import("rows.zig");
+        \\export fn start() u16 {
+        \\    var data = [_]u16{ 7, 300 };
+        \\    rows.Large.add(&data);
+        \\    return rows.Large.read(&data, 1);
+        \\}
+        },
+        .{ .path = "rows.zig", .bytes =
+        \\pub const Large = if (@bitSizeOf(usize) >= 64) Grid(2) else Grid(1);
+        \\fn Grid(comptime width: usize) type {
+        \\    return struct {
+        \\        const Word = @Int(.unsigned, 8 * width);
+        \\        pub fn add(items: []Word) void { items[1] += items[0]; }
+        \\        pub fn read(items: []const Word, comptime index: usize) u16 { return items[index]; }
+        \\    };
+        \\}
+        },
+    }, "start", 307);
+}
+
 test "generic slice parameters resolve imported integer aliases" {
     var s = Session.init(gpa);
     defer s.deinit();

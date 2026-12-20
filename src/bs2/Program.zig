@@ -8870,6 +8870,8 @@ pub const Signature = struct {
                     try sig.sliceChild(p, decl, index, inner)
                 else if (generic.captureSlot(p.zir, param.ty.slice.elem.toIndex().?)) |slot|
                     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature else try resolver.capturedSliceElement(slot)
+                else if (try p.factorySliceInteger(param.ty.slice.elem, resolver)) |integer_elem|
+                    integer_elem
                 else if (try p.resultRecord(param.ty.slice.elem, resolver, null)) |record|
                     Element{ .record = record }
                 else if (@TypeOf(resolver) == @TypeOf(null) or param.is_comptime)
@@ -10572,6 +10574,17 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
     }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
     return resolver.fileRecord(ref, .value);
+}
+
+// Resolve sibling integers with the method's captures before resultRecord
+// falls back to looking for the element name at file scope.
+fn factorySliceInteger(p: *const Program, ref: Inst.Ref, resolver: anytype) !?Element {
+    if (@TypeOf(resolver) == @TypeOf(null) or p.tag(ref.toIndex().?) != .decl_val) return null;
+    const scope = resolver.enclosing orelse return null;
+    const f = scope.factory orelse return null;
+    const int = try resolver.memberInteger(f, ref) orelse return null;
+    if (int.bits() > 64) return error.UnsupportedSignature;
+    return .{ .scalar = .{ .integer = int } };
 }
 
 fn namedMany(p: *const Program, passing: pointer.Passing, child: Inst.Ref) bool {
@@ -12277,6 +12290,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
         else if ((passing.isSlice() or (passing.isSingle() and decl.linkage == .normal)) and p.countType(ref) != null)
             .{ .scalar = .{ .integer = p.countType(ref).? } }
         else if ((ref.toIndex() != null and (passing == .slice or passing == .mutable_slice)) or p.namedMany(passing, ref)) blk: {
+            if (passing.isSlice()) if (try p.factorySliceInteger(ref, resolver)) |integer_elem| break :blk integer_elem;
             if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
             if (@TypeOf(resolver) != @TypeOf(null) and passing == .mutable_slice and decl.linkage == .normal)
                 break :blk try resolver.mutableSliceElement(ref);
