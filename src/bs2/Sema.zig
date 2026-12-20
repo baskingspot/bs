@@ -59939,11 +59939,22 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             const pointer_field = target.ty.record_pointer;
             if (pointer_field.is_volatile) return error.UnsupportedBody;
             if (!pointer_field.writable or pointer_field.optional or pointer_field.optional_child != null) return error.TypeMismatch;
-            const ty = (try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field, .value)).record;
+            const elem = try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field, .pointer);
+            const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = target.ptr, .offset = target.offset } } });
+            if (elem == .incomplete and !intermediate and pointer_field.alignment == null) {
+                const identity = elem.incomplete orelse return error.UnsupportedSignature;
+                if (identity.extended.opcode != .struct_decl) return error.UnsupportedSignature;
+                const member = try s.pointerField(identity, name);
+                if (member.field.raw.fixed or member.field.underaligned) return error.TypeMismatch;
+                const value = try member.sliceType(s);
+                if (value != .record and value != .scalar and !(value == .slice and !value.slice.optional)) return error.UnsupportedBody;
+                return .{ .base = target.base, .ptr = ptr, .offset = member.offset, .record = null, .ty = value };
+            }
+            if (elem != .record) return error.UnsupportedSignature;
+            const ty = elem.record;
             const f = ty.fields[try ty.fieldIndex(name)];
             if (f.fixed) return error.UnsupportedBody;
-            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or (f.ty != .slice and f.ty != .tag))) return error.UnsupportedBody;
-            const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = target.ptr, .offset = target.offset } } });
+            if (f.ty != .scalar and f.ty != .record_pointer and f.ty != .optional_context and (intermediate or (f.ty != .slice and f.ty != .tag and f.ty != .record))) return error.UnsupportedBody;
             return .{ .base = target.base, .ptr = ptr, .offset = f.offset, .record = ty, .ty = f.ty };
         }
         if (target.ty != .record) return error.TypeMismatch;
@@ -61139,7 +61150,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 try s.recordOperand(store.rhs, field.ty.record, 0);
             const borrows_local = if (src) |value| value.borrows_local else false;
             const root = s.locals.getPtr(field.base).?;
-            if (root.* == .record and root.record.borrow == .none) {
+            if (root.* == .record and root.record.ptr == field.ptr and root.record.borrow == .none) {
                 root.record.owns_table = false;
                 if (borrows_local) try root.record.borrowLocal(s.in_loop);
             } else {

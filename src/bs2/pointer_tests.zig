@@ -971,6 +971,31 @@ test "a slice stored through a pointer field belongs to the pointee" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "fn write(e: Entry, _: []u8) void { var tmp = [_]u8{ 0, 1 }; e.v.bytes = &tmp; }", "start"));
 }
 
+test "a nested pointer store replaces a whole record without borrowing its parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "", "items: []Op, const Op = union(enum) { put: u32, close };" }) |extra| {
+        const source =
+            \\const View = struct { text: []const u8, pos: usize };
+            \\const Context = struct {
+            \\    state: *State,
+            \\    const State = struct { guard: usize, view: View,
+        ++ extra ++
+            \\    };
+            \\};
+            \\export fn start() usize {
+            \\    var state: Context.State = undefined;
+            \\    state.guard = 9;
+            \\    reset(.{ .state = &state });
+            \\    return state.guard + state.view.text[state.view.pos];
+            \\}
+            \\fn reset(c: Context) void {
+        ;
+        try tests.checkSource(&s, source ++ "c.state.view = View{ .text = \"a!\", .pos = 1 }; }", "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(source ++ "var buf = [_]u8{1, 2}; c.state.view = View{ .text = &buf, .pos = 1 }; }", "start"));
+    }
+}
+
 test "writing one slice to two fields leaves a third field independent" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
