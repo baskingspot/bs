@@ -728,6 +728,27 @@ test "nested writes through an embedded union check its active field before stor
     try tests.checkSource(&s, source ++ " 0, .item = U{ .other = 7 } }; }", "start", error.ReachedUnreachable);
 }
 
+test "a record stored in an embedded union borrows from the containing frame" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\const R = struct { view: View, n: u8 };
+        \\const U = union { val: R, other: u64 };
+        \\const Q = struct { pad: u64, item: U };
+        \\export fn start() u8 {
+        \\    var q = make();
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    q.item.val.view = View{ .bytes = &buf };
+        \\    buf[1] = 32;
+        \\    return if (q.pad == 3) q.item.val.n + q.item.val.view.bytes[1] else 0;
+        \\}
+        \\fn make() Q { return .{ .pad =
+    ;
+    try tests.checkSource(&s, source ++ " 3, .item = U{ .val = .{ .n = 10, .view = .{ .bytes = \"no\" } } } }; }", "start", 42);
+    try tests.checkSource(&s, source ++ " 0, .item = U{ .other = 7 } }; }", "start", error.ReachedUnreachable);
+}
+
 test "a union write inside a nested record uses the immediate owner's layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

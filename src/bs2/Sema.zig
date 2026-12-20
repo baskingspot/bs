@@ -59910,7 +59910,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
             const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(target.ptr, target.offset), .writable = true };
             const payload = try s.unionMember(slot, name);
             if (payload != .record) return error.UnsupportedUnionType;
-            return .{ .base = target.base, .ptr = slot.ptr, .offset = slot.storage.payload_offset, .record = null, .ty = payload };
+            return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + slot.storage.payload_offset, .record = null, .ty = payload };
         }
         if (target.ty == .tagged) {
             const tagged = target.ty.tagged;
