@@ -31070,6 +31070,10 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
         .union_type => |u| s.containerName(u.file, u.owner),
         .function_type => |f| s.functionName(f),
         .type_value => |t| s.typeSpelling(t),
+        .record_type => |ty| blk: {
+            const file = s.files.by_path.get(ty.record.file).?;
+            break :blk s.factoryName(file, ty.record.factory.?, try file.typePrefix(s.arena));
+        },
         .factory => |scope| blk: {
             const file = scope.factory_file orelse return error.UnsupportedExpression;
             const factory = scope.factory orelse return error.UnsupportedExpression;
@@ -31081,7 +31085,11 @@ fn typeNameBytes(s: *Sema, ref: Inst.Ref, depth: u32) anyerror![]const u8 {
 }
 
 fn factoryName(s: *Sema, file: *const Files.File, factory: *const Program.Factory, prefix: []const u8) ![]const u8 {
-    if (factory.origin != .file or factory.parent != null) return error.UnsupportedExpression;
+    if (factory.origin != .file) return error.UnsupportedExpression;
+    if (factory.parent) |parent| {
+        const member = factory.record orelse return error.UnsupportedExpression;
+        return s.arena.print("{s}.{s}", .{ try s.factoryName(file, parent, prefix), member.name });
+    }
     return s.specializationName(s.arena, prefix, file.program.decls.keys()[factory.origin.file], factory.args);
 }
 
@@ -31096,6 +31104,7 @@ fn specializationName(s: *Sema, arena: Allocator, prefix: []const u8, function: 
         },
         .inline_enum => |e| try s.containerName(e.key.file, e.key.index),
         .inline_union => |u| try s.containerName(u.file, u.index),
+        .function => |f| try s.arena.print("(function '{s}')", .{f.name}),
         else => return error.UnsupportedExpression,
     };
     return names.factoryName(arena, prefix, function, args);
