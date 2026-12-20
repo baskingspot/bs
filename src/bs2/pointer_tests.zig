@@ -1163,6 +1163,43 @@ test "a local pointer table follows its allocation through a wrapper edit" {
     try tests.checkFiles(&s, &files, "start", 'k');
 }
 
+test "returning a method's success slice checks which storage survived the call" {
+    const head =
+        \\export fn start() u8 {
+        \\    var dst = [_]u8{ 17, 8 };
+        \\    const result = transform(&dst) catch return 1;
+        \\    if (result.ptr != dst[0..].ptr) return 2;
+        \\    return result[0];
+        \\}
+        \\fn transform(dst: []u8) ![]u8 {
+        \\    var tmp = [_]u8{ 9, 42 };
+        \\    const view = View{ .bytes = &tmp };
+        \\    const formatted = try view.render(dst);
+        \\    return formatted;
+        \\}
+        \\const View = struct {
+        \\    bytes: []u8,
+        \\    fn render(view: View, dst: []u8) error{Empty}![]u8 {
+        \\        if (view.bytes.len == 0) return error.Empty;
+        \\        dst[0] = view.bytes[1];
+        \\        return
+    ;
+    const tail = "; } };";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ " dst" ++ tail, "start", 42);
+    inline for (.{ " view.bytes", " view.bytes[1..]" }) |local| {
+        const escape = head ++ local ++ tail;
+        try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, head ++ " dst[0..1]" ++ tail, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "local handle and external slice backing have distinct lifetimes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

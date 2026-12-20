@@ -2227,7 +2227,7 @@ pub const Dependency = struct {
     factory_binding: ?u32 = null,
     check_expanded: ?Location = null,
     receiver_factory: ?u32 = null,
-    require_external: ?struct { site: Location, args: call_borrow.Words } = null,
+    require_external: ?struct { site: Location, args: call_borrow.Words, allow_frame: bool = false } = null,
     require_managed: ?Location = null,
     require_output: ?struct { slot: u8, width: ir.Width, site: Location } = null,
     require_reads: ?Reads = null,
@@ -65201,6 +65201,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             for (s.bindings.items) |*b| {
                 if (b.local_scalars != seq.ptr) continue;
                 try s.requireExternalSlice(b);
+                // A copied record may lend scratch bytes while the method
+                // writes a different slice to its hidden success slot.
+                const sig = &b.dependency.kind.call;
+                if (result == .error_slice and b.try_split != null and slice.elem.same(.byte) and
+                    sig.count != 0 and sig.runtime(0) and !sig.callbacks.isSet(0) and !sig.named_params.isSet(0) and
+                    sig.passing[0] == .value and sig.parameter(0).elem == .record)
+                    b.dependency.require_external.?.allow_frame = true;
                 break;
             } else return error.UnsupportedBody;
         }

@@ -1846,8 +1846,8 @@ const Snapshot = struct {
                     return error.Uninitialized;
                 };
                 if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
-                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
-                    return error.UnsupportedBody;
+                    if (proof.allow_frame and frames == null) frames = try s.frameProofs(scratch, .resolved);
+                    if (!proof.allow_frame or !frames.?[index].closed()) return s.rejectRetention(session, name, proof.site);
                 };
                 if (dep.require_slot) |site| {
                     const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
