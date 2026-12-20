@@ -7552,6 +7552,10 @@ pub const Signature = struct {
                 break :blk try p.errorSet(expr, resolver);
             }
             break :blk try resolver.parameterSet(slot, sig.instance[slot]);
+        } else if (@TypeOf(resolver) != @TypeOf(null) and spec.error_set != .none and spec.error_set.toIndex() != null and
+            (p.tag(spec.error_set.toIndex().?) == .call or p.tag(spec.error_set.toIndex().?) == .field_call))
+        blk: {
+            break :blk try resolver.specializedSet(spec.error_set, spec.params, sig.instance);
         } else try p.errorSet(spec.error_set, resolver);
         if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
             const ptr = spec.result.pointer;

@@ -15153,6 +15153,10 @@ const NamedParams = struct {
     }
 
     pub fn resolveSet(params: *NamedParams, ref: Inst.Ref) !Program.ErrorSet {
+        return params.specializedSet(ref, &.{}, &.{});
+    }
+
+    pub fn specializedSet(params: *NamedParams, ref: Inst.Ref, formals: []const Program.generic.Parameter, args: []const Program.Argument) !Program.ErrorSet {
         const s = params.sema;
         const p = &params.file.program;
         const i = ref.toIndex().?;
@@ -15163,6 +15167,24 @@ const NamedParams = struct {
             const call = try names.setCall(&p.zir, i);
             const body = call.argument;
             const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+            if (body.len == 2 and body[0].toRef() == arg and p.tag(body[0]) == .typeof_builtin) {
+                const query = p.blockBody(body[0]);
+                if (query.len != 2 or p.tag(query[0]) != .deref or try Program.generic.operand(p.zir, body[0], query[1]) != query[0].toRef()) return error.UnsupportedSignature;
+                const ptr = p.data(query[0]).un_node.operand;
+                for (formals, args) |param, actual| {
+                    if (param.inst.toRef() != ptr) continue;
+                    if (actual != .inferred_record or actual.inferred_record.optional or !actual.inferred_record.passing.isSingle()) return error.UnsupportedSignature;
+                    const record = actual.inferred_record.ty.record;
+                    if (!record.fileOwned()) return error.UnsupportedSignature;
+                    var walk: SetWalk = .{ .sema = s };
+                    var builder: Program.SetBuilder = .empty;
+                    try walk.apply(&builder, params.file, try names.read(&p.zir, call.callee, call.field, &fields), .{ .record = record });
+                    if (params.call) |reached| try reached.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+                    if (builder.open) return error.UnsupportedSignature;
+                    return builder.finish(s.symbols);
+                }
+                return error.UnsupportedSignature;
+            }
             argument = try SetWalk.path(p, body[0 .. body.len - 1], arg, &arg_fields);
             break :blk try names.read(&p.zir, call.callee, call.field, &fields);
         } else try names.read(&p.zir, ref, null, &fields);
@@ -17262,7 +17284,7 @@ const SetWalk = struct {
 
     // AstGen wraps each named operand of a type-level merge in a comptime
     // block. Resolve the argument in the caller and other names in the helper.
-    fn apply(w: *SetWalk, builder: *Program.SetBuilder, owner: *const Files.File, target: names.Path, argument: names.Path) !void {
+    fn apply(w: *SetWalk, builder: *Program.SetBuilder, owner: *const Files.File, target: names.Path, arg: union(enum) { named: names.Path, record: *const Program.Record }) !void {
         const s = w.sema;
         var origin: Files.Origin = .empty;
         const bound = try s.files.bind(.call, s.arena, owner, target, &w.reached, &origin);
@@ -17295,13 +17317,28 @@ const SetWalk = struct {
                 const ref = try Program.generic.operand(p.zir, i, steps[steps.len - 1]);
                 var fields: [names.max_fields][]const u8 = undefined;
                 if (steps.len == 1 and ref == params[0].inst.toRef()) {
-                    try w.visit(builder, &owner.program, argument);
+                    if (arg != .named) return error.TypeMismatch;
+                    try w.visit(builder, &owner.program, arg.named);
                 } else if (steps.len == 2 and p.tag(steps[0]) == .field_ptr_load and ref == steps[0].toRef()) {
                     const field = p.zir.extraData(Inst.Field, p.data(steps[0]).pl_node.payload_index).data;
                     const base = field.lhs.toIndex() orelse return error.UnsupportedSignature;
-                    if (p.tag(base) != .ref or p.data(base).un_tok.operand != params[0].inst.toRef() or argument.fields.len == fields.len) return error.UnsupportedSignature;
+                    if (p.tag(base) != .ref or p.data(base).un_tok.operand != params[0].inst.toRef()) return error.UnsupportedSignature;
+                    const name = p.zir.nullTerminatedString(field.field_name_start);
+                    if (arg == .record) {
+                        const r = arg.record;
+                        const file = s.files.by_path.get(r.file).?;
+                        const z = &file.program.zir;
+                        const index = try names.findMember(z, .file, z.typeDecls(r.inst), name) orelse return error.MissingMember;
+                        const member = z.getDeclaration(index);
+                        if (file != bound.file and !member.is_pub) return error.PrivateFunction;
+                        try w.reached.append(s.arena, .init(s.files.by_path.getIndex(r.file).?, r.inst, if (r.inst == .main_struct_inst) null else r.name));
+                        try builder.visit(&file.program, member, if (r.inst == .main_struct_inst) null else r.inst, w);
+                        continue;
+                    }
+                    const argument = arg.named;
+                    if (argument.fields.len == fields.len) return error.UnsupportedSignature;
                     @memcpy(fields[0..argument.fields.len], argument.fields);
-                    fields[argument.fields.len] = p.zir.nullTerminatedString(field.field_name_start);
+                    fields[argument.fields.len] = name;
                     const projection: names.Path = .init(argument.start, fields[0 .. argument.fields.len + 1]);
                     const member = try s.files.bind(.scalar, s.arena, owner, projection, &w.reached, &origin);
                     if (member.file != bound.file and !member.decl.is_pub) return error.PrivateFunction;
@@ -17328,7 +17365,7 @@ const SetWalk = struct {
 fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, order: u32, call: ?*std.ArrayList(Files.Namespace)) !error_sets.Set {
     var walk: SetWalk = .{ .sema = s };
     var builder: Program.SetBuilder = .empty;
-    if (argument) |arg| try walk.apply(&builder, owner, target, arg) else try walk.visit(&builder, &owner.program, target);
+    if (argument) |arg| try walk.apply(&builder, owner, target, .{ .named = arg }) else try walk.visit(&builder, &owner.program, target);
     const set: error_sets.Set = if (builder.open) .all else (try builder.finish(s.symbols)).explicit();
     if (call) |reached| {
         try reached.appendSlice(s.arena, walk.reached.items);
@@ -29571,9 +29608,9 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
     }
     const path = field.target orelse return .{ .record = record };
     // The nested declaration's captures belong to this specialization.
-    if (!field.optional) if (record.factory) |factory| {
+    if (!field.optional and path.start == .decl and path.fields.len == 0) if (record.factory) |factory| {
         const file = s.files.by_path.get(record.file).?;
-        return .{ .record = try factory.memberRecord(s.symbols, &file.program, path.start.decl, null) orelse return error.UnsupportedSignature };
+        if (try factory.memberRecord(s.symbols, &file.program, path.start.decl, null)) |child| return .{ .record = child };
     };
     return s.fieldRecord(record, path, use) catch |err| {
         // A union has no record layout. A pointer load needs only the same
@@ -54544,7 +54581,7 @@ fn namedRecordArgument(s: *Sema, ns: Files.Namespace, record: *const Program.Rec
         if (ns.parent == .main_struct_inst) if (ns.name) |name| if (file.program.decls.getIndex(name)) |idx|
             return .{ .record_type = .{ .record = record, .symbol = file.symbols[idx] } };
     }
-    return .{ .record_type = try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature };
+    return .{ .record_type = try s.recordTypeArgument(record) orelse return error.UnsupportedSignature };
 }
 
 fn forwardedRecord(s: *const Sema, elem: Program.Element) ?Program.Argument.RecordType {
@@ -57778,6 +57815,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
     const cursor = if (p.tag(address) == .load) s.cursorAt(p.data(address).un_node.operand) else null;
+    if (p.tag(address) == .@"try" and !s.locals.contains(arg)) _ = try s.nestedTry(address, depth + 1);
     const source: Inst.Ref = switch (p.tag(address)) {
         .load => p.data(address).un_node.operand,
         .@"try" => arg,
@@ -57910,7 +57948,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
         .err_union_payload_unsafe_ptr => arg,
-        .loop, .block, .switch_block_err_union, .@"try" => if ((s.locals.get(arg) orelse return error.TypeMismatch) == .incomplete_pointer) arg else return error.TypeMismatch,
+        .loop, .block, .switch_block_err_union => if ((s.locals.get(arg) orelse return error.TypeMismatch) == .incomplete_pointer) arg else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
     // A const address of a call result borrows the temporary, not the

@@ -8251,6 +8251,27 @@ test "a type function merges errors in the helper and argument namespaces by nam
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "an error set factory takes the pointee of an anytype parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Src = @import("source.zig");
+        \\fn Errors(comptime S: type) type { return S.E || error{Other}; }
+        \\fn read(p: anytype) Errors(@TypeOf(p.*))!u8 { return error.Bad; }
+        \\export fn main() u8 {
+        \\    var src = Src{ .n = 0 };
+        \\    const n = read(&src) catch |err| return if (err == error.Bad) 42 else 1;
+        \\    return n;
+        \\}
+        },
+        .{ .path = "source.zig", .bytes = "n: u8, pub const E = error{Bad};" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[1].bytes = "n: u8, pub const E = error{Different};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+}
+
 test "bare imported errors remap into wider void and payload unions" {
     var s = Session.init(gpa);
     defer s.deinit();

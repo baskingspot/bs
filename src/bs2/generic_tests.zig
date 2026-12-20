@@ -16,7 +16,9 @@ test "anytype pointers distinguish imported file structs" {
         \\const A = @import("a.zig");
         \\const B = @import("b.zig");
         \\fn read(p: anytype) u8 { return p.n; }
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
         \\export fn start() u8 {
+        \\    if (size(A) != 1 or size(B) != 2) return 1;
         \\    var a = A{ .n = 11 };
         \\    var b = B{ .pad = 3, .n = 31 };
         \\    return read(&a) + read(&b);
@@ -6543,6 +6545,28 @@ test "direct factory literals resolve qualified union fields across edits" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a nested try supplies a factory record pointer field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Owner = struct { n: u8 };
+        \\fn Box(comptime T: type) type { return struct { owner: *Owner, value: T }; }
+        \\fn get(p: *Owner, fail: bool) error{Bad}!*Owner {
+        \\    if (fail) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn read(p: *Owner, fail: bool) error{Bad}!u8 {
+        \\    const b = Box(u8){ .owner = try get(p, fail), .value = 10 };
+        \\    return b.owner.n + b.value;
+        \\}
+        \\export fn start() u8 {
+        \\    var owner = Owner{ .n = 32 };
+        \\    if (read(&owner, true)) |_| return 1 else |_| {}
+        \\    return read(&owner, false) catch return 2;
+        \\}
+    , "start", 42);
+}
+
 test "fallible factory results carry a union argument and a file-level pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -6558,6 +6582,9 @@ test "fallible factory results carry a union argument and a file-level pointer" 
         \\}
         \\export fn start() u8 {
         \\    if (missing(Item)) |_| return 4 else |err| if (err != error.Bad) return 5;
+        \\    var owner = Owner{ .n = 7 };
+        \\    const owned = Owned(Item){ .owner = &owner, .value = .{ .code = 6 } };
+        \\    if (owned.owner.n != 7) return 6;
         \\    const b = make(Item, false) catch return 1;
         \\    if (make(Item, true)) |_| return 2 else |err| if (err != error.Bad) return 3;
         \\    return b.value.code;
