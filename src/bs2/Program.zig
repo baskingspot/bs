@@ -777,6 +777,15 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     try resolver.siblingStruct(container, elem.toRef()) == container)
                     return .{ .record_slice = .{ .target = null, .writable = ptr.passing == .mutable_slice, .optional_element = true } };
                 if (f.type_body.len != 3 or ptr.elem != elem.toRef()) return error.UnsupportedSignature;
+                if (@TypeOf(resolver) != @TypeOf(null) and p == &resolver.file.program and resolver.file == resolver.sema.file) if (generic.captureSlot(p.zir, elem)) |slot| {
+                    const capture = p.zir.getStructDecl(container).captures[slot].unwrap();
+                    if (capture == .instruction and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl) {
+                        const e = try resolver.sema.fileEnum(resolver.file, capture.instruction, null);
+                        // The layout outlives this lowering's enum table.
+                        const saved = try Argument.forCall(arena, &.{.{ .inline_enum = e }});
+                        return .{ .slice = .{ .elem = .{ .enumeration = saved[0].inline_enum }, .writable = ptr.passing == .mutable_slice } };
+                    }
+                };
                 if (try p.capturedRecord(container, ptr.elem, parent)) |child|
                     return .{ .slice = .{ .elem = .{ .record = child }, .writable = ptr.passing == .mutable_slice } };
                 // A recursive edge needs only the descriptor layout. Resolve
@@ -1333,10 +1342,11 @@ pub fn tupleRecord(p: *const Program, inst: Inst.Index, owner: Inst.Index) !*con
         .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
         else => return error.UnsupportedSignature,
     };
-    return p.tupleLayout(inst, owner, baseline);
+    return p.tupleLayout(inst, owner, baseline, 0);
 }
 
-fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline: Ast.Node.Index) !*const Record {
+pub fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline: Ast.Node.Index, depth: u32) !*const Record {
+    if (depth >= 64) return error.ExpressionTooDeep;
     const arena = p.local_records.arena;
     const tuple = try aggregate.Tuple.read(&p.zir, inst);
     const fields = try arena.alloc(Record.Field, tuple.len());
@@ -1346,6 +1356,25 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
         if (item.default != .none) return error.UnsupportedSignature;
         var ref = item.ty;
         field.* = .{ .name = try arena.print("{d}", .{i}), .ty = undefined, .offset = undefined, .default_body = null, .fixed = false, .empty_slice_default = false };
+        if (ref.toIndex()) |idx| {
+            if (p.isTupleDecl(idx)) {
+                const nested = try p.tupleLayout(idx, owner, baseline, depth + 1);
+                field.ty = .{ .record = nested };
+                layout.* = nested.layout;
+                continue;
+            }
+            if (p.tag(idx) == .extended and p.data(idx).extended.opcode == .union_decl) {
+                const tagged = try p.unionField("", idx);
+                field.ty = .{ .tagged = tagged };
+                layout.* = tagged.layout;
+                continue;
+            }
+            if (try p.optionalField(ref)) |ty| {
+                field.ty = ty;
+                layout.* = try ty.optional.optionalLayout();
+                continue;
+            }
+        }
         if (try p.sliceField(&.{}, ref)) |ty| if (ty == .slice) {
             field.ty = ty;
             layout.* = .{ .size = 16, .alignment = 8 };
@@ -1376,7 +1405,7 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
         field.ty = switch (elem) {
             .scalar => |t| .{ .scalar = t },
             .vector => |v| .{ .vector = v },
-            .record => |r| if (r.layout.size == 0) .{ .record = r } else return error.UnsupportedSignature,
+            .record => |r| .{ .record = r },
             else => return error.UnsupportedSignature,
         };
         layout.* = elem.layout();
@@ -3018,7 +3047,7 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
-    if (ty.toIndex()) |i| if (p.isTupleDecl(i)) return .{ .record = try p.tupleLayout(i, null, .root) };
+    if (ty.toIndex()) |i| if (p.isTupleDecl(i)) return .{ .record = try p.tupleLayout(i, null, .root, 0) };
     if (ty.toIndex()) |i| if (p.tag(i) == .decl_val) {
         if (try p.tupleParameter(ty, null)) |record| return .{ .record = record };
     };
@@ -10885,7 +10914,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const bare = if (optional) p.data(outer).un_node.operand else ty.payload;
             if (bare.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
                 .tuple_decl => if (!optional) {
-                    const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node);
+                    const tuple = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.tupleResult(i, &.{}, &.{}) else try p.tupleLayout(i, null, decl.src_node, 0);
                     break :blk .{ .error_record = .{ .payload = tuple, .errors = set } };
                 },
                 .struct_decl => {

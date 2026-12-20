@@ -353,7 +353,11 @@ pub const Tuple = struct {
         for (prefix) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
             .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result => {},
             .int_type, .ptr_type, .int, .float, .negate => {},
-            .decl_val => if (scope == .file) return false,
+            .decl_val, .optional_type => if (scope == .file) return false,
+            .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
+                .struct_decl, .reify_tuple => if (scope == .file) return false,
+                else => return false,
+            },
             else => return false,
         };
         return true;

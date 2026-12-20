@@ -490,10 +490,11 @@ pub const RecordOutput = struct {
                     }
                 }
                 const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional) or (ty == .many and ty.many.passing.acceptsZero());
+                const identity = graph.callbacks.get(ptr) orelse ptr;
                 const global = if (ptr == 0 and nullable)
                     null
-                else if (ty == .record_pointer and !ty.record_pointer.writable and ptr >= Graph.table_base)
-                    try graph.freezeTable(parent, ptr)
+                else if (ty == .record_pointer and !ty.record_pointer.writable and identity >= Graph.table_base)
+                    try graph.freezeTable(parent, identity)
                 else
                     try graph.freezeGlobal(parent, ptr);
                 try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global, .poison = false });
@@ -1247,6 +1248,7 @@ const Graph = struct {
     constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
     static_bytes: std.ArrayList(struct { base: u64, symbol: []const u8, bytes: []const u8, alignment: u32 }) = .empty,
     named_records: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
+    callbacks: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     interiors: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
@@ -1644,15 +1646,24 @@ const Graph = struct {
                         }
                         break :blk ptr;
                     } else blk: {
-                        // Opaque like globals: never read zero relocation placeholders.
+                        // A callback table needs executable tokens in the interpreter,
+                        // but only its original relocations may escape into a record.
                         const index = g.tables.items.len;
-                        const address = table_base + (@as(u64, index) << 32);
+                        var address = table_base + (@as(u64, index) << 32);
                         const symbol = if (binding.dependency.target != null) decl.symbol else literal.symbol;
-                        if (symbol) |name| {
-                            const slot = try g.inputs.getOrPut(a, name);
-                            if (slot.found_existing) break :blk slot.value_ptr.*;
-                            slot.value_ptr.* = address;
+                        if (symbol) |name| if (g.inputs.get(name)) |ptr| break :blk ptr;
+                        for (literal.slots) |slot| {
+                            if (slot.target != .callback or sema.queries.items[slot.target.callback].decl.decl.linkage == .@"extern") break;
+                        } else if (literal.slots.len != 0) {
+                            const ptr = try g.mem.input(literal.bytes, literal.alignment);
+                            for (literal.slots) |slot| {
+                                const target = sema.queries.items[slot.target.callback].decl;
+                                g.relocate(literal.bytes.len, slot.offset, ir.Program.functionToken(try g.functionIndex(target)));
+                            }
+                            try g.callbacks.put(a, ptr, address);
+                            address = ptr;
                         }
+                        if (symbol) |name| try g.inputs.put(a, name, address);
                         try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
                         break :blk address;
                     },

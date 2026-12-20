@@ -45,6 +45,113 @@ test "a callback field alias preserves its record result" {
     try testing.expectError(error.TypeMismatch, s.compile(source ++ " Other" ++ body, "start"));
 }
 
+test "undefined peers preserve the array type through a generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn compare(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    if (@TypeOf(b, undefined, b) != T) return 1;
+        \\    return read(a, b);
+        \\}
+        \\fn read(a: [0]u8, b: [0]u8) u8 { return 42 + a.len + b.len; }
+        \\export fn start() u8 { return compare(undefined, [0]u8{}); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { _ = @TypeOf(undefined, [0]u8{}, [1]u8{1}); return 0; }", "start"));
+}
+
+test "a captured enum slice keeps its identity and length without payload bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, r: T) u8 {
+        \\    if (@typeInfo(T).@"struct".field_types[0] != @TypeOf(r.items)) return 1;
+        \\    return @intCast(40 + r.items.len);
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum { a };
+        \\    const R = struct { items: []const E, tag: E };
+        \\    const r: R = .{ .items = &.{ .a, .a }, .tag = .a };
+        \\    return read(R, r);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const E = enum { a };
+        \\    const F = enum { a };
+        \\    const R = struct { items: []const E, tag: E };
+        \\    const data = [_]F{ .a, .a };
+        \\    const r: R = .{ .items = &data, .tag = .a };
+        \\    return @intCast(r.items.len);
+        \\}
+    , "start"));
+}
+
+test "a reified tuple lays out optional, record, tuple and union fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u8, b: f64, c: []const u8 };
+        \\    const T = @Tuple(&.{ ?bool, struct { n: i32, str: []const u8 }, @Tuple(&.{u8, []const u8}), U });
+        \\    return @sizeOf(T);
+        \\}
+    , "start", 80);
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) error{Bad}!T {
+        \\    var t: T = undefined;
+        \\    t[0].n = 2;
+        \\    t[1][0] = 40;
+        \\    t[1][1] = 9;
+        \\    return t;
+        \\}
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn run(comptime T: type) error{Bad}!u8 {
+        \\    var box: Box(T) = undefined;
+        \\    box.value = try make(T);
+        \\    return box.value[0].n + box.value[1][0];
+        \\}
+        \\export fn start() u8 {
+        \\    const T = @Tuple(&.{ struct { n: u8 }, @Tuple(&.{u8, u8}) });
+        \\    return run(T) catch 0;
+        \\}
+    , "start", 42);
+}
+
+test "a reflected nested tuple supplies the type of each indexed store" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) error{Bad}!T {
+        \\    if (T == u8) return 21;
+        \\    var t: T = undefined;
+        \\    inline for (@typeInfo(T).@"struct".field_types, 0..) |F, i| {
+        \\        t[i] = try make(F);
+        \\    }
+        \\    return t;
+        \\}
+        \\export fn start() u8 {
+        \\    const T = @Tuple(&.{ u8, @Tuple(&.{u8, u8}) });
+        \\    const t = make(T) catch return 0;
+        \\    return t[0] + t[1][1];
+        \\}
+    , "start", 42);
+}
+
+test "comptime dispatch relocates each callback in an anonymous table" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Table = struct { first: *const fn (u8) u8, second: *const fn (u8) u8 };
+        \\const Handle = struct { table: *const Table };
+        \\fn inc(n: u8) u8 { return n + 1; }
+        \\fn twice(n: u8) u8 { return n * 2; }
+        \\fn get() Handle { return .{ .table = &.{ .first = inc, .second = twice } }; }
+        \\fn run() u8 { const h = get(); return h.table.second(h.table.first(20)); }
+        \\export fn start() u8 { return comptime run(); }
+    , "start", 42);
+}
+
 test "a factory iterator retains its captured union element type" {
     var s = Session.init(gpa);
     defer s.deinit();

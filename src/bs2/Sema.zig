@@ -7815,10 +7815,15 @@ fn parameterFields(s: *Sema, record: *const Program.Record) ![]const TupleField 
     for (fields, record.fields) |*field, member| {
         field.* = .{ .ty = switch (member.ty) {
             .scalar => |scalar| try scalarTypeValue(scalar),
+            .optional => |payload| .{ .optional = payload },
             .extended => |ref| .{ .ref = ref },
             .tag => .{ .tuple_enum = try s.fieldEnum(record, member.ty) },
             .vector => |v| .{ .vector = v },
-            .record => |r| .tupleRecord(r),
+            .record => |r| if (r.kind == .tuple) blk: {
+                const nested = try s.evaluation.scratch.create(Program.StructFields);
+                nested.* = .{ .record = .{ .file = s.files.by_path.get(r.file).?, .ty = r } };
+                break :blk .{ .nested_struct = nested };
+            } else .tupleRecord(r),
             .tagged => |u| .{ .tuple_record = .{ .file = u.file, .inst = u.inst, .layout = u.layout } },
             .single => |one| one.result().typeValue(),
             .enum_pointer => |ptr| .{ .tuple_pointer = ptr },
@@ -23919,7 +23924,7 @@ fn enumBacking(s: *Sema, file: *const Files.File, node: Ast.Node.Index, t: Progr
     return error.UnsupportedEnum;
 }
 
-fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, supplied_name: ?[]const u8) !*const Enum {
+pub fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, supplied_name: ?[]const u8) !*const Enum {
     const p = &file.program;
     if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedEnum;
     const decl_info = p.zir.getEnumDecl(i);
@@ -37030,6 +37035,8 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             } };
         }
         if (!base.record.writable(target.lhs)) return error.TypeMismatch;
+        if (purpose == .field_store and !field.fixed and field.ty == .record)
+            return .{ .record = (try s.memberAddress(base.record, field.*, target.lhs)).record };
         if (field.fixed or (field.ty != .scalar and field.ty != .optional_record)) return error.UnsupportedBody;
         return .{ .tuple_field = .{ .ptr = base.record.ptr, .field = field } };
     }
@@ -37532,6 +37539,8 @@ fn reflectedSliceType(s: *Sema, ptr: pointer.Reflection) !Program.Result.Slice {
     const elem: Program.Element = if (ptr.child == .tuple_record) blk: {
         if (ptr.sentinel != null) return error.UnsupportedSignature;
         const ty = NominalType.fromTuple(s.files, ptr.child).?;
+        if (ty.file.program.tag(ty.index) == .extended and ty.file.program.data(ty.index).extended.opcode == .enum_decl)
+            break :blk .{ .enumeration = try s.fileEnum(ty.file, ty.index, null) };
         if (ty.isTaggedUnion()) {
             var params: NamedParams = .{ .sema = s, .file = ty.file, .enclosing = null };
             const element = try params.unionElementType(ty.file, ty.index);
@@ -50056,6 +50065,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, fields.len);
         if (op == .elem_ptr_node) {
             const field = fields[index];
+            if (field.ty == .record) return s.memberAddress(base.record, field, lhs);
             if (field.ty != .tag) return error.TypeMismatch;
             const r = base.record;
             return .{ .enum_slot = .{
@@ -57552,6 +57562,16 @@ const FieldTarget = struct {
 fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?FieldTarget {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
+    if (s.elementTarget(ref)) |target| {
+        const obj = s.locals.get(target.lhs) orelse return null;
+        if (obj != .record or obj.record.ty.kind != .tuple) return null;
+        const r = obj.record;
+        const index = try s.tupleIndex(target.rhs, 0, r.ty.fields.len);
+        const field = r.ty.fields[index];
+        if (field.fixed or !r.writable(target.lhs)) return error.TypeMismatch;
+        const member = try FieldTarget.member(s, .{ .base = target.lhs, .ptr = r.ptr, .offset = field.offset, .record = r.ty, .ty = field.ty }, index, intermediate);
+        return member;
+    }
     if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_named) return null;
     // A saved pointer already names its storage and carries the access qualifiers.
     if (s.locals.get(ref)) |bound| if (bound == .pointer) return null;
@@ -60278,7 +60298,12 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (call.ty == .error_vector) return s.bindConst(ref, try s.loadVector(try s.vectorSlots(call.result_ptr.?, call.ty.error_vector.payload)));
     if (call.ty == .error_record) {
         const record = call.recordValue();
-        if (record.ty.kind == .tuple) {
+        // Keep @Tuple results in their declared layout for whole-value stores.
+        const reified = record.ty.kind == .tuple and blk: {
+            const p = &s.files.by_path.get(record.ty.file).?.program;
+            break :blk p.tag(record.ty.inst) == .extended and p.data(record.ty.inst).extended.opcode == .reify_tuple;
+        };
+        if (record.ty.kind == .tuple and !reified) {
             const values = try s.arena.alloc(Local, record.ty.fields.len);
             for (record.ty.fields, values) |field, *value| {
                 value.* = try s.recordField(record, field, ref, ref);
@@ -71706,7 +71731,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             return .{ .type_value = (try s.aggregateLoadType(local)).? };
         }
         if (args.len > 1 and index == singletons) if (try s.queryAggregatePeer(local)) |lhs| {
-            if (index != 0 and lhs != .record) return error.TypeMismatch;
+            if (nulls != 0 and lhs != .record) return error.TypeMismatch;
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len - index <= 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len - index);
             operands[0] = lhs;
@@ -71714,8 +71739,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, inputs: struct {
             var nullable = nulls != 0 or local == .optional_record or optionalVector(local) != null;
             for (args[index + 1 ..]) |other| {
                 const next = try s.queryOperand(other);
-                if (lhs == .record and (next == .null_value or next == .undefined_value)) {
-                    nullable = nullable or next == .null_value;
+                if (next == .undefined_value) continue;
+                if (lhs == .record and next == .null_value) {
+                    nullable = true;
                     continue;
                 }
                 nullable = nullable or next == .optional_record or optionalVector(next) != null;
@@ -73931,6 +73957,18 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     const decl = try aggregate.Tuple.read(&p.zir, i);
     if (decl.len() > Comptime.max_values) return error.NoSpaceLeft;
+    if (ext.opcode == .reify_tuple) for (decl.refs) |ref| {
+        const idx = ref.toIndex() orelse continue;
+        if (p.tag(idx) != .extended) continue;
+        switch (p.data(idx).extended.opcode) {
+            .reify_tuple, .struct_decl, .union_decl => {
+                const record = try p.tupleLayout(i, null, s.baseline, depth);
+                const node = p.zir.extraData(Inst.UnNode, ext.operand).data.node.toAbsolute(s.baseline);
+                return .{ .record_type = .{ .record = record, .symbol = try s.anonymousSymbol(node) } };
+            },
+            else => {},
+        }
+    };
     const fields = try s.evaluation.scratch.alloc(TupleField, decl.len());
     for (fields, 0..) |*field, index| {
         const item = decl.field(index);
@@ -86080,6 +86118,7 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
         .struct_init_empty_result => try s.initArray(.literal(elem, &.{}, sentinel), null, depth),
         else => try s.localAt(arg, depth) orelse return error.TypeMismatch,
     };
+    if (value == .undefined_value and sentinel == null) return s.arrayStorage(elem, len, null);
     if (value == .record and value.record.ty.kind == .tuple and (elem == .enumeration or elem == .scalar)) {
         const tuple = value.record.ty;
         if (tuple.fields.len != len or sentinel != null) return error.TypeMismatch;
@@ -88209,6 +88248,8 @@ const RecordAttributes = struct {
                 return .{ .struct_type = .{ .record = .{ .file = a.owner.file, .ty = ty.record } } };
             if (ty == .tag and Program.generic.captureSlot(p.zir, inst) != null)
                 return .{ .enum_type = try s.fieldEnum(record, ty) };
+            if (ty == .slice and ty.slice.elem == .enumeration and Program.generic.captureSlot(p.zir, inst) != null)
+                return aggregatePointerType(ty.slice.elem, .slice, null, .{ .is_const = !ty.slice.writable, .is_volatile = false, .allow_zero = false });
         };
         if (try a.capturedType(s)) |ty| return ty;
         const ref = try p.result(a.field().type_body);
