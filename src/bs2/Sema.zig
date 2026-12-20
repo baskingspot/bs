@@ -23379,11 +23379,8 @@ fn largeVectorUnary(s: *Sema, tag: Inst.Tag, value: Local) !Local {
 }
 
 fn unaryBits(s: *Sema, tag: Inst.Tag, ty: Int, ref: ir.Ref) !ir.Ref {
-    if (ty.bits() == 0) return ref;
-    if (tag != .bit_not) return (try s.countBits(tag, ref, @intCast(ty.bits()))).value.ref;
-    // Signed padding tracks the sign bit, so invert it too.
-    const ones = if (ty.signedness() == .signed) -1 else ty.maximum();
-    return (try s.binary(.xor, ty, .typed(ty, ref), .{ .literal = ones })).value.ref;
+    if (tag == .bit_not) return integer_ir.bitNot(s.emitter(), ty, ref);
+    return (try s.countBits(tag, ref, @intCast(ty.bits()))).value.ref;
 }
 
 fn bitCountOp(tag: Inst.Tag, ref: ir.Ref, bits: u8) ir.BitCount {
@@ -23398,9 +23395,7 @@ fn bitCountOp(tag: Inst.Tag, ref: ir.Ref, bits: u8) ir.BitCount {
 }
 
 fn countBits(s: *Sema, tag: Inst.Tag, ref: ir.Ref, bits: u8) !Operand {
-    const count = bitCountOp(tag, ref, bits);
-    const input = s.values.items[ref].kind;
-    return .typed(byte, try s.add(.{ .width = .byte, .kind = if (input == .constant) .{ .constant = count.eval(input.constant) } else .{ .bit_count = count } }));
+    return integer_ir.countBits(s.emitter(), bitCountOp(tag, ref, bits));
 }
 
 fn wideNot(s: *Sema, x: Wide) !Wide {
@@ -78294,15 +78289,7 @@ fn reverseBits(s: *Sema, operand: Operand, op: ir.Unary) !Operand {
         s.reason = .expected_fixed_integer;
         return error.UntypedReversal;
     }
-    const ty = operand.value.ty;
-    if (op == .byte_swap and ty.bits() % 8 != 0) return error.UnsupportedExpression;
-    if (ty == Program.zero_bit or ty.bits() == 1 or (op == .byte_swap and ty.bits() == 8)) return operand;
-    const input = s.values.items[operand.value.ref];
-    const reversed = try s.add(.{ .width = input.width, .kind = if (input.kind == .constant)
-        .{ .constant = op.eval(input.width, input.kind.constant) }
-    else
-        .{ .unary = .{ .op = op, .operand = operand.value.ref } } });
-    return Operand.typed(ty, try s.restorePadding(ty, reversed, .high));
+    return integer_ir.reverseBits(s.emitter(), op, operand.value);
 }
 
 fn shiftOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {

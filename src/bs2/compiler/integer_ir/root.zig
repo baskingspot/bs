@@ -178,6 +178,36 @@ pub fn binary(e: ir.Emitter, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref
     return if (scale) restorePadding(e, ty, result, .high) else result;
 }
 
+pub fn bitNot(e: ir.Emitter, ty: Int, ref: ir.Ref) !ir.Ref {
+    if (ty.bits() == 0) return ref;
+    // Signed padding tracks the sign bit, so invert it too.
+    const ones = if (ty.signedness() == .signed) -1 else ty.maximum();
+    return binary(e, .xor, ty, ref, try e.add(try constant(ones, ty)), null, 0);
+}
+
+/// Word counts combine in a byte before the caller assigns the logical result type.
+pub fn countBits(e: ir.Emitter, count: ir.BitCount) !Operand {
+    const byte = ir.Width.byte.integer();
+    if (count.bits == 0) return .typed(byte, count.operand);
+    const input = e.values.items[count.operand].kind;
+    return .typed(byte, try e.add(.{ .width = .byte, .kind = if (input == .constant)
+        .{ .constant = count.eval(input.constant) }
+    else
+        .{ .bit_count = count } }));
+}
+
+pub fn reverseBits(e: ir.Emitter, op: ir.Unary, operand: Typed) !Operand {
+    const ty = operand.ty;
+    if (op == .byte_swap and ty.bits() % 8 != 0) return error.UnsupportedExpression;
+    if (ty.bits() <= 1 or (op == .byte_swap and ty.bits() == 8)) return .{ .value = operand };
+    const input = e.values.items[operand.ref];
+    const reversed = try e.add(.{ .width = input.width, .kind = if (input.kind == .constant)
+        .{ .constant = op.eval(input.width, input.kind.constant) }
+    else
+        .{ .unary = .{ .op = op, .operand = operand.ref } } });
+    return .typed(ty, try restorePadding(e, ty, reversed, .high));
+}
+
 pub const Shift = enum { left, right, left_exact, right_exact, left_sat };
 
 /// The caller checks the count against the logical width unless saturating.
@@ -287,6 +317,78 @@ test "folded and runtime arithmetic use the logical range for overflow, wrapping
                     }
                 };
             }
+        }
+    };
+}
+
+test "folded and runtime unary bits agree with individual logical bits" {
+    var buf: [4]ir.Value = undefined;
+    var slots: [buf.len]u64 = undefined;
+    var values: std.ArrayList(ir.Value) = .initBuffer(&buf);
+    const e: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &values, .line = null };
+    const Op = enum { bit_not, bit_reverse, byte_swap, clz, ctz, pop_count };
+    for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| for (0..65) |bits| {
+        if (bits == 0 and sign == .signed) continue;
+        const ty = try Int.init(sign, @intCast(bits));
+        const range = Range.init(ty);
+        const size = range.last - range.first + 1;
+        const width = ir.Width.forBits(ty.bits()).?;
+        const mixed = range.first + @mod(0x8123_4567_89ab_cde2, size);
+        for ([_]i128{ range.first, range.first + 1, -1, 0, 1, mixed, range.last }) |n| {
+            if (n < range.first or n > range.last) continue;
+            var leading: i128 = bits;
+            var trailing: i128 = bits;
+            var ones: i128 = 0;
+            var reversed: i128 = 0;
+            var swapped: i128 = 0;
+            for (0..bits) |i| {
+                if (n & (@as(i128, 1) << @intCast(i)) == 0) continue;
+                leading = bits - 1 - i;
+                trailing = @min(trailing, i);
+                ones += 1;
+                reversed += @as(i128, 1) << @intCast(bits - 1 - i);
+                if (bits % 8 == 0) swapped += @as(i128, 1) << @intCast(bits - 8 - i / 8 * 8 + i % 8);
+            }
+            for (std.enums.values(Op)) |op| for ([_]bool{ false, true }) |fold| {
+                errdefer std.debug.print("{s} {s}{d} n={d} fold={}\n", .{ @tagName(op), @tagName(sign), bits, n, fold });
+                values.clearRetainingCapacity();
+                const ref = try e.add(if (fold) try constant(n, ty) else .{ .width = width, .kind = .{ .parameter = 0 } });
+                const result: Operand = switch (op) {
+                    .bit_not => .typed(ty, try bitNot(e, ty, ref)),
+                    .bit_reverse, .byte_swap => blk: {
+                        const out = reverseBits(e, if (op == .byte_swap) .byte_swap else .bit_reverse, .{ .ty = ty, .ref = ref });
+                        if (op == .byte_swap and bits % 8 != 0) {
+                            try testing.expectError(error.UnsupportedExpression, out);
+                            continue;
+                        }
+                        break :blk try out;
+                    },
+                    inline .clz, .ctz, .pop_count => |tag| try countBits(e, .{ .op = @field(@FieldType(ir.BitCount, "op"), @tagName(tag)), .operand = ref, .bits = @intCast(bits) }),
+                };
+                const count = op == .clz or op == .ctz or op == .pop_count;
+                const exact = switch (op) {
+                    .bit_not => range.first + range.last - n,
+                    .bit_reverse => reversed,
+                    .byte_swap => swapped,
+                    .clz => leading,
+                    .ctz => trailing,
+                    .pop_count => ones,
+                };
+                const expected: u64 = @intCast(if (count) exact else (range.first + @mod(exact - range.first, size)) & range.mask);
+                try testing.expectEqual(if (count) ir.Width.byte.integer() else ty, result.value.ty);
+                if (fold) {
+                    try testing.expectEqual(expected, values.items[result.value.ref].kind.constant);
+                    continue;
+                }
+                const f: ir.Function = .{
+                    .values = values.items,
+                    .arguments = &.{},
+                    .blocks = &.{.{ .end = @intCast(values.items.len), .exit = .{ .ret = result.value.ref } }},
+                    .result = if (count) .byte else width,
+                };
+                const replay = try f.prepareReplay();
+                try testing.expectEqual(expected, try replay.execute(&.{@intCast(n & range.mask)}, &.{}, &slots, 1));
+            };
         }
     };
 }
