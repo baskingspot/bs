@@ -8850,10 +8850,11 @@ const FieldResult = union(enum) {
     }
 };
 
-fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk: *ScalarWalk, site: ?Ast.Node.Index, depth: u32) !FieldResult {
+fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk: *ScalarWalk, params: ?*const [2]Ast.Node.Index, depth: u32) !FieldResult {
     const p = &def.file.program;
     const owner = namespace.containerIndex(&p.zir, def.ref) orelse {
         if (def.ref == .empty_tuple_type) return .{ .present = try query.tupleIndex(0) != null };
+        if (def.ref == .anyopaque_type and query.kind == .declaration) return .{ .present = false };
         if (def.ref.toIndex()) |i| {
             if (isTupleDecl(p, i)) {
                 const tuple = try aggregate.Tuple.read(&p.zir, i);
@@ -8866,14 +8867,22 @@ fn declaredMember(s: *Sema, def: Files.MemberType, query: aggregate.Query, walk:
             if (p.tag(i) == .array_type or p.tag(i) == .array_type_sentinel) return .{ .present = try query.sequence(.array) };
         }
         if (try pointer.decode(&p.zir, def.ref)) |ptr| if (ptr.passing.isSlice()) return .{ .present = try query.sequence(.slice) };
+        if (params) |nodes| try s.invalidMemberType(nodes[0], query.kind, p.typeValue(def.ref));
         return if (query.kind == .declaration) error.ExpectedNamespace else error.TypeMismatch;
     };
     if (query.kind == .declaration) return .{ .present = try names.hasDecl(&p.zir, &p.decls, owner, query.name) };
+    if (params) |nodes| if (query.kind == .field and p.data(owner).extended.opcode == .opaque_decl) {
+        const name = try s.containerName(def.file, owner);
+        const message = try s.evaluation.scratch.print("type '{s}' does not support '@hasField'", .{name});
+        s.report(s.file, s.file.program.tree.nodeToSpan(nodes[0]), .{ .lowering = message });
+        try s.containerNote(def.file, owner);
+        return error.TypeMismatch;
+    };
     const member = try aggregate.member(&p.zir, owner, query.name);
     if (query.kind == .field) return .{ .present = member != null };
     const field = member orelse {
-        if (site) |node| if (p.data(owner).extended.opcode == .struct_decl) {
-            try s.unknownField(.{ .file = def.file, .index = owner }, s.file.program.tree.nodeToSpan(node), query.name);
+        if (params) |nodes| if (p.data(owner).extended.opcode == .struct_decl) {
+            try s.unknownField(.{ .file = def.file, .index = owner }, s.file.program.tree.nodeToSpan(nodes[1]), query.name);
         };
         return error.MissingMember;
     };
@@ -8955,6 +8964,16 @@ fn nominalLocal(s: *Sema, ref: Inst.Ref) !?Local {
     return .{ .nominal_type = ty };
 }
 
+fn invalidMemberType(s: *Sema, node: Ast.Node.Index, kind: aggregate.Query.Kind, ty: Program.TypeValue) !void {
+    const name = s.typeSpelling(ty) catch |err| return if (err == error.OutOfMemory) err else {};
+    const message = switch (kind) {
+        .declaration => try s.evaluation.scratch.print("expected struct, enum, union, or opaque; found '{s}'", .{name}),
+        .field => try s.evaluation.scratch.print("type '{s}' does not support '@hasField'", .{name}),
+        .field_type => try s.evaluation.scratch.print("expected struct or union; found '{s}'", .{name}),
+    };
+    s.report(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
+}
+
 fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: aggregate.Query, walk: *ScalarWalk, params: ?*const [2]Ast.Node.Index, depth: u32) !FieldResult {
     const expr = if (params) |nodes| nodes[0] else null;
     var origin: Files.Origin = .empty;
@@ -8962,8 +8981,8 @@ fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: agg
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
     } else .direct(file, (walk.owner() orelse Inst.Index.main_struct_inst).toRef());
-    return s.declaredMember(def, query, walk, if (params) |nodes| nodes[1] else null, depth) catch |err| switch (err) {
-        error.ExpectedNamespace => return s.pathFailure(error.ExpectedNamespace, file, expr, origin),
+    return s.declaredMember(def, query, walk, params, depth) catch |err| switch (err) {
+        error.ExpectedNamespace => return if (s.diagnostic != null) err else s.pathFailure(error.ExpectedNamespace, file, expr, origin),
         else => return err,
     };
 }
@@ -9222,7 +9241,6 @@ const LayoutQuery = struct {
             const nodes = p.tree.builtinCallParams(&buf, node) orelse break :blk null;
             break :blk if (nodes.len == 2) nodes[0..2] else null;
         };
-        const site = if (params) |nodes| nodes[1] else null;
         if (path != null or names.isThis(&p.zir, ref)) {
             const result = try s.lookupMember(q.file, path, query, walk, params, depth);
             if (q.scalar != null) return result;
@@ -9236,7 +9254,7 @@ const LayoutQuery = struct {
             return result;
         }
         if (namespace.containerIndex(&p.zir, ref) != null or ref == .empty_tuple_type) {
-            const result = try s.declaredMember(.direct(q.file, ref), query, walk, site, depth);
+            const result = try s.declaredMember(.direct(q.file, ref), query, walk, params, depth);
             if (q.scalar == null and walk.named_type) try s.visit(walk.reached.items);
             return result;
         }
@@ -9259,7 +9277,7 @@ const LayoutQuery = struct {
                         break;
                     };
                 }
-                const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, site, depth);
+                const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, params, depth);
                 try s.visit(walk.reached.items);
                 return result;
             }
@@ -9300,10 +9318,9 @@ const LayoutQuery = struct {
             break :blk local.type_value;
         };
         if (ty == .array) return .{ .present = try query.sequence(.array) };
-        if (ty == .pointer and ty.pointer.size == .slice) return .{ .present = try query.sequence(.slice) };
-        if (params) |nodes| if (query.kind == .field_type and ty == .ref and @backingInt(ty.ref) <= @backingInt(Inst.Ref.noreturn_type)) {
-            s.report(q.file, p.tree.nodeToSpan(nodes[0]), .{ .lowering = try s.evaluation.scratch.print("expected struct or union; found '{s}'", .{try s.typeSpelling(ty)}) });
-        };
+        if (ty == .pointer and ty.pointer.size == .slice and query.kind == .field) return .{ .present = try query.sequence(.slice) };
+        if (ty.is(.anyopaque_type) and query.kind == .declaration) return .{ .present = false };
+        if (params) |nodes| try s.invalidMemberType(nodes[0], query.kind, ty);
         return if (query.kind == .declaration) error.ExpectedNamespace else error.TypeMismatch;
     }
 
@@ -10817,15 +10834,16 @@ const LayoutQuery = struct {
         return if (name) |key| (try layout.member(key)).offset else layout.carrier.bits();
     }
 
-    // Prove absence of values from direct type declarations only. A struct
-    // needs every field; a union only needs one possible alternative. Leave
-    // computed types and cycles to normal layout resolution.
-    fn uninhabited(p: *const Program, ref: Inst.Ref, scope: ?names.Container, depth: u32, remaining: *usize) ?Inst.Ref {
-        if (ref == .noreturn_type) return ref;
-        const i = ref.toIndex() orelse return null;
-        if (depth >= 64 or remaining.* == 0) return null;
-        remaining.* -= 1;
-        if (p.tag(i) == .decl_val) {
+    fn queryScope(q: LayoutQuery) ?names.Container {
+        return if (q.scalar) |ctx| ctx.walk.container else if (q.sema.caller.enclosing) |e| e.container() else null;
+    }
+
+    fn directType(p: *const Program, operand: Inst.Ref, enclosing: ?names.Container) ?Inst.Ref {
+        var scope = enclosing;
+        var ref = p.typeOperand(operand) catch return null;
+        for (0..64) |_| {
+            const i = ref.toIndex() orelse return ref;
+            if (p.tag(i) != .decl_val) return ref;
             const binding = names.lookup(&p.zir, &p.decls, scope, p.data(i).str_tok.get(p.zir)) catch return null;
             const decl = switch (binding) {
                 .file => |idx| p.decls.values()[idx],
@@ -10835,8 +10853,35 @@ const LayoutQuery = struct {
             if (decl.kind != .@"const" or decl.type_body != null) return null;
             const body = decl.value_body orelse return null;
             if (body.len > 2) return null;
-            const target = p.result(body) catch return null;
-            return uninhabited(p, target, if (binding == .file) null else scope, depth + 1, remaining);
+            ref = p.result(body) catch return null;
+            if (binding == .file) scope = null;
+        }
+        return null;
+    }
+
+    const LayoutIssue = struct { ty: Inst.Ref, comptime_only: bool = false };
+
+    // A struct needs every field; a union only needs one possible alternative.
+    // Leave computed types and cycles to normal layout resolution.
+    fn layoutIssue(p: *const Program, operand: Inst.Ref, scope: ?names.Container, depth: u32, remaining: *usize) ?LayoutIssue {
+        if (depth >= 64 or remaining.* == 0) return null;
+        remaining.* -= 1;
+        const ref = directType(p, operand, scope) orelse return null;
+        if (ref == .noreturn_type) return .{ .ty = ref };
+        if (Program.generic.comptimeOnly(p.zir, ref)) return .{ .ty = ref, .comptime_only = true };
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) == .block_inline) {
+            const func = (p.result(p.blockBody(i)) catch return null).toIndex() orelse return null;
+            if ((p.tag(func) == .func or p.tag(func) == .func_fancy) and p.zir.getFnInfo(func).body.len == 0)
+                return .{ .ty = ref, .comptime_only = true };
+        }
+        if (p.tag(i) == .array_type) {
+            const a = p.arrayType(ref) catch return null;
+            const len = p.typeOperand(a.len) catch return null;
+            if ((p.integer(len) catch return null) <= 0) return null;
+            const child = layoutIssue(p, a.elem_type, scope, depth + 1, remaining) orelse return null;
+            if (child.ty == .noreturn_type) return null;
+            return .{ .ty = ref, .comptime_only = child.comptime_only };
         }
         const owner = namespace.containerIndex(&p.zir, ref) orelse return null;
         switch (p.data(owner).extended.opcode) {
@@ -10849,47 +10894,80 @@ const LayoutQuery = struct {
                 const record = kind == .struct_decl;
                 const decl = if (record) p.zir.getStructDecl(owner) else p.zir.getUnionDecl(owner);
                 if (if (record) decl.layout != .auto else decl.kind.layout() != .auto) return null;
+                var impossible = !record;
+                var comptime_only = false;
                 var fields = decl.iterateFields();
                 while (fields.next()) |field| {
-                    const body = if (record) field.type_body else field.type_body orelse return null;
+                    if (record and field.is_comptime) continue;
+                    const body = if (record) field.type_body else field.type_body orelse {
+                        impossible = false;
+                        continue;
+                    };
                     const child = p.result(body) catch return null;
-                    const impossible = uninhabited(p, child, .{ .owner = owner, .scope = .checked }, depth + 1, remaining) != null;
-                    if (record and impossible) return owner.toRef();
-                    if (!record and !impossible) return null;
+                    const issue = layoutIssue(p, child, .{ .owner = owner, .scope = .checked }, depth + 1, remaining);
+                    if (issue != null and !issue.?.comptime_only) {
+                        if (record) return .{ .ty = ref };
+                    } else {
+                        impossible = false;
+                        if (issue != null) comptime_only = true;
+                    }
                 }
-                if (record) return null;
+                if (!impossible and !comptime_only) return null;
+                return .{ .ty = ref, .comptime_only = comptime_only };
             },
             else => return null,
         }
-        return owner.toRef();
+        return .{ .ty = ref };
     }
 
     // Resolve layout first: it records dependencies and diagnoses invalid
     // declarations. Only a missing or zero-byte layout can mean no values.
-    fn uninhabitedType(q: LayoutQuery, ref: Inst.Ref, result: anyerror!Shape) ?Inst.Ref {
+    fn layoutFailure(q: LayoutQuery, ref: Inst.Ref, result: anyerror!Shape) ?LayoutIssue {
         if (result) |info| {
             if (info.layout.size != 0) return null;
         } else |err| {
             if (err == error.OutOfMemory or q.sema.diagnostic != null) return null;
         }
-        const scope = if (q.scalar) |ctx| ctx.walk.container else if (q.sema.caller.enclosing) |e| e.container() else null;
         var remaining: usize = 1024;
-        const p = &q.file.program;
-        return uninhabited(p, p.typeOperand(ref) catch return null, scope, 0, &remaining);
+        return layoutIssue(&q.file.program, ref, q.queryScope(), 0, &remaining);
     }
 
-    fn invalidLayout(q: LayoutQuery, i: Inst.Index, ty: Inst.Ref) !u64 {
+    fn uninhabitedType(q: LayoutQuery, ref: Inst.Ref, result: anyerror!Shape) ?Inst.Ref {
+        const issue = q.layoutFailure(ref, result) orelse return null;
+        return if (issue.comptime_only) null else issue.ty;
+    }
+
+    fn layoutName(q: LayoutQuery, ty: Inst.Ref) ![]const u8 {
+        const p = &q.file.program;
+        const i = ty.toIndex() orelse return q.sema.typeSpelling(.{ .ref = ty });
+        if (p.tag(i) == .int_type) return q.sema.typeSpelling(p.typeValue(ty));
+        if (p.tag(i) == .typeof_builtin) return q.sema.typeSpelling(.{ .ref = if (try p.result(p.blockBody(i)) == .null_value) .null_type else .undefined_type });
+        if (p.tag(i) == .block_inline and q.file == q.sema.file) return q.sema.prototypeName(i, 0);
+        if (p.tag(i) == .array_type) {
+            const a = try p.arrayType(ty);
+            const len = try p.integer(try p.typeOperand(a.len));
+            const child = directType(p, a.elem_type, q.queryScope()) orelse return error.UnsupportedExpression;
+            return q.sema.arena.print("[{d}]{s}", .{ len, try q.layoutName(child) });
+        }
+        return q.sema.containerName(q.file, i);
+    }
+
+    fn invalidLayout(q: LayoutQuery, i: Inst.Index, ty: Inst.Ref, reason: enum { uninstantiable, comptime_only, non_struct }) !u64 {
         const s = q.sema;
         const p = &q.file.program;
         const baseline = if (q.scalar) |ctx| ctx.baseline else s.baseline;
-        const node = p.data(i).un_node.src_node.toAbsolute(baseline);
+        const src = if (reason == .non_struct) p.data(i).pl_node.src_node else p.data(i).un_node.src_node;
         var buf: [2]Ast.Node.Index = undefined;
-        const args = p.tree.builtinCallParams(&buf, node) orelse return error.TypeMismatch;
-        const name = if (ty.toIndex()) |owner| try s.containerName(q.file, owner) else "noreturn";
+        const args = p.tree.builtinCallParams(&buf, src.toAbsolute(baseline)) orelse return error.TypeMismatch;
+        const name = try q.layoutName(ty);
         const query = if (p.tag(i) == .size_of) "size" else "align";
-        const message = try s.evaluation.scratch.print("no {s} available for uninstantiable type '{s}'", .{ query, name });
+        const message = switch (reason) {
+            .non_struct => try s.evaluation.scratch.print("expected struct type, found '{s}'", .{name}),
+            .comptime_only => try s.evaluation.scratch.print("no size available for comptime-only type '{s}'", .{name}),
+            .uninstantiable => try s.evaluation.scratch.print("no {s} available for uninstantiable type '{s}'", .{ query, name }),
+        };
         s.report(q.file, p.tree.nodeToSpan(args[0]), .{ .lowering = message });
-        if (ty.toIndex()) |owner| try s.containerNote(q.file, owner);
+        if (namespace.containerIndex(&p.zir, ty)) |owner| try s.containerNote(q.file, owner);
         return error.TypeMismatch;
     }
 
@@ -10901,6 +10979,12 @@ const LayoutQuery = struct {
             if (p.tag(field) != .str) return error.UnsupportedExpression;
             const name = p.data(field).str.get(p.zir);
             const ref = try p.typeOperand(bin.lhs);
+            if (directType(p, ref, q.queryScope())) |ty| {
+                if (@backingInt(ty) <= @backingInt(Inst.Ref.noreturn_type)) return q.invalidLayout(i, ty, .non_struct);
+                if (ty.toIndex()) |idx| if (p.tag(idx) == .int_type) return q.invalidLayout(i, ty, .non_struct);
+                if (namespace.containerIndex(&p.zir, ty)) |owner| if (p.data(owner).extended.opcode != .struct_decl)
+                    return q.invalidLayout(i, ty, .non_struct);
+            }
             if (q.scalar == null) if (try q.sema.tupleType(ref)) |fields| {
                 const index = try aggregate.Tuple.memberIndex(fields.len, name);
                 if (fields[index].fixed != null) return error.TypeMismatch;
@@ -10971,7 +11055,11 @@ const LayoutQuery = struct {
             if (try q.sema.findLocal(ref)) |local| if (local == .function_type) return 1;
         }
         const result = q.shape(ref, depth, &shapes);
-        if (p.tag(i) != .bit_size_of) if (q.uninhabitedType(ref, result)) |ty| return q.invalidLayout(i, ty);
+        if (p.tag(i) != .bit_size_of) if (q.layoutFailure(ref, result)) |issue| {
+            if (!issue.comptime_only) return q.invalidLayout(i, issue.ty, .uninstantiable);
+            if (p.tag(i) == .size_of) return q.invalidLayout(i, issue.ty, .comptime_only);
+            if (Program.generic.comptimeOnly(p.zir, issue.ty)) return 1;
+        };
         const info = try result;
         return switch (p.tag(i)) {
             .size_of => info.layout.size,
@@ -26610,6 +26698,7 @@ pub fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
         .vector => |v| return s.arena.print("@Vector({d}, {s})", .{ v.len, try s.typeSpelling(v.lane.child()) }),
         .ref => |ref| {
+            if (ref == .null_type) return "@TypeOf(null)";
             if (ref == .undefined_type) return "@TypeOf(undefined)";
             if (@backingInt(ref) > @backingInt(Inst.Ref.noreturn_type)) return error.UnsupportedExpression;
             return std.mem.cutSuffix(u8, @tagName(ref), "_type").?;
@@ -71649,6 +71738,15 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         if (ptr.captured) |c| return c.loadTuple(s, ptr, name);
         if (try s.pointedUnion(ptr)) |slot| return s.readVariant(i, .{ .union_slot = slot }, name);
         if (try s.pointedPacked(ptr)) |view| return (try view.member(name)).load(s);
+        const elem: Program.Element = .{ .incomplete = ptr.identity };
+        if (!ptr.optional and elem.isOpaque()) {
+            const child = if (ptr.identity) |id| blk: {
+                const ns = s.incomplete_types.get(id) orelse return error.UnsupportedExpression;
+                break :blk try s.containerName(s.files.by_path.values()[ns.file], ns.container);
+            } else "anyopaque";
+            const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            return s.typeDiagnostic(node, "type '*{s}{s}' does not support field access", .{ if (ptr.writable) "" else "const ", child }, &.{});
+        }
         const f = try s.pointerField(ptr.identity, name);
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .many) return s.loadCursor(i.toRef(), &.manyField(try s.fieldPtr(ptr.ptr, f.offset), f.value.many, ptr.local));

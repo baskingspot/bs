@@ -5,6 +5,78 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "reflection queries: reject non-container operands at the type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "hasDecl", "u16", "expected struct, enum, union, or opaque; found 'u16'" },
+        .{ "hasDecl", "Alias", "expected struct, enum, union, or opaque; found 'i32'" },
+        .{ "hasDecl", "[]u8", "expected struct, enum, union, or opaque; found '[]u8'" },
+        .{ "hasField", "bool", "type 'bool' does not support '@hasField'" },
+        .{ "hasField", "Alias", "type 'i32' does not support '@hasField'" },
+        .{ "hasField", "O", "type 'root.O' does not support '@hasField'" },
+        .{ "offsetOf", "Alias", "expected struct type, found 'i32'" },
+        .{ "offsetOf", "O", "expected struct type, found 'root.O'" },
+        .{ "bitOffsetOf", "f32", "expected struct type, found 'f32'" },
+        .{ "bitOffsetOf", "u17", "expected struct type, found 'u17'" },
+    }) |case| {
+        const prefix = "    _ = @" ++ case[0] ++ "(";
+        const source = "const Alias = i32; const O = opaque {};\nexport fn start() u8 {\n" ++ prefix ++ case[1] ++ ", \"x\"); return 0; }";
+        const err = if (std.mem.eql(u8, case[0], "hasDecl")) error.ExpectedNamespace else error.TypeMismatch;
+        try testing.expectError(err, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings(case[2], d.reason.lowering);
+        try testing.expectEqual(3, d.location.line);
+        try testing.expectEqual(prefix.len + 1, d.location.column);
+        if (std.mem.eql(u8, case[1], "O")) try testing.expectEqualStrings("opaque declared here", d.notes[0].message);
+    }
+    try tests.checkSource(&s,
+        \\const T = extern struct { a: u32, x: u8 };
+        \\export fn start() usize {
+        \\    if (@hasDecl(anyopaque, "x")) return 1;
+        \\    if (@hasDecl(T, "x") or !@hasField(T, "x")) return 0;
+        \\    return @offsetOf(T, "x") + @bitOffsetOf(T, "x");
+        \\}
+    , "start", 36);
+}
+
+test "reflection queries: size requires runtime storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "@TypeOf(null)", "@TypeOf(null)" },
+        .{ "comptime_float", "comptime_float" },
+        .{ "S", "root.S" },
+        .{ "[3]fn (u8) bool", "[3]fn (u8) bool" },
+    }) |case| {
+        const source = "const S = struct { x: u8, y: type };\nexport fn start() usize {\n    return @sizeOf(" ++ case[0] ++ "); }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqualStrings("no size available for comptime-only type '" ++ case[1] ++ "'", d.reason.lowering);
+        try testing.expectEqual(20, d.location.column);
+        if (std.mem.eql(u8, case[0], "S")) try testing.expectEqualStrings("struct declared here", d.notes[0].message);
+    }
+    try tests.checkSource(&s, "export fn start() usize { return @sizeOf([3]*const fn (u8) bool); }", "start", 24);
+    try tests.checkSource(&s, "export fn start() usize { return @alignOf(comptime_int); }", "start", 1);
+}
+
+test "reflection queries: opaque pointer has no fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const T = opaque {};
+        \\export fn start() u8 { var x: u8 = 0; return read(@ptrCast(&x)); }
+        \\fn read(p: *T) u8 {
+        \\    return p.a;
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("type '*root.T' does not support field access", d.reason.lowering);
+    try testing.expectEqual(13, d.location.column);
+}
+
 test "uninstantiable layout: empty extern and packed unions fail at the declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
