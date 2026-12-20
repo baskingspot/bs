@@ -1091,6 +1091,8 @@ const UnionSlot = struct {
     writable: bool = false,
     // A projected pointer payload defaults to local until its owner is known.
     pointer_local: bool = true,
+    // The address of the payload itself borrows the union's backing storage.
+    storage_local: bool = true,
     borrows_local: bool = false,
     address_only: bool = false,
 
@@ -1178,7 +1180,7 @@ const UnionSlot = struct {
             .ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset),
             .alignment = slot.ty.fieldAlignment(slot.storage, slot.alignment, elem, name),
             .writable = slot.writable,
-            .local = true,
+            .local = slot.storage_local,
             .borrows_local = slot.borrows_local,
         }).value();
     }
@@ -33339,6 +33341,7 @@ fn sequenceUnionSlot(s: *Sema, seq: Sequence) !UnionSlot {
     var slot = try s.unionSlot(try s.namedUnion(file, u.inst), seq.ptr);
     if (!std.meta.eql(slot.storage, u.storage) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
     slot.writable = u.ordinary_file != null and seq.writer != .none;
+    slot.storage_local = seq.local_storage;
     return slot;
 }
 
@@ -47996,14 +47999,14 @@ const PointerLayout = struct {
             if (view.passing != .slice and view.passing != .mutable_slice) return null;
             if (view.elem.toIndex() == null) return null;
             const ns: Files.Namespace = .init(file, record.inst, record.name);
-            const elem = try namedElement(s, ns, view.elem, .view) orelse return null;
-            if (elem != .record) return null;
+            const elem = try namedElement(s, ns, view.elem, .slice) orelse return null;
+            if (elem != .record and elem != .enumeration) return null;
             return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
         }
 
         // Layout alone suffices for undefined storage. Resolve the element
         // in the field's namespace when viewing or copying that storage.
-        const NamedUse = enum { copy, view };
+        const NamedUse = enum { copy, view, slice };
 
         fn namedArrayElement(f: Field, s: *Sema, ns: Files.Namespace, use: NamedUse) anyerror!?Program.Element {
             if (f.underaligned) return error.TypeMismatch;
@@ -48020,22 +48023,23 @@ const PointerLayout = struct {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&file.program.zir, ref, null, &fields);
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            const member, _ = try s.fieldElementType(file, ns.container, path, &reached);
+            const member, const scope = try s.fieldElementType(file, ns.container, path, &reached);
             const p = &member.file.program;
             if (member.ref.toIndex() == null) {
                 const int = Program.intType(member.ref) catch return null;
                 try s.visit(reached.items);
                 return .{ .scalar = .{ .integer = int } };
             }
-            const index = namespace.ownerIndex(&p.zir, member.ref) orelse return null;
+            const index = namespace.containerIndex(&p.zir, member.ref) orelse return null;
             try s.visit(reached.items);
             var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
             const elem: Program.Element = switch (p.data(index).extended.opcode) {
+                .enum_decl => if (use == .slice) try s.enumSliceElement(file, scope, member, index) else return null,
                 .union_decl => try params.unionElementType(member.file, index),
                 .struct_decl => blk: {
                     const child = member.container(s.files, index);
-                    if (use == .view) _ = try params.incompleteType(child);
-                    if (use == .view) if (try s.packedNamespace(child)) |ty| break :blk try params.packedStorage(ty);
+                    if (use != .copy) _ = try params.incompleteType(child);
+                    if (use != .copy) if (try s.packedNamespace(child)) |ty| break :blk try params.packedStorage(ty);
                     if (try p.recordType(index)) |record| break :blk .{ .record = record };
                     if (use == .copy) return null;
                     const layout = try PointerLayout.resolve(s, child, 0);
@@ -50760,6 +50764,7 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         var slot = try s.unionSlot(try s.namedUnion(member.file, index), addr);
         if (alignment) |a| if (a.toByteUnits() < slot.storage.layout.alignment) return error.TypeMismatch;
         slot.writable = writable;
+        slot.storage_local = local;
         return .{ .union_array = .{ .first = slot, .len = len.?, .view = true } };
     }
     const elem: Program.Element = if (opcode == .enum_decl)

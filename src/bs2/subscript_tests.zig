@@ -10,6 +10,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a borrowed union tuple field supplies a singleton enum slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Index = enum(u32) { a = 12, b = 30 };
+        \\const Data = union { pair: struct { Index, Index }, n: u32 };
+        \\const Parts = struct { inputs: []const Index, next: Index };
+        \\
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn sum(p: Parts) u32 { return @backingInt(p.inputs[0]) + @backingInt(p.next); }
+        \\fn read(nodes: []Data, i: usize) u32 {
+        \\    const data = &nodes[i].pair;
+        \\    return sum(.{ .inputs = (&data[0])[0..1], .next = data[1] });
+        \\}
+        \\export fn start() u32 {
+        \\    var nodes = [_]Data{Data{ .pair = .{ .a, .b } }};
+        \\    return read(&nodes, 0);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+        \\fn escape() Parts {
+        \\    const nodes = [_]Data{Data{ .pair = .{ .a, .b } }};
+        \\    const data = &nodes[0].pair;
+        \\    return .{ .inputs = (&data[0])[0..1], .next = data[1] };
+        \\}
+        \\export fn start() u32 { return @backingInt(escape().inputs[0]); }
+    , "start"));
+}
+
 test "runtime indexing of wide integer array literals retains each word" {
     var s = Session.init(gpa);
     defer s.deinit();
