@@ -10357,6 +10357,46 @@ test "clearing a returned receiver does not revoke a copy saved by an expanded c
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "a returned handle cannot borrow inline storage after a helper edit" {
+    const head =
+        \\const Params = struct { bytes: [2]u8 };
+        \\const Handle = struct { bytes: []const u8, count: u8 };
+        \\export fn start() u8 {
+        \\    const h = wrap(7) catch return 1;
+        \\    return h.bytes[1] + h.count;
+        \\}
+        \\fn wrap(n: u8) error{Zero}!Handle {
+        \\    var p = Params{ .bytes = .{ 11, 19 } };
+        \\    return try init(n, &p);
+        \\}
+    ;
+    const constructor =
+        \\fn init(n: u8, p: *Params) error{Zero}!Handle {
+        \\    if (n == 0) return error.Zero;
+        \\    p.bytes[0] = n;
+        \\    return .{ .bytes = view(p), .count = p.bytes[0] };
+        \\}
+        \\fn view(p: *Params) []const u8 {
+    ;
+    inline for (.{ "", "inline " }) |modifier| {
+        const source = head ++ modifier ++ constructor;
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, source ++ "_ = p; return \"AB\"; }", "start", 73);
+        try tests.checkSource(&s, source ++ "_ = p; return \"AC\"; }", "start", 74);
+        // With a separate constructor, only view changes. In particular,
+        // the caller's frame proof must survive the previous revision.
+        if (modifier.len == 0) try testing.expectEqual(3, s.committed.?.reused);
+        const alias = source ++ "return &p.bytes; }";
+        try testing.expectError(error.UnsupportedBody, s.begin(alias, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(alias, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, source ++ "_ = p; return \"AB\"; }", "start", 73);
+    }
+}
+
 test "an expanded borrow needs a closed call graph even after a helper edit" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };

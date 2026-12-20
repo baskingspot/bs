@@ -60355,9 +60355,16 @@ const CallArguments = struct {
     // The only short-lived inputs are whole allocations in this frame.
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
-    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema) bool {
+    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, signature: ?*const Program.Signature) bool {
         if (s.in_loop or a.local.data or a.local.table or a.local.writable_table or a.local_scalar) return false;
-        if (a.records.items.len + 1 != a.layout.count) return false;
+        var accounted = a.records.items.len + 1;
+        if (signature) |sig| {
+            if (sig.count + 1 != a.layout.count) return false;
+            for (0..sig.count) |i| {
+                if (sig.runtime(i) and sig.passing[i] == .value and sig.parameter(i).elem == .scalar) accounted += 1;
+            }
+        }
+        if (accounted != a.layout.count) return false;
         var storage = false;
         for (a.records.items) |arg| {
             if (arg.local or arg.ty == null or arg.temporary_slot != null) return false;
@@ -60367,6 +60374,7 @@ const CallArguments = struct {
             const base = arg.base orelse return false;
             const owner = s.locals.getPtr(base).?.record;
             if (owner.writer != base or owner.local_projection or owner.ptr != a.inputs[slot]) return false;
+            if (signature != null and s.values.items[owner.ptr].kind != .alloc) return false;
             storage = storage or arg.ty.?.hasInlineArray();
         }
         return storage;
@@ -61608,7 +61616,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result) and !frame.forwardsBytes(s, proof, sig.result)) {
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
-            if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s)) {
+            if (sig.result.recordPayload() != null and result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null)) {
                 checked_storage = true;
             } else {
                 const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
@@ -64093,7 +64101,17 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;
     };
-    const result_borrow = output.borrow;
+    var result_borrow = output.borrow;
+    // Both an expanded constructor and a separate call can fill the same
+    // indirect result. Defer the lifetime decision to the caller's frame
+    // analysis, which follows stores through helpers on every revision.
+    if (result_borrow.local and runtime_result and sig.result == .error_record and
+        s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
+        result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, &sig))
+    {
+        if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+        result_borrow.local = false;
+    }
     var folded_projection = false;
     if (s.evaluation.depth != 0 and runtime_result and s.inline_depth < 16) {
         for (frame.words()) |ref| {
