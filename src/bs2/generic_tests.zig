@@ -2386,6 +2386,20 @@ test "nested factory arrays take their length from the parent specialization" {
     , "start", 68);
 }
 
+test "a many pointer retains its storage when the captured element is void" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Header = struct { values: [*]T, n: usize };
+        \\        fn size() usize { return @sizeOf(Header); }
+        \\    };
+        \\}
+        \\export fn start() usize { return Table(void).size(); }
+    , "start", 16);
+}
+
 test "nested array pointers capture both the index factory and the value alias" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
