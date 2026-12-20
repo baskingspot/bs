@@ -11233,9 +11233,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.result(body) == last.toRef()) {
             if (p.tag(last) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, last) };
             if (!c_abi and body.len == 2 and p.tag(last) == .extended and p.data(last).extended.opcode == .struct_decl) {
-                if (@TypeOf(resolver) != @TypeOf(null) and p.zir.getStructDecl(last).captures.len != 0)
-                    return .{ .record = try resolver.signatureRecord(decl, last, &.{}) };
-                return .{ .record = try p.recordType(last) orelse return error.UnsupportedSignature };
+                if (@TypeOf(resolver) == @TypeOf(null) or p.zir.getStructDecl(last).captures.len == 0)
+                    if (try p.recordType(last)) |record| return .{ .record = record };
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                return .{ .record = try resolver.signatureRecord(decl, last, &.{}) };
             }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .extended and p.data(last).extended.opcode == .tuple_decl) {
                 for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {

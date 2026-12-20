@@ -21794,8 +21794,7 @@ pub const NamedParams = struct {
         const factory = try arena.create(Program.Factory);
         factory.* = .init(.{ .local = .{ .prefix = parent.symbol, .source = parent.source(), .signature_slot = args.len } }, owner, keys[0..count], values[0..count]);
         factory.parent = outer;
-        if (outer != null) return factory.resolveLayout(arena, p, params);
-        return factory.layout(arena, p);
+        return factory.resolveLayout(arena, p, params);
     }
 
     pub fn factoryScalar(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!Program.Scalar {

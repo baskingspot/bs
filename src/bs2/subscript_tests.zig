@@ -1801,6 +1801,28 @@ test "an undefined imported array alias supplies mutable storage to an optional 
     }, "start", 42);
 }
 
+test "inline struct results carry named records across ordinary and comptime calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const width = 2;
+        \\const Row = struct {
+        \\    cells: [width]u32,
+        \\    fn pair(a: Row, b: Row) struct { left: Row, right: Row } {
+        \\        return .{ .left = b, .right = a };
+        \\    }
+        \\};
+        \\fn mark(row: Row, comptime n: u32) struct { row: Row, count: u32 } {
+        \\    return .{ .row = row, .count = n };
+        \\}
+        \\export fn start() u32 {
+        \\    const rows = Row.pair(.{ .cells = .{ 10, 20 } }, .{ .cells = .{ 3, 5 } });
+        \\    const marked = mark(rows.left, 7);
+        \\    return rows.right.cells[1] + marked.row.cells[0] + marked.count;
+        \\}
+    , "start", 30);
+}
+
 test "index and mask from a function's inline struct result update the selected word" {
     var s = Session.init(gpa);
     defer s.deinit();
