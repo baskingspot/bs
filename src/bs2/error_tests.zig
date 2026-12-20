@@ -9134,6 +9134,44 @@ test "a fallible union consumer borrows a local slice through try" {
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "saved = actual.data; }", "start"));
 }
 
+test "an expanded union argument lends a mutable slice without publishing it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\const lib = @import("receiver.zig");
+        \\export fn start() usize {
+        \\    var data: [7]u8 = undefined;
+        \\    const n = lib.recv(.{ .buffer = &data }) catch return 0;
+        \\    return n + data[2];
+        \\}
+    ;
+    const head =
+        \\var saved: []u8 = undefined;
+        \\fn publish(data: []u8) void { saved = data; }
+        \\pub const Buffer = union(enum) { buffer: []u8, selection: struct { id: u16, len: usize } };
+        \\pub fn recv(b: Buffer) !usize {
+        \\    switch (b) {
+        \\        .buffer => |slice| {
+    ;
+    const tail =
+        \\            slice[2] = 42;
+        \\            return slice.len;
+        \\        },
+        \\        .selection => |sel| return sel.len,
+        \\    }
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "receiver.zig", .bytes = head ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 49);
+    files[1].bytes = head ++ "saved = slice;" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "publish(slice);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "a saved tagged result keeps inferred error names through anytype" {
     var s = Session.init(gpa);
     defer s.deinit();

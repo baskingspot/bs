@@ -1116,6 +1116,10 @@ const UnionValue = struct {
     runtime_parameter: bool = false,
     local_snapshot: ?ir.Ref = null,
 
+    fn localSlice(v: UnionValue) bool {
+        return v.payload.* == .sequence and !v.payload.sequence.array and v.payload.sequence.local_storage;
+    }
+
     fn destination(v: UnionValue, s: *Sema, tagged: *const Program.Record.Tagged, ptr: ir.Ref) !UnionSlot {
         const slot = try s.unionSlot(v.ty, ptr);
         try slot.checkTagged(tagged);
@@ -1135,6 +1139,7 @@ const UnionValue = struct {
     fn borrow(v: *UnionValue, s: *Sema, writable: bool) anyerror!void {
         if (v.ty.comptime_payload or v.payload.* == .type_value or v.payload.* == .function or v.payload.* == .union_slice) return;
         // Keep the local borrow on the payload instead of erasing it in storage.
+        if (!writable and v.localSlice()) return;
         if (!writable and v.payload.* == .record and v.payload.record.borrows_local) return;
         if (!writable and v.payload.* == .optional_single and v.payload.optional_single.local_storage) return;
         var slot = try s.unionSlot(v.ty, null);
@@ -24630,11 +24635,16 @@ fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32, site: ?
     return .{ .union_value = .{ .ty = u, .active = index, .payload = payload } };
 }
 
-fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32) !Local {
+fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32, use: enum { expanded, stored }) !Local {
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .struct_init and !s.locals.contains(ref)) {
         const literal = try s.readStruct(p, i);
-        if (argumentType(p, owner, literal.ty)) return s.unionInit(fields, literal.fields, null, depth);
+        if (argumentType(p, owner, literal.ty)) {
+            // Expansion keeps the active payload and its borrow in the caller's frame.
+            if (use == .expanded and fields.kind == .tagged and !fields.comptime_payload)
+                return s.unionLiteralValue(fields, literal.fields, null, depth);
+            return s.unionInit(fields, literal.fields, null, depth);
+        }
         const target = try Program.generic.castTarget(p.zir, literal.ty);
         if (target.toIndex()) |t| if (p.tag(t) == .field_ptr_load) {
             if (try s.localContainer(target)) |child| {
@@ -24699,7 +24709,7 @@ fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, align
 }
 
 fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32, ordinary: bool) !Local {
-    return s.unionArgumentValue(try s.unionOperand(call, ref, fields, depth), fields, ordinary);
+    return s.unionArgumentValue(try s.unionOperand(call, ref, fields, depth, if (ordinary) .expanded else .stored), fields, ordinary);
 }
 
 fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordinary: bool) !Local {
@@ -24828,6 +24838,7 @@ fn unionLiteral(s: *Sema, i: Inst.Index, owner: *const UnionType, items: []const
 
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const value = try s.unionLiteralValue(owner, items, stores, depth);
+    if (value.union_value.localSlice()) return error.UnsupportedUnionType;
     // Even an inactive field can require the whole union to be comptime-known.
     if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) s.checkUnionConstant(value.union_value) catch |err| {
         if (err == error.RuntimeArgument and !owner.reified()) try s.runtimeInitializer(owner.file, owner.owner, items[0]);
@@ -25008,7 +25019,6 @@ fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate
         payload.* = .typed(scalar, try s.scalarValue(scalar, operand, depth + 1));
     } else if (try owner.slicePayload(ty)) |slice| {
         const seq = try s.sequenceArgument(operand, slice.elem, if (slice.writable) .mutable_slice else .slice, depth + 1);
-        if (seq.local_storage) return error.UnsupportedUnionType;
         payload.* = .{ .sequence = seq };
     } else if (owner.arrayPayload(ty)) {
         const array = (try s.unionMemberType(owner, items[0].name)).array;
@@ -25229,6 +25239,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     }
     if (value != .union_value or value.union_value.ty != slot.ty) return error.TypeMismatch;
     const v = value.union_value;
+    if (v.localSlice()) return error.UnsupportedBody;
     const offset = slot.storage.payload_offset;
     // The initializer has already read the old value. Only whole-union
     // replacement may clear the unused bytes and change the safety tag.
@@ -77241,7 +77252,7 @@ const CallArguments = struct {
 };
 
 fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.UnionArg, depth: u32) !UnionSlot {
-    const operand: Local = if (ref == .null_value) .null_value else try s.unionOperand(call, ref, u.fields, depth);
+    const operand: Local = if (ref == .null_value) .null_value else try s.unionOperand(call, ref, u.fields, depth, .stored);
     // A null address distinguishes absence from every possible union tag.
     if (u.optional and operand == .null_value) return s.unionSlot(u.fields, try s.coerce(.{ .literal = 0 }, usize_type));
     if (u.optional and operand == .optional_union_slot) {
@@ -80265,6 +80276,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
     var frame: CallArguments = .{};
+    var local_union_slice = false;
     var inline_tags: std.bit_set.Static(ir.max_arguments) = .empty;
     const tuples = try s.arena.alloc(TupleValue, instance.len);
     var first_table: ?struct { index: usize, table: Table } = null;
@@ -80633,6 +80645,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 }
                 if (binding == .union_type) {
                     const value = try s.unionArgument(i, arg, binding.union_type, depth + 1, ordinary);
+                    if (value == .union_value and value.union_value.localSlice()) local_union_slice = true;
                     instance[index] = try named.inlineLocal(index, value);
                     continue;
                 }
@@ -80917,6 +80930,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             else
                 try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
             if (u.value == .incomplete_pointer or (u.value == .tagged_field and u.value.tagged_field.borrows_local)) frame.local.data = true;
+            if (u.value == .union_value and u.value.union_value.localSlice()) local_union_slice = true;
             if (u.value == .union_value and u.value.union_value.payload.* == .optional_single and u.value.union_value.payload.optional_single.local_storage) frame.local.data = true;
             if (u.value == .union_slot and u.value.union_slot.borrows_local) frame.local.data = true;
             if (u.value == .optional_union_slot and u.value.optional_union_slot.borrows_local) frame.local.data = true;
@@ -81414,6 +81428,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             arg.local_address = false;
         };
     };
+    if (local_union_slice) frame.local.data = true;
     const output = frame.finish(s, if (runtime_result) sig.result else null, if (forward) call_context.payload else null) catch |err| {
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;
@@ -81421,7 +81436,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var result_borrow = output.borrow;
     // A void union consumer cannot return the snapshot's backing, but it
     // can publish it. Recheck the resolved call graph on every revision.
-    if (union_frame and frame.local.data) result_borrow.check = .{ .line = s.debugLine().?, .column = s.location.column };
+    if (local_union_slice or (union_frame and frame.local.data)) result_borrow.check = .{ .line = s.debugLine().?, .column = s.location.column };
     const can_lend = result_borrow.local and runtime_result and
         s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
         result_borrow.recovered_inputs.count() == 0;
@@ -91616,7 +91631,7 @@ const SwitchLoop = struct {
                     const next: Local = if (d.by_ref != null)
                         .{ .union_slot = try UnionDispatch.reference(s, operand) }
                     else
-                        try s.unionOperand(loop.owner, operand, d.ty, depth + 1);
+                        try s.unionOperand(loop.owner, operand, d.ty, depth + 1, .stored);
                     const tag, payload = try d.replace(s, next);
                     refs[1 + loop.keys.len] = &payload;
                     break :blk tag;
