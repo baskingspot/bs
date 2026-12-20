@@ -29268,7 +29268,13 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
                     return s.typeDiagnostic(array.ast.elem_type, "expected type 'type', found '{s}'", .{try s.functionName(proto)}, &.{});
                 }
             };
-            if (try s.enumTarget(ty.elem_type)) |elem| return .{ .enum_array_type = .{
+            // A selected factory can supply the element type without being a
+            // static namespace. Let sequenceBinding resolve that alias.
+            const enumeration = s.enumTarget(ty.elem_type) catch |err| switch (err) {
+                error.ExpectedNamespace => null,
+                else => return err,
+            };
+            if (enumeration) |elem| return .{ .enum_array_type = .{
                 .elem = elem,
                 .len = std.math.cast(u32, try types.length(ty.len, depth + 1)) orelse return error.Overflow,
                 .sentinel = try types.sentinel(ty, depth + 1),

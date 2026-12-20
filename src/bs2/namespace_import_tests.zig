@@ -880,6 +880,35 @@ test "a labeled type alias selects the imported factory before specialization" {
     try tests.checkFiles(&s, &files, "start", 31);
 }
 
+test "an imported array element alias follows the selected factory across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\pub const State = Wide.Bitsliced;
+        \\fn Batch(comptime n: usize) type {
+        \\    return struct {
+        \\        const Word = @Int(.unsigned, 32 * n);
+        \\        pub const Bitsliced = [4]Word;
+        \\    };
+        \\}
+        \\const Wide = if (wide) Batch(2) else Batch(1);
+        \\const wide =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const T = [3]lib.State;
+        \\    return @sizeOf(T);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = source ++ "true;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 96);
+    files[1].bytes = source ++ "false;";
+    try tests.checkFiles(&s, &files, "start", 48);
+}
+
 test "factory aliases keep callback identity across body edits and rebinding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
