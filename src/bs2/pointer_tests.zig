@@ -292,21 +292,25 @@ test "nested writes through an embedded union check its active field before stor
 test "a union write inside a nested record uses the immediate owner's layout" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const source =
+    const head =
         \\const R = struct { n: u32, neighbor: u8 };
         \\const U = union { val: R, other: u64 };
         \\const Q = struct { pad: u64, item: U };
         \\const Box = struct { inner: Q, count: u64 };
         \\export fn start() u8 {
         \\    var box: Box = .{ .count = 1, .inner = make() };
-        \\    box.inner.item.val.n = 23;
+    ;
+    const tail =
         \\    if (box.count != 1 or box.inner.pad != 3) return 0;
         \\    return @intCast(box.inner.item.val.n + box.inner.item.val.neighbor);
         \\}
         \\fn make() Q { return .{ .pad =
     ;
-    try tests.checkSource(&s, source ++ " 3, .item = U{ .val = .{ .n = 7, .neighbor = 19 } } }; }", "start", 42);
-    try tests.checkSource(&s, source ++ " 0, .item = U{ .other = 7 } }; }", "start", error.ReachedUnreachable);
+    inline for (.{ "box.inner.item.val.n = 23;", "const p = &box.inner.item; p.val.n = 23;" }) |write| {
+        const source = head ++ write ++ tail;
+        try tests.checkSource(&s, source ++ " 3, .item = U{ .val = .{ .n = 7, .neighbor = 19 } } }; }", "start", 42);
+        try tests.checkSource(&s, source ++ " 0, .item = U{ .other = 7 } }; }", "start", error.ReachedUnreachable);
+    }
 }
 
 test "pointer field stores can link caller records but cannot publish a callee local" {

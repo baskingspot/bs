@@ -27823,6 +27823,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     // Taking an embedded address needs its identity, not its default.
                     const storage = try PointerLayout.recordMember(s, ty, index);
                     if (storage.underaligned) return error.TypeMismatch;
+                    if (try s.recordUnionSlot(obj.record, member, storage, field.lhs)) |slot| return slot.parent(s);
                     if (storage.factory) |child| {
                         member.ty = .{ .record = child };
                         break :resolve;
