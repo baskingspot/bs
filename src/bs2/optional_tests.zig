@@ -195,6 +195,55 @@ test "a named tagged union result distinguishes a record payload from absence" {
     , "start", 39);
 }
 
+test "optional union snapshots survive reassignment and loop continuation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { none, n: usize, bytes: []const u8 };
+        \\fn number() ?Value { return .{ .n = 42 }; }
+        \\fn next(i: anytype, input: Value) error{Bad}!?Value {
+        \\    if (i < 3) return null;
+        \\    var v = input;
+        \\    if (i == 3) v = number().?;
+        \\    return v;
+        \\}
+        \\fn parse() error{Bad}!Value {
+        \\    var i: usize = 0;
+        \\    while (i < 5) : (i += 1) {
+        \\        return try next(i, Value{ .bytes = "abc" }) orelse continue;
+        \\    }
+        \\    return .none;
+        \\}
+        \\export fn start() usize {
+        \\    const value = parse() catch return 0;
+        \\    return value.n;
+        \\}
+    , "start", 42);
+}
+
+test "optional union returns check which argument storage escapes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Value = union(enum) { none, ptr: *usize };
+        \\const State = struct { n: usize };
+        \\fn get(s: *State) error{Bad}!?Value { s.n += 1; return
+    ;
+    const tail =
+        \\; }
+        \\fn parse() error{Bad}!Value {
+        \\    var state = State{ .n = 9 };
+        \\    return try get(&state) orelse unreachable;
+        \\}
+        \\export fn start() usize {
+        \\    const value = parse() catch return 0;
+        \\    return if (value == .none) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " .none" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ " .{ .ptr = &s.n }" ++ tail, "start"));
+}
+
 test "a nested else-if can leave only the payload arm live" {
     var s = Session.init(gpa);
     defer s.deinit();

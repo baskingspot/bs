@@ -25,6 +25,24 @@ test "comptime switch selects a type info payload without reading the runtime va
     , "start", 6);
 }
 
+test "a tagged result capture preserves byte slice mutability" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const tail =
+        \\fn make(bytes: []u8) error{Bad}!Token { return .{ .bytes = bytes }; }
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2, 3 };
+        \\    switch (make(&buf) catch return 0) {
+        \\        .bytes => |b| b[1] = 42,
+        \\        .end => return 0,
+        \\    }
+        \\    return buf[1];
+        \\}
+    ;
+    try tests.checkSource(&s, "const Token = union(enum) { end, bytes: []u8 };" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile("const Token = union(enum) { end, bytes: []const u8 };" ++ tail, "start"));
+}
+
 test "while switch can continue before a terminal unreachable" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

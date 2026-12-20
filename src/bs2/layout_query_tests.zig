@@ -2768,7 +2768,35 @@ test "a union payload forwards its type alongside the wrapper's fixed arguments"
         \\    return v.object.keys.len;
         \\}
     ;
-    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 3);
+    files[2].bytes = table ++
+        \\        pub const empty: @This() = .{ .keys = &.{}, .count = 0 };
+        \\        const Entry = struct { ptr: *V, index: usize };
+        \\        pub fn get(self: *@This()) Entry { return .{ .ptr = undefined, .index = self.count }; }
+        \\    };
+        \\}
+    ;
+    const head = "const Value = @import(\"map.zig\").Value; export fn start() usize { ";
+    const tail =
+        \\v = Value{ .object = .empty };
+        \\const ptr = &v.object;
+        \\ptr.count = 42;
+        \\const entry = ptr.get();
+        \\return entry.index;
+        \\}
+    ;
+    files[0].bytes = head ++ "var " ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes =
+        \\const Make = @import("dict.zig").Table;
+        \\const Object = Make(Value);
+        \\const Value = union(enum) { none, object: Object };
+        \\fn get() ?Value { return .{ .object = .empty }; }
+        \\export fn start() usize { const v = get().?; return v.object.count; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 0);
 }
 
 test "layout factories resolve nested list elements in the returned namespace" {

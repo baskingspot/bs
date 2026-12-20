@@ -1982,6 +1982,7 @@ pub const Record = struct {
         record_pointer: struct {
             target: ?names.Path,
             captured: ?*const Record = null,
+            captured_union: ?StructFields.Declaration = null,
             writable: bool,
             is_volatile: bool = false,
             optional: bool = false,
@@ -2132,6 +2133,7 @@ pub const Record = struct {
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;
                 if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
                 if (!std.meta.eql(a.record_pointer.array_scalar, b.record_pointer.array_scalar)) return false;
+                if (!std.meta.eql(a.record_pointer.captured_union, b.record_pointer.captured_union)) return false;
                 if (a.record_pointer.captured) |r| return r.same(b.record_pointer.captured orelse return false);
                 if (b.record_pointer.captured != null) return false;
                 return sameTarget(a.record_pointer.target, b.record_pointer.target);
@@ -5989,6 +5991,13 @@ pub const Factory = struct {
                 return switch (ty.single.child) {
                     .scalar => |scalar| .{ .single = .init(scalar.integer, ptr.passing) },
                     .record => |record| .{ .record_pointer = .{ .target = null, .captured = record, .writable = ty.single.writable } },
+                    .incomplete => blk: {
+                        const arg = try f.capture(p, generic.captureSlot(p.zir, body[0]).?);
+                        if (arg != .inline_union) return error.UnsupportedSignature;
+                        const u = arg.inline_union;
+                        if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedSignature;
+                        break :blk .{ .record_pointer = .{ .target = null, .captured_union = .{ .file = u.file, .inst = u.index }, .writable = ty.single.writable } };
+                    },
                     else => error.UnsupportedSignature,
                 };
             }
