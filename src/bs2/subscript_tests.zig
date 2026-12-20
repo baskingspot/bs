@@ -2382,6 +2382,57 @@ test "borrowed record slice fields keep their declaring type and access across e
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "record slice initializers retain parallel pointer captures only within their owner" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Dep = struct { n: usize };
+        \\const Row = struct { value: *Dep, flag: ?u8 };
+        \\fn put(rows: []Row, deps: []
+    ;
+    const body =
+        \\Dep) void {
+        \\    for (deps, 0..) |*dep, i| { rows[i] = .{ .value = dep, .flag = 7 }; }
+        \\}
+    ;
+    const caller =
+        \\export fn start() usize {
+        \\    var rows: [2]Row = undefined;
+        \\    var deps = [_]Dep{ .{ .n = 11 }, .{ .n = 35 } };
+        \\    put(&rows, &deps);
+        \\    return rows[1].value.n + (rows[0].flag orelse 0);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body ++ caller, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body ++ caller, "start"));
+    const temporary =
+        \\Dep) void {
+        \\    for (deps, 0..) |*dep, i| {
+        \\        var tmp: Dep = .{ .n = dep.n };
+        \\        rows[i] = .{ .value = &tmp, .flag = 7 };
+        \\    }
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ temporary ++ caller, "start"));
+    const escape = head ++ body ++
+        \\fn publish(rows: []Row) void {
+        \\    var deps = [_]Dep{ .{ .n = 11 }, .{ .n = 35 } };
+        \\    put(rows, &deps);
+        \\}
+        \\export fn start() usize {
+        \\    var rows: [2]Row = undefined;
+        \\    publish(&rows);
+        \\    return 42;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ body ++ caller, "start", 42);
+}
+
 test "record slice initializers resolve sibling types in the declaring record" {
     var s = Session.init(gpa);
     defer s.deinit();

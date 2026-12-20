@@ -38205,7 +38205,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
             if (base != .sequence or seq.array) return error.UnsupportedBody;
             if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
             for (seq.elem.record.fields) |field| switch (field.ty) {
-                .scalar, .tag, .many => {},
+                .scalar, .tag, .many, .optional, .record_pointer => {},
                 .slice => |slice| if (slice.elem != .scalar) return error.UnsupportedBody,
                 else => return error.UnsupportedBody,
             };
@@ -46591,7 +46591,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const captured = if (obj != null and obj.? == .incomplete_pointer) obj.?.incomplete_pointer else null;
             const projected = tag == .field_ptr and s.localProjection(operand) != null;
             const call = tag == .call or tag == .field_call;
-            if (union_addr or captured != null or projected or call or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node) {
+            if (union_addr or captured != null or projected or call or tag == .field_ptr_load or tag == .load or tag == .elem_ptr_node or tag == .elem_ptr) {
                 const elem = try s.pointee(record, field, if (union_addr) .pointer else .identity);
                 if (union_addr and elem != .incomplete) return error.TypeMismatch;
                 const addr = if (captured != null and captured.?.union_slot != null)
