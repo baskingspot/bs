@@ -5,6 +5,31 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a named extern union honors reduced alignment inside an imported record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const api = @import(\"api.zig\"); export fn start() u32 { const e = api.Event{ .n = 9, .data = api.";
+    const tail =
+        \\{ .bits = 0x123456789abcdef0 } };
+        \\    const words: [*]const u32 = @ptrCast(&e);
+        \\    if (words[0] != 9 or words[1] != 0x9abcdef0) return 1;
+        \\    return words[2];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Data" ++ tail },
+        .{ .path = "api.zig", .bytes =
+        \\const arch = @import("builtin").cpu.arch;
+        \\pub const Data = extern union { bits: u64, low: u32 };
+        \\pub const Other = extern union { bits: u64, low: u32 };
+        \\pub const Event = extern struct { n: u32, data: Data align(switch (arch) { .x86_64 => 4, else => 8 }) };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 0x12345678);
+    files[0].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "reflection queries: reject non-container operands at the type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -39130,10 +39130,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 }
                 if (info.tagged_union) |u| {
                     if (record.projected) return error.UnsupportedBody;
-                    if (info.underaligned) return error.UnsupportedUnionAlignment;
                     const slot: UnionSlot = .{ .ty = try s.namedUnion(u.file, u.owner), .storage = u.storage, .ptr = try s.fieldPtr(ptr, offset + field.offset) };
                     const value = try s.infer(init_field.operand, depth + 1, null);
                     if (value != .union_value) return error.UnsupportedUnionType;
+                    if (info.underaligned and (slot.ty.kind != .@"extern" or value.union_value.payload.* != .integer)) return error.UnsupportedUnionAlignment;
                     if (value.union_value.payload.* == .field_address) {
                         const addr = value.union_value.payload.field_address;
                         if (addr.local or addr.borrows_local) return error.UnsupportedUnionType;
@@ -46935,6 +46935,11 @@ const PointerLayout = struct {
                 return enumStorage(s, e, name, field);
             }
             if (isPacked(p, member.ref)) return externPacked(s, member.file, i, walk, field, depth);
+            if (p.data(i).extended.opcode == .union_decl and p.zir.getUnionDecl(i).kind == .@"extern") {
+                const shape = try s.unionStorage(try s.namedUnion(member.file, i));
+                if (field) |f| try f.unionStorage(s, member.file, i, shape);
+                return shape.layout;
+            }
             if (p.data(i).extended.opcode != .struct_decl or p.zir.getStructDecl(i).layout != .@"extern") return error.UnsupportedUnionType;
             return recordStorage(s, member.container(s.files, i), field, depth, &walk.reached);
         }
