@@ -583,7 +583,7 @@ pub fn optionalRecordPointer(p: *const Program, arena: Allocator, f: aggregate.F
         if (elem.toIndex()) |idx| if (p.tag(idx) == .field_ptr_load) {
             const field = try p.namedPointerField(arena, container, .{ .elem = elem, .passing = ptr.passing });
             const path = field.record_pointer.target orelse return error.UnsupportedSignature;
-            if (path.start == .decl and container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), path.start.decl) != null) return error.UnsupportedSignature;
+            if (path.start == .decl and container != .main_struct_inst and try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl) != null) return error.UnsupportedSignature;
             break :blk path;
         };
         const name = try p.declName(elem);
@@ -653,17 +653,19 @@ fn opaqueDecl(p: *const Program, decl: Decl) !?Inst.Index {
 
 pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.Index, ptr: pointer.Type) !Record.FieldType {
     if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
-    if (try p.siblingOpaque(container, ptr.elem)) |child| return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
     var fields: [names.max_fields][]const u8 = undefined;
     var path = try names.read(&p.zir, ptr.elem, null, &fields);
     if (path.start == .decl) {
         if (path.fields.len == 0 and container != .main_struct_inst) {
             if (try names.findMember(&p.zir, .file, p.zir.typeDecls(container), path.start.decl)) |member| {
-                const child = try p.recordDecl(p.zir.getDeclaration(member));
+                const decl = p.zir.getDeclaration(member);
+                const child = try p.opaqueDecl(decl) orelse try p.recordDecl(decl);
                 return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
             }
         }
         const decl = p.decls.get(path.start.decl) orelse return error.UnsupportedSignature;
+        if (path.fields.len == 0 and container == .main_struct_inst) if (try p.opaqueDecl(decl)) |child|
+            return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
         if (path.fields.len == 0 and namespace.container(&p.zir, decl) == container)
             return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable } };
     }
