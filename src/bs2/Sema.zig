@@ -58396,6 +58396,13 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     }
 }
 
+fn startScratch(s: *Sema, v: *Variable) !void {
+    if (v.loop_scratch != null) return;
+    const layout = v.ty.layout();
+    v.loop_scratch = try s.stackSpace(.{ .size = layout.size + 1, .alignment = layout.alignment });
+    try s.writeScratch(v.loop_scratch.?, v.ty, v.ref);
+}
+
 fn writeScratch(s: *Sema, ptr: ir.Ref, ty: Program.Scalar, value: ?ir.Ref) !void {
     if (value) |ref| _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = ref } } });
     const missing = try s.coerce(.{ .literal = @intFromBool(value == null) }, byte);
@@ -61705,15 +61712,20 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         carried[len] = &s.variables.getPtr(key).?.ref.?;
         len += 1;
     }
+    // A discard is legal even when the exit test is a separate statement.
+    // Carry the initialized bit with the value and check it only on a read.
+    for (writes.discarded.slice()) |key| {
+        const v = s.variables.getPtr(key).?;
+        try s.startScratch(v);
+        v.ref = null;
+    }
     // Only exhaustion reaches the rest of a labeled block. A guarded read
     // there can depend on a store several iterations before exhaustion.
     if (writes.outer_break and branch_label != null and s.evaluation.depth == 0) {
         for (writes.scratch.slice()) |key| {
             const v = s.variables.getPtr(key).?;
-            if (!v.plainInteger() or v.ty.zeroBit() or v.loop_scratch != null) continue;
-            const layout = v.ty.layout();
-            v.loop_scratch = try s.stackSpace(.{ .size = layout.size + 1, .alignment = layout.alignment });
-            try s.writeScratch(v.loop_scratch.?, v.ty, null);
+            if (!v.plainInteger() or v.ty.zeroBit()) continue;
+            try s.startScratch(v);
         }
     }
     // Keep exit parameters separate from the bindings: the first read
@@ -62302,6 +62314,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     try s.closeLoop(carried[0..len], end, header, edge.runtime, back);
     s.trace_targets = outer_trace;
     s.trace_scope = outer_scope;
+    for (writes.discarded.slice()) |key| s.variables.getPtr(key).?.ref = null;
     for (writes.scratch.slice()) |key| s.variables.getPtr(key).?.ref = null;
     for (outputs) |output| {
         if (output.defined == true) s.variables.getPtr(output.key).?.ref = output.ref;
@@ -62889,6 +62902,8 @@ pub fn loopStore(s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Targ
             if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
             return .scratch;
         }
+        if (store.rhs == .undef and variable.plainInteger() and !variable.ty.zeroBit() and
+            variable.uninitialized_slot == null and s.evaluation.depth == 0) return .discarded;
         return .scalar;
     }
     if (s.cursorAt(store.lhs) != null) return .cursor;
@@ -63669,12 +63684,15 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     return s.variables;
 }
 
-fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref) !Sequence {
+fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref, plan: ?*assignment_join.Plan) !Sequence {
     // Array pointers carry their bound in the type, even on a null edge.
     // Define a shared length after the join, outside either arm's scope.
     const len = if (peer.facts.len) |bound| bound else s.knownInt(.typed(usize_type, a.len.?));
     const fixed = peer.facts.len != null or (len != null and len == s.knownInt(.typed(usize_type, b.len.?)));
-    if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
+    if (plan) |defs| {
+        const ptrs = [2]ir.Ref{ a.ptr, b.ptr };
+        try s.mergeDefinitions(split, yes, no, defs, if (fixed) &.{ptrs} else &.{ ptrs, .{ a.len.?, b.len.? } });
+    } else if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
     const ptr = try s.merge(split, yes, no, .qword);
     const length = if (fixed) try s.coerce(.{ .literal = len.? }, usize_type) else try s.merge(split, yes, no, .qword);
     return joinedSequence(if (a.table == b.table) a.table else null, peer, writer, ptr, length);
@@ -67459,7 +67477,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
-            if (s.query_depth == 0 and v.ref == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
+            if (s.query_depth == 0 and v.ref == null and v.loop_scratch == null and v.copy_call == null and !v.byte_view_passed and v.plainInteger() and
                 (v.uninitialized_slot == null or s.callOutput(v.uninitialized_slot.?) == null))
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
@@ -92738,7 +92756,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
                     continue;
                 }
                 const head: PointerPeers.Arm = .{ .ptr = ptr, .len = arm.second orelse ptr, .table = arm.table };
-                seq = try s.mergeSequence(arm.split, arm.yes, try s.endArm(tail.ptr), head, tail, joined, writer);
+                seq = try s.mergeSequence(arm.split, arm.yes, try s.endArm(tail.ptr), head, tail, joined, writer, null);
                 tail = .sequence(seq);
             }
             if (address_only) return joined.addressValue(tail.ptr);
@@ -93199,7 +93217,7 @@ fn breakFallback(s: *Sema, split: ir.Ref, selected: anytype, payload_var: ?Inst.
         const peer = try pointers.result();
         if (plan.len != 0 or peer.facts.optional or peer.facts.addressOnly() or peer.facts.is_volatile) return error.UnsupportedBody;
         const writer = s.value_block.?.toRef();
-        if (pending == s.early_returns.items.len) return .{ .sequence = try s.mergeSequence(split, yes, try s.endArm(right), a, other, peer, writer) };
+        if (pending == s.early_returns.items.len) return .{ .sequence = try s.mergeSequence(split, yes, try s.endArm(right), a, other, peer, writer, null) };
         // A failed try in the fallback exits before either slice word is used.
         const w = width orelse return error.UnsupportedBody;
         const live = [4]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), other.ptr, other.len.? };
@@ -94157,6 +94175,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const a = try pointers.arm(s, arm_value);
         const yes = try s.endArm(a.ptr);
         const left = s.variables;
+        if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
         try second.beginElse(s, split);
         const fallback = s.armOperand(else_ref);
         const nested = if (slice == null and s.body_result != null and s.inline_depth == 0 and s.query_depth == 0) try s.returningIf(fallback) else null;
@@ -94181,9 +94200,18 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const b = try pointers.arm(s, other);
         const peer = try pointers.result();
         const no = try s.endArm(b.ptr);
-        if (peer.facts.addressOnly()) return peer.addressValue(try s.merge(split, yes, no, .qword));
+        // Loop headers retain pointers into the incoming table, not either arm's copy.
+        var plan: assignment_join.Plan = undefined;
+        if (second.incoming) |incoming| {
+            plan = try assignment_join.plan(incoming.*, left, s.variables);
+            s.variables = incoming.*;
+        }
+        if (peer.facts.addressOnly()) {
+            if (second.incoming != null) try s.mergeDefinitions(split, yes, no, &plan, &.{.{ a.ptr, b.ptr }});
+            return peer.addressValue(try s.merge(split, yes, no, .qword));
+        }
         if (peer.facts.is_volatile) return error.UnsupportedExpression;
-        const seq = try s.mergeSequence(split, yes, no, a, b, peer, i.toRef());
+        const seq = try s.mergeSequence(split, yes, no, a, b, peer, i.toRef(), if (second.incoming != null) &plan else null);
         if (peer.facts.optional) return if (success_set == null) .{ .optional_slice = seq } else error.UnsupportedExpression;
         if (success_set) |set| return .{ .slice_success = .{ .set = set, .value = seq } };
         return .{ .sequence = seq };

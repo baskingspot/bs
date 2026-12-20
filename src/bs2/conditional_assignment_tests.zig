@@ -155,6 +155,57 @@ test "a loop local can be undefined and written again without touching the back 
     , "start", 107);
 }
 
+test "a carried integer can be discarded before a separate loop exit test" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn run(count: u32) u32 {
+        \\    var left = count;
+        \\    var total: u32 = 0;
+        \\    while (true) {
+        \\        total += left + 1;
+        \\        if (left != 0) {
+        \\            left -= 1;
+        \\        } else {
+        \\            left = undefined;
+        \\            total += 1;
+        \\        }
+        \\        if (total == 11) break;
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return run(3); }", "start", 11);
+    // With only two left, the discard leaves total at 7 and the next iteration reads it.
+    const invalid = source ++ "export fn start() u32 { return run(2); }";
+    try tests.checkSource(&s, invalid, "start", error.ReachedUnreachable);
+    const image = try s.compile(invalid, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
+test "a slice peer block preserves the loop's incoming bindings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(bytes: []const u8) usize {
+        \\    var n: usize = 0;
+        \\    var total: usize = 0;
+        \\    var buf: [1]u8 = undefined;
+        \\    while (n < bytes.len) {
+        \\        const part: []const u8 = if (n == 0) bytes else blk: {
+        \\            buf[0] = bytes[n];
+        \\            break :blk &buf;
+        \\        };
+        \\        total += part.len;
+        \\        n += 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize { return run("abc"); }
+    , "start", 5);
+}
+
 test "breaks supply the value and writes while a trailing continue advances the loop" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

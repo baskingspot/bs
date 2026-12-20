@@ -16,6 +16,7 @@ const Program = @import("Program.zig");
 const LoopWrites = @This();
 
 scalars: Keys,
+discarded: Keys = .{},
 scratch: Keys,
 cursors: Keys,
 locals: usize,
@@ -35,7 +36,7 @@ const Keys = struct {
     }
 };
 
-pub const Target = enum { scalar, scratch, cursor, input, ignore };
+pub const Target = enum { scalar, discarded, scratch, cursor, input, ignore };
 
 fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
     const keys = switch (target) {
@@ -44,10 +45,15 @@ fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
             return;
         },
         .ignore => return,
-        .scalar => &w.scalars,
+        .scalar, .discarded => &w.scalars,
         .scratch => &w.scratch,
         .cursor => &w.cursors,
     };
+    if (target == .discarded and std.mem.findScalar(Inst.Ref, w.discarded.slice(), ref) == null) {
+        if (w.discarded.len == max) return error.TooManyLoopValues;
+        w.discarded.refs[w.discarded.len] = ref;
+        w.discarded.len += 1;
+    }
     if (std.mem.findScalar(Inst.Ref, keys.slice(), ref) != null) return;
     if (keys.len == max or (target != .scratch and w.scalars.len + w.cursors.len == max)) return error.TooManyLoopValues;
     keys.refs[keys.len] = ref;
@@ -77,7 +83,15 @@ pub const Input = struct {
 };
 
 pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !LoopWrites {
-    return summarize(input, .loop(updates), bindings);
+    var writes = try summarize(input, .loop(updates), bindings);
+    // A later write in either arm can invalidate an earlier scalar store.
+    // Keep these bindings out of the header's unconditional SSA copies.
+    for (writes.discarded.slice()) |key| {
+        const index = std.mem.findScalar(Inst.Ref, writes.scalars.slice(), key).?;
+        writes.scalars.len -= 1;
+        writes.scalars.refs[index] = writes.scalars.refs[writes.scalars.len];
+    }
+    return writes;
 }
 
 pub fn dispatch(input: Input, block: Inst.Index, bindings: anytype) !LoopWrites {
