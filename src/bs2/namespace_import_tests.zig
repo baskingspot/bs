@@ -443,6 +443,24 @@ test "methods read record constants through imported type aliases across edits" 
     }
 }
 
+test "a sibling record literal receives a method across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ .{ "49", 42 }, .{ "21", 14 } }) |edit| {
+        try tests.checkSource(&s,
+            \\const Score = struct {
+            \\    points: u8,
+            \\    const initial = Score{ .points =
+        ++ edit[0] ++
+            \\    };
+            \\    fn sub(self: Score, other: Score) Score { return .{ .points = self.points - other.points }; }
+            \\    fn remaining(a: Score) Score { return initial.sub(a); }
+            \\};
+            \\export fn start() u8 { return Score.remaining(.{ .points = 7 }).points; }
+        , "start", edit[1]);
+    }
+}
+
 test "a member literal receives methods after an imported field constant changes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -60439,7 +60439,15 @@ fn siblingFactoryScope(s: *Sema, source: *const Files.File, container: names.Con
 fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
     const e = s.caller.enclosing.?;
     if (e.source != null or e.factory != null) return null;
-    return s.memberReceiver(s.file, e, name, s.file.program.zir.getDeclaration(index));
+    const p = &s.file.program;
+    const decl = p.zir.getDeclaration(index);
+    const initializer = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+    if (p.tag(initializer) == .struct_init or p.tag(initializer) == .struct_init_empty) {
+        var walk: ScalarWalk = .lexical(s);
+        const value = try s.recordConstant(.{ .file = s.file, .decl = decl, .index = null, .owner = e.owner }, &walk) orelse return null;
+        return if (value == .record) value.record else null;
+    }
+    return s.memberReceiver(s.file, e, name, decl);
 }
 
 // A constructor in an enum namespace needs the same frozen receiver as a
