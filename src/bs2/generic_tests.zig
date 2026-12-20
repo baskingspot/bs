@@ -14323,6 +14323,41 @@ test "anytype record slices borrow the elements and reflect the declared view" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "bump(view); return read(view); }", "start"));
 }
 
+test "type-of aggregate slice parameters share a type but not storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { a: u8, b: u32 };
+        \\const Other = union(enum) { a: u8, b: u32 };
+        \\fn same(a: anytype, b: @TypeOf(a)) bool { return a.ptr == b.ptr and a.len == b.len; }
+        \\export fn start() u8 {
+        \\    var a: [2]U = undefined;
+        \\    const x: []U = &a;
+    ;
+    const tail = "return if (same(x, x) and !same(x, y) and !same(x, x[0..1])) 42 else 1; }";
+    try tests.checkSource(&s, source ++ "var b: [2]U = undefined; const y: []U = &b;" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const y: []const U = x;" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var b: [2]Other = undefined; const y: []Other = &b;" ++ tail, "start"));
+}
+
+test "type-of aggregate slice parameters retain the second argument's lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Cell = struct { n: u32 };
+        \\fn second(a: anytype, b: @TypeOf(a)) @TypeOf(a) { return b; }
+        \\export fn start() usize { var a: [2]Cell = undefined; return view(&a).len; }
+        \\fn view(a: []const Cell) []const Cell {
+    ;
+    try tests.checkSource(&s, source ++ "return second(a, a); }", "start", 2);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\    var tmp: [2]Cell = undefined;
+        \\    const b: []const Cell = &tmp;
+        \\    return second(a, b);
+        \\}
+    , "start"));
+}
+
 test "anytype incoming record slices preserve borrowed byte fields and child layout" {
     const source =
         \\const Location = struct { file: []const u8 };

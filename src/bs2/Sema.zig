@@ -84488,6 +84488,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 sig.aggregate_info[index] = .{ .error_type = ty };
             }
             if (param.ty != .any_type) named.records[index] = try named.packedOf(param.ty, instance);
+            if (param.ty == .type_of and !param.optional and !param.is_comptime)
+                named.record_slices[index] = named.record_slices[param.ty.type_of];
             const folding = s.evaluation.depth != 0 and g.wrapper == .plain;
             if (record_pointer) |ptr| {
                 sig.passing[index] = ptr.passing;
