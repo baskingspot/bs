@@ -62417,6 +62417,15 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     var cond = try p.conditional(block);
     const saved = try s.saveTrace(cond.no);
     if (branch_ast.error_token != null and result == null) return unsupported;
+    // Lower the handler before testing the optional. The test and its
+    // payload capture must see the same successful call.
+    if (result) |ty| if (cond.condition.toIndex()) |test_inst| {
+        if (p.tag(test_inst) == .is_non_null) {
+            const expr = ungroup(p.tree, branch_ast.ast.cond_expr);
+            const operand = p.data(test_inst).un_node.operand;
+            if (isCapture(p.tree, expr) and try s.capturedCatch(expr, operand, ty, depth, .{ .binding = null })) return true;
+        }
+    };
     const split = s.statementSplit(block, branch_ast, &cond, depth) catch |err| {
         if (err == error.Uninitialized and s.inline_loop != null and iteration.runtimeTest(p.zir, cond.condition)) {
             if (s.inlineControl(cond.yes) orelse s.inlineControl(cond.no)) |action| return s.invalidControl(action, branch_ast.ast.cond_expr);

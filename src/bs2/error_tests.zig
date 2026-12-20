@@ -3590,6 +3590,35 @@ test "a failed while poll returns before the switch in its body" {
     try tests.checkSource(&s, source ++ "export fn run() u32 { return check(3); }", "run", 74);
 }
 
+test "an if condition catches a failed poll before testing its optional payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { value: u32 };
+        \\fn next(n: *u32) error{Bad}!?Item {
+        \\    n.* += 1;
+        \\    if (n.* == 2) return null;
+        \\    if (n.* > 2) return error.Bad;
+        \\    return .{ .value = 41 };
+        \\}
+        \\fn read(n: *u32) error{Bad}!u32 {
+        \\    if (next(n) catch |err| {
+        \\        n.* += 10;
+        \\        return err;
+        \\    }) |item| return item.value;
+        \\    return 20;
+        \\}
+        \\fn check(start: u32) u32 {
+        \\    var n = start;
+        \\    const value = read(&n) catch 70;
+        \\    return value + n;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(0); }", "run", 42);
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(1); }", "run", 22);
+    try tests.checkSource(&s, source ++ "export fn run() u32 { return check(2); }", "run", 83);
+}
+
 test "expanded while try exits on a matching record, exhaustion or poll failure" {
     var s = Session.init(gpa);
     defer s.deinit();
