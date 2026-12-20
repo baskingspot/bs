@@ -12504,7 +12504,10 @@ fn bindingProjection(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
     defer walk.container = previous;
     const captures = walk.captures;
     defer walk.captures = captures;
-    if (bound.owner != walk.owner() or bound.index != null or (captures != null and captures.?.file != bound.file)) {
+    if (bound.factory) |factory| {
+        walk.captures = .{ .file = bound.file, .factory = factory };
+        walk.container = .{ .owner = factory.owner, .scope = factory.scope };
+    } else if (bound.owner != walk.owner() or bound.index != null or (captures != null and captures.?.file != bound.file)) {
         walk.captures = null;
         walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
     }
@@ -12905,13 +12908,7 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
 }
 
 fn factoryScalar(s: *Sema, file: *const Files.File, factory: *const Program.Factory, decl: Program.Decl, walk: *ScalarWalk, depth: u32) !ScalarValue {
-    const previous = walk.container;
-    const captures = walk.captures;
-    defer walk.container = previous;
-    defer walk.captures = captures;
-    walk.container = .{ .owner = factory.owner, .scope = factory.scope };
-    walk.captures = .{ .file = file, .factory = factory };
-    return s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = factory.owner }, walk, depth + 1);
+    return s.resolveScalar(.{ .file = file, .decl = decl, .index = null, .owner = factory.owner, .factory = factory }, walk, depth + 1);
 }
 
 const NestedMember = struct { file: *const Files.File, factory: Program.Factory, decl: Program.Decl };

@@ -537,6 +537,7 @@ pub const ScalarDecl = struct {
     file: *const File,
     decl: Program.Decl,
     index: ?usize,
+    factory: ?*const Program.Factory = null,
     owner: ?Inst.Index = null,
     field: ?[]const u8 = null,
     receiver: ?Receiver = null,
@@ -1215,19 +1216,20 @@ pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 const bound: ScalarDecl = .{ .file = file, .decl = decl, .index = index, .field = fields[rest] };
                 if (bound.isTypeId() or bound.intInfoOperand() != null) return bound;
             }
-            // A literal member of a returned struct needs no capture bindings.
-            // Leave computed members to specialization in Sema.
-            if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal and ref.toIndex() != null and p.tag(ref.toIndex().?) == .call) {
-                if (try files.bindFactory(scratch, file, body, reached)) |bound| {
-                    const factory = bound.value;
-                    for (factory.args) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
-                    const callee = &bound.file.program;
+            if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal and body.len == 4 and ref.toIndex() != null and p.tag(ref.toIndex().?) == .call) {
+                const call = try Program.generic.directCall(p.zir, body[0..3], ref, &.{});
+                var site: Origin = .empty;
+                const bound = try files.bind(.factory, scratch, file, .decl(call.name), reached, &site);
+                const callee = &bound.file.program;
+                if (try callee.scalarFactory(bound.index, p, scratch, call)) |factory| {
                     const member = try names.findMember(&callee.zir, .local, callee.zir.typeDecls(factory.owner), fields[rest]) orelse return error.MissingMember;
                     const found = callee.zir.getDeclaration(member);
                     if (bound.file != caller and !found.is_pub) return error.PrivateFunction;
                     try callee.checkDecl(found);
-                    _ = try callee.integer(try callee.scalarBody(found.value_body orelse return error.ExpectedNamespace));
-                    return .{ .file = bound.file, .decl = found, .index = null, .owner = factory.owner };
+                    if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
+                    const captures = try scratch.create(Program.Factory);
+                    captures.* = factory;
+                    return .{ .file = bound.file, .decl = found, .index = null, .owner = factory.owner, .factory = captures };
                 }
             }
             if (direct_method and (decl.type_body == null or typed)) {

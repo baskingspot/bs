@@ -6535,6 +6535,61 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
     return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
 }
 
+// Scalar projections never intern the returned type. Check the complete
+// array literal, retaining only its shape: reading its value must still fail.
+fn projectionArray(p: *const Program, expected: FixedArray, ref: Inst.Ref) !Argument {
+    const decl = p.decls.get(try p.declName(ref)) orelse return error.UnknownNamespace;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.TypeMismatch;
+    try p.checkDecl(decl);
+    const body = decl.value_body orelse return error.TypeMismatch;
+    const array = try p.constantArray(decl) orelse return error.TypeMismatch;
+    if (array.pointer or array.init.operands.len != expected.len) return error.TypeMismatch;
+    const alias = p.decls.get(try p.declName(array.init.ty)) orelse return error.UnknownNamespace;
+    const actual = try Signature.arrayAlias(p, alias) orelse return error.TypeMismatch;
+    if (!std.meta.eql(actual, expected)) return error.TypeMismatch;
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .decl_val, .validate_array_init_ty, .array_init_elem_type, .int, .negate, .array_init => {},
+        else => return error.UnsupportedExpression,
+    };
+    for (array.init.operands) |item| _ = try p.scalarOption(expected.elem, item);
+    return .{ .inferred_array = .{ .ty = expected, .mode = .value, .sentinel = null, .alignment = null, .allow_zero = false } };
+}
+
+pub fn scalarFactory(callee: *const Program, index: usize, p: *const Program, arena: Allocator, call: generic.Call) !?Factory {
+    var site: generic.Site = .declaration;
+    const spec = try callee.genericSignature(callee.decls.values()[index], arena, null, null, &site) orelse return null;
+    const args = try arena.alloc(Argument, spec.params.len);
+    const result_factory = try callee.returnedStruct(index, args) orelse return null;
+    if (call.count != args.len) return error.ArgumentCount;
+    for (spec.params, args, 0..) |param, *arg, pos| {
+        if (!param.is_comptime or param.optional or param.ty != .ref) return error.UnsupportedSignature;
+        const expr = call.argument(p.zir, pos);
+        const ref = try p.result(expr);
+        if (Signature.namedComptime(callee, param)) {
+            if (expr.len != 2 or expr[0].toRef() != ref or p.tag(expr[0]) != .decl_val) return null;
+            const alias = callee.decls.get(try callee.declName(param.ty.ref)) orelse return error.UnknownNamespace;
+            const array = try Signature.arrayAlias(callee, alias) orelse return error.UnsupportedSignature;
+            arg.* = try p.projectionArray(array, ref);
+            continue;
+        }
+        if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
+        arg.* = if (param.ty.ref == .comptime_int_type)
+            .{ .literal = try p.integer(ref) }
+        else
+            try p.scalarArgument(try callee.typeValue(param.ty.ref).scalar(), ref);
+    }
+    return result_factory;
+}
+
+fn scalarArgument(p: *const Program, ty: Scalar, ref: Inst.Ref) !Argument {
+    const bits: u64 = switch (try p.scalarOption(ty, ref)) {
+        .boolean => |b| @intFromBool(b),
+        .integer => |v| @intCast(v.number & ty.storage().mask()),
+        .tag, .endian, .optional_bytes => unreachable,
+    };
+    return .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
+}
+
 /// A direct call with constant arguments and an unconditional struct return.
 /// Check whole bodies for effects before binding a value or function name.
 pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
@@ -6607,12 +6662,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 .ref => |ty| try callee.typeValue(ty).scalar(),
                 else => return null,
             };
-            const bits: u64 = switch (try p.scalarOption(ty, ref)) {
-                .boolean => |b| @intFromBool(b),
-                .integer => |v| @intCast(v.number & ty.storage().mask()),
-                .tag, .endian, .optional_bytes => unreachable,
-            };
-            arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
+            arg.* = try p.scalarArgument(ty, ref);
         }
     }
     return {};

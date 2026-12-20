@@ -66,6 +66,43 @@ test "nested imported factory alias supplies a field slice bound" {
     try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
 }
 
+test "nested imported factory computes a scalar with a checked array argument" {
+    const source =
+        \\const Pair = [2]u16;
+        \\fn Make(comptime pair: Pair, bits: comptime_int) type {
+        \\    return struct {
+        \\        pub const width = bits / 8;
+        \\        pub const origin = pair;
+        \\    };
+        \\}
+        \\
+    ;
+    const call = "pub const Small = Make(seed, 72);";
+    const seed = "const seed = Pair{ 3, 500 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Row = @import(\"catalog.zig\").formats.fixed.Row; export fn start() u8 { return Row.width; }" },
+        .{ .path = "catalog.zig", .bytes = catalog },
+        .{ .path = "rows.zig", .bytes = source ++ seed ++ call },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 9);
+    files[2].bytes = source ++ "const seed = Pair{ 4, 501 };" ++ call;
+    try tests.checkFiles(&s, &files, "start", 9);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[2].bytes = source ++ "const seed = Pair{ 3 };" ++ call;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = source ++ "const seed = Pair{ 3, 65536 };" ++ call;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[2].bytes = source ++ "const Other = [2]u8; const seed = Other{ 3, 5 };" ++ call;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = source ++ seed ++ "pub const Small = Make(seed, 104);";
+    try tests.checkFiles(&s, &files, "start", 13);
+    try testing.expectEqual(0, s.committed.?.reused);
+    files[2].bytes = source ++ seed ++ call;
+    try tests.checkFiles(&s, &files, "start", 9);
+}
+
 test "array arguments use the declared length of a file constant" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
