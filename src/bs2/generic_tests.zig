@@ -213,6 +213,37 @@ test "factory method result initializes a nested field" {
     , "start", 42);
 }
 
+test "nested field calls a specialized sibling type's method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bits(comptime n: usize) type {
+        \\    return struct {
+        \\        bytes: [n]u8,
+        \\        pub fn Cursor(comptime more: usize) type {
+        \\            return struct { bytes: [n]u8, tail: [more]u8 };
+        \\        }
+        \\    };
+        \\}
+        \\fn Table(comptime n: usize) type {
+        \\    return struct {
+        \\        const Storage = Bits(n);
+        \\        bits: Storage,
+        \\        const Iter = struct { cursor: Storage.Cursor(3) };
+        \\        fn iter(self: *@This()) Iter {
+        \\            _ = self;
+        \\            return undefined;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var table: Table(5) = undefined;
+        \\    const it = table.iter();
+        \\    return @sizeOf(@TypeOf(it));
+        \\}
+    , "start", 8);
+}
+
 test "nested method returns a slice of the enclosing factory's computed integer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

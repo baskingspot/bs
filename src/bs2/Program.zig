@@ -5941,7 +5941,7 @@ pub const Factory = struct {
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
                 const call = try generic.factoryCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr));
-                const record = try resolver.generatedRecord(decl, call, f);
+                const record = try resolver.generatedRecord(decl, call.inst, f, null);
                 try f.members.put(arena, key, record);
                 return .{ .record = record };
             }

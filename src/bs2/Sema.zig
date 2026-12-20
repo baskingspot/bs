@@ -18143,7 +18143,7 @@ const NamedParams = struct {
         return .{ .tag = .{ .file = def.file.path, .name = try arena.dupe(u8, name), .ty = e.tag, .inst = i } };
     }
 
-    pub fn generatedRecord(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, factory: ?*const Program.Factory) anyerror!*const Program.Record {
+    pub fn generatedRecord(params: *NamedParams, decl: Program.Decl, inst: Inst.Index, factory: ?*const Program.Factory, receiver: ?*const Program.Record) anyerror!*const Program.Record {
         const s = params.sema;
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.replaying) return error.UnsupportedSignature;
@@ -18163,8 +18163,15 @@ const NamedParams = struct {
         child.resumeOutput(s);
         defer s.resumeOutput(&child);
         errdefer s.diagnostic = child.diagnostic;
+        if (receiver) |r| {
+            const file = s.files.by_path.get(r.file).?;
+            const scope = try s.arena.create(Program.Enclosing);
+            scope.* = try s.factoryMethodScope(file, (r.factory orelse return error.UnsupportedSignature).*, inst);
+            const call = p.zir.extraData(Inst.FieldCall, p.data(inst).pl_node.payload_index).data;
+            try child.locals.put(s.arena, call.obj_ptr, .{ .factory = scope });
+        }
         const start = child.values.items.len;
-        const result = try child.callResult(call.inst, 0, .{});
+        const result = try child.callResult(inst, 0, .{});
         try child.discardComptimeArgument(start);
         if (result != .factory) return error.UnsupportedSignature;
         return child.factoryLayout(result.factory);
@@ -18255,6 +18262,22 @@ const NamedParams = struct {
     }
 
     pub fn factoryRecord(params: *NamedParams, arena: Allocator, owner: Inst.Index, field: aggregate.Field) anyerror!*const Program.Record {
+        const p = &params.file.program;
+        const body = field.type_body;
+        // A nested field can call a method on a type already specialized by
+        // the enclosing record. Its closure slot names the receiver there.
+        if (body.len == 4 and p.tag(body[1]) == .dbg_stmt and body[2].toRef() == field.ty) if (Program.generic.captureSlot(p.zir, body[0])) |slot| {
+            const parent = (params.enclosing orelse return error.UnsupportedSignature).factory orelse return error.UnsupportedSignature;
+            const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
+            const call = p.zir.extraData(Inst.FieldCall, p.data(body[2]).pl_node.payload_index).data;
+            if (capture != .decl_ref or call.obj_ptr != body[0].toRef()) return error.UnsupportedSignature;
+            const receiver = parent.members.get(p.zir.nullTerminatedString(capture.decl_ref)) orelse return error.UnsupportedSignature;
+            for (p.zir.typeDecls(parent.owner)) |id| {
+                const decl = p.zir.getDeclaration(id);
+                if (namespace.container(&p.zir, decl) == owner) return params.generatedRecord(decl, body[2], null, receiver);
+            }
+            return error.UnsupportedSignature;
+        };
         const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, field, params.call orelse return error.UnsupportedSignature);
         if (record.factory.?.params.len == 2) return record;
         if (record.factory.?.nominal == null and record.factory.?.args[0].type_arg != .single_pointer) {
@@ -18471,7 +18494,7 @@ const NamedParams = struct {
             if (p.tag(result) != .call) break :factory;
             try p.checkDecl(decl);
             const call = try Program.generic.directCall(p.zir, body[0 .. body.len - 1], result.toRef(), &.{});
-            return .{ .record = try params.generatedRecord(decl, call, null) };
+            return .{ .record = try params.generatedRecord(decl, call.inst, null, null) };
         }
         if (e.source == null and e.factory == null) {
             if (try params.lexicalType(e, ref)) |ty| return ty;
