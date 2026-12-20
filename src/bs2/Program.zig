@@ -924,10 +924,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         },
         else => {},
     };
-    if (try p.optionalPayload(f.ty)) |payload| {
-        if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
-        return .{ .optional = payload };
-    }
+    if (try p.optionalField(f.ty)) |ty| return ty;
     const name = try p.declName(f.ty);
     if (container != .main_struct_inst and f.default_body == null) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
         if (try p.alignedSelfDecl(member)) |ty| return ty;
@@ -961,6 +958,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return .{ .record = try p.pointedRecord(f.ty) };
     if (f.default_body == null) {
         const ref = try p.result(body);
+        if (body.len == 2 and ref == body[0].toRef()) if (try p.optionalField(ref)) |ty| return ty;
         if (try p.vectorField(ref)) |ty| return ty;
         if (try p.sliceField(body, ref)) |slice| return slice;
     }
@@ -971,6 +969,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return resolver.namedField(arena, f);
     const owner = try p.enumDecl(f.ty);
     return p.enumField(owner.name, owner.inst);
+}
+
+fn optionalField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
+    const payload = try p.optionalPayload(ref) orelse return null;
+    if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
+    return .{ .optional = payload };
 }
 
 fn singleVariant(p: *const Program, arena: Allocator, inst: Inst.Index, name: []const u8, ty: Inst.Ref, payload: Layout) !Record.FieldType {

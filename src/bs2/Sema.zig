@@ -6945,6 +6945,17 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
         return false;
     }
     const block = local.operand.toIndex() orelse return false;
+    // A type alias doesn't need a value layout. Let tupleType bind the
+    // schema on demand, after consumers have checked the field types.
+    if (p.tag(block) == .extended and p.data(block).extended.opcode == .tuple_decl) {
+        const tuple = try aggregate.Tuple.read(&p.zir, block);
+        for (0..tuple.len()) |n| if (tuple.field(n).default != .none) return false;
+        return true;
+    }
+    if (p.tag(block) == .optional_type) {
+        const child = p.data(block).un_node.operand.toIndex() orelse return false;
+        return p.tag(child) == .optional_type;
+    }
     if (p.tag(block) == .extended and p.data(block).extended.opcode == .enum_decl) {
         const decl = p.zir.getEnumDecl(block);
         if (decl.decls.len != 0) try s.registerLocal(.{ .name = local.getStr(p.zir), .owner = block, .decls = decl.decls, .captures = decl.captures });
@@ -14107,13 +14118,13 @@ fn directContainerType(s: *Sema, ty: Inst.Ref) !Inst.Ref {
     return p.result(body) catch ref;
 }
 
-fn zonName(s: *Sema, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
+fn zonName(s: *Sema, types: zon.Types, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    const ref = try s.directContainerType(ty);
+    const ref = types.resolve(ty);
     if (ref == .enum_literal_type) return "@EnumLiteral()";
     if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .optional_type => return s.arena.print("?{s}", .{try s.zonName(p.data(i).un_node.operand, depth + 1)}),
+        .optional_type => return s.arena.print("?{s}", .{try s.zonName(types, p.data(i).un_node.operand, depth + 1)}),
         .ptr_type => {
             const ptr = p.data(i).ptr_type;
             const child = p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
@@ -14123,12 +14134,12 @@ fn zonName(s: *Sema, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
                 .c => "[*c]",
                 .slice => "[]",
             };
-            return s.arena.print("{s}{s}{s}", .{ prefix, if (ptr.flags.is_mutable) "" else "const ", try s.zonName(child, depth + 1) });
+            return s.arena.print("{s}{s}{s}", .{ prefix, if (ptr.flags.is_mutable) "" else "const ", try s.zonName(types, child, depth + 1) });
         },
         .vector_type, .array_type => {
             const bin = p.storeOperands(i);
             const len = try p.integer(bin.lhs);
-            const child = try s.zonName(bin.rhs, depth + 1);
+            const child = try s.zonName(types, bin.rhs, depth + 1);
             if (p.tag(i) == .vector_type) return s.arena.print("@Vector({d}, {s})", .{ len, child });
             return s.arena.print("[{d}]{s}", .{ len, child });
         },
@@ -14141,7 +14152,7 @@ fn zonName(s: *Sema, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
             if (p.data(i).extended.opcode != .tuple_decl) return s.containerName(s.file, i);
             const tuple = try aggregate.Tuple.read(&p.zir, i);
             const fields = try s.arena.alloc([]const u8, tuple.len());
-            for (fields, 0..) |*name, n| name.* = try s.zonName(tuple.field(n).ty, depth + 1);
+            for (fields, 0..) |*name, n| name.* = try s.zonName(types, tuple.field(n).ty, depth + 1);
             return s.arena.print("struct {{ {s} }}", .{try std.mem.join(s.arena, ", ", fields)});
         },
         else => {},
@@ -14152,13 +14163,24 @@ fn zonName(s: *Sema, ty: Inst.Ref, depth: u32) anyerror![]const u8 {
 fn checkZonType(s: *Sema, i: Inst.Index, ty: Inst.Ref, root: Zoir.Node) !void {
     if (ty == .none) return;
     const p = &s.file.program;
+    const types: zon.Types = .{
+        .zir = &p.zir,
+        .roots = &p.decls,
+        .enclosing = if (s.caller.file == s.file and s.caller.enclosing != null) s.caller.enclosing.?.container() else null,
+    };
+    if (try types.reject(s.arena, ty)) |bad| {
+        const token = p.data(i).pl_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
+        const span = p.tree.tokenToSpan(token);
+        const name = try s.zonName(bad.types, bad.ty, 0);
+        s.report(s.file, span, .{ .lowering = try s.arena.print("type '{s}' is not available in ZON", .{name}) });
+        if (bad.note) |note| try s.addNote(&s.diagnostic.?, s.file, span, note);
+        return error.TypeMismatch;
+    }
     var ref = ty;
     var optional = false;
     var indirect = false;
-    var issue = zon.reject(&p.zir, ty);
     const shape: zon.Shape = for (0..64) |_| {
-        if (issue != null) break .unknown;
-        ref = s.directContainerType(ref) catch break .unknown;
+        ref = types.resolve(ref);
         if (ref == .enum_literal_type) break .enumeration;
         if (ref == .slice_const_u8_type or ref == .slice_const_u8_sentinel_0_type) break .slice;
         if (ref.toIndex()) |idx| switch (p.tag(idx)) {
@@ -14179,15 +14201,12 @@ fn checkZonType(s: *Sema, i: Inst.Index, ty: Inst.Ref, root: Zoir.Node) !void {
                 const value = p.result(p.blockBody(idx)) catch break .unknown;
                 if (p.tag(value.toIndex() orelse break .unknown) == .enum_literal) break .enumeration;
             },
-            .extended => {
-                if (ref != ty) issue = zon.reject(&p.zir, ref);
-                break switch (p.data(idx).extended.opcode) {
-                    .tuple_decl => .sequence,
-                    .struct_decl => .record,
-                    .union_decl => .variant,
-                    .enum_decl => .enumeration,
-                    else => .unknown,
-                };
+            .extended => break switch (p.data(idx).extended.opcode) {
+                .tuple_decl => .sequence,
+                .struct_decl => .record,
+                .union_decl => .variant,
+                .enum_decl => .enumeration,
+                else => .unknown,
             },
             else => {},
         };
@@ -14199,17 +14218,9 @@ fn checkZonType(s: *Sema, i: Inst.Index, ty: Inst.Ref, root: Zoir.Node) !void {
             else => .unknown,
         };
     } else return error.ExpressionTooDeep;
-    if (issue) |bad| {
-        const token = p.data(i).pl_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline));
-        const span = p.tree.tokenToSpan(token);
-        const name = try s.zonName(bad.ty, 0);
-        s.report(s.file, span, .{ .lowering = try s.arena.print("type '{s}' is not available in ZON", .{name}) });
-        if (bad.note) |note| try s.addNote(&s.diagnostic.?, s.file, span, note);
-        return error.TypeMismatch;
-    }
     if ((optional and root == .null) or shape.accepts(root)) return;
     const site: ZonSite = .{ .inst = i, .baseline = s.baseline };
-    const name = s.zonName(ty, 0) catch |err| switch (err) {
+    const name = s.zonName(types, ty, 0) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
     };
@@ -14534,6 +14545,11 @@ fn zonBytes(s: *Sema, z: *const Zoir, node: Zoir.Node) !Local {
 }
 
 fn zonBits(s: *Sema, node: Zoir.Node, ty: Program.Scalar) !ir.Ref {
+    if (ty == .optional) {
+        if (ty.wideOptional()) return error.UnsupportedSignature;
+        const value: Local = if (node == .null) .null_value else try s.scalarLocal(try zonConvert(ty.optional.scalar(), node));
+        return s.optionalOperand(ty.optional, value);
+    }
     const value = try s.scalarLocal(try zonConvert(ty, node));
     if (ty == .float) return s.coerceFloat(value, ty.float);
     return s.payloadBits(try .fromScalar(ty), value);

@@ -655,6 +655,65 @@ test "ZON tuple fields retain both words and extended float precision" {
     try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, .{ .path = "nums.zon", .bytes = ".{ 0x20000000000000000, 0, 0, 0 }" } }, "main"));
 }
 
+test "ZON checks each optional chain before lowering a local tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const input: Session.Source = .{ .path = "c.zon", .bytes = ".{ null, 0, 42 }" };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const V = struct { ?u8, ?u8, u8 };
+        \\    const x: V = @import("c.zon");
+        \\    if (x[0] != null) return 0;
+        \\    return (x[1] orelse 99) + x[2];
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, input }, "main", 42);
+    const bad: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const V = struct { ?u8, ??u8, u8 };
+        \\    const x: V = @import("c.zon");
+        \\    _ = x;
+        \\    return 0;
+        \\}
+    };
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ bad, input }, "main"));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings("root.zig:3:26: error: type '??u8' is not available in ZON\n" ++
+        "root.zig:3:26: note: ZON does not allow nested optionals\n", text.written());
+}
+
+test "ZON follows aliases through recursive records before checking the document shape" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const valid: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Maybe = ?u8;
+        \\const Pair = struct { first: Maybe, second: Maybe };
+        \\export fn main() u8 {
+        \\    const x: Pair = @import("c.zon");
+        \\    return x.first orelse x.second orelse 99;
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ valid, .{ .path = "c.zon", .bytes = ".{ .first = null, .second = 42 }" } }, "main", 42);
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Maybe = ?u8;
+        \\const Alias = Maybe;
+        \\const Node = struct { next: ?*const Node, child: struct { ok: Maybe, bad: ?*const Alias } };
+        \\export fn main() u8 {
+        \\    const x: Node = @import("c.zon");
+        \\    _ = x;
+        \\    return 0;
+        \\}
+    };
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "c.zon", .bytes = "-inf" } }, "main"));
+    var text: Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try s.diagnostic.?.write(&text.writer);
+    try testing.expectEqualStrings("root.zig:5:29: error: type '?*const ?u8' is not available in ZON\n" ++
+        "root.zig:5:29: note: ZON does not allow nested optionals\n", text.written());
+}
+
 test "ZON lane mismatch points to the failing child and import" {
     var s = Session.init(gpa);
     defer s.deinit();

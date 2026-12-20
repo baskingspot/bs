@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const frontend = @import("frontend");
+const names = @import("names");
 const Ref = frontend.Zir.Inst.Ref;
 const Node = frontend.Zoir.Node;
 
@@ -104,7 +105,7 @@ pub const Shape = enum {
     }
 };
 
-pub const Rejection = struct { ty: Ref, note: ?[]const u8 = null };
+pub const Rejection = struct { types: Types, ty: Ref, note: ?[]const u8 };
 
 fn result(zir: *const frontend.Zir, body: []const frontend.Zir.Inst.Index) Ref {
     if (body.len == 0) return .none;
@@ -112,67 +113,122 @@ fn result(zir: *const frontend.Zir, body: []const frontend.Zir.Inst.Index) Ref {
     return if (last.tag == .break_inline) last.data.@"break".operand else .none;
 }
 
-/// Inspect explicit type constructors only. Stop at references to named
-/// types: resolving declarations and evaluating type expressions needs Sema.
-pub fn reject(zir: *const frontend.Zir, ty: Ref) ?Rejection {
-    return check(zir, ty, null, 0);
-}
+pub const Types = struct {
+    zir: *const frontend.Zir,
+    roots: *const names.Declarations,
+    enclosing: ?names.Container = null,
+    captures: []const frontend.Zir.Inst.Capture = &.{},
+
+    fn fieldScope(t: Types, owner: frontend.Zir.Inst.Index, captures: []const frontend.Zir.Inst.Capture) Types {
+        return .{ .zir = t.zir, .roots = t.roots, .enclosing = .{ .owner = owner, .scope = .checked }, .captures = captures };
+    }
+
+    fn unavailable(t: Types, ty: Ref, note: ?[]const u8) Rejection {
+        return .{ .types = t, .ty = ty, .note = note };
+    }
+
+    /// Follow type aliases without asking for the destination's value layout.
+    pub fn resolve(t: Types, operand: Ref) Ref {
+        const zir = t.zir;
+        var ref = operand;
+        for (0..64) |_| {
+            const i = ref.toIndexAllowNone() orelse return ref;
+            const inst = zir.instructions.get(@backingInt(i));
+            switch (inst.tag) {
+                .block_comptime => {
+                    const b = zir.extraData(frontend.Zir.Inst.BlockComptime, inst.data.pl_node.payload_index);
+                    ref = result(zir, zir.bodySlice(b.end, b.data.body_len));
+                },
+                .extended => {
+                    const ext = inst.data.extended;
+                    if (ext.opcode != .closure_get or ext.small >= t.captures.len) return ref;
+                    const capture = t.captures[ext.small].unwrap();
+                    if (capture != .instruction) return ref;
+                    ref = capture.instruction.toRef();
+                },
+                .decl_val => {
+                    const binding = names.lookup(zir, t.roots, t.enclosing, inst.data.str_tok.get(zir.*)) catch return ref;
+                    const decl = switch (binding) {
+                        .file => |idx| t.roots.values()[idx],
+                        .sibling => |member| zir.getDeclaration(member),
+                        .missing => return ref,
+                    };
+                    if (decl.kind != .@"const") return ref;
+                    ref = result(zir, decl.value_body orelse return ref);
+                },
+                else => return ref,
+            }
+            if (ref == .none) return operand;
+        }
+        return operand;
+    }
+
+    pub fn reject(t: Types, arena: std.mem.Allocator, ty: Ref) !?Rejection {
+        var visited = std.AutoHashMap(Ref, void).init(arena);
+        defer visited.deinit();
+        return check(t, &visited, ty, null, 0);
+    }
+};
 
 /// A single pointer preserves the outer optional. Aggregate children start
 /// fresh chains, even when the aggregate contains no values.
-fn check(zir: *const frontend.Zir, ty: Ref, parent: ?Ref, depth: u32) ?Rejection {
+fn check(t: Types, visited: *std.AutoHashMap(Ref, void), operand: Ref, parent: ?Ref, depth: u32) !?Rejection {
     const Inst = frontend.Zir.Inst;
     if (depth >= 64) return null;
+    const zir = t.zir;
+    const ty = t.resolve(operand);
     const mutable = "ZON does not allow mutable pointers";
     const many = "ZON does not allow many-pointers";
     switch (ty) {
-        .void_type, .noreturn_type, .type_type, .undefined_type, .anyerror_type, .anyopaque_type => return .{ .ty = ty },
-        .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type => return .{ .ty = ty, .note = many },
-        .manyptr_u8_type => return .{ .ty = ty, .note = mutable },
+        .void_type, .noreturn_type, .type_type, .undefined_type, .anyerror_type, .anyopaque_type => return t.unavailable(ty, null),
+        .manyptr_const_u8_type, .manyptr_const_u8_sentinel_0_type => return t.unavailable(ty, many),
+        .manyptr_u8_type => return t.unavailable(ty, mutable),
         else => {},
     }
     const i = ty.toIndexAllowNone() orelse return null;
     const inst = zir.instructions.get(@backingInt(i));
     switch (inst.tag) {
-        .error_set_decl, .error_union_type => return .{ .ty = ty },
-        .block_comptime => {
-            const b = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
-            return check(zir, result(zir, zir.bodySlice(b.end, b.data.body_len)), parent, depth + 1);
-        },
+        .error_set_decl, .error_union_type => return t.unavailable(ty, null),
         .optional_type => {
-            if (parent) |outer| return .{ .ty = outer, .note = "ZON does not allow nested optionals" };
-            return check(zir, inst.data.un_node.operand, ty, depth + 1);
+            if (parent) |outer| return t.unavailable(outer, "ZON does not allow nested optionals");
+            return check(t, visited, inst.data.un_node.operand, ty, depth + 1);
         },
         .ptr_type => {
             const ptr = inst.data.ptr_type;
-            if (ptr.flags.is_mutable) return .{ .ty = ty, .note = mutable };
+            if (ptr.flags.is_mutable) return t.unavailable(ty, mutable);
             switch (ptr.size) {
-                .many => return .{ .ty = ty, .note = many },
-                .c => return .{ .ty = ty, .note = "ZON does not allow C pointers" },
+                .many => return t.unavailable(ty, many),
+                .c => return t.unavailable(ty, "ZON does not allow C pointers"),
                 else => {},
             }
             const child = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
-            return check(zir, child, if (ptr.size == .one) parent else null, depth + 1);
+            return check(t, visited, child, if (ptr.size == .one) parent else null, depth + 1);
         },
-        .array_type, .vector_type => return check(zir, zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs, null, depth + 1),
-        .array_type_sentinel => return check(zir, zir.extraData(Inst.ArrayTypeSentinel, inst.data.pl_node.payload_index).data.elem_type, null, depth + 1),
+        .array_type, .vector_type => return check(t, visited, zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data.rhs, null, depth + 1),
+        .array_type_sentinel => return check(t, visited, zir.extraData(Inst.ArrayTypeSentinel, inst.data.pl_node.payload_index).data.elem_type, null, depth + 1),
         .extended => switch (inst.data.extended.opcode) {
             .tuple_decl => {
                 const ext = inst.data.extended;
                 const tuple = zir.extraData(Inst.TupleDecl, ext.operand);
                 const refs = zir.refSlice(tuple.end, 2 * @as(usize, ext.small));
-                for (0..ext.small) |n| if (check(zir, refs[n * 2], null, depth + 1)) |issue| return issue;
+                for (0..ext.small) |n| if (try check(t, visited, refs[n * 2], null, depth + 1)) |issue| return issue;
             },
             .struct_decl => {
-                var fields = zir.getStructDecl(i).iterateFields();
-                while (fields.next()) |f| if (check(zir, result(zir, f.type_body), null, depth + 1)) |issue| return issue;
+                if ((try visited.getOrPut(ty)).found_existing) return null;
+                const decl = zir.getStructDecl(i);
+                const scope = t.fieldScope(i, decl.captures);
+                var fields = decl.iterateFields();
+                while (fields.next()) |f| if (try check(scope, visited, result(zir, f.type_body), null, depth + 1)) |issue| return issue;
             },
             .union_decl => {
-                var fields = zir.getUnionDecl(i).iterateFields();
+                if ((try visited.getOrPut(ty)).found_existing) return null;
+                const decl = zir.getUnionDecl(i);
+                const scope = t.fieldScope(i, decl.captures);
+                var fields = decl.iterateFields();
                 while (fields.next()) |f| {
-                    const payload = result(zir, f.type_body orelse continue);
+                    const payload = scope.resolve(result(zir, f.type_body orelse continue));
                     if (payload == .void_type) continue;
-                    if (check(zir, payload, null, depth + 1)) |issue| return issue;
+                    if (try check(scope, visited, payload, null, depth + 1)) |issue| return issue;
                 }
             },
             else => {},
@@ -236,7 +292,8 @@ test "only single pointers preserve optional depth; check even empty and fixed f
     for (decls, expected, 0..) |decl, note, n| {
         const ty = result(&zir, zir.getDeclaration(decl).value_body.?);
         try testing.expect(ty != .none);
-        const issue = reject(&zir, ty);
+        const types: Types = .{ .zir = &zir, .roots = &.empty };
+        const issue = try types.reject(gpa, ty);
         if (note) |text| {
             try testing.expect(issue != null);
             try testing.expectEqualStrings(text, issue.?.note.?);
