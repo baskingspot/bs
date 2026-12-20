@@ -440,6 +440,28 @@ test "a named tagged union result distinguishes a record payload from absence" {
     , "start", 39);
 }
 
+test "a generic method returns an optional captured union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { id: u32, other: u8 };
+        \\fn Map(comptime V: type) type {
+        \\    return struct {
+        \\        fn get(key: anytype) ?V {
+        \\            if (key == 0) return null;
+        \\            return .{ .id = key };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const m = Map(Value);
+        \\    const v = m.get(@as(u32, 37)) orelse return 1;
+        \\    if (m.get(@as(u32, 0)) != null) return 2;
+        \\    return v.id;
+        \\}
+    , "start", 37);
+}
+
 test "a fallible tagged result initializes a clearable optional without losing the snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();

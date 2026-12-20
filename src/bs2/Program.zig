@@ -9284,15 +9284,22 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
     return .{ .single = slot };
 }
 
+fn capturedOptionalResult(arg: Argument, resolver: anytype) !?Result {
+    if (@TypeOf(resolver) == @TypeOf(null)) return null;
+    if (arg == .inline_enum) return try resolver.enumResult(arg.inline_enum, true);
+    if (arg != .inline_union) return null;
+    const u = arg.inline_union;
+    const tagged = try resolver.capturedTagged(u.file, u.index) orelse
+        (try resolver.unionElementType(u.file, u.index)).union_storage.tagged orelse return error.UnsupportedSignature;
+    return .{ .optional_tagged = tagged };
+}
+
 fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Signature, "wrapper"), resolver: anytype, context: ?Context) !?Result {
     const optional = wrapper == .optional;
     const i = ref.toIndex() orelse return null;
     if (optional) if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
         const arg = try c.factory.capture(p, slot);
-        if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) {
-            const captured = try resolver.enumResult(arg.inline_enum, true);
-            return captured;
-        }
+        if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
         if (c.factory.nominal == null and c.factory.pointee == null and arg == .type_arg and arg.type_arg == .small)
             return .{ .scalar = .{ .optional = .{ .integer = arg.type_arg.small } } };
         if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice)
@@ -9578,13 +9585,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             const slot = generic.captureSlot(p.zir, body[0]).?;
             if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record| return .{ .optional_record = record };
             const arg = try c.factory.capture(p, slot);
-            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, true);
-            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union) {
-                const u = arg.inline_union;
-                const tagged = try resolver.capturedTagged(u.file, u.index) orelse
-                    (try resolver.unionElementType(u.file, u.index)).union_storage.tagged orelse return error.UnsupportedSignature;
-                return .{ .optional_tagged = tagged };
-            }
+            if (try capturedOptionalResult(arg, resolver)) |ty| return ty;
             if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
             if (arg != .type_arg) return error.UnsupportedSignature;
             const elem = arg.type_arg;
