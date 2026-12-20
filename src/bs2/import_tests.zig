@@ -345,6 +345,28 @@ test "comptime calls pass the target OS by value across edits" {
     }
 }
 
+test "optional enum fallback resolves the requested ABI as Target.Abi" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.abi = .musl;
+    const body =
+        \\const builtin = @import("builtin");
+        \\fn pick(a: ?Abi) u8 {
+        \\    const abi = a orelse builtin.abi;
+        \\    return if (abi == .musl) 40 else 2;
+        \\}
+        \\export fn answer() u8 { return pick(null) + pick(.gnu); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Abi = @import(\"std\").Target.Abi;\n" ++ body },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes = "pub const Abi = enum { gnu, musl };" },
+    };
+    try helpers.checkFiles(&s, &files, "answer", 42);
+    files[0].bytes = "const Abi = enum { gnu, musl };\n" ++ body;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "answer"));
+}
+
 test "optional enum fallback keeps the builtin architecture and OS nominal types across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
