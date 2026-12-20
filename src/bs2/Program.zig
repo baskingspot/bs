@@ -1455,10 +1455,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             const len = try p.fieldDimension(value, leaf.len, resolver) orelse return null;
             if (!f.fixed) if (f.default_body) |body| {
                 const init = try p.result(body);
-                const void_splat = rows == null and leaf.elem == .void_type and body.len == 4 and
-                    p.tag(body[0]) == .splat_op_result_ty and p.tag(body[1]) == .as_node and
-                    p.tag(body[2]) == .splat and init == body[2].toRef() and p.storeOperands(body[2]).rhs == body[1].toRef() and
-                    p.zir.extraData(Inst.As, p.data(body[1]).pl_node.payload_index).data.operand == .void_value;
+                const void_splat = rows == null and leaf.elem == .void_type and p.literalSplat(body, init) == .void_value;
                 const empty = (rows orelse len) == 0 and body.len == 2 and init == body[0].toRef() and p.tag(body[0]) == .struct_init_empty_result;
                 if (!empty and !void_splat and (body.len != 1 or init != .undef)) {
                     if (rows != null) return null;
@@ -3065,6 +3062,12 @@ pub fn slicePredicate(p: *const Program, arena: Allocator, owner: Inst.Index, va
         },
     };
     return error.UnsupportedExpression;
+}
+
+pub fn literalSplat(p: *const Program, body: []const Inst.Index, value: Inst.Ref) ?Inst.Ref {
+    if (body.len != 4 or p.tag(body[0]) != .splat_op_result_ty or p.tag(body[1]) != .as_node or
+        p.tag(body[2]) != .splat or value != body[2].toRef() or p.storeOperands(body[2]).rhs != body[1].toRef()) return null;
+    return p.splatOperand(body[1].toRef());
 }
 
 pub fn splatOperand(p: *const Program, operand: Inst.Ref) Inst.Ref {

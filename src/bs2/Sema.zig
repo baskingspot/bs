@@ -16998,11 +16998,17 @@ const NamedParams = struct {
 
     pub fn factoryArray(params: *NamedParams, f: *Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
-        if (field.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return error.UnsupportedSignature;
+        const null_splat = if (field.default_body) |body| blk: {
+            const value = try p.result(body);
+            if (body.len == 1 and value == .undef) break :blk false;
+            if (p.literalSplat(body, value) != .null_value) return error.UnsupportedSignature;
+            break :blk true;
+        } else false;
         var walk: ScalarWalk = undefined;
         const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
         const ty = try params.sema.selectedTypeOperand(params.file, try p.scalarBody(field.type_body), &walk, 0, query.scalar.?.baseline);
         if (ty == .void_type) {
+            if (null_splat) return error.TypeMismatch;
             try params.sema.visit(walk.reached.items);
             return .void_value;
         }
@@ -17049,6 +17055,7 @@ const NamedParams = struct {
             if (scalar != .integer or scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         };
+        if (null_splat and elem != .optional_record_address) return error.TypeMismatch;
         _ = try elem.layout().array(len);
         try params.sema.visit(walk.reached.items);
         return .{ .array = .{ .elem = elem, .len = len } };
@@ -38850,6 +38857,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                     const offset_node = if (p.tag(rhs) == .array_init) p.data(rhs).pl_node.src_node else p.data(rhs).un_node.src_node;
                     const q: LayoutQuery = .{ .sema = s, .file = file };
                     try q.checkInit(offset_node.toAbsolute(baseline), .{ .array = a.len }, literal.operands.len);
+                }
+                if (p.tag(rhs) == .splat and a.elem == .optional_record_address) {
+                    if (overridden) continue;
+                    initialized += 1;
+                    if (a.len == 0) continue;
+                    try s.clearOptionalRecords(try s.fieldPtr(ptr, offset + field.offset), try a.elem.layout().array(a.len));
+                    continue;
                 }
                 if (p.tag(rhs) == .splat and a.elem == .scalar and a.elem.scalar == .integer) {
                     const operand = p.splatOperand(p.storeOperands(rhs).rhs);

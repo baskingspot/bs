@@ -1166,6 +1166,25 @@ test "factory slice fields accept reflected array elements from another file" {
     }, "start", 42);
 }
 
+test "factory pointer arrays default every slot to null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime n: usize) type {
+        \\    return struct {
+        \\        heads: [n]?*Item = @splat(null),
+        \\        marker: u8 = 41,
+        \\        const Item = struct { value: u8 };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const list = List(3){};
+        \\    if (list.heads[0] != null or list.heads[1] != null or list.heads[2] != null) return 1;
+        \\    return list.marker;
+        \\}
+    , "start", 41);
+}
+
 test "factory pointer arrays keep nested record types through collisions and zero-bit keys" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
