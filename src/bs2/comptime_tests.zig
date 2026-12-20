@@ -282,11 +282,12 @@ test "scalar operations blame the undefined use even for shared references" {
 test "comptime traps diagnose the reached instruction and its caller" {
     var s = Session.init(gpa);
     defer s.deinit();
-    inline for (.{ "@trap()", "@breakpoint()", "unreachable", "asm volatile (\"nop\")" }, .{
+    inline for (.{ "@trap()", "@breakpoint()", "unreachable", "asm volatile (\"nop\")", "@panic(\"stopped\")" }, .{
         "encountered @trap at comptime",
         "encountered @breakpoint at comptime",
         "reached unreachable code",
         "unable to evaluate comptime expression",
+        "encountered @panic at comptime: stopped",
     }, 0..) |op, message, i| {
         const head = "fn run(ok: bool) void { if (ok) " ++ op ++ "; }\nexport fn start() u8 { comptime run(";
         const tail = "); return 7; }";
@@ -312,6 +313,18 @@ test "comptime traps diagnose the reached instruction and its caller" {
         try testing.expectError(error.ReachedUnreachable, s.begin(guard ++ "true" ++ body, "start"));
         try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
     }
+}
+
+test "comptime panic reads the selected bytes and rejects a by-value array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const msg = \"(stopped)\"; export fn start() void { comptime @panic(";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.ReachedUnreachable, s.supply(head ++ "msg[1..8]); }"));
+    try testing.expectEqualStrings("encountered @panic at comptime: stopped", s.diagnostic.?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(head ++ "msg.*); }"));
+    try testing.expectEqualStrings("array literal requires address-of operator (&) to coerce to slice type '[]const u8'", s.diagnostic.?.reason.lowering);
 }
 
 test "only executing an assembly expression at comptime fails" {

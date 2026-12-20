@@ -2567,14 +2567,15 @@ pub const DeferredError = struct {
     message: Message,
 };
 
-const Stop = enum { trap, breakpoint, unreachable_code, assembly };
+const Stop = union(enum) { trap, breakpoint, unreachable_code, assembly, panic: []const u8 };
 
-fn stopDiagnostic(s: *Sema, node: Ast.Node.Index, kind: Stop) Diagnostic {
+fn stopDiagnostic(s: *Sema, node: Ast.Node.Index, kind: Stop) !Diagnostic {
     const message = switch (kind) {
         .trap => "encountered @trap at comptime",
         .breakpoint => "encountered @breakpoint at comptime",
         .unreachable_code => "reached unreachable code",
         .assembly => "unable to evaluate comptime expression",
+        .panic => |text| try s.evaluation.scratch.print("encountered @panic at comptime: {s}", .{text}),
     };
     return sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
 }
@@ -2583,7 +2584,7 @@ fn endReached(s: *Sema, node: Ast.Node.Index, kind: Stop) !void {
     if (s.evaluation.depth != 0 and s.query_depth == 0) {
         try s.failures.append(s.arena, .{
             .block = s.blocks.items.len,
-            .diagnostic = s.stopDiagnostic(node, kind),
+            .diagnostic = try s.stopDiagnostic(node, kind),
             .message = if (kind == .assembly) .assembly else .reached,
         });
     }
@@ -3227,7 +3228,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             },
             .call, .field_call, .builtin_call => if (!p.callStatement(i)) continue,
             .extended => if (p.data(i).extended.opcode != .breakpoint) continue,
-            .validate_destructure, .@"export", .trap => {},
+            .validate_destructure, .@"export", .trap, .panic => {},
             .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove, .atomic_store => {},
             else => continue,
         }
@@ -3518,8 +3519,8 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 }
                 if (try s.statementIf(block, stmt, null, depth)) return true;
             },
-            .compile_error, .@"unreachable", .trap, .extended => {
-                try s.blockFailure(i);
+            .compile_error, .@"unreachable", .trap, .panic, .extended => {
+                if (p.tag(i) == .panic) try s.endPanic(i) else try s.blockFailure(i);
                 return true;
             },
             else => return error.UnsupportedBody,
@@ -3591,6 +3592,7 @@ fn stopInstruction(s: *Sema, i: Inst.Index) !struct { Ast.Node.Index, Stop } {
     return switch (p.tag(i)) {
         .@"unreachable" => .{ p.data(i).@"unreachable".src_node.toAbsolute(s.baseline), .unreachable_code },
         .trap => .{ p.data(i).node.toAbsolute(s.baseline), .trap },
+        .panic => .{ p.data(i).un_node.src_node.toAbsolute(s.baseline), .{ .panic = try s.panicMessage(i) } },
         .extended => blk: {
             if (p.data(i).extended.opcode != .breakpoint) return error.UnsupportedBody;
             const offset: Ast.Node.Offset = @fromBackingInt(@bitCast(p.data(i).extended.operand));
@@ -14412,6 +14414,7 @@ fn comptimeStop(p: *const Program, node: Ast.Node.Index, block: Inst.Index) bool
     const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
     const body = p.zir.bodySlice(extra.end, extra.data.body_len);
     if (body.len == 0) return false;
+    if (p.tag(body[body.len - 1]) == .panic) return true;
     return p.tag(body[0]) == .trap or (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .breakpoint);
 }
 
@@ -50745,7 +50748,7 @@ const InlineLoop = struct {
         const pending = s.early_returns.items.len;
         if (returned_void) {
             try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
-        } else if (tag == .@"unreachable" or tag == .panic) try s.endPanic(tag) else try s.lowerReturn(last.?, result);
+        } else if (tag == .@"unreachable" or tag == .panic) try s.endPanic(last) else try s.lowerReturn(last.?, result);
         try s.joinReturns(pending);
         try s.afterGuard(split);
     }
@@ -51385,17 +51388,56 @@ pub fn panicHandler(s: *Sema, use: PanicUse) !?Files.Decl {
     const method = namespace.method(&p.zir, member) orelse return null;
     const handler = try s.bindMethod(s.file, .{ .source = null, .prefix = s.caller.symbol, .owner = owner, .parent = null, .factory = null }, member);
     const sig = try s.declSignature(handler);
-    if (sig.count == 2 and !sig.c_abi and !sig.variadic and sig.result == .never and
-        sig.passing[0] == .slice and std.meta.eql(sig.scalars[0], Program.Scalar{ .integer = byte }) and
-        sig.passing[1] == .value and std.meta.eql(sig.scalars[1], Program.Scalar{ .optional = .{ .integer = usize_type } })) return if (use.call) handler else null;
-    const found = try s.functionName(try s.prototype(method.function));
-    const message = try s.arena.print("expected type 'fn ([]const u8, ?usize) noreturn', found '{s}'", .{found});
-    s.report(s.file, p.tree.nodeToSpan(handler.decl.src_node), .{ .lowering = message });
-    return error.TypeMismatch;
+    const bad_param: ?usize = blk: {
+        if (sig.count != 2) break :blk null;
+        if (sig.passing[0] != .slice or !std.meta.eql(sig.scalars[0], Program.Scalar{ .integer = byte })) break :blk 0;
+        if (sig.passing[1] != .value or !std.meta.eql(sig.scalars[1], Program.Scalar{ .optional = .{ .integer = usize_type } })) break :blk 1;
+        break :blk null;
+    };
+    if (sig.count == 2 and !sig.c_abi and !sig.variadic and sig.result == .never and bad_param == null) return if (use.call) handler else null;
+    const actual = try s.prototype(method.function);
+    const comparison: function_coercion.Comparison = .{
+        .wanted = .{ .params = &.{
+            .{ .ty = "[]const u8", .is_comptime = false, .is_noalias = false },
+            .{ .ty = "?usize", .is_comptime = false, .is_noalias = false },
+        }, .result = "noreturn", .variadic = false, .convention = null },
+        .actual = try s.functionSpelling(actual),
+        .actual_generic = actual.generic(),
+        .result_ok = sig.result == .never,
+        .bad_param = bad_param,
+    };
+    const note = try comparison.note(s.evaluation.scratch);
+    return s.typeDiagnostic(handler.decl.src_node, "expected type '{s}', found '{s}'", .{ try comparison.wanted.spell(s.arena), try comparison.actual.spell(s.arena) }, if (note) |msg| &.{msg} else &.{});
 }
 
-fn endPanic(s: *Sema, tag: Inst.Tag) !void {
-    if (tag == .panic) s.panic_use.call = true else if (s.runtime_safety) s.panic_use.safety = true;
+fn panicMessage(s: *Sema, i: Inst.Index) ![]const u8 {
+    const p = &s.file.program;
+    const data = p.data(i).un_node;
+    const ref = data.operand;
+    if (ref.toIndex()) |op| if (p.tag(op) == .str) return p.data(op).str.get(p.zir);
+    const value = try s.infer(ref, 0, null);
+    var buf: [2]Ast.Node.Index = undefined;
+    const args = p.tree.builtinCallParams(&buf, data.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
+    if (value.arrayValue()) return s.typeDiagnostic(args[0], "array literal requires address-of operator (&) to coerce to slice type '[]const u8'", .{}, &.{});
+    if (value == .sequence) {
+        const slice = try s.coerceSequence(ref, value.sequence, .{ .elem = .{ .scalar = .{ .integer = byte } }, .passing = .slice });
+        return s.knownStorage(slice);
+    }
+    const found = if (try s.bareSet(value)) |set|
+        try s.errorSetName(set)
+    else if (try s.projectionOperand(ref, value)) |ty|
+        try s.typeSpelling(ty)
+    else
+        return error.UnsupportedBody;
+    return s.typeDiagnostic(args[0], "expected type '[]const u8', found '{s}'", .{found}, &.{});
+}
+
+fn endPanic(s: *Sema, last: ?Inst.Index) !void {
+    if (last != null and s.file.program.tag(last.?) == .panic) {
+        if (s.evaluation.depth != 0) return s.blockFailure(last.?);
+        _ = try s.panicMessage(last.?);
+        s.panic_use.call = true;
+    } else if (s.runtime_safety) s.panic_use.safety = true;
     try s.endTrap();
 }
 
@@ -52735,11 +52777,9 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
             try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
-            if (s.evaluation.depth != 0) try s.blockFailure(last) else try s.endPanic(.@"unreachable");
+            if (s.evaluation.depth != 0) try s.blockFailure(last) else try s.endPanic(last);
         } else if (p.tag(last) == .panic) {
-            const message = p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            if (p.tag(message) != .str) return error.UnsupportedBody;
-            try s.endPanic(.panic);
+            try s.endPanic(last);
         } else try s.lowerReturn(last, result);
     }
     if (!explicit and depth != 0) {
@@ -53495,14 +53535,14 @@ fn errorArm(s: *Sema, edge: Edge, body: []const Inst.Index, on_true: bool) !bool
     if (trap and !directTrap(p, body)) return false;
     if (edge == .known) {
         if (!trap) return s.compileError(last);
-        if (s.evaluation.depth != 0 and s.query_depth == 0 and p.tag(last) != .panic) {
+        if (s.evaluation.depth != 0 and s.query_depth == 0) {
             const node, const kind = try s.stopInstruction(last);
-            s.diagnostic = s.stopDiagnostic(node, kind);
+            s.diagnostic = try s.stopDiagnostic(node, kind);
         }
         return error.ReachedUnreachable;
     }
     if (!on_true) s.invertBranch(edge.runtime);
-    if (p.tag(last) == .panic or (s.evaluation.depth == 0 and p.tag(last) == .@"unreachable")) try s.endPanic(p.tag(last)) else try s.blockFailure(last);
+    if (p.tag(last) == .panic or (s.evaluation.depth == 0 and p.tag(last) == .@"unreachable")) try s.endPanic(last) else try s.blockFailure(last);
     try s.beginElse(edge.runtime);
     return true;
 }

@@ -31,6 +31,8 @@ test "checked arithmetic demands the root panic call signature" {
     _ = try s.request("root.zig", null);
     try testing.expectError(error.TypeMismatch, s.supply(bad ++ checked));
     try testing.expectEqualStrings("expected type 'fn ([]const u8, ?usize) noreturn', found 'fn ([]const u8, usize) noreturn'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(1, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("parameter 1 'usize' cannot cast into '?usize'", s.diagnostic.?.notes[0].message);
     _ = try s.request("root.zig", null);
     try testing.expectEqual(null, try s.supply(bad ++ "export fn foo(a: u8) void { _ = a +% 1; }"));
     s.cancel();
@@ -47,6 +49,11 @@ test "checked arithmetic demands the root panic call signature" {
     _ = try s.request("root.zig", null);
     try testing.expectError(error.ComptimeError, s.supply(valid ++ "export fn foo() void { @panic(\"stop\"); }"));
     try testing.expectEqualStrings("call reached", s.diagnostic.?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(valid ++ "\nexport fn foo() void { const e = error.Bad; @panic(e); }"));
+    try testing.expectEqualStrings("expected type '[]const u8', found 'error{Bad}'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    try testing.expectEqual(52, s.diagnostic.?.location.column);
 }
 
 test "explicit panic reaches the legacy handler at its own source location" {
