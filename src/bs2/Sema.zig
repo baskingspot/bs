@@ -9820,6 +9820,25 @@ const LayoutQuery = struct {
                 try s.visit(walk.reached.items);
                 return result;
             }
+            // A specialized record can come from another factory. Resolve the
+            // field's capture there, before its storage erases the source type.
+            if (query.kind == .field_type) if (s.generatedType(local)) |owner| {
+                const program = &owner.file.program;
+                if (program.data(owner.factory.owner).extended.opcode != .struct_decl) return error.TypeMismatch;
+                const member = try aggregate.member(&program.zir, owner.factory.owner, query.name) orelse return error.MissingMember;
+                const body = member.payload.body orelse return error.UnsupportedExpression;
+                const ref_type = try program.scalarBody(body);
+                const slot = Program.generic.captureSlot(program.zir, ref_type.toIndex() orelse return error.UnsupportedExpression) orelse return error.UnsupportedExpression;
+                return switch (try owner.factory.capture(program, slot)) {
+                    .type_arg => |ty| .{ .ty = ty },
+                    .inline_union => |u| blk_union: {
+                        if (namespace.captures(&u.file.program.zir, u.index).len != 0) return error.UnsupportedCapture;
+                        try s.visit(&.{});
+                        break :blk_union .{ .nominal = .{ .file = u.file, .index = u.index } };
+                    },
+                    else => error.UnsupportedCapture,
+                };
+            };
             // A generated tag shares the union's ZIR index, not its declarations.
             if (local == .enum_type) {
                 const key = local.enum_type.key;

@@ -3719,6 +3719,19 @@ test "a computed slice child keeps the nominal identity of a reflected record" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
 }
 
+test "field type follows a factory's captured type through a type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Row(comptime K: type) type { return struct { key: K }; }
+        \\fn Child(comptime T: type) type { return @FieldType(T, "key"); }
+        \\export fn start() usize { return @sizeOf(Child(Row(
+    ;
+    try tests.checkSource(&s, head ++ "[]const u8))); }", "start", 16);
+    try tests.checkSource(&s, head ++ "u32))); }", "start", 4);
+    try tests.checkSource(&s, "const Value = union(enum) { none, n: u64 };" ++ head ++ "Value))); }", "start", 16);
+}
+
 test "a factory method's comptime enum follows the captured struct's field order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
