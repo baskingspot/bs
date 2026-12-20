@@ -7055,6 +7055,7 @@ pub const Factory = struct {
 
     fn capturedValueType(f: *const Factory, p: *const Program, inst: Inst.Index) !?TypeValue {
         const slot = generic.captureSlot(p.zir, inst) orelse return null;
+        if (generic.capturedName(p.zir, namespace.captures(&p.zir, f.owner), inst) != null) return null;
         const arg = try f.capture(p, slot);
         if (arg != .type_arg or f.pointee != null or arg.type_arg == .pointer) return null;
         return arg.type_arg;
@@ -11163,6 +11164,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             };
         };
         if (context) |c| if (c.factory.nominal == null) if (ty.payload.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+            if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record|
+                break :blk .{ .error_record = .{ .payload = record, .errors = set } };
             const arg = try c.factory.capture(p, slot);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union)
                 break :blk .{ .error_tagged = .{ .payload = try capturedTaggedResult(arg.inline_union, resolver), .errors = set } };
