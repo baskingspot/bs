@@ -5910,9 +5910,19 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         var file = s.file;
         if (read.fact == .record and !std.mem.eql(u8, read.fact.record.file, s.file.path)) {
             if (read.fact.record.local() != null) return false;
-            // A constructor's result may have no alias in the caller. Other
-            // imported layouts rebind through their original paths below.
-            if (!read.fact.record.fileOwned()) continue;
+            if (!read.fact.record.fileOwned()) {
+                // Only a layout query can defer rebinding until the import loop.
+                for (imports) |old| if (old.query == .layout and old.query.layout.index == index) continue :reads;
+                const slot = read.factory_slot orelse return false;
+                const context = s.caller.context(s.symbols) orelse return false;
+                const args = context.factory.args;
+                if (slot >= args.len or args[slot] != .record_type) return false;
+                const current = args[slot].record_type.record;
+                if (!read.fact.record.same(current)) return false;
+                read.* = .layout(current, s.caller.decl);
+                read.factory_slot = slot;
+                continue;
+            }
             file = s.files.by_path.get(read.fact.record.file) orelse return false;
         }
         if (read.fact == .record) if (read.fact.record.local()) |factory| {
@@ -6805,7 +6815,14 @@ fn observeElement(s: *Sema, elem: Program.Element) !void {
 fn observeRecord(s: *Sema, record: *const Program.Record) !u32 {
     for (s.reads.items, 0..) |read, i| if (read.fact == .record and read.fact.record == record) return @intCast(i);
     if (record.kind == .@"extern" and record.reified == null) try s.validateExternFields(s.files.by_path.get(record.file).?, record.inst);
-    try s.reads.append(s.arena, .layout(record, s.caller.decl));
+    var read: Program.Read = .layout(record, s.caller.decl);
+    if (!record.fileOwned()) if (s.caller.context(s.symbols)) |context| {
+        for (context.factory.args, 0..) |arg, slot| if (arg == .record_type and arg.record_type.record == record) {
+            read.factory_slot = slot;
+            break;
+        };
+    };
+    try s.reads.append(s.arena, read);
     return @intCast(s.reads.items.len - 1);
 }
 

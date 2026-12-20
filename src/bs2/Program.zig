@@ -11017,6 +11017,8 @@ pub const Read = struct {
 
     // Earlier declarations can move every instruction in an unchanged body.
     local_offset: ?i64 = null,
+    // A captured record belongs to the factory's caller, not this body.
+    factory_slot: ?usize = null,
 
     fn anchor(decl: Decl) i64 {
         const body = decl.value_body.?;

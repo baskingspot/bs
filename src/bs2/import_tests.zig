@@ -9,6 +9,36 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "an imported factory method rebinds its caller-local record across successive edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const Item = struct {
+    ;
+    const tail =
+        \\    };
+        \\    var box: lib.Box(Item) = .{ .key = 0 };
+        \\    return box.read(.{ .pad = 7, .n =
+    ;
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        key: u8,
+        \\        pub fn read(self: *@This(), item: T) u8 { return item.n + self.key; }
+        \\    };
+        \\}
+    };
+    // The third build reads the second build's proof after the first has been freed.
+    inline for (.{ "41", "42", "43", "44" }, 41..) |n, expected| {
+        const fields = if (expected == 44) "pad: u8, n: u8" else "n: u8, pad: u8";
+        const root: Session.Source = .{ .path = "root.zig", .bytes = head ++ fields ++ tail ++ " " ++ n ++ " }); }" };
+        try helpers.checkFiles(&s, &.{ root, lib }, "start", expected);
+        try testing.expectEqual(@as(usize, if (expected == 42 or expected == 43) 1 else 0), s.committed.?.reused);
+    }
+}
+
 test "comptime calls pass the target OS by value across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
