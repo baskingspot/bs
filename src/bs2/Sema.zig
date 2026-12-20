@@ -4480,9 +4480,12 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     if (scope == .producer or scope == .factory) {
         const constructor = if (scope == .producer) s.bindings.items[scope.producer].decl else s.caller;
         const e = if (scope == .factory) scope.factory.* else blk: {
-            if (constructor.enclosing) |owner| if (owner.factory != null) break :blk owner;
-            // Both free functions and methods can construct a factory result.
             const record = s.bindings.items[scope.producer].dependency.kind.call.result.recordPayload() orelse return error.UnknownNamespace;
+            // A method can return a different factory's record. Only Self
+            // inherits the constructor's scope and captures.
+            if (constructor.enclosing) |owner| if (owner.factory) |factory| {
+                if (factory.record == record) break :blk owner;
+            };
             break :blk try s.factoryScope(s.files.by_path.get(record.file).?, (record.factory orelse return error.UnknownNamespace).*);
         };
         const file = e.factory_file orelse constructor.file;

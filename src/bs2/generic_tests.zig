@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method result dispatch follows the returned factory across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Outer(comptime T: type) type {
+        \\    return struct {
+        \\        x: T,
+        \\        fn move(self: @This()) Inner(T) { return .{ .x = self.x }; }
+        \\        fn add(self: @This(), n: T) T {
+        \\            const inner = self.move();
+        \\            return inner.add(n, 2);
+        \\        }
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    const outer: Outer(u8) = .{ .x = 33 };
+        \\    return outer.add(7);
+        \\}
+        \\fn Inner(comptime T: type) type {
+        \\    return struct {
+        \\        x: T,
+        \\        fn add(self: @This(), a: T, b: T) T {
+    ;
+    try tests.checkSource(&s, source ++ "return self.x + a + b; } }; }", "answer", 42);
+    try tests.checkSource(&s, source ++ "return self.x + a - b; } }; }", "answer", 38);
+}
+
 test "runtime argument identifies the comptime parameter after anytype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
