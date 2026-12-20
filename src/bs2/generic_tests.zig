@@ -5330,6 +5330,28 @@ test "a type switch returns the name and value selected by a computed enum param
     , "start", 'B' + 19);
 }
 
+test "recursive factory member traversal stops at a runtime depth" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime Key: type) type {
+        \\    return struct { const Node = struct { key: Key }; };
+        \\}
+        \\fn visit(x: anytype, depth: usize) u8 {
+        \\    if (depth == 0) return 0;
+        \\    return x.key + visit(x, depth - 1);
+        \\}
+        \\const B = Box(u8);
+        \\const NodeType = B.Node;
+        \\export fn start() u8 {
+        \\    var nodes: [1]NodeType = undefined;
+        \\    nodes[0].key = 14;
+        \\    return visit(&nodes[0], 3);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "recursive self pointers specialize ordinary calls for the record, optional link and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

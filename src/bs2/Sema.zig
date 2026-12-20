@@ -77022,10 +77022,14 @@ const ArgumentBinding = struct {
         }
         if (value == .record) {
             const r = value.record;
-            // A member layout can borrow the enclosing factory's enum.
-            if (r.ty.factory) |f| if (f.parent != null) {
-                ctx.inline_only.* = true;
-            };
+            // Only borrowed captures need the caller's frame. A stable
+            // member symbol lets recursive calls reuse a specialization.
+            if (r.ty.factory) |f| {
+                var enclosing = f.parent;
+                while (enclosing) |parent| : (enclosing = parent.parent) {
+                    if (borrowsScope(parent)) ctx.inline_only.* = true;
+                }
+            }
             const address = r.borrow != .none or r.writer == arg;
             if (address and r.field_alignment != null) return error.UnsupportedSignature;
             if (address and declared_inline) ctx.inline_only.* = true;
