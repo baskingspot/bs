@@ -54,12 +54,19 @@ pub fn lookup(zir: *const Zir, roots: *const Declarations, enclosing: ?Container
 
 pub fn findMember(zir: *const Zir, scope: Scope, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
     var found: ?Inst.Index = null;
+    const data = zir.instructions.items(.data);
     for (decls) |idx| {
-        const decl = zir.getDeclaration(idx);
+        // A lookup needs only the header and name, not the five body slices
+        // getDeclaration constructs for every sibling on every lookup.
+        const header = zir.extraData(Inst.Declaration, data[@backingInt(idx)].declaration.payload_index);
+        const flags: Inst.Declaration.Flags = @bitCast([2]u32{ header.data.flags_0, header.data.flags_1 });
+        const kind = flags.id.kind();
         // Queue.reach checks files; Sema checks reached local and factory scopes.
-        if ((scope != .file and decl.linkage == .@"export") or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
-        if (decl.kind != .@"const" and decl.kind != .@"var") continue;
-        if (!std.mem.eql(u8, zir.nullTerminatedString(decl.name), name)) continue;
+        if ((scope != .file and flags.id.linkage() == .@"export") or (scope == .local and kind == .@"comptime")) return error.UnsupportedDeclaration;
+        if (kind != .@"const" and kind != .@"var") continue;
+        const start = zir.extra[header.end];
+        if (name.len != 0 and zir.string_bytes[start] != name[0]) continue;
+        if (!std.mem.eql(u8, zir.nullTerminatedString(@fromBackingInt(start)), name)) continue;
         if (found != null) return error.DuplicateName;
         found = idx;
     }
