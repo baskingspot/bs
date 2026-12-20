@@ -102,6 +102,32 @@ test "a nested method result uses a sibling record with an aliased type paramete
     try tests.checkSource(&s, source, "start", 28);
 }
 
+test "a factory field uses a sibling array alias in a record returned by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Shelf(comptime count: usize) type {
+        \\    return struct {
+        \\        const Slots = [count]u16;
+        \\        items: Slots,
+        \\    };
+        \\}
+        \\const Storage = Shelf(3);
+        \\const Cart = struct {
+        \\    storage: Storage,
+        \\    const Options = struct {};
+        \\    fn init(_: Options) Cart {
+        \\        return .{ .storage = .{ .items = .{ 11, 24, 42 } } };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const c = Cart.init(.{});
+        \\    return @intCast(c.storage.items[2] - c.storage.items[0]);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 31);
+}
+
 test "a nested field follows a factory alias into an imported namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

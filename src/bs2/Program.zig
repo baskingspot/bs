@@ -6870,9 +6870,10 @@ pub const Factory = struct {
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.platform());
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
-                if (try resolver.memberInteger(f, field.ty)) |ty| {
-                    if (ty.isWordPair()) return .{ .wide = ty };
-                    return .{ .scalar = .{ .integer = ty } };
+                if (try resolver.memberSignatureType(f, field.ty, .result)) |ty| {
+                    if (ty == .array) return ty.array.asField();
+                    if (ty.wordPair()) |int| return .{ .wide = int };
+                    return .{ .scalar = .{ .integer = try ty.integer() } };
                 }
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
