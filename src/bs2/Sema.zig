@@ -39586,7 +39586,16 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         if (isAddress(p, rhs)) return error.TypeMismatch;
         const src = try s.infer(store.rhs, 0, null);
         if (src != .record or src.record.borrow != .none or !dest.ty.sameType(src.record.ty)) return error.TypeMismatch;
-        if (src.record.borrows_local) return error.UnsupportedBody;
+        // A method on a local record can forward an incoming slice rather
+        // than its own storage. With no other arguments to borrow from,
+        // check the receiver's lifetime against the resolved call graph.
+        if (src.record.borrows_local) {
+            if (s.query_depth != 0 or s.evaluation.depth != 0 or p.tag(rhs) != .field_call) return error.UnsupportedBody;
+            const call = p.zir.extraData(Inst.FieldCall, p.data(rhs).pl_node.payload_index).data;
+            const receiver = s.locals.get(call.obj_ptr) orelse return error.UnsupportedBody;
+            if (call.flags.args_len != 0 or receiver != .record or receiver.record.borrow != .none) return error.UnsupportedBody;
+            if (s.retention.check_frame == null) s.retention.check_frame = .{ .line = s.debugLine().?, .column = s.location.column };
+        }
         if (dest.ty.publishesBorrow()) s.retention.stores_descriptor = true;
         try s.copyRecordFields(dest.ptr, src.record);
         return true;

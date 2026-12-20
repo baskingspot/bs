@@ -1924,6 +1924,39 @@ test "whole-record replacement cannot retain a local frame" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]u8{bytes[0]}; relay(m, &tmp); }", "start"));
 }
 
+test "deferred record replacement can forward caller bytes but not the receiver's inline array" {
+    const head =
+        \\const Result = struct { items: []u8, count: u8 };
+        \\const Writer = struct {
+        \\    scratch: [2]u8 = undefined,
+        \\    items: []u8,
+        \\    count: u8,
+        \\    fn take(w: *Writer) Result {
+        \\        return .{ .items =
+    ;
+    const tail =
+        \\        , .count = w.count };
+        \\    }
+        \\};
+        \\fn write(out: *Result) void {
+        \\    var w: Writer = .{ .items = out.items[1..], .count = 0 };
+        \\    defer out.count += 1;
+        \\    defer out.* = w.take();
+        \\    w.count = 40;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 9, 1 };
+        \\    var out: Result = .{ .items = &bytes, .count = 0 };
+        \\    write(&out);
+        \\    return out.count + out.items[0];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "w.items" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&w.scratch" ++ tail, "start"));
+}
+
 test "a call borrows the indexed record from a slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
