@@ -426,8 +426,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 };
                 break :result .{ .ref = tuple.toRef() };
             }
-            if (ext.opcode == .tuple_decl and (isInline(zir, func) or comptimeTuple(zir, tuple) or
-                (body.len > 2 and captureSlot(zir, body[0]) != null)))
+            if (ext.opcode == .tuple_decl and (body.len == 2 or isInline(zir, func) or comptimeTuple(zir, tuple) or
+                captureSlot(zir, body[0]) != null))
             {
                 if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;
                 const header = zir.extraData(Inst.TupleDecl, ext.operand);

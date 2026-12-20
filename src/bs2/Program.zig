@@ -8062,8 +8062,9 @@ pub const Signature = struct {
             return;
         };
         if (spec.result == .ref) {
-            if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .optional) if (spec.result.ref.toIndex()) |i| if (p.isTupleDecl(i)) {
-                sig.result = .{ .optional_record = try resolver.tupleResult(i, spec.params, sig.instance) };
+            if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper != .fallible) if (spec.result.ref.toIndex()) |i| if (p.isTupleDecl(i)) {
+                const tuple = try resolver.tupleResult(i, spec.params, sig.instance);
+                sig.result = if (spec.wrapper == .optional) .{ .optional_record = tuple } else .{ .record = tuple };
                 return;
             };
             if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin) {

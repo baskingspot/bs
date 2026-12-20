@@ -69011,6 +69011,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             break :result .inline_vector;
         }
         if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (isTupleDecl(callee, v)) {
+            // An ordinary runtime tuple can use the record ABI, including
+            // when the function returns from several control-flow paths.
+            if (!declared_inline and callee.data(v).extended.opcode == .tuple_decl and !Program.generic.comptimeTuple(callee.zir, v)) {
+                const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
+                if (callee.zir.getFnInfo(func).ret_ty_body.len == 2) break :result .emitted;
+            }
             inline_only = true;
             break :result .inline_tuple;
         };
