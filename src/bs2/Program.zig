@@ -11954,6 +11954,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             }
             if (p.tag(i) == .decl_val) if (try resolver.siblingType(ref, .parameter)) |sibling| switch (sibling) {
                 .record => break :blk .{ .record = sibling.record },
+                .enum_type => |e| break :blk try resolver.enumElement(index, e),
                 .union_type => break :blk try resolver.pointerIdentity(ref),
                 .vector => |v| if (!c_abi) {
                     const lane = try v.storageLane();

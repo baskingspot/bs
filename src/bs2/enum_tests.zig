@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer parameters resolve sibling enums in their declaring namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Reader = struct {
+        \\    const State = enum(u8) { empty, ready = 42 };
+        \\    fn update(ptr: *State) void {
+        \\        if (ptr.* == .empty) ptr.* = .ready;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var state: Reader.State = .empty;
+        \\    Reader.update(&state);
+        \\    return @backingInt(state);
+        \\}
+    , "start", 42);
+}
+
 test "nested enum method returns a cousin enum" {
     var s = Session.init(gpa);
     defer s.deinit();
