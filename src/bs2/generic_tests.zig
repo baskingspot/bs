@@ -750,6 +750,36 @@ test "comptime anytype supplies the return type" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "3); }", "start"));
 }
 
+test "a comptime anytype follows nested type members through a factory alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const format =
+        \\const Page = struct {
+        \\    pub const layout = struct { pub const columns = if (wide) 13 else 7; };
+        \\};
+        \\pub const Book = struct { const page = Page; };
+        \\pub fn Reader(comptime Format: type) type {
+        \\    return struct { offset: u8, pub const page = Format.page; };
+        \\}
+        \\const wide =
+    ;
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const fmt = @import("format.zig");
+        \\fn width(comptime T: anytype, reader: T) u8 {
+        \\    const n = T.page.layout.columns;
+        \\    return n + reader.offset;
+        \\}
+        \\export fn start() u8 {
+        \\    const reader = fmt.Reader(fmt.Book){ .offset = 4 };
+        \\    return width(@TypeOf(reader), reader);
+        \\}
+    };
+    var source: Session.Source = .{ .path = "format.zig", .bytes = format ++ " true;" };
+    try tests.checkFiles(&s, &.{ root, source }, "start", 17);
+    source.bytes = format ++ " false;";
+    try tests.checkFiles(&s, &.{ root, source }, "start", 11);
+}
+
 test "a comptime anytype supplies the record type of a later argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

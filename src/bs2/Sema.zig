@@ -36153,11 +36153,12 @@ fn localName(s: *Sema, inst: Inst.Index, depth: u32) anyerror!?Local {
             const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
             const obj = try s.projectionBase(field.lhs, storage);
             if (obj == .options) return try s.optionMember(inst, obj.options, name);
-            if (obj == .factory) return try s.loadLocalMember(inst, field.lhs, obj, name);
+            if (obj == .factory or (obj == .record_type and obj.record_type.record.factory != null))
+                return try s.loadLocalMember(inst, field.lhs, obj, name);
             if (obj == .enum_type) return try s.enumField(inst, obj.enum_type, name);
             // AstGen addresses intermediate selectors. Keep the type's declaring
             // file and scope instead of reading the parameter as a file name.
-            if (s.nominalIdentity(obj)) |t| if (t.pointer_mutable == null) return try s.nestedNamespace(t, name);
+            if (s.nominalIdentity(obj)) |t| if (t.pointer_mutable == null) return try s.nestedNamespace(s.file, t, name);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) {
@@ -92499,9 +92500,9 @@ fn nominalMethod(s: *Sema, scope: CallScope, name: []const u8) !Local {
     return .{ .function = .{ .returned = try s.fileCallback(method) } };
 }
 
-fn nestedNamespace(s: *Sema, t: NominalType, name: []const u8) !Local {
+fn nestedNamespace(s: *Sema, caller: *const Files.File, t: NominalType, name: []const u8) !Local {
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const child = try s.namespaceMember(s.file, .{ .file = t.file, .inst = t.index }, name, &reached);
+    const child = try s.namespaceMember(caller, .{ .file = t.file, .inst = t.index }, name, &reached);
     try s.visit(reached.items);
     return .{ .nominal_type = .{ .file = child.file, .index = child.inst } };
 }
@@ -92545,6 +92546,7 @@ fn nominalMember(s: *Sema, t: NominalType, name: []const u8) !Local {
     const ref = try p.result(body);
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .array_type, .array_type_sentinel => return s.scalarMember(t, decl),
+        .block => if (decl.type_body == null and p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(decl.src_node)) != null) return s.scalarMember(t, decl),
         .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => if (decl.type_body == null) return s.scalarMember(t, decl),
         else => {},
     };
@@ -92639,6 +92641,13 @@ fn capturedMember(s: *Sema, i: Inst.Index, scope: Program.Enclosing, decl: Progr
     if (capture == .options and decl.type_body == null) {
         const value = try s.optionMember(i, capture.options.fields, name);
         return value;
+    }
+    if (s.file.program.tag(i) == .field_ptr and (capture == .inline_struct or capture == .record_type)) {
+        const base: Local = if (capture == .inline_struct) .{ .struct_type = capture.inline_struct } else .{ .record_type = capture.record_type };
+        if (s.nominalIdentity(base)) |t| {
+            const value = try s.nestedNamespace(scope.factory_file.?, t, name);
+            return value;
+        }
     }
     // A slice can name undefined storage. Project its pointer without reading
     // any element or retaining an address from the caller's scratch IR.
