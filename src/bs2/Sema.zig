@@ -4569,6 +4569,7 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
             if (p.tag(load) != .deref or p.data(load).un_node.operand != ref) return error.RuntimeArgument;
         }
         var word = local.pointer_word;
+        word.borrowed_slot = null;
         word.value.ptr = try s.captureWord(outer.values.items[word.value.ptr]);
         return .{ .pointer_word = word };
     }
@@ -21395,7 +21396,7 @@ const NamedParams = struct {
             .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
-                if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot)
+                if (UnionType.of(value) != null or value == .tagged_field or value == .enum_slot or value == .pointer_word)
                     return try child.localShape(value) orelse error.UnsupportedSignature;
                 if (value == .sequence or value == .qualified_address) return (try PointerPeer.from(params.sema, value)).typeValue();
                 if (value == .wide_constant_ptr) break :blk .{ .reflected_pointer = .{ .child = value.wide_constant_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
@@ -33578,6 +33579,7 @@ const PointerWord = struct {
     optional: bool,
     size: pointer.Size = .one,
     binding: ?Inst.Ref = null,
+    borrowed_slot: ?ir.Ref = null,
 
     fn borrow(base: Local, binding: Inst.Ref) !Local {
         const word = try OptionalSingle.fromLocal(base);
@@ -36584,7 +36586,7 @@ const PointerCast = struct {
     fn singleView(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         if (target == .single_pointer) if (try cast.constantView(s, source, target.single_pointer)) |view| return view;
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .enum_slot or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .pointer_word or source == .enum_slot or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
@@ -36593,7 +36595,13 @@ const PointerCast = struct {
                 if (dst.mode != .writable or dst.ty.len != cell.spec.len) return error.TypeMismatch;
                 return .{ .array_snapshot = .{ .cell = cell } };
             }
-            const ptr, const size, const mutable, const local = if (source == .wide_constant_ptr) blk: {
+            const ptr, const size, const mutable, const local = if (source == .pointer_word) blk: {
+                if (s.evaluation.depth != 0 or dst.mode == .writable or source.pointer_word.size != .one) return error.UnsupportedExpression;
+                const elem: Program.Element = .{ .scalar = .{ .integer = usize_type } };
+                try checkAlignment(elem, null, dst.alignment);
+                const slot = source.pointer_word.borrowed_slot orelse return error.UnsupportedExpression;
+                break :blk .{ slot, elem.layout().size, false, false };
+            } else if (source == .wide_constant_ptr) blk: {
                 const layout = Program.Record.wide_layout;
                 if (dst.alignment) |a| if (a.toByteUnits() > layout.alignment) return error.TypeMismatch;
                 break :blk .{ source.wide_constant_ptr.ptr, layout.size, false, false };
@@ -36744,7 +36752,9 @@ const PointerCast = struct {
                 const len = if (array_view) target.array_pointer.ty.len else 1;
                 if (@as(u64, len) * child.layout().size > @as(u64, count) * seq.elem.layout().size) return error.TypeMismatch;
             }
-            if (source == .pointer and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
+            // A runtime byte view can be sliced to the meaningful prefix of a padded integer.
+            const read_bytes = scalar_view and !interpreted and !writable and child.integer == byte;
+            if (source == .pointer and !read_bytes and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
             if (child.integer.bits() != child.layout().size * 8) return error.TypeMismatch;
             const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
             const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
@@ -76677,6 +76687,16 @@ const ArgumentBinding = struct {
         }
         if (!param.is_comptime and value == .optional_slot) {
             frame.local_scalar = true;
+            return named.inlineLocal(index, value);
+        }
+        if (!param.is_comptime and value == .pointer_word) {
+            const word = &value.pointer_word;
+            if (word.size != .one or word.optional or !word.value.integerPeer()) return error.UnsupportedSignature;
+            // Materialize the pointer itself in the caller so a returned byte view
+            // borrows the argument, not a temporary in the expanded callee.
+            word.binding = null;
+            if (word.borrowed_slot == null) word.borrowed_slot = try s.stackScalar(.{ .integer = usize_type }, word.value.ptr, 8);
+            frame.local.data = true;
             return named.inlineLocal(index, value);
         }
         if (!param.is_comptime and value == .slice_address and value.slice_address.part == .whole) {

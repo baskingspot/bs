@@ -14631,6 +14631,33 @@ test "always_inline resolves a method on the reflected child of an imported poin
     }, "start", 42);
 }
 
+test "always_inline passes a pointer word and a padded integer prefix as byte views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Bytes(comptime P: type) type { return *const [@sizeOf(@typeInfo(P).pointer.child)]u8; }
+        \\fn view(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(p); }
+        \\const Sink = struct {
+        \\    n: usize,
+        \\    fn update(self: *Sink, bytes: []const u8) void {
+        \\        self.n += bytes.len + bytes[0] + 2 * bytes[1];
+        \\    }
+        \\};
+        \\fn feed(sink: anytype, key: anytype) void {
+        \\    const Owner = @typeInfo(@TypeOf(sink)).pointer.child;
+        \\    @call(.always_inline, Owner.update, .{ sink, view(&key) });
+        \\}
+        \\export fn start() usize {
+        \\    var sink = Sink{ .n = 7 };
+        \\    const p: *const u8 = @ptrFromInt(0x060f);
+        \\    feed(&sink, p);
+        \\    const n: u24 = 0x100a0c;
+        \\    @call(.always_inline, Sink.update, .{ &sink, view(&n)[0..3] });
+        \\    return sink.n;
+        \\}
+    , "start", 77);
+}
+
 test "always_inline binds generic pointers and callbacks across method edits" {
     const prefix =
         \\fn double(x: u8) u8 { return x * 2; }
