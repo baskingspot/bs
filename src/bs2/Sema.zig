@@ -62418,7 +62418,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (sig.variadic or sig.c_abi or call_context.payload != null) return error.UnsupportedBody;
         var owner: usize = 0;
         if (receiver) |record| {
-            if (record.borrow != .none or record.ptr != frame.inputs[0]) return error.UnsupportedBody;
+            if (record.ptr != frame.inputs[0]) return error.UnsupportedBody;
+            if (record.borrow != .none or s.values.items[record.ptr].kind != .alloc) {
+                // A projected receiver may alias an earlier iteration. Require
+                // the whole frame to stay closed, including its back edges.
+                if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;
+                break :loop_loan;
+            }
         } else if (namespace_receiver) |obj| {
             if (obj != .union_slot and obj != .union_value) return error.UnsupportedBody;
         } else {
@@ -62430,7 +62436,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const ptr = s.locals.get(arg.base orelse continue).?.record.ptr;
                 if (frame.inputs[slot] == ptr) break slot;
             } else {
-                if (!frame.local.table and frame.local_bytes.count() == 0) return error.UnsupportedBody;
+                if (!frame.local.table and frame.local_bytes.count() == 0 and frame.local_record_slices.count() == 0) return error.UnsupportedBody;
                 // Without a private receiver, check the whole loop, including
                 // aliases carried from an earlier iteration.
                 if (s.retention.check_frame == null) s.retention.check_frame = result_borrow.check.?;

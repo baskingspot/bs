@@ -4580,6 +4580,46 @@ test "a local loop record can accompany an unused handle until the callee saves 
     }
 }
 
+test "projected receivers and record slices can lend bytes in a loop but cannot publish them through a handle" {
+    const head =
+        \\const Dest = struct { v: []u8 };
+        \\const Wrapper = struct { buf: Buffer };
+        \\const Handle = struct { ctx: *anyopaque };
+        \\export fn start() u8 {
+        \\    var initial = [_]u8{2};
+        \\    var dest = Dest{ .v = &initial };
+        \\    return fill(.{ .ctx = &dest });
+        \\}
+        \\fn fill(handle: Handle) u8 {
+        \\    var bytes = [_]u8{ 19, 22 };
+        \\    var buffers: [2]Wrapper = undefined;
+        \\    buffers[0] = .{ .buf = .{ .bytes = bytes[0..1] } };
+        \\    buffers[1] = .{ .buf = .{ .bytes = bytes[1..2] } };
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+    ;
+    const tail =
+        \\    }
+        \\    return bytes[0] + bytes[1];
+        \\}
+        \\const Buffer = struct {
+        \\    bytes: []u8,
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        .{ "const top = &buffers[i]; top.buf.add(handle);", "fn add(self: *Buffer, handle: Handle) void {" },
+        .{ "Buffer.add(handle, buffers[i..]);", "fn add(handle: Handle, items: []Wrapper) void { const self = &items[0].buf;" },
+    }) |case| {
+        const source = head ++ "\n" ++ case[0] ++ tail ++ case[1] ++ "const dest: *Dest = @ptrCast(@alignCast(handle.ctx));";
+        const consume = source ++ "self.bytes[0] += dest.v[0]; } };";
+        try tests.checkSource(&s, consume, "start", 45);
+        try testing.expectError(error.UnsupportedBody, s.begin(source ++ "dest.v = self.bytes; } };", "start"));
+        try testing.expectEqual(16, s.diagnostic.?.location.line);
+        try tests.checkSource(&s, consume, "start", 45);
+    }
+}
+
 test "an owned loop receiver still needs a non-retaining context on every revision" {
     const head =
         \\const Sink = struct { saved: []u8 };
