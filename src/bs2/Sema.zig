@@ -40025,7 +40025,12 @@ const PointerCast = struct {
                 const sibling = try s.siblingType(i) orelse return null;
                 if (sibling != .record_type) return null;
                 break :blk .{ .record = sibling.record_type.record };
-            } else try params.nestedSelfPointer(i.toRef()) orelse return null;
+            } else try params.nestedSelfPointer(i.toRef()) orelse blk: {
+                var walk: ScalarWalk = .lexical(s);
+                const bound = try s.siblingRecordAlias(q.file, i.toRef(), &walk) orelse return null;
+                try s.visit(walk.reached.items);
+                break :blk bound.elem;
+            };
             if (elem != .record and elem != .incomplete) return null;
             if (one.allow_zero or one.is_volatile) return error.UnsupportedExpression;
             try cast.checkRecordBytes(s, seq, elem, one.writable, one.alignment);

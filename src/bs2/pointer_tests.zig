@@ -59,6 +59,30 @@ test "factory methods take mutable and const pointers to a sibling record" {
     , "start", 514);
 }
 
+test "byte pointer cast follows an enclosing record alias across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Outer = struct {
+        \\    const Header = @import("data.zig").Header;
+        \\    const Reader = struct {
+        \\        fn read(bytes: []align(4) u8) u32 {
+        \\            const h: *align(4) Header = @ptrCast(bytes.ptr);
+        \\            return h.n;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u32 {
+        \\    var bytes: [8]u8 align(4) = .{ 13, 0, 0, 0, 29, 0, 0, 0 };
+        \\    return Outer.Reader.read(&bytes);
+        \\}
+    };
+    var data: Session.Source = .{ .path = "data.zig", .bytes = "pub const Header = extern struct { n: u32, x: u8 };" };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 13);
+    data.bytes = "pub const Header = extern struct { x: u32, n: u32 };";
+    try tests.checkFiles(&s, &.{ root, data }, "start", 29);
+}
+
 test "cast record arguments preserve identity, alignment and write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
