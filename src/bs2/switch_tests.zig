@@ -2552,6 +2552,35 @@ test "a union switch assignment takes the first labeled break or the fallback" {
     , "answer", 26);
 }
 
+test "an enum switch stores the selected union payload through a borrowed pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { skip, left, right };
+        \\const Item = union(enum) { a: u8, b: u8 };
+        \\fn write(item: *Item, k: Kind, n: u8) void {
+        \\    switch (k) {
+        \\        .skip => return,
+        \\        .left, .right => |kind| {
+        \\            item.* = switch (kind) {
+        \\                .left => .{ .a = n + 1 },
+        \\                .right => .{ .b = n * 3 },
+        \\                else => unreachable,
+        \\            };
+        \\        },
+        \\    }
+        \\}
+        \\export fn run() u8 {
+        \\    var item = Item{ .a = 0 };
+        \\    write(&item, .right, 11);
+        \\    write(&item, .skip, 2);
+        \\    const first = item.b;
+        \\    write(&item, .left, 8);
+        \\    return first + item.a;
+        \\}
+    , "run", 42);
+}
+
 test "a loop can write a union nested in a borrowed record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

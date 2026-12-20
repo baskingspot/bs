@@ -9592,8 +9592,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             if (p.tag(sw.main_operand.toIndex() orelse continue) != .field_ptr_load) continue;
                             break :blk try s.infer(sw.main_operand, depth + 1, null);
                         };
-                        if (obj != .tagged_field) return unsupported;
-                        if (try s.taggedStatement(inst, obj, result, statements[count], depth)) return true;
+                        if (obj == .tagged_field) {
+                            if (try s.taggedStatement(inst, obj, result, statements[count], depth)) return true;
+                        } else {
+                            const key, const cases = try s.typedSwitch(inst, depth, .loop_statement, obj);
+                            if (try s.statementSwitch(inst, statements[count], key, cases, result, depth)) return true;
+                        }
                         count += 1;
                         continue;
                     }
