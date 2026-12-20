@@ -66482,7 +66482,8 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     // An inline body runs in the caller. Only its result must be known.
     const inline_result = declared_inline and (kind == .type_value or kind == .null_value or kind == .undefined_value or kind == .literal or kind == .float_literal);
-    const returns_type_function = kind == .function and spec.?.result == .prototype and callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type;
+    const expands_function = kind == .function and spec.?.result == .prototype and
+        (decl.enclosing != null or callee.zir.getFnInfo(spec.?.result.prototype.func).ret_ty_ref == .type_type);
     if (kind != .emitted) {
         if (inline_result) sig.result = .plain_void;
         if (kind == .descriptor_symbol) {
@@ -66499,9 +66500,9 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     // A returned method takes its identity from the enclosing specialization,
     // even when neither function has a runtime signature.
-    if (returns_type_function) try checkFactoryArgs(instance);
-    if ((kind == .emitted and spec != null) or returns_type_function) {
-        if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch |err| switch (err) {
+    if (expands_function) try checkFactoryArgs(instance);
+    if ((kind == .emitted and spec != null) or expands_function) {
+        if (inline_only and !expands_function) decl.instance = instance else decl.instantiate(s.symbols, instance) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
             else => return err,
         };
@@ -66565,7 +66566,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         if (s.inline_depth >= 16) return error.DepthExceeded;
         if (s.evaluations.items.len >= s.evaluation.loweringLimit()) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
-        if (kind == .function and spec.?.result == .prototype and !returns_type_function and decl.enclosing == null) {
+        if (kind == .function and spec.?.result == .prototype and !expands_function) {
             if (s.retention.check_expanded == null) s.retention.check_expanded = result_borrow.check;
             if (instance.len != 0) {
                 if (instance[0] != .type_arg) return error.UnsupportedSignature;

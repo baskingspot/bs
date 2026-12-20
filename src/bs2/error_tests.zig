@@ -1784,7 +1784,7 @@ test "returned local callback resolves an enclosing enum's merged error set" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Mode = enum {
-        \\    echo,
+        \\    echo, tail,
         \\    const Err = error{Empty} || error{Full};
         \\    const Op = fn ([:0]const u8) Err![:0]const u8;
         \\    fn get(comptime mode: Mode) Op {
@@ -1793,6 +1793,11 @@ test "returned local callback resolves an enclosing enum's merged error set" {
         \\                fn run(s: [:0]const u8) Err![:0]const u8 {
         \\                    if (s.len == 0) return error.Empty;
         \\                    return s;
+        \\                }
+        \\            }.run,
+        \\            .tail => return struct {
+        \\                fn run(s: [:0]const u8) Err![:0]const u8 {
+        \\                    return s[1..];
         \\                }
         \\            }.run,
         \\        }
@@ -1804,9 +1809,10 @@ test "returned local callback resolves an enclosing enum's merged error set" {
         \\}
         \\export fn start() u8 {
         \\    const mode = Mode.echo;
-        \\    return apply(mode.get(), "!") + apply(mode.get(), "");
+        \\    const other = Mode.tail;
+        \\    return apply(mode.get(), "!") + apply(mode.get(), "") + apply(other.get(), "AB");
         \\}
-    , "start", 42);
+    , "start", 108);
 }
 
 test "a pointer receiver calls a qualified callback field with a fallible slice result" {
