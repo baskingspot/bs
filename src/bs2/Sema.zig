@@ -1181,6 +1181,7 @@ const TupleStorage = struct {
     read_only: bool = false,
     offsets: []const u32,
     fields: []const TupleField,
+    parameter: ?*const Program.Record = null,
     initial: []const Local,
     // Shared by control-flow arms, separate from immutable tuple snapshots.
     local_slices: []bool,
@@ -1258,7 +1259,9 @@ const TupleStorage = struct {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
             const ty = field.ty.tuple_pointer;
             if (try s.tuplePointerEnum(field.ty)) |e| return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment } };
-            return (FieldAddress{ .elem = .{ .record = try s.tupleFieldRecord(field.ty) }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
+            // A caller-local pointee has no file declaration in the callee.
+            const record = if (t.parameter) |r| r.fields[index].ty.record_pointer.captured.? else try s.tupleFieldRecord(field.ty);
+            return (FieldAddress{ .elem = .{ .record = record }, .ptr = ptr, .writable = ty.mutable, .alignment = ty.alignment, .local = false }).value();
         }
         if (field.ty == .pointer or field.ty == .array_pointer) {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = t.ptr, .offset = t.offsets[index] } } });
@@ -6457,7 +6460,7 @@ fn recordParameter(s: *Sema, record: *const Program.Record, ptr: ir.Ref) !Local 
     if (record.kind != .tuple) return .{ .record = .{ .ty = record, .ptr = ptr, .whole_parameter = true } };
     const offsets = try s.arena.alloc(u32, record.fields.len);
     for (offsets, record.fields) |*offset, member| offset.* = member.offset;
-    return .{ .tuple_storage = .{ .ptr = ptr, .read_only = true, .layout = record.layout, .offsets = offsets, .fields = try s.parameterFields(record), .initial = &.{}, .local_slices = &.{} } };
+    return .{ .tuple_storage = .{ .ptr = ptr, .read_only = true, .layout = record.layout, .offsets = offsets, .fields = try s.parameterFields(record), .parameter = record, .initial = &.{}, .local_slices = &.{} } };
 }
 
 fn zeroParameter(s: *Sema, ty: Program.Parameter, named: *const NamedParams, index: usize) !Local {
@@ -61901,6 +61904,9 @@ fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
     const r = NominalType.fromTuple(s.files, ty).?;
     if (try r.file.program.recordType(r.index)) |record| return record;
     if (ty != .tuple_pointer or namespace.structIndex(&r.file.program.zir, r.index.toRef()) == null) return error.UnsupportedSignature;
+    if (r.file == s.file) if (s.observedRecord(r.index)) |record| {
+        if (record.factory == null) return record;
+    };
     const name = fileContainerName(r.file, r.index) catch return error.UnsupportedSignature;
     return s.resolveValueRecord(.init(s.files.by_path.getIndex(r.file.path).?, r.index, name));
 }

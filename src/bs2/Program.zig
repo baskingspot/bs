@@ -1349,6 +1349,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (item == .instruction and p.tag(item.instruction) == .array_init and container.field_default_body_lens != null) continue;
         // A body-local @TypeOf can use the type of a mutable capture.
         if (query_fields and item == .instruction_load) continue;
+        // A method may close over a projected constant without the layout
+        // needing its value. The field resolver checks actual uses below.
+        if (query_fields and item == .instruction and p.tag(item.instruction) == .field_ptr_load) continue;
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .vector_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;

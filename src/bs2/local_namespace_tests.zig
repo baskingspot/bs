@@ -5,6 +5,27 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a projected constant capture preserves the local layout through a reflected argument tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { const number = 19; };
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var fields: [params.len]type = undefined;
+        \\    inline for (params, 0..) |arg, i| fields[i] = arg.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn run(f: anytype, args: Args(@TypeOf(f))) u8 { return args[0].value; }
+        \\export fn start() u8 {
+        \\    const n = Options.number;
+        \\    const Context = struct { value: u8 = 42, fn read(_: *@This()) u8 { return n; } };
+        \\    var ctx: Context = .{};
+        \\    return run(Context.read, .{&ctx});
+        \\}
+    , "start", 42);
+}
+
 test "local field type queries a mutable capture without evaluating arithmetic" {
     var s = Session.init(gpa);
     defer s.deinit();
