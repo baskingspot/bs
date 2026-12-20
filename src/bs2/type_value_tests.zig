@@ -11,6 +11,29 @@ const Program = @import("Program.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested factory constants select sibling types in the parent specialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Config = struct { count: u8 };
+        \\fn Table(comptime opts: Config) type {
+        \\    return struct {
+        \\        const Row = Cells(opts.count);
+        \\        pub const View = struct { pub const size = Storage.size; };
+        \\        const Storage = struct { const size = Row.size + 5; };
+        \\    };
+        \\}
+        \\fn Cells(comptime count: u8) type { return struct { const size = count * 3; }; }
+        \\const Small = Table(.{ .count = 2 });
+        \\const Large = Table(.{ .count = 7 });
+        \\export fn start() u8 {
+        \\    const A = Small;
+        \\    const B = Large;
+        \\    return A.View.size * 10 + B.View.size;
+        \\}
+    , "start", 136);
+}
+
 test "factory methods distinguish type fields in captured comptime records" {
     var s = Session.init(gpa);
     defer s.deinit();

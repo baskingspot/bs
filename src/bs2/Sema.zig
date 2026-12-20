@@ -14677,8 +14677,31 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
         if (tag_type != null) return .{ .type_value = (try s.enumInfoField(ty, "tag_type")).type_value };
         return .{ .integer = .{ .number = ty.fields.count(), .ty = usize_type } };
     }
-    // A captured record has a slot, not a lexical declaration path.
+    // A sibling type is captured by reference in the nested declaration.
+    // Resolve it in the parent specialization, even when neither type needs layout.
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (field.lhs.toIndex()) |ptr| if (Program.generic.captureSlot(p.zir, ptr)) |slot| {
+        const capture = namespace.captures(&p.zir, outer.owner)[slot].unwrap();
+        if (capture == .decl_ref) {
+            const parent = outer.parent orelse return error.UnsupportedCapture;
+            const alias = p.zir.nullTerminatedString(capture.decl_ref);
+            const index = try names.findMember(&p.zir, parent.scope, p.zir.typeDecls(parent.owner), alias) orelse return error.MissingMember;
+            const decl = p.zir.getDeclaration(index);
+            const source, const sibling = if (try Program.Factory.structDecl(p, decl, .probe)) |owner| blk: {
+                var child: Program.Factory = .init(parent.origin, owner, &.{}, &.{});
+                child.parent = parent;
+                break :blk .{ file, child };
+            } else blk: {
+                const container: names.Container = .{ .owner = parent.owner, .scope = parent.scope };
+                const scope = try s.siblingFactoryScope(file, container, parent, decl, &walk.reached) orelse return error.UnsupportedCapture;
+                break :blk .{ scope.factory_file.?, scope.factory.?.* };
+            };
+            const member = try factoryMemberDecl(file, source, &sibling, p.zir.nullTerminatedString(field.field_name_start));
+            const scalar = try s.factoryScalar(source, &sibling, member, walk, depth);
+            return scalar;
+        }
+    };
+    // A captured record has a slot, not a lexical declaration path.
     if (field.lhs.toIndex()) |ptr| if (p.tag(ptr) == .ref) {
         const base = p.data(ptr).un_tok.operand.toIndex() orelse return null;
         if (Program.generic.captureSlot(p.zir, base)) |slot| {
@@ -14740,13 +14763,17 @@ fn nestedMember(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarW
 
 fn factoryMemberNamed(s: *Sema, file: *const Files.File, alias: []const u8, name: []const u8, walk: *ScalarWalk, depth: u32) !?NestedMember {
     const target = try s.nestedFactory(file, alias, walk, depth) orelse return null;
-    const inner = target.factory;
-    const callee = &target.file.program;
+    const decl = try factoryMemberDecl(file, target.file, &target.factory, name);
+    return .{ .file = target.file, .factory = target.factory, .decl = decl };
+}
+
+fn factoryMemberDecl(file: *const Files.File, source: *const Files.File, inner: *const Program.Factory, name: []const u8) !Program.Decl {
+    const callee = &source.program;
     const member = try names.findMember(&callee.zir, inner.scope, callee.zir.typeDecls(inner.owner), name) orelse return error.MissingMember;
     const found = callee.zir.getDeclaration(member);
-    if (target.file != file and !found.is_pub) return error.PrivateFunction;
+    if (source != file and !found.is_pub) return error.PrivateFunction;
     try callee.checkDecl(found);
-    return .{ .file = target.file, .factory = inner, .decl = found };
+    return found;
 }
 
 fn nestedFactory(s: *Sema, file: *const Files.File, alias: []const u8, walk: *ScalarWalk, depth: u32) !?struct { file: *const Files.File, factory: Program.Factory } {
