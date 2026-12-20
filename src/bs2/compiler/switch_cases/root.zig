@@ -1198,7 +1198,7 @@ const Reader = struct {
                 // A terminal switch can supply the value through labeled
                 // breaks, bypassing the block's implicit void break.
                 const terminal = tag == .switch_block and r.zir.instructions.items(.data)[@backingInt(nested[nested.len - 1])].@"break".operand == .void_value;
-                if (tag == .dbg_var_val or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
+                if (tag == .dbg_var_val or tag == .@"try" or terminal or r.statementCall(child)) return .init(body, i.toRef(), index);
             };
             const outer = reader.target == r.target;
             reader.target = i;

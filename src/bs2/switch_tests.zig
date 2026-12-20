@@ -6136,3 +6136,64 @@ test "switch label count does not consume expression depth" {
         try testing.expectEqual(expected, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 256 }, &mem));
     }
 }
+test "a discarded try in a selected prong runs before breaking with the capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = union(enum) { use: ?u64, skip: ?u64, read };
+        \\const O = struct { v: V };
+        \\fn take(n: *u8) !u64 { if (n.* == 0) return error.Empty; n.* -= 1; return 12; }
+        \\fn check(o: O, n: *u8) !u8 {
+        \\    const x = switch (o.v) {
+        \\        .read => blk: { const a = try take(n); break :blk if (a == 0) null else a; },
+        \\        .skip => |a| blk: { _ = try take(n); break :blk a; },
+        \\        .use => |a| a,
+        \\    };
+        \\    return @intCast(x orelse 7);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 2;
+        \\    const a = check(.{ .v = .read }, &n) catch return 1;
+        \\    const b = check(.{ .v = .{ .skip = null } }, &n) catch return 2;
+        \\    const c = check(.{ .v = .{ .use = 23 } }, &n) catch return 3;
+        \\    _ = check(.{ .v = .{ .skip = 1 } }, &n) catch return a + b + c;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "runtime switch initializes a local record on every live edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(x: u8) u8 {
+        \\    const Pair = struct { a: u8, b: u8 };
+        \\    const p: Pair = switch (x & 1) {
+        \\        0 => .{ .a = 2, .b = 8 },
+        \\        1 => .{ .a = 3, .b = 10 },
+        \\        else => unreachable,
+        \\    };
+        \\    return p.a + p.b * 2;
+        \\}
+        \\export fn start() u8 { return run(0) + run(3) + 1; }
+    , "start", 42);
+}
+
+test "a terminal switch can break its enclosing void label or return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { first, second };
+        \\fn run(x: E, skip: bool) u8 {
+        \\    done: {
+        \\        if (skip) break :done;
+        \\        switch (x) {
+        \\            .first => return 12,
+        \\            .second => break :done,
+        \\        }
+        \\    }
+        \\    return 15;
+        \\}
+        \\export fn start() u8 { return run(.first, false) + run(.second, false) + run(.first, true); }
+    , "start", 42);
+}

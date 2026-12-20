@@ -7550,7 +7550,7 @@ pub const Signature = struct {
             if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
             if (param.ty.slice.aligned) |inst| {
                 const ptr = try pointer.aligned(&p.zir, p.data(inst).ptr_type);
-                const alignment = try pointer.byteAlignment(try p.integer(ptr.alignment));
+                const alignment = try p.parameterAlignment(decl, inst, ptr.alignment, sig.instance[0..index], resolver);
                 if (param.ty.slice.parameter) |i| {
                     const ty = sig.instance[i];
                     if (ty != .record_type or ptr.size != .slice or ptr.allow_zero) return error.UnsupportedSignature;
@@ -7635,10 +7635,7 @@ pub const Signature = struct {
             sig.passing[index] = if (ptr.many) .forMany(!ptr.writable, ptr.many_sentinel != null) else .forSingle(ptr.writable, false);
             if (ptr.aligned) |inst| sig.alignments[index] = blk: {
                 const a = (try pointer.aligned(&p.zir, p.data(inst).ptr_type)).alignment;
-                if (@TypeOf(resolver) != @TypeOf(null) and index != 0 and a.toIndex() != null and p.tag(a.toIndex().?) == .field_call) {
-                    break :blk try resolver.resultAlignment(decl, inst, sig.instance[0..index]);
-                }
-                break :blk try p.signatureAlignment(a, resolver);
+                break :blk try p.parameterAlignment(decl, inst, a, sig.instance[0..index], resolver);
             };
             if (ptr.child == .computed) {
                 if (@TypeOf(resolver) == @TypeOf(null) or param.optional) return error.UnsupportedSignature;
@@ -9098,6 +9095,12 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
 
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     return p.decodeOptionalPointer(ref, null, null, &.{});
+}
+
+fn parameterAlignment(p: *const Program, decl: Decl, inst: Inst.Index, a: Inst.Ref, instance: []const Argument, resolver: anytype) !std.mem.Alignment {
+    if (@TypeOf(resolver) != @TypeOf(null) and instance.len != 0 and a.toIndex() != null and p.tag(a.toIndex().?) == .field_call)
+        return resolver.resultAlignment(decl, inst, instance);
+    return p.signatureAlignment(a, resolver);
 }
 
 fn signatureAlignment(p: *const Program, operand: Inst.Ref, resolver: anytype) !std.mem.Alignment {

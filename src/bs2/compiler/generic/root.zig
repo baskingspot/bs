@@ -922,7 +922,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
             const alignment = if (ptr.flags.has_align) zir.refSlice(extra.end, 1)[0] else null;
             if (alignment) |a| {
-                if (ptr.size != .one) return error.UnsupportedSignature;
+                if (ptr.size != .one and ptr.size != .slice) return error.UnsupportedSignature;
                 if (a.toIndex()) |i| {
                     if (body.len < 2 or body[body.len - 2] != i) return error.UnsupportedSignature;
                     if (body.len > 2) {
@@ -986,7 +986,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
             const parameter = try Slice.childParameter(try direct(elem, params));
-            return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable } };
+            return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable, .aligned = if (alignment != null) last else null } };
         },
         .typeof_builtin => {
             // A bare parameter or singleton literal needs no computation.

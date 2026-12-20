@@ -3968,3 +3968,36 @@ test "layout queries bind generic types, aliases and unevaluated expressions" {
         try check(&s, source, expected);
     }
 }
+test "factory array defaults fit the receiver element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn Level(comptime n: usize) type { return struct { x: [1 << n]u16 = @splat(";
+    const tail =
+        \\),
+        \\        fn read(self: *@This()) u16 { return self.x[(1 << n) - 1]; }
+        \\    };
+        \\}
+        \\export fn start() u8 { var v: Level(2) = .{}; return @intCast(v.read() / 32); }
+    ;
+    try tests.checkSource(&s, head ++ "1024" ++ tail, "start", 32);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "65536" ++ tail, "start"));
+}
+
+test "array and direct sibling receivers call separate method specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tree = struct {
+        \\    slots: [3]Level(2) = @splat(.{}),
+        \\    single: Level(3) = .{},
+        \\    fn Level(comptime n: usize) type {
+        \\        return struct {
+        \\            x: [1 << n]u16 = @splat(1024),
+        \\            fn read(self: *@This()) u16 { return self.x[(1 << n) - 1] + @as(u16, @intCast(n)); }
+        \\        };
+        \\    }
+        \\};
+        \\fn read(t: *Tree, i: usize) u16 { return t.slots[i].read() + t.single.read(); }
+        \\export fn start() u8 { var v: Tree = .{}; return @intCast(read(&v, 1) - 2048); }
+    , "start", 5);
+}

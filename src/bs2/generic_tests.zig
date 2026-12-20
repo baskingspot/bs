@@ -7234,6 +7234,22 @@ test "inline for reads signed words from a sibling block across edits" {
     try tests.checkSource(&s, source ++ "u64).cost(2); }", "start", 94);
 }
 
+test "generic slice parameter alignment uses the earlier comptime argument" {
+    const source =
+        \\const A = enum(u6) {
+        \\    word = 2, _,
+        \\    fn bytes(a: A) usize { return @as(usize, 1) << @backingInt(a); }
+        \\};
+        \\fn read(comptime a: A, data: []align(a.bytes()) u8) u8 { return data[1]; }
+        \\export fn start() u8 { var b: [2]u8 align(
+    ;
+    const tail = ") = .{ 1, 42 }; return read(.word, &b); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "4" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "1" ++ tail, "start"));
+}
+
 test "try inside an aligned many pointer cast returns a borrowed typed slice" {
     const source =
         \\const Entry = extern struct { n: u32, flags: u16 };
@@ -14111,4 +14127,38 @@ test "typed comptime CPU forwarding follows baseline feature and import edits" {
     try tests.checkSource(&s, valid ++ "\nconst unrelated = 1;", "answer", 42);
     try testing.expectEqual(2, s.committed.?.reused);
     try testing.expectError(error.TypeMismatch, s.begin(imports ++ "const selected = 1;" ++ runtime, "answer"));
+}
+test "inferred pointers to identically named nested records keep distinct specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { const Item = struct { n: u8 }; };
+        \\const B = struct { const Item = struct { pad: u32, n: u8 }; };
+        \\const Data = struct { left: A.Item, right: B.Item };
+        \\fn get(x: anytype) u8 { return x.n; }
+        \\fn pair(d: *Data) u8 { return get(&d.left) + get(&d.right); }
+        \\export fn start() u8 {
+        \\    var d: Data = .{ .left = .{ .n = 13 }, .right = .{ .pad = 0, .n = 29 } };
+        \\    return pair(&d);
+        \\}
+    , "start", 42);
+}
+
+test "an anytype argument resolves a borrowed record with a factory field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("table.zig");
+        \\const Buf = struct { list: lib.Table(u32, u8) = .empty, n: usize };
+        \\fn add(b: anytype) void { b.n += 2; }
+        \\fn forward(b: *Buf) void { add(b); }
+        \\export fn start() u8 { var b: Buf = .{ .n = 40 }; forward(&b); return @intCast(b.n); }
+        },
+        .{ .path = "table.zig", .bytes =
+        \\pub fn Table(comptime T: type, comptime V: type) type {
+        \\    return struct { size: T = 19, other: V = 3, pub const empty: @This() = .{}; };
+        \\}
+        },
+    }, "start", 42);
 }

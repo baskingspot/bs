@@ -16365,3 +16365,33 @@ test "the first borrow can occur on a skipped path and stores respect the branch
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 39 });
 }
+test "a numeric array shift through a recovered parent does not publish the owner" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Leaf = struct { tag: usize };
+        \\const Data = struct { n: usize, arr: [4]usize };
+        \\const Wrap = struct { ptr: *Data, child: Leaf };
+        \\var saved: usize = 0;
+        \\fn use(w: *Data, i: usize) u8 {
+        \\    w.arr[i] = w.arr[i-1];
+    ;
+    const tail =
+        \\    return @intCast(w.arr[i]);
+        \\}
+        \\fn read(child: *Leaf, i: usize) u8 {
+        \\    const w: *Wrap = @alignCast(@fieldParentPtr("child", child));
+        \\    const ptr = w.ptr;
+        \\    return use(ptr, i);
+        \\}
+        \\export fn start() u8 {
+        \\    var inner: Data = .{ .n = 35, .arr = .{1, 7, 2, 4} };
+        \\    var w: Wrap = .{ .ptr = &inner, .child = .{ .tag = 0 } };
+        \\    const value = read(&w.child, 2);
+        \\    return @intCast(saved + value);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "saved = w.n;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "saved = @intFromPtr(w);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++ "w.arr[i] = @intFromPtr(w); saved = w.arr[i];" ++ tail, "start"));
+}

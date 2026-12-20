@@ -7,6 +7,29 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inline return can skip the first store without defining the continuing edge" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn calc(x: u8) u8 {
+        \\    var n: u8 = undefined;
+        \\    if (x > 1) {
+        \\        if (x == 2) return 7;
+        \\        n = 10;
+        \\    } else {
+    ;
+    const tail =
+        \\        n = 22;
+        \\    }
+        \\    return n + x;
+        \\}
+        \\fn go(x: u8) u8 { return calc(x); }
+        \\export fn start() u8 { return go(2) + go(3) + go(0); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "if (x == 1)" ++ tail, "start"));
+}
+
 test "a merged integer guards a partial float definition" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
