@@ -16033,6 +16033,26 @@ test "inferred pointers to identically named nested records keep distinct specia
     , "start", 42);
 }
 
+test "qualified field factories forward the enclosing record argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { n: i32, text: []const u8 };
+        \\fn Outer(comptime T: type) type { return struct { item: lib.Box(T) }; }
+        \\fn read(comptime T: type, x: T) usize { return x.item.value.text.len; }
+        \\export fn start() usize {
+        \\    return read(Outer(Row), .{ .item = .{ .value = .{ .n = 12, .text = "four" } } });
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type { return Pair(u8, T); }
+        \\fn Pair(comptime K: type, comptime V: type) type { return struct { key: K = 3, value: V }; }
+        },
+    }, "start", 4);
+}
+
 test "an anytype argument resolves a borrowed record with a factory field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

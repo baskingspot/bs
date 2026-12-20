@@ -19252,6 +19252,14 @@ const NamedParams = struct {
             }
             return error.UnsupportedSignature;
         };
+        // In a field like lib.Box(T), T belongs to the enclosing specialization.
+        // Evaluate the call there before laying out the returned record.
+        if (params.enclosing) |scope| if (scope.factory) |factory| {
+            if (factory.owner == owner and factory.origin == .file) {
+                const decl = p.decls.values()[factory.origin.file];
+                return params.generatedRecord(decl, field.ty.toIndex().?, null, null);
+            }
+        };
         const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, owner, field, params.call orelse return error.UnsupportedSignature);
         if (record.factory.?.params.len == 2) return record;
         if (record.factory.?.nominal == null and record.factory.?.args[0].type_arg != .single_pointer) {
