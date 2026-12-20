@@ -45349,7 +45349,6 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     }
     const copies_views = switch (elem) {
         .scalar, .row, .vector => false,
-        .enumeration => if (p.tag(inst) == .memset and bin.rhs == .undef) false else return error.UnsupportedBody,
         .record => |ty| blk: {
             if (!ty.hasBorrow(.any)) break :blk false;
             if (p.tag(inst) != .memcpy or !ty.byteView(.relocate)) return error.UnsupportedBody;
@@ -45360,7 +45359,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
             if (p.tag(inst) != .memcpy) return error.UnsupportedBody;
             break :blk tagged.has_slice or tagged.mayBorrowPointer();
         },
-        .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
+        .enumeration, .slice => if (p.tag(inst) == .memset and bin.rhs != .undef) return error.UnsupportedBody else false,
         else => return error.UnsupportedBody,
     };
     // Snapshot both operands before entering the loop, even for an empty range.

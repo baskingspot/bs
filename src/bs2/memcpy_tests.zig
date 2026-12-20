@@ -7,6 +7,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "copy and overlapping move preserve enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(u16) { a = 257, b = 513, c = 769 };
+        \\export fn start() u8 { return copy(Tag); }
+        \\fn copy(comptime T: type) u8 {
+        \\    var src: [3]T = undefined;
+        \\    src[0] = .a;
+        \\    src[1] = .b;
+        \\    src[2] = .c;
+        \\    var dst: [3]T = undefined;
+        \\    @memcpy(&dst, &src);
+        \\    if (dst[2] != .c) return 1;
+        \\    @memmove(dst[1..], dst[0..2]);
+        \\    if (dst[1] != .a or dst[2] != .b) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "inline loop memory operations use each iteration's range" {
     var s = Session.init(gpa);
     defer s.deinit();
