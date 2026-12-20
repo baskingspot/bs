@@ -10434,6 +10434,12 @@ const NominalType = struct {
         return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
     }
 
+    fn isTaggedUnion(t: NominalType) bool {
+        const p = &t.file.program;
+        return t.pointer_mutable == null and p.data(t.index).extended.opcode == .union_decl and
+            p.zir.getUnionDecl(t.index).kind == .tagged_enum and namespace.captures(&p.zir, t.index).len == 0;
+    }
+
     fn structDeclaration(t: NominalType) ?Program.StructFields.Declaration {
         if (t.pointer_mutable != null or t.file.program.data(t.index).extended.opcode != .struct_decl) return null;
         return .{ .file = t.file, .inst = t.index };
@@ -21430,7 +21436,14 @@ const NamedParams = struct {
             const tagged = try params.declaredTagged(u.file, "", u.index);
             return tagged;
         }
-        if (arg != .inline_local or params.inline_locals[index].* != .union_type) return null;
+        if (arg != .inline_local) return null;
+        if (params.inline_locals[index].* == .nominal_type) {
+            const t = params.inline_locals[index].nominal_type;
+            if (!t.isTaggedUnion()) return null;
+            const tagged = try params.declaredTagged(t.file, "", t.index);
+            return tagged;
+        }
+        if (params.inline_locals[index].* != .union_type) return null;
         const u = params.inline_locals[index].union_type;
         if (u.reified() or namespace.captures(&u.file.program.zir, u.owner).len != 0) return error.UnsupportedSignature;
         const tagged = try params.declaredTagged(u.file, "", u.owner);
@@ -24216,6 +24229,11 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
         return union_type;
     };
     const local = s.locals.get(ref) orelse try s.rootContainer(p.declName(ref) catch return null) orelse return null;
+    if (local == .nominal_type and local.nominal_type.isTaggedUnion()) {
+        const t = local.nominal_type;
+        const union_type = try s.namedUnion(t.file, t.index);
+        return union_type;
+    }
     return if (local == .union_type and local.union_type.overlay == null) local.union_type else null;
 }
 
@@ -40014,6 +40032,14 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         }
         if (try s.optionalCallbackValue(ty, rhs, 0)) |value| return value;
         if (try s.optionalAggregateType(child)) |binding| return s.optionalAggregateValue(binding, rhs, stores);
+        if (rhs == .null_value) if (try s.localUnion(child)) |u| {
+            if (u.kind == .tagged and !u.reified() and namespace.captures(&u.file.program.zir, u.owner).len == 0) {
+                var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+                const tagged = try params.declaredTagged(u.file, "", u.owner);
+                const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+                return .{ .optional_tagged = .{ .ty = .{ .optional_tagged = tagged }, .value = zero, .result_ptr = zero } };
+            }
+        };
         if (rhs.toIndex()) |j| if (p.tag(j) == .@"try" and child.toIndex() != null and p.tag(child.toIndex().?) == .decl_val) {
             var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
             if (try params.taggedResult(child)) |tagged| {
@@ -45656,6 +45682,36 @@ fn factoryDefault(s: *Sema, owner: *const Program, field: Program.Record.Field, 
     return value.record;
 }
 
+fn stringDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index, sentinel: bool) !Sequence {
+    const p = &file.program;
+    if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedBody;
+    // Layout replay cannot detect edits to the literal or the declaration it comes from.
+    try s.visit(&.{});
+    const bytes = if (p.tag(body[0]) == .str) p.data(body[0]).str.get(p.zir) else blk: {
+        if (sentinel or p.tag(body[0]) != .decl_val) return error.UnsupportedBody;
+        var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+        const bound = try s.bindConstant(file, .decl(try p.declName(body[0].toRef())), &walk, null);
+        const str = try bound.file.program.constantString(bound.decl) orelse return error.UnsupportedBody;
+        if (str != .literal) return error.UnsupportedBody;
+        break :blk str.literal;
+    };
+    return (try s.inlineString(.{ .literal = bytes })).sequence;
+}
+
+fn addressDefault(s: *Sema, file: *const Files.File, owner: Inst.Index, body: []const Inst.Index) !Pointer {
+    const p = &file.program;
+    const ref = try p.result(body);
+    const i = ref.toIndex() orelse return error.UnsupportedBody;
+    if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return error.UnsupportedBody;
+    if (i != body[body.len - 2] or p.tag(i) != .decl_ref) return error.UnsupportedBody;
+    const target: names.Path = .decl(try p.declName(ref));
+    var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .file } };
+    const bound = try s.bindConstant(file, target, &walk, null);
+    if (bound.decl.kind != .@"const") return error.UnsupportedBody;
+    try s.visit(&.{});
+    return s.globalPointer(try s.globalData(target, s.next_order, bound, walk.reached));
+}
+
 fn manyDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field, depth: u32) !ir.Ref {
     if (!record.fileOwned() or !std.mem.eql(u8, record.file, s.file.path)) return error.UnsupportedBody;
     const p = &s.file.program;
@@ -45827,10 +45883,16 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         if (field.ty == .single and field.default_body != null) {
-            const owner = &s.files.by_path.get(record.file).?.program;
-            if (field.default_body.?.len != 1 or try owner.result(field.default_body.?) != .undef) return error.UnsupportedBody;
             if (overridden) continue;
-            _ = try s.storePointerField(ptr, offset + field.offset, record, field.ty, .undef, depth);
+            const file = s.files.by_path.get(record.file).?;
+            const body = field.default_body.?;
+            if (body.len == 1 and try file.program.result(body) == .undef) {
+                _ = try s.storePointerField(ptr, offset + field.offset, record, field.ty, .undef, depth);
+            } else {
+                const addr = try s.addressDefault(file, record.inst, body);
+                const dest = field.ty.single;
+                try s.storeAddress(ptr, offset + field.offset, (try addr.coerceTo(.scalar(dest.child, dest.passing))).ptr);
+            }
             initialized += 1;
             continue;
         }
@@ -46185,17 +46247,13 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 if (field.ty == .optional_context) {
                     _ = try s.storeContext(ptr, offset + field.offset, field.ty.optional_context, true, .null_value, depth);
                 } else if (field.ty == .sentinel_slice or (field.ty == .slice and !field.ty.slice.optional)) {
-                    const owner = &s.files.by_path.get(record.file).?.program;
+                    const file = s.files.by_path.get(record.file).?;
                     const body = field.default_body orelse return error.UnsupportedBody;
-                    if (body.len != 2 or owner.tag(body[0]) != .str or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
                     if (field.ty == .slice) {
                         const slice = field.ty.slice;
                         if (slice.writable or !slice.elem.same(.byte) or alignmentBytes(slice.elem, slice.alignment) != 1) return error.TypeMismatch;
                     } else if (field.ty.sentinel_slice.end != .zero_byte) return error.TypeMismatch;
-                    // Layout replay cannot detect edits to the literal bytes.
-                    try s.visit(&.{});
-                    const bytes = owner.data(body[0]).str.get(owner.zir);
-                    try s.writeSliceField(ptr, offset + field.offset, (try s.inlineString(.{ .literal = bytes })).sequence);
+                    try s.writeSliceField(ptr, offset + field.offset, try s.stringDefault(file, record.inst, body, field.ty == .sentinel_slice));
                 } else if (field.ty == .slice) {
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
                 } else try s.storeField(ptr, offset + field.offset, record, field.ty, .null_value, depth);
@@ -56617,7 +56675,16 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_array_slot) return dest.optional_array_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_vector_slot) return dest.optional_vector_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tuple_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tuple_slot.tag, 0, .{ .integer = byte }, .zero, 0);
-    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tagged_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tagged_slot.ptr, 0, .{ .integer = usize_type }, .zero, 0);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tagged_slot) {
+        const slot = dest.optional_tagged_slot;
+        if (store.rhs == .null_value) return s.storeScalar(slot.ptr, 0, .{ .integer = usize_type }, .zero, 0);
+        // Keep earlier unwraps intact. A back edge could reuse this payload.
+        if (s.in_loop) return error.UnsupportedBody;
+        const tagged = slot.payload.ty.optional_tagged;
+        const ptr = try s.stackSpace(tagged.layout);
+        if (try s.initVariant(ptr, 0, tagged, store.rhs, null, 0, null)) return error.UnsupportedBody;
+        return s.storeAddress(slot.ptr, 0, ptr);
+    };
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_storage) return s.assignOptionalLocal(dest.optional_record_storage, store.rhs, null);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_slot) {
         const slot = dest.optional_record_slot;
@@ -56835,7 +56902,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                     return;
                 }
             }
-            if (field.ty != .record_pointer and dest.record.borrow != .none) return error.UnsupportedBody;
+            if (field.ty != .record_pointer and dest.record.borrow != .none) {
+                // A static address cannot attach a borrow to the caller's record.
+                if (field.ty != .single) return error.UnsupportedBody;
+                const one = field.ty.single;
+                const addr = try s.coerceSingle(store.rhs, 0, .scalar(one.child, one.passing));
+                if (addr != .pointer or !s.isDataAddress(addr.pointer.ptr)) return error.UnsupportedBody;
+                return s.storeAddress(field.ptr, field.offset, addr.pointer.ptr);
+            }
             if (field.ty == .record_pointer) if (try s.recordLink(dest, field.ty.record_pointer, store.rhs)) |value| {
                 if (value.local_storage) try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
                 if (dest.record.borrow != .none) s.retention.stores_descriptor = true;
@@ -85066,6 +85140,10 @@ const RecordAttributes = struct {
                 const e = try s.fileEnum(t.file, t.index, null);
                 return .{ .inline_optional = try s.optionalEnum(s.baseline, e, null) };
             }
+            if (t.isTaggedUnion()) {
+                const u = try s.namedUnion(t.file, t.index);
+                return .{ .inline_optional = .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) } };
+            }
             const d = t.structDeclaration() orelse return error.UnsupportedSignature;
             var params: NamedParams = .{ .sema = s, .file = d.file, .enclosing = s.caller.enclosing };
             const record = try params.declaredRecord(d);
@@ -85080,13 +85158,18 @@ const RecordAttributes = struct {
             return .{ .inline_optional = try s.presentValue(try s.optionalScalarConstant(ty.optional, bits)) };
         }
         if (ty == .vector and body == null) return .{ .inline_optional = try s.wrapWide(ty, null) };
-        if (ty == .single_pointer and body == null) {
+        if (ty == .single_pointer) {
             const addr = try ty.single_pointer.address();
-            return .{ .inline_optional = .{ .optional_single = try s.nullSingle(.{
+            const dest: Program.Result.OptionalSingle = .{
                 .child = addr.pointee(),
                 .passing = addr.passing,
                 .nested = false,
-            }) } };
+            };
+            const value = if (body) |b|
+                try s.coerceOptionalPointer(dest, .{ .pointer = try s.addressDefault(a.owner.file, a.owner.inst, b) }, false)
+            else
+                try s.nullSingle(dest);
+            return .{ .inline_optional = .{ .optional_single = value } };
         }
         if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
             .elem = .{ .scalar = ty.array.ty.elem },
@@ -85105,10 +85188,8 @@ const RecordAttributes = struct {
         if (ty == .pointer and ty.pointer.size == .slice) {
             const slice = Program.Result.fromSlice(ty.pointer).slice;
             const seq = if (body) |initializer| blk: {
-                const i = (try p.scalarBody(initializer)).toIndex() orelse return error.TypeMismatch;
-                if (p.tag(i) != .str) return error.UnsupportedExpression;
-                const value = try s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
-                break :blk try s.coerceSequence(.none, value.sequence, slice);
+                const value = try s.stringDefault(a.owner.file, a.owner.inst, initializer, slice.passing.terminated());
+                break :blk try s.coerceSequence(.none, value, slice);
             } else try s.optionalSliceValue(slice, .null_value, 0);
             return .{ .inline_optional = .{ .optional_slice = seq } };
         }

@@ -742,6 +742,12 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         } else "";
         return .{ .callback = .{ .known = .{ .signature = sig, .default_name = target } } };
     }
+    if (f.type_body.len == 2 and f.type_body[0].toRef() == f.ty and f.default_body != null and !try p.undefinedDefault(f.default_body.?)) {
+        if (try pointer.decode(&p.zir, f.ty)) |ptr| {
+            if (ptr.passing == .read_only and ptr.elem.toIndex() == null)
+                return .{ .single = .{ .child = .{ .integer = try intType(ptr.elem) }, .passing = ptr.passing } };
+        }
+    }
     if (f.type_body.len >= 2 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
         const root = f.type_body[f.type_body.len - 2];
         var alignment: ?std.mem.Alignment = null;
@@ -982,8 +988,13 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         if (try p.sliceField(body, ref)) |slice| return slice;
     }
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
-    if (body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
-        return .{ .tagged = try p.unionField(name, body[0]) };
+    if (body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl) {
+        const tagged = p.unionField(name, body[0]) catch |err| {
+            if (@TypeOf(resolver) != @TypeOf(null) and err == error.UnsupportedSignature) return resolver.namedField(arena, f);
+            return err;
+        };
+        return .{ .tagged = tagged };
+    }
     if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst)
         return resolver.namedField(arena, f);
     const owner = try p.enumDecl(f.ty);
@@ -1533,6 +1544,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (f.default_body) |body| {
                 if (slice == .sentinel_slice) {
                     if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
+                } else if (slice == .slice and !slice.slice.writable and slice.slice.elem.same(.byte) and context == null) {
+                    if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return null;
                 } else if (context == null or slice != .many) return null;
             }
             break :blk slice;

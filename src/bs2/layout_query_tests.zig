@@ -773,6 +773,37 @@ test "layout query counts anonymous fields containing packed values" {
     , "start", 2);
 }
 
+test "layout query through local record with recursive union slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = union(enum) { n: i64, children: []const A };
+        \\const B = union(enum) { n: i64, children: []const C };
+        \\const C = union(enum) { flag: bool, children: []const B };
+        \\fn make(comptime U: type) error{Missing}!U {
+        \\    var result: ?U = null;
+        \\    if (result != null) return error.Missing;
+        \\    result = @unionInit(U, "n", 58);
+        \\    const saved = result.?;
+        \\    result = null;
+        \\    if (result != null) return error.Missing;
+        \\    return saved;
+        \\}
+        \\fn size(comptime T: type) usize {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    const U = info.field_types[0];
+        \\    if (info.field_attrs[0].defaultValue(U) != null) return 1;
+        \\    const value = make(U) catch return 2;
+        \\    if (value.n != 58) return 3;
+        \\    return @sizeOf(T);
+        \\}
+        \\export fn start() usize {
+        \\    const R = struct { first: A, second: B };
+        \\    return size(R);
+        \\}
+    , "start", 48);
+}
+
 test "layout query returns empty slice of recursive union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

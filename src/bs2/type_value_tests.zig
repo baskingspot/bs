@@ -3095,6 +3095,49 @@ test "record reflection distinguishes missing slices and sentinel string default
     try tests.checkSource(&s, "const R = struct { text: [:0]const u8 = \"bar\", missing: []const u8 };" ++ source, "start", 'a');
 }
 
+test "record byte slice default follows a named constant across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(comptime R: type) u8 {
+        \\    const r = R{};
+        \\    const info = @typeInfo(R).@"struct";
+        \\    const text = info.field_attrs[0].defaultValue(info.field_types[0]).?;
+        \\    if (r.text.len != text.len or r.text[1] != text[1]) return 1;
+        \\    return text[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const R = struct { text: []const u8 = label };
+        \\    return read(R);
+        \\}
+    ;
+    try tests.checkSource(&s, "const label: []const u8 = \"abc\";" ++ source, "start", 'b');
+    try tests.checkSource(&s, "const label: []const u8 = \"xy\";" ++ source, "start", 'y');
+}
+
+test "record address default retains global identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { p: *const usize = &amount };
+        \\fn reset(r: *R) void {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    if (info.field_attrs[0].defaultValue(info.field_types[0])) |p| r.p = p;
+        \\}
+        \\export fn start() usize {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    const p = info.field_attrs[0].defaultValue(info.field_types[0]) orelse return 1;
+        \\    const r = R{};
+        \\    if (r.p != p or p != &amount) return 2;
+        \\    var dest: R = undefined;
+        \\    reset(&dest);
+        \\    return dest.p.*;
+        \\}
+    ;
+    try tests.checkSource(&s, "const amount: usize = 123;" ++ source, "start", 123);
+    try tests.checkSource(&s, "const amount: usize = 567;" ++ source, "start", 567);
+}
+
 test "record default pointers reflect edits to the default expression's dependency" {
     var s = Session.init(gpa);
     defer s.deinit();
