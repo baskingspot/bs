@@ -53,13 +53,20 @@ test "a generic update initializes and then borrows an optional record field" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn fill(out: anytype, n: u32) void {
+        \\    if (@TypeOf(out.*) == u32) {
+        \\        out.* = n;
+        \\        return;
+        \\    }
         \\    switch (@typeInfo(@TypeOf(out.*))) {
         \\        .optional => |o| if (out.* != null) fill(&out.*.?, n) else {
         \\            var tmp: o.child = undefined;
         \\            fill(&tmp, n);
         \\            out.* = tmp;
         \\        },
-        \\        .@"struct" => out.* = .{ .b = n },
+        \\        .@"struct" => {
+        \\            out.* = .{ .b = 0 };
+        \\            fill(&out.b, n);
+        \\        },
         \\        else => unreachable,
         \\    }
         \\}

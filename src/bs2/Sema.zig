@@ -72819,6 +72819,16 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
             return .{ .known = equal == (op == .eq) };
         }
+        if (left == .optional_record_type or right == .optional_record_type) {
+            const r = if (left == .optional_record_type) left.optional_record_type else right.optional_record_type;
+            const other = if (left == .optional_record_type) right else left;
+            if (other == .optional_record_type) return .{ .known = r.sameType(other.optional_record_type) == (op == .eq) };
+            if (other == .type_value and other.type_value == .optional_schema) {
+                const schema = s.optionalRecordSchema(r) orelse return error.UnsupportedExpression;
+                return s.scalarComparison(cmp, op, .{ .type_value = schema }, other);
+            }
+            if (other == .record_type or other == .type_value or other == .nominal_type or other == .struct_type) return .{ .known = op == .neq };
+        }
         if (left == .nominal_type or right == .nominal_type or (left == .struct_type and left.struct_type == .declared) or (right == .struct_type and right.struct_type == .declared)) {
             if (left == .factory or right == .factory) return .{ .known = op == .neq };
             if (left == .reflected_pointer or right == .reflected_pointer) return .{ .known = op == .neq };
@@ -72856,15 +72866,6 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const a = recordIdentity(left) orelse return error.UnsupportedExpression;
             const b = recordIdentity(right) orelse return error.UnsupportedExpression;
             return .{ .known = a.sameType(b) == (op == .eq) };
-        }
-        if (left == .optional_record_type and right == .optional_record_type) return .{ .known = left.optional_record_type.sameType(right.optional_record_type) == (op == .eq) };
-        if (left == .optional_record_type or right == .optional_record_type) {
-            const r = if (left == .optional_record_type) left.optional_record_type else right.optional_record_type;
-            const other = if (left == .optional_record_type) right else left;
-            if (other == .type_value and other.type_value == .optional_schema) {
-                const schema = s.optionalRecordSchema(r) orelse return error.UnsupportedExpression;
-                return s.scalarComparison(cmp, op, .{ .type_value = schema }, other);
-            }
         }
         if (left == .record_type and right == .record_type) return .{ .known = std.mem.eql(u8, left.record_type.symbol, right.record_type.symbol) == (op == .eq) };
         if (left == .type_address and right == .type_address) return .{ .known = std.mem.eql(u8, left.type_address.symbol, right.type_address.symbol) == (op == .eq) };
