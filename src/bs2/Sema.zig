@@ -77203,7 +77203,9 @@ const ArgumentBinding = struct {
         if (value == .sequence) {
             var seq = value.sequence;
             if (!seq.array and !seq.array_ptr) seq.elem = try s.sliceElement(seq.elem);
-            if (InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address)) {
+            if (InlineArrayType.accepts(value) or (value.arrayValue() and seq.elem == .address) or
+                (seq.array_ptr and seq.elem == .record and seq.sentinel == null))
+            {
                 return named.inlineArray(index, arg, value, frame);
             }
             if (aggregateSliceElement(seq.elem) and !seq.array_ptr and !seq.array) {
