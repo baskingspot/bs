@@ -6491,6 +6491,39 @@ test "a computed tuple preserves the nominal type of a borrowed enum pointer" {
     try tests.checkSource(&s, body ++ end ++ "fn callback(_: *const State) void {}", "start", 1);
 }
 
+test "a computed tuple preserves an imported factory pointer specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { data: lib.Data };
+        \\export fn start() u32 {
+        \\    var x = lib.Cell(u32){ .n = 39 };
+        \\    const item = Item{ .data = .{ .n = 3 } };
+        \\    return lib.run(callback, .{item, &x});
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "\nfn callback(_: Item, _: *lib.Cell(u32)) void {}" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Data = struct { n: u32 };
+        \\pub fn Cell(T: type) type { return struct { n: T }; }
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\pub fn run(comptime cb: anytype, args: Args(@TypeOf(cb))) u32 {
+        \\    return args[0].data.n + args[1].n;
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "\nfn callback(_: Item, _: *lib.Cell(i32)) void {}";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "a computed tuple resolves a pointed-to record with an imported field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

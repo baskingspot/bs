@@ -4669,7 +4669,7 @@ pub const TypeValue = union(enum) {
     tuple_error_set: error_sets.Set,
     nested_struct: *const StructFields,
     tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
-    tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment },
+    tuple_pointer: struct { file: []const u8, inst: Inst.Index, mutable: bool, alignment: ?std.mem.Alignment, specialization: ?*const Argument.RecordType = null },
     optional_comptime_int,
     // Reflection can inspect an optional without a runtime payload layout.
     optional_schema: struct { file: *const Files.File, owner: ?Inst.Index, child: Inst.Ref },

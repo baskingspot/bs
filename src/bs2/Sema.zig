@@ -57765,11 +57765,21 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 .types => |items| {
                     if (store.rhs == .undef) return error.Uninitialized;
                     items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
+                        .record_pointer_type => |ptr| blk: {
+                            if (ptr.optional or !ptr.passing.isSingle()) return error.UnsupportedSignature;
+                            const ty = try s.symbols.create(Program.Argument.RecordType);
+                            ty.* = ptr.ty;
+                            break :blk .{ .value = .{ .tuple_pointer = .{ .file = ty.record.file, .inst = ty.record.inst, .mutable = ptr.passing == .writable, .alignment = null, .specialization = ty } } };
+                        },
                         .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
                         .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else .{ .value = ty },
                         .optional_record_type => |r| .{ .optional_record = r },
                         .nominal_type => |ty| .{ .value = try ty.tupleField() },
-                        .struct_type => |ty| if (ty == .declared) .{ .value = .tupleRecord(try ty.declared.file.program.recordType(ty.declared.inst) orelse return error.UnsupportedSignature) } else return error.UnsupportedSignature,
+                        .struct_type => |ty| blk: {
+                            if (ty != .declared) return error.UnsupportedSignature;
+                            const file = s.files.by_path.getIndex(ty.declared.file.path).?;
+                            break :blk .{ .value = .tupleRecord(try s.resolveValueRecord(.init(file, ty.declared.inst, null))) };
+                        },
                         else => return error.TypeMismatch,
                     };
                 },
@@ -71534,9 +71544,11 @@ fn tuplePointerEnum(s: *Sema, ty: Program.TypeValue) !?*const Enum {
 }
 
 fn tupleFieldRecord(s: *Sema, ty: Program.TypeValue) !*const Program.Record {
+    if (ty == .tuple_pointer) if (ty.tuple_pointer.specialization) |r| return r.record;
     const r = NominalType.fromTuple(s.files, ty).?;
     if (try r.file.program.recordType(r.index)) |record| return record;
-    if (ty != .tuple_pointer or namespace.structIndex(&r.file.program.zir, r.index.toRef()) == null) return error.UnsupportedSignature;
+    if (namespace.structIndex(&r.file.program.zir, r.index.toRef()) == null) return error.UnsupportedSignature;
+    if (ty == .tuple_record) return s.resolveValueRecord(.init(s.files.by_path.getIndex(r.file.path).?, r.index, null));
     if (r.file == s.file) if (s.observedRecord(r.index)) |record| {
         if (record.factory == null) return record;
     };
@@ -83173,9 +83185,22 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
             .call, .field_call => break :blk try s.infer(ref, 0, null),
             .ptr_type => {
                 const ptr = p.data(i).ptr_type;
-                if (try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type) == .anyopaque_type)
+                const child = try p.typeOperand(p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type);
+                if (child == .anyopaque_type)
                     break :blk pointerTypeValue(try s.pointerReflection(ptr));
-                break :blk try s.infer(ref, 0, null);
+                const value = try s.infer(ref, 0, null);
+                if (value != .reflected_pointer or ptr.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or ptr.flags.has_align) break :blk value;
+                const idx = child.toIndex() orelse break :blk value;
+                if (p.tag(idx) != .call and p.tag(idx) != .field_call) break :blk value;
+                // The child call is relative to this prototype, not the file
+                // that later assembles the reflected parameter tuple.
+                const t = try s.infer(child, 0, null);
+                if (t != .factory or t.factory.factory_file.?.program.data(t.factory.owner).extended.opcode != .struct_decl) break :blk value;
+                break :blk .{ .record_pointer_type = .{
+                    .ty = .{ .record = try s.factoryLayout(t.factory), .symbol = t.factory.prefix },
+                    .passing = .forSingle(ptr.flags.is_mutable, false),
+                    .optional = false,
+                } };
             },
             .optional_type => {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
