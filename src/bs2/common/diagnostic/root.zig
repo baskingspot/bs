@@ -9,6 +9,35 @@ pub const ArgumentCount = @import("ArgumentCount.zig");
 
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
+/// A namespace block is one declaration per specialization. Reaching it
+/// twice reports one failure, even if two other blocks print the same text.
+/// The pending revision owns the keys and diagnostics until publication.
+pub const NamespaceErrors = struct {
+    arena: Allocator,
+    entries: std.array_hash_map.String(Entry) = .empty,
+
+    const Entry = struct { err: anyerror, diagnostic: Diagnostic };
+    pub const limit = 8192;
+
+    pub fn first(batch: *const NamespaceErrors) ?anyerror {
+        return if (batch.entries.count() == 0) null else batch.entries.values()[0].err;
+    }
+
+    pub fn decide(batch: *const NamespaceErrors, symbol: []const u8) enum { evaluate, reported, full } {
+        if (batch.entries.count() == limit) return .full;
+        return if (batch.entries.contains(symbol)) .reported else .evaluate;
+    }
+
+    pub fn record(batch: *NamespaceErrors, symbol: []const u8, err: anyerror, d: Diagnostic) !void {
+        // A nested check may have filled the batch during evaluation.
+        if (batch.decide(symbol) != .evaluate) return;
+        try batch.entries.putNoClobber(batch.arena, try batch.arena.dupe(u8, symbol), .{
+            .err = err,
+            .diagnostic = try d.clone(batch.arena),
+        });
+    }
+};
+
 pub const Reason = union(enum) {
     runtime_alignment,
     non_power_alignment: u29,
@@ -361,6 +390,32 @@ pub const Diagnostic = struct {
         }
     }
 };
+
+test "namespace failures retain the first observation through retries, exhaustion and rollback" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var batch: NamespaceErrors = .{ .arena = arena.allocator() };
+    const d: Diagnostic = .forFile("file", .division_by_zero);
+    try testing.expect(batch.first() == null);
+    var buf: [32]u8 = undefined;
+    for (0..NamespaceErrors.limit) |i| {
+        const key = try std.mem.print(&buf, "check:{d}", .{i});
+        try testing.expectEqual(.evaluate, batch.decide(key));
+        try batch.record(key, error.First, d);
+        try batch.record(key, error.Repeated, .forFile("other", .comptime_error));
+    }
+    try testing.expectEqual(.full, batch.decide("late"));
+    try batch.record("late", error.Late, d);
+    try testing.expectEqual(NamespaceErrors.limit, batch.entries.count());
+    try testing.expectEqual(error.First, batch.first().?);
+    batch.entries.shrinkRetainingCapacity(1);
+    try testing.expectEqual(.reported, batch.decide("check:0"));
+    try testing.expectEqual(.evaluate, batch.decide("check:1"));
+    try testing.expectEqualDeep(d, batch.entries.values()[0].diagnostic);
+    batch.entries.clearRetainingCapacity();
+    try testing.expect(batch.first() == null);
+    try testing.expectEqual(.evaluate, batch.decide("check:0"));
+}
 
 test "errors at one site compare by message then notes, independent of the log" {
     const loc: Location = .{ .line = 1, .column = 2 };

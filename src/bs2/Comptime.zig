@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const compile_log = @import("compile_log");
 const comptime_budget = @import("comptime_budget");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const NamespaceErrors = @import("diagnostic").NamespaceErrors;
 const Ast = @import("frontend").Ast;
 const Node = Ast.Node.Index;
 const Inst = @import("frontend").Zir.Inst;
@@ -118,6 +119,7 @@ queries: std.ArrayList(Files.Decl),
 templates: std.ArrayList([]const u8),
 function_exports: ?std.ArrayList(struct { name: []const u8, target: []const u8, weak: bool }) = null,
 checked_namespaces: std.StringHashMapUnmanaged(void),
+namespace_errors: ?*NamespaceErrors = null,
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,
 active_layouts: std.ArrayList([]const u8),
@@ -562,6 +564,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const branches = ctx.budget.branches;
     const checked = ctx.checked_namespaces;
     ctx.checked_namespaces = try checked.clone(ctx.scratch);
+    const failures = if (ctx.namespace_errors) |batch| batch.entries.count() else 0;
     const templates = ctx.templates.items.len;
     const queries = ctx.queries.items.len;
     const sites = ctx.overflow_sites.items.len;
@@ -570,6 +573,7 @@ pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     defer {
         ctx.memo.shrinkRetainingCapacity(memo);
         ctx.checked_namespaces = checked;
+        if (ctx.namespace_errors) |batch| batch.entries.shrinkRetainingCapacity(failures);
         ctx.templates.shrinkRetainingCapacity(templates);
         ctx.queries.shrinkRetainingCapacity(queries);
         ctx.overflow_sites.shrinkRetainingCapacity(sites);

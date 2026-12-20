@@ -2975,6 +2975,17 @@ fn compileErrorDiagnostic(file: *const Files.File, baseline: Ast.Node.Index, i: 
     return sourceDiagnostic(file, p.tree.nodeToSpan(data.src_node.toAbsolute(baseline)), .{ .lowering = p.data(message).str.get(p.zir) });
 }
 
+fn boundCompileError(s: *Sema, i: Inst.Index) !Diagnostic {
+    const p = &s.file.program;
+    const data = p.data(i).un_node;
+    const message = data.operand.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(message) != .type_name) return compileErrorDiagnostic(s.file, s.baseline, i);
+    // The name depends on the specialization and can outlive its graph.
+    const name = try s.typeNameBytes(p.data(message).un_node.operand, 1);
+    const text = try s.evaluation.scratch.dupe(u8, name);
+    return sourceDiagnostic(s.file, p.tree.nodeToSpan(data.src_node.toAbsolute(s.baseline)), .{ .lowering = text });
+}
+
 fn compileError(s: *Sema, i: Inst.Index) anyerror {
     const p = &s.file.program;
     const data = p.data(i).un_node;
@@ -2998,7 +3009,7 @@ fn compileError(s: *Sema, i: Inst.Index) anyerror {
             return error.ComptimeError;
         };
     };
-    s.diagnostic = try compileErrorDiagnostic(s.file, s.baseline, i);
+    s.diagnostic = try s.boundCompileError(i);
     return error.ComptimeError;
 }
 
@@ -3066,7 +3077,7 @@ fn endCompileError(s: *Sema, i: Inst.Index) !void {
             .message = message,
         });
     } else {
-        try s.failures.append(s.arena, .{ .block = s.blocks.items.len, .diagnostic = try compileErrorDiagnostic(s.file, s.baseline, i), .message = .literal });
+        try s.failures.append(s.arena, .{ .block = s.blocks.items.len, .diagnostic = try s.boundCompileError(i), .message = .literal });
     }
     try s.endTrap();
 }
@@ -4953,7 +4964,32 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
             local.record = null;
             check.enclosing.?.factory = &local;
         }
-        _ = try s.checkBlock(check, i, decl.src_node, null);
+        if (ctx.namespace_errors) |batch| switch (batch.decide(symbol)) {
+            .full => return,
+            .reported => continue,
+            .evaluate => {},
+        };
+        const location = s.location;
+        const budget = ctx.budget;
+        const saved = ctx.budget.beginDeclaration(Comptime.default_quota);
+        _ = s.checkBlock(check, i, decl.src_node, null) catch |err| {
+            const batch = ctx.namespace_errors orelse return err;
+            if (err == error.OutOfMemory or err == error.MissingFile) return err;
+            const d = try s.failureDiagnostic(err) orelse return err;
+            try batch.record(symbol, err, d);
+            // A failed block contributes no value to its enclosing expression.
+            // Its graph is gone and the bounded error batch pays for the work.
+            ctx.budget = budget;
+            s.location = location;
+            s.diagnostic = null;
+            s.reason = null;
+            s.error_file = null;
+            s.failed_decl = null;
+            s.failed_expr = null;
+            s.failed_stmt = null;
+            continue;
+        };
+        ctx.budget.restore(saved);
     }
 }
 

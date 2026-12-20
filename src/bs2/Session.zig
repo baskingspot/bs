@@ -14,6 +14,7 @@ const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const compile_log = @import("compile_log");
 const Diagnostic = @import("diagnostic").Diagnostic;
+const NamespaceErrors = @import("diagnostic").NamespaceErrors;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
 const error_flow = @import("error_flow");
@@ -71,7 +72,8 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
-/// Object drivers may request up to Program.Diagnostics.limit distinct errors in analysis order.
+/// Object drivers can collect ordinary errors and independent specialized
+/// namespace failures, bounded by Program.Diagnostics.limit and NamespaceErrors.limit.
 collect_object_errors: bool = false,
 extra_diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Leading diagnostics in frontend order, before Sema demand order.
@@ -218,13 +220,15 @@ const Snapshot = struct {
         data_aliases: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
         weak_exports: std.array_hash_map.String([]const u8) = .empty,
         logs: compile_log.Logs = .{},
+        namespace_errors: NamespaceErrors,
         needs_error_table: bool = false,
         needs_error_names: bool = false,
         panic_use: Sema.PanicUse = .{},
 
-        fn startEvaluation(q: *const Queue, scratch: Allocator, symbols: Allocator) Comptime {
+        fn startEvaluation(q: *Queue, scratch: Allocator, symbols: Allocator) Comptime {
             var evaluation = Comptime.init(q.gpa, scratch, symbols);
             evaluation.log.previous = &q.logs;
+            if (q.failure.extra != null) evaluation.namespace_errors = &q.namespace_errors;
             return evaluation;
         }
 
@@ -437,6 +441,7 @@ const Snapshot = struct {
             // An analysis that still needs input will restart from scratch.
             // Publish its output only when we also follow its dependencies.
             try q.logs.collect(q.scratch, sema.evaluation.log);
+            if (q.namespace_errors.first()) |err| return err;
             for (sema.export_aliases.keys(), sema.export_aliases.values()) |name, target| {
                 if (!target.file.program.isFunctionDecl(target.decl)) {
                     const a = s.arena.allocator();
@@ -530,7 +535,13 @@ const Snapshot = struct {
     fn roots(s: *Snapshot, selection: ?TestSelection, failure: Program.Diagnostics) !Queue {
         const scratch = try reserve(&s.pending);
         s.files.selections = .{ .arena = scratch };
-        var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
+        var queue: Queue = .{
+            .gpa = s.arena.child_allocator,
+            .scratch = scratch,
+            .selection = selection,
+            .failure = failure,
+            .namespace_errors = .{ .arena = scratch },
+        };
         errdefer queue.work.deinit(queue.gpa);
         try queue.reach(s, 0, .main_struct_inst, null);
         if (failure.first.* != null) {
@@ -777,6 +788,7 @@ const Snapshot = struct {
                     continue;
                 };
                 // After failure only diagnose the remaining independent blocks.
+                if (failed_check == null) failed_check = queue.namespace_errors.first();
                 if (failed_check != null) {
                     try queue.logs.collect(queue.scratch, evaluation.log);
                     continue;
@@ -924,6 +936,11 @@ const Snapshot = struct {
                         try s.remainingFunctions(session, queue, i + 1, temporary);
                     return err;
                 };
+                if (queue.namespace_errors.first()) |err| {
+                    try queue.logs.collect(queue.scratch, evaluation.log);
+                    try s.remainingFunctions(session, queue, i + 1, temporary);
+                    return err;
+                }
             }
             // Data is rebuilt even on a text hit. Its calls can demand lazy
             // imports, so publish neither partial cells nor tables on retry.
@@ -2272,6 +2289,20 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     defer scratch.deinit();
     const queue = &d.queue.?;
     while (d.snapshot.prepare(s, queue, &scratch, emission) catch |err| {
+        if (err == error.OutOfMemory) {
+            s.clearDiagnostic();
+            return err;
+        }
+        if (queue.namespace_errors.entries.count() != 0) {
+            errdefer s.clearDiagnostic();
+            const entries = queue.namespace_errors.entries.values();
+            try s.extra_diagnostics.ensureUnusedCapacity(s.gpa, entries.len);
+            for (entries) |entry| {
+                if (s.diagnostic == null) {
+                    try s.saveDiagnostic(entry.diagnostic);
+                } else s.extra_diagnostics.appendAssumeCapacity(try entry.diagnostic.clone(s.gpa));
+            }
+        }
         if (s.diagnostic != null) {
             errdefer s.clearDiagnostic();
             if (try queue.logs.finish(queue.scratch)) |log| {
@@ -2282,6 +2313,8 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         }
         return err;
     }) |needed| {
+        // The suspended analysis restarts when its missing input arrives.
+        queue.namespace_errors.entries.clearRetainingCapacity();
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
@@ -2354,6 +2387,10 @@ fn collectFailure(s: *Session, queue: *Snapshot.Queue, sema: *const Sema, err: a
     // or statement error. Keep concrete diagnostics from partial ZIR.
     if (s.frontend_count != 0 and sema.diagnostic == null) return false;
     const d = try sema.failureDiagnostic(err) orelse Diagnostic.at((sema.error_file orelse sema.file).path, sema.location, sema.reason orelse return false);
+    if (s.diagnostic == null) {
+        try s.saveDiagnostic(d);
+        return false;
+    }
     var i: usize = 0;
     while (s.diagnosticAt(i)) |previous| : (i += 1) {
         if (try previous.order(d, sema.arena) == .eq) return false;

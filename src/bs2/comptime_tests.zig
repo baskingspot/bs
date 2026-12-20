@@ -516,6 +516,87 @@ test "partial vector logs fold defined lanes at their declared width" {
     try testing.expectEqualStrings("@as(@Vector(2, u8), .{ 5, undefined }), @as(@Vector(2, u8), .{ undefined, 255 }), @as(@Vector(2, u8), .{ 239, undefined })\n", s.diagnostic.?.compile_log);
 }
 
+test "namespace checks report every block once per specialization across callers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    s.collect_object_errors = true;
+    const check =
+        \\fn check(comptime T: type) void {
+        \\    _ = struct {
+        \\        comptime { if (@sizeOf(T) != 0) @compileError("same"); }
+        \\        comptime { @compileError(@typeName(T)); }
+        \\    };
+        \\}
+        \\
+    ;
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(check ++
+        \\comptime { check(u8); check(u16); check(u8); }
+        \\comptime { check(u32); check(u16); }
+    ));
+    const expected = [_][]const u8{ "same", "u8", "same", "u16", "same", "u32" };
+    for (expected, 0..) |message, i| {
+        const d = s.diagnosticAt(i) orelse return error.MissingDiagnostic;
+        try testing.expectEqual(3 + i % 2, d.location.line);
+        try testing.expectEqualStrings(message, d.reason.lowering);
+        try testing.expectEqual(0, d.notes.len);
+    }
+    try testing.expect(s.diagnosticAt(expected.len) == null);
+    _ = try s.request("obj.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(check ++
+        \\export fn run() void { check(u8); }
+    ));
+    try testing.expectEqualStrings("same", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("u8", s.diagnosticAt(1).?.reason.lowering);
+    try testing.expect(s.diagnosticAt(2) == null);
+}
+
+test "namespace checks publish nothing on suspension, cancellation or allocation failure" {
+    const Scenario = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var s = Session.init(a);
+            defer s.deinit();
+            s.collect_object_errors = true;
+            const source =
+                \\comptime {
+                \\    _ = struct {
+                \\        comptime { @compileError("first"); }
+                \\        comptime { if (@embedFile("data").len == 1) @compileError("second"); }
+                \\    };
+                \\}
+                \\export fn last() void { @compileError("last"); }
+            ;
+            for (0..2) |attempt| {
+                _ = try s.request("obj.zig", null);
+                try testing.expectEqualStrings("data", (try s.supply(source)).?);
+                try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+                if (attempt == 0) {
+                    s.cancel();
+                    continue;
+                }
+                _ = s.supply("x") catch |err| {
+                    try testing.expect(s.state == .idle);
+                    if (err == error.OutOfMemory) {
+                        try testing.expect(s.diagnosticAt(0) == null and s.diagnosticAt(1) == null);
+                        return err;
+                    }
+                    try testing.expectEqual(error.ComptimeError, err);
+                    var lines = [_]u32{ 0, 0, 0 };
+                    for (&lines, 0..) |*line, i| line.* = (s.diagnosticAt(i) orelse return error.MissingDiagnostic).location.line;
+                    std.mem.sort(u32, &lines, {}, std.sort.asc(u32));
+                    try testing.expectEqual([_]u32{ 3, 4, 7 }, lines);
+                    try testing.expect(s.diagnosticAt(3) == null);
+                    return;
+                };
+            }
+            return error.ExpectedDiagnostic;
+        }
+    };
+    var heap = tests.simulationHeap();
+    defer std.debug.assert(heap.deinit() == 0);
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{});
+}
+
 test "partial vector arguments use the computed count type in a namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4481,6 +4562,27 @@ test "generic format calls compute the branch quota from the specialized slice" 
     const call = "export fn start() u8 { return run(5); }";
     try testing.expectError(error.RuntimeArgument, s.begin(call ++ "fn run(n: u32) u8 { @setEvalBranchQuota(n); return 0; }", "start"));
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { @setEvalBranchQuota(1 << 32); return 0; }", "start"));
+}
+
+test "namespace checks neither spend nor raise a sibling's branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn work(comptime n: usize) void {
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\}
+        \\comptime {
+        \\    _ = struct {
+        \\        comptime { work(600); }
+        \\        comptime { work(600); }
+        \\        comptime { @setEvalBranchQuota(4096); work(1350); }
+        \\        comptime { work(
+    ;
+    const suffix = "); } }; } export fn start() u8 { return 7; }";
+    try tests.checkSource(&s, prefix ++ "600" ++ suffix, "start", 7);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "1350" ++ suffix, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
 }
 
 test "namespace aggregate initializers have their own branch quota" {
