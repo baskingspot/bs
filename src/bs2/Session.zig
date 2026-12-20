@@ -314,7 +314,7 @@ const Snapshot = struct {
             if (q.failure.first.* != null) return error.TypeMismatch;
         }
 
-        fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, owner: ?[]const u8) !void {
+        fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, name: ?[]const u8) !void {
             // File indices stay dense as discovery resumes. Only nested
             // namespaces need a lookup by both file and ZIR instruction.
             if (container == .main_struct_inst) {
@@ -326,6 +326,20 @@ const Snapshot = struct {
             } else if ((try q.seen_nested.getOrPut(q.scratch, .{ index, container })).found_existing) return;
             const file = s.files.by_path.values()[index];
             const zir = &file.program.zir;
+            // A type pointer can retain only the container identity. Null
+            // means file scope to discovery, so recover the path if the
+            // container has work to schedule. Anonymous types need no path
+            // just to read a member.
+            const owner: ?[]const u8 = if (container == .main_struct_inst) null else name orelse blk: {
+                for (zir.typeDecls(container)) |i| {
+                    const decl = zir.getDeclaration(i);
+                    if (decl.linkage == .@"export" or decl.kind == .@"comptime") break;
+                    if (q.selection != null and (decl.kind == .@"test" or decl.kind == .decltest or decl.kind == .unnamed_test)) break;
+                } else return;
+                var parts: [64][]const u8 = undefined;
+                const path = try namespace.containerPath(zir, container, &parts);
+                break :blk try std.mem.join(q.scratch, ".", path.names);
+            };
             if (owner == null) {
                 // Importing std as a dependency does not start a second runtime.
                 // When std itself is under test, its file checks are roots too.

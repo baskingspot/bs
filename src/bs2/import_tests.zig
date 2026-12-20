@@ -1867,6 +1867,39 @@ test "reused nested calls track a sibling, a redirect and edits after the old fi
     }
 }
 
+test "test discovery keeps the namespace of a member read through a type pointer" {
+    const source =
+        \\const Table = struct { const T = u64; test "nested" {} };
+        \\fn check(comptime A: anytype) bool { return if (A.T == u64) ok() else false; }
+        \\fn ok() bool { return true; }
+        \\test "single" { if (!check(&Table)) return error.Bad; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    const tests = s.committed.?.tests.?;
+    try testing.expectEqual(2, tests.len);
+    try testing.expectEqualStrings("root.test.single", tests[0].name);
+    try testing.expectEqualStrings("root.Table.test.nested", tests[1].name);
+    if (helpers.native) try helpers.execute(image, .{ .exited = 0 });
+
+    const root = tests[0].decl;
+    _ = try s.requestSelectedTests("root.zig", .{ .root_decl = root });
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const selected = try s.finish();
+    defer gpa.free(selected);
+    const exact = s.committed.?.tests.?;
+    try testing.expectEqual(1, exact.len);
+    try testing.expect(exact[0].isRoot());
+    try testing.expectEqual(root, exact[0].decl);
+    if (helpers.native) try helpers.execute(selected, .{ .exited = 0 });
+}
+
 test "test discovery follows selected callers and replays nested calls in namespace order" {
     const sources = std.StaticStringMap([:0]const u8).initComptime(.{
         .{
