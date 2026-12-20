@@ -1987,6 +1987,7 @@ pub const Record = struct {
             optional_child: ?Inst.Index = null,
             local_child: ?Inst.Index = null,
             array_len: ?u32 = null,
+            array_scalar: ?Scalar = null,
         },
         context: bool, // writable *anyopaque
         optional_context: bool, // nullable pointer, copied without unwrapping
@@ -2126,6 +2127,7 @@ pub const Record = struct {
                 if (a.record_pointer.optional_child != b.record_pointer.optional_child) return false;
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;
                 if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
+                if (!std.meta.eql(a.record_pointer.array_scalar, b.record_pointer.array_scalar)) return false;
                 if (a.record_pointer.captured) |r| return r.same(b.record_pointer.captured orelse return false);
                 if (b.record_pointer.captured != null) return false;
                 return sameTarget(a.record_pointer.target, b.record_pointer.target);
@@ -2197,7 +2199,7 @@ pub const Record = struct {
             .descriptor_ptr => if (access == .any or access == .descriptor or access == .record_address or access == .writable) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .indirect_optional => if (access == .any or access == .record_address) return true,
-            .record_pointer => |ptr| if (access == .record_address or ((ptr.array_len != null or !ptr.optional) and
+            .record_pointer => |ptr| if (access == .record_address or (access == .scalar_pointer and ptr.array_scalar != null) or ((ptr.array_len != null or !ptr.optional) and
                 (access == .any or (access == .writable and ptr.writable)))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
@@ -5927,6 +5929,12 @@ pub const Factory = struct {
         if (body.len == 3) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.passing == .writable or ptr.passing == .read_only) {
+                if (ptr.elem == body[0].toRef()) if (try f.capturedArray(p, ptr.elem)) |row| return .{ .record_pointer = .{
+                    .target = null,
+                    .writable = ptr.passing == .writable,
+                    .array_len = row.row.leaf.len,
+                    .array_scalar = row.row.leaf.elem,
+                } };
                 const ty = try f.capturedPointer(p, body[0], field.ty, resolver);
                 if (ty == .descriptor_ptr) return .{ .descriptor_ptr = ty.descriptor_ptr };
                 if (ty != .single) return error.UnsupportedSignature;

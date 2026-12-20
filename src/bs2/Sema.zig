@@ -33355,6 +33355,7 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
 const RecordUse = enum { value, pointer, identity };
 
 fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), use: RecordUse) !Program.Element {
+    if (field.array_scalar) |scalar| return .{ .scalar = scalar };
     if (field.captured) |r| return .{ .record = r };
     if (field.local_child) |child| {
         if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
@@ -74498,15 +74499,18 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .local_storage = record.borrows_local,
         }),
         .record_pointer => |field| blk: {
-            if (field.array_len) |len| return .{ .optional_slice = .{
-                .elem = try s.pointee(record.ty, field, .value),
-                .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-                .len = try s.coerce(.{ .literal = len }, usize_type),
-                .array = false,
-                .array_ptr = true,
-                .writer = if (field.writable) owner else .none,
-                .local_storage = record.borrows_local,
-            } };
+            if (field.array_len) |len| {
+                const seq: Sequence = .{
+                    .elem = try s.pointee(record.ty, field, .value),
+                    .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
+                    .len = try s.coerce(.{ .literal = len }, usize_type),
+                    .array = false,
+                    .array_ptr = true,
+                    .writer = if (field.writable) owner else .none,
+                    .local_storage = record.borrows_local,
+                };
+                return if (field.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
+            }
             if (field.optional and record.ty.factory != null and field.target == null and field.local_child == null) return s.loadOptionalSingle(.{
                 .ty = .recordPointer(record.ty, field.writable),
                 .ptr = try s.fieldPtr(record.ptr, f.offset),

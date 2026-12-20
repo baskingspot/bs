@@ -6299,6 +6299,26 @@ test "a factory captures the array element of a slice field" {
     , "start", 42);
 }
 
+test "a factory pointer field preserves a captured array's length and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Entry(comptime T: type) type {
+        \\    return struct { key: *T };
+        \\}
+        \\export fn start() u8 {
+    ;
+    const use =
+        \\    const e = Entry([3]u8){ .key = &a };
+        \\    e.key[1] = 42;
+        \\    return a[1];
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "var a = [3]u8{ 1, 2, 3 };" ++ use, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const a = [3]u8{ 1, 2, 3 };" ++ use, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var a = [2]u8{ 1, 2 };" ++ use, "start"));
+}
+
 test "a factory many-pointer result indexes captured rows by their stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
