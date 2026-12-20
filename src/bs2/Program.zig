@@ -806,6 +806,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         }
     }
     const steps = f.type_body[0 .. f.type_body.len - 1];
+    if (steps.len == 1 and steps[0].toRef() == f.ty and p.tag(steps[0]) == .optional_type and p.data(steps[0]).un_node.operand == .anyerror_type) {
+        if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
+        return .optional_anyerror;
+    }
     if (steps.len == 2 and steps[1].toRef() == f.ty and p.tag(steps[1]) == .error_union_type) {
         const bin = p.storeOperands(steps[1]);
         if (bin.lhs != .anyerror_type or bin.rhs != steps[0].toRef()) return error.UnsupportedSignature;
@@ -1659,7 +1663,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .optional_tag => |backing| try (Payload{ .integer = backing.ty }).optionalLayout(),
             .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
             .optional_storage => |storage| storage.layout,
-            .bare_error, .optional_error, .empty_error_record, .error_void_storage => ErrorSet.layout,
+            .bare_error, .optional_error, .optional_anyerror, .empty_error_record, .error_void_storage => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice, .sentinel_slice => .{ .size = 16, .alignment = 8 },
@@ -2052,6 +2056,7 @@ pub const Record = struct {
         record_many: struct { target: names.Path, passing: pointer.Passing },
         bare_error: *error_flow.Capture,
         optional_error: *error_flow.Capture,
+        optional_anyerror,
         error_union: struct {
             codes: *error_flow.Capture,
             layout: Layout,
@@ -2201,7 +2206,7 @@ pub const Record = struct {
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .tuple_enum_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
-                .bare_error, .optional_error, .empty_error_record, .error_void_storage => .word,
+                .bare_error, .optional_error, .optional_anyerror, .empty_error_record, .error_void_storage => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
                 .wide, .extended, .optional, .optional_record, .tagged, .record, .record_storage, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,

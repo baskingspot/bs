@@ -1060,6 +1060,43 @@ test "joining a captured error with null remaps only the error into a wider fiel
     , "start", 42);
 }
 
+test "array of records preserves optional anyerror defaults and values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const cases = [_]struct { text: []const u8, want: u64 = 0, err: ?anyerror = null }{
+        \\        .{ .text = "ab", .want = 40 },
+        \\        .{ .text = "c", .err = error.Bad },
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    for (cases) |item| {
+        \\        if (item.err) |err| {
+        \\            if (err != error.Bad or item.want != 0) return 1;
+        \\        } else sum += @intCast(item.want + item.text.len);
+        \\    }
+        \\    return sum;
+        \\}
+    , "start", 42);
+}
+
+test "optional anyerror record fields round trip runtime values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { err: ?anyerror };
+        \\fn check(input: ?anyerror) u8 {
+        \\    const r = R{ .err = input };
+        \\    if (r.err) |e| return if (e == error.Bad) 40 else 1;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(error.Other) != 1) return 0;
+        \\    return check(error.Bad) + check(null);
+        \\}
+    , "start", 42);
+}
+
 test "generic parameters preserve optional anyerror identity and absence" {
     var s = Session.init(gpa);
     defer s.deinit();

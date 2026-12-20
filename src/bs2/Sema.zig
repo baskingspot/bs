@@ -14354,7 +14354,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
         .wide, .extended, .vector, .record, .record_storage, .optional_record, .empty_error_record, .error_union, .error_void_storage, .optional_single, .indirect_optional, .optional_many, .many, .type_fields, .single, .descriptor_ptr, .array_storage, .optional_records => return error.UnsupportedBody,
-        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .record_many, .sentinel_slice, .void_value, .callback, .bare_error, .optional_error, .optional_storage, .layout_only => unreachable,
+        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .record_many, .sentinel_slice, .void_value, .callback, .bare_error, .optional_error, .optional_anyerror, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
 }
@@ -40307,6 +40307,16 @@ const OptionalErrorSlot = struct {
     }
 };
 
+// Record storage uses the Zig error number. Optional identity registers
+// use the relocated address instead. Zero denotes null in both.
+fn loadOptionalAnyerror(s: *Sema, ptr: ir.Ref, offset: u32) !Local {
+    const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
+    const code = try s.coerce(.typed(error_int, bits), usize_type);
+    const base = try s.dataAddress(s.inlineData(.error_base));
+    const address = try s.wordOp(.add_wrap, base, code);
+    return .{ .optional_identity = try s.wordOp(.bit_and, address, try s.nonzeroMask(code)) };
+}
+
 fn loadFieldError(s: *Sema, ptr: ir.Ref, offset: u32, codes: *ErrorNames) !CapturedError {
     const bits = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
     return .{ .names = codes, .ref = try s.intCast(.typed(ir.Width.word.integer(), bits), byte, false) };
@@ -40404,6 +40414,20 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             const width: ir.Width = if (storage.presence == null) .qword else .byte;
             const value = try s.coerce(.{ .literal = 0 }, width.integer());
             _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + (storage.presence orelse 0), .value = value } } });
+        },
+        .optional_anyerror => {
+            const value = try s.infer(operand, depth + 1, null);
+            const bits = switch (value) {
+                .null_value => try s.coerce(.{ .literal = 0 }, error_int),
+                .optional_error, .optional_identity => blk: {
+                    const address = try s.optionalErrorWord(null, value);
+                    const code = try s.errorOffset(.{ .error_identity = address });
+                    const masked = try s.wordOp(.bit_and, code.value.ref, try s.nonzeroMask(address));
+                    break :blk try s.intCast(.typed(usize_type, masked), error_int, false);
+                },
+                else => (try s.intFromError(value)).value.ref,
+            };
+            _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
         },
         .bare_error, .optional_error => |codes| {
             const bits = if (ty == .optional_error and operand == .null_value) try s.coerce(.{ .literal = 0 }, ir.Width.word.integer()) else blk: {
@@ -41742,7 +41766,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 if (init_field.result_location != .none) s.contextual_enum = .{ .target = init_field.result_location, .ty = ty };
                 try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
             },
-            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .extended, .optional, .optional_many, .bare_error, .optional_error, .optional_anyerror, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| try s.initVectorAt(ptr, offset + field.offset, v, init_field.operand, stores, depth),
             .array => |a| if (init_field.operand != .undef) {
                 if (a.elem == .address) return error.UnsupportedBody;
@@ -42658,7 +42682,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             continue;
         }
-        if (field.ty == .slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
+        if (field.ty == .slice or field.ty == .optional_context or field.ty == .optional_error or field.ty == .optional_anyerror or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
             if (!overridden) {
                 if (field.ty == .optional_context) {
                     _ = try s.storeContext(ptr, offset + field.offset, field.ty.optional_context, true, .null_value, depth);
@@ -52355,7 +52379,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return s.storeOptionalSingle(try s.fieldPtr(field.ptr, field.offset), value);
         }
         if (field.ty == .packed_record) return s.storePackedField(field.ptr, field.offset, field.ty.packed_record, store.rhs, null, 0);
-        if (element != null and field.ty != .scalar and field.ty != .tag and field.ty != .many and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .slice) return error.UnsupportedBody;
+        if (element != null and field.ty != .scalar and field.ty != .tag and field.ty != .many and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .optional_anyerror and field.ty != .slice) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
         if (field.ty == .layout_only) {
             const index = field.direct_index orelse return error.UnsupportedBody;
@@ -78904,6 +78928,7 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const field_type = try f.valueType(s);
         if (field_type == .tagged) return s.snapshotVariant(ptr.ptr, f.offset, field_type.tagged, ptr.local);
         if (field_type == .optional_error) return .{ .optional_error = try s.loadFieldError(ptr.ptr, f.offset, field_type.optional_error) };
+        if (field_type == .optional_anyerror) return s.loadOptionalAnyerror(ptr.ptr, f.offset);
         if (field_type == .bare_error) return .{ .captured_error = try s.loadFieldError(ptr.ptr, f.offset, field_type.bare_error) };
         if (field_type == .optional_context) {
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
@@ -79761,6 +79786,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional_record => |child| s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child),
         .bare_error => |codes| .{ .captured_error = try s.loadFieldError(record.ptr, f.offset, codes) },
         .optional_error => |codes| .{ .optional_error = try s.loadFieldError(record.ptr, f.offset, codes) },
+        .optional_anyerror => s.loadOptionalAnyerror(record.ptr, f.offset),
         .scalar => |ty| s.loadScalarField(record.ptr, f.offset, ty),
         .slice_string, .slice, .sentinel_slice => blk: {
             if (optionalSentinelBytes(f.ty)) return s.loadOptionalSentinelBytes(record.ptr, f.offset, record.borrows_local);
