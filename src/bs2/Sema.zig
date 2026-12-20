@@ -15790,8 +15790,8 @@ fn discardCall(s: *Sema, inst: Inst.Index, site: ?Ast.Node.Index) !bool {
     return call == .terminated;
 }
 
-// An undefined union demands a layout, but has no active field to read.
-fn checkUndefinedUnion(s: *Sema, i: Inst.Index, ty: Inst.Ref) !void {
+// An undefined container demands a layout, but no field values.
+fn checkUndefinedContainer(s: *Sema, i: Inst.Index, ty: Inst.Ref) !void {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     var shapes: LayoutQuery.Shapes = .empty;
     const result = query.shape(ty, 0, &shapes);
@@ -15887,7 +15887,8 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref, site: ?Ast.Node.Index) !void {
                 .decl_val => try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, ty),
                 else => namespace.ownerIndex(zir, ty),
             } else null;
-            if (owner) |inst| if (p.data(inst).extended.opcode == .union_decl) return s.checkUndefinedUnion(i, ty);
+            if (owner) |inst| if (p.data(inst).extended.opcode == .union_decl or isPacked(p, inst.toRef()))
+                return s.checkUndefinedContainer(i, ty);
             if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and s.caller.decl.kind == .@"comptime") {
                 if (s.caller.context(s.symbols)) |c| {
                     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
@@ -23697,7 +23698,7 @@ fn tagOperand(s: *Sema, i: Inst.Index, depth: u32) !Local {
     if (data.operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
         const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
         if (cast.operand == .undef) if (try s.localUnion(cast.dest_type)) |ty| {
-            try s.checkUndefinedUnion(idx, try p.typeOperand(cast.dest_type));
+            try s.checkUndefinedContainer(idx, try p.typeOperand(cast.dest_type));
             if (ty.tag == null) return s.untaggedBuiltin(i, ty);
         };
     };
@@ -26897,7 +26898,12 @@ fn inferOperand(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             if (sw.fallback.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
             for (sw.cases) |case| if (case.arm.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
             if (try s.switchBlocks(i, key, sw, depth, expected)) |value| return value;
-            return s.switchValue(key, sw, depth, .{ .scalar = expected });
+            return s.switchValue(key, sw, depth, .{ .scalar = expected }) catch |err| {
+                if (err == error.UnsupportedExpression and s.diagnostic == null and sw.select(s.knownInt(key)) == null) {
+                    s.explainBitPeers(i, sw) catch |failure| if (failure == error.OutOfMemory) return failure;
+                }
+                return err;
+            };
         },
         .splat => {
             const args = p.storeOperands(i);
@@ -34564,6 +34570,14 @@ fn arrayInitFailure(s: *Sema, node: Ast.Node.Index, src: Program.Array, dst: Pro
 }
 
 fn pointerFailure(s: *Sema, node: Ast.Node.Index, value: Local, to: Conversion.Type, cast: ?Conversion.Cast, err: anyerror) anyerror {
+    if (value == .packed_ptr and cast == null and to.ptr.kind == .single) {
+        const view = value.packed_ptr.view();
+        const range = view.bitRange(s) orelse return err;
+        const scratch = s.evaluation.scratch;
+        const host = try scratch.print("pointer host size '{d}' cannot cast into pointer host size '0'", .{range.host_size});
+        const notes: []const []const u8 = if (range.offset == 0) &.{host} else &.{ host, try scratch.print("pointer bit offset '{d}' cannot cast into pointer bit offset '0'", .{range.offset}) };
+        return s.typeDiagnostic(node, "expected type '{s}', found '{s}'", .{ try to.name(s.arena), try view.bitName(s) }, notes);
+    }
     if (value == .lane_ptr and to.ptr.kind == .c and cast == null) {
         const lane = value.lane_ptr;
         const child = try s.typeSpelling(try scalarTypeValue(lane.slot.ty));
@@ -39112,8 +39126,25 @@ const PackedPointer = struct {
                 .allow_zero = false,
                 .alignment = if (v.slot.in_host) v.alignment orelse .fromByteUnits(host.alignment) else host.fieldPointer(.@"extern", v.alignment, 0, v.slot.ty.carrier().abiAlignment(&target), null),
             }, null);
-            if (v.slot.in_host) ptr.bit_range = .field(v.carrier, v.slot.offset, &target);
+            ptr.bit_range = v.bitRange(s);
             return pointerTypeValue(ptr);
+        }
+
+        fn bitRange(v: View, s: *Sema) ?PackedRange {
+            if (!v.slot.in_host) return null;
+            const range = PackedRange.field(v.carrier, v.slot.offset, &backend.target(s.files.abi, s.files.cpu));
+            return range.canonical(v.slot.ty.carrier().bits());
+        }
+
+        fn bitName(v: View, s: *Sema) ![]const u8 {
+            const bits = v.bitRange(s).?;
+            const alignment = if (v.alignment) |a| a.toByteUnits() else v.carrier.abiAlignment(&backend.target(s.files.abi, s.files.cpu));
+            const child = switch (v.slot.ty) {
+                .record => |r| try s.containerName(r.def.file, r.def.ref.toIndex().?),
+                .tag => |e| try s.switchEnumName(e),
+                else => try v.slot.ty.spelling(s, ""),
+            };
+            return s.evaluation.scratch.print("*align({d}:{d}:{d}) {s}{s}", .{ alignment, bits.offset, bits.host_size, if (v.writable) "" else "const ", child });
         }
 
         fn matches(v: View, s: *Sema, ptr: PackedPointer) bool {
@@ -39843,16 +39874,20 @@ fn checkPackedField(s: *Sema, file: *const Files.File, owner: Inst.Index, node: 
         else => {},
     };
     const issue = aggregate.unpackable(&p.zir, ref) orelse return;
+    const kind = if (p.data(owner).extended.opcode == .union_decl) "union" else "struct";
+    return s.unpackableDiagnostic(file, ref, fieldTypeNode(&p.tree, node, index), issue, kind);
+}
+
+fn unpackableDiagnostic(s: *Sema, file: *const Files.File, ref: Inst.Ref, expr: Ast.Node.Index, issue: aggregate.Unpackable, container: ?[]const u8) !void {
+    const p = &file.program;
     const tree = &p.tree;
-    const expr = fieldTypeNode(tree, node, index);
     const span = tree.nodeToSpan(expr);
     const arena = s.evaluation.symbols;
-    const kind = if (p.data(owner).extended.opcode == .union_decl) "union" else "struct";
     const name = if (namespace.containerIndex(&p.zir, ref)) |decl| s.containerName(file, decl) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => tree.getNodeSource(expr),
     } else tree.getNodeSource(expr);
-    const msg = try arena.print("packed {s}s cannot contain fields of type '{s}'", .{ kind, name });
+    const msg = if (container) |kind| try arena.print("packed {s}s cannot contain fields of type '{s}'", .{ kind, name }) else try arena.print("bit-pointer cannot refer to value of type '{s}'", .{name});
     var d = sourceDiagnostic(file, span, .{ .lowering = msg });
     const why = switch (issue) {
         .comptime_only => "comptime-only types have no bit-packed representation",
@@ -74350,11 +74385,13 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 const passing = sig.passing[index];
                 const failure = if (passing.isSingle()) blk: {
                     const rejected = s.rejected orelse return err;
-                    if (rejected.ref != arg or !rejected.value.arrayValue()) return err;
-                    const seq = rejected.value.sequence;
+                    if (rejected.ref != arg) return err;
                     const param = sig.parameter(index);
-                    const from = s.conversionType(seq.elem, .{ .kind = .array, .writable = false, .len = try seq.fixedLen(s), .sentinel = seq.exactSentinel(s) }) catch return err;
                     const to = s.conversionType(param.elem, .{ .kind = .single, .writable = passing.writableSingle(), .alignment = param.alignment, .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero() }) catch return err;
+                    if (rejected.value == .packed_ptr) break :blk s.pointerFailure(op.node(s), rejected.value, to, null, err);
+                    if (!rejected.value.arrayValue()) return err;
+                    const seq = rejected.value.sequence;
+                    const from = s.conversionType(seq.elem, .{ .kind = .array, .writable = false, .len = try seq.fixedLen(s), .sentinel = seq.exactSentinel(s) }) catch return err;
                     break :blk s.typeDiagnostic(op.node(s), "expected type '{s}', found '{s}'", .{ try to.name(s.arena), try from.child(s.arena) }, &.{});
                 } else blk: {
                     if (!passing.isMany() and !passing.isSlice() and passing != .mutable_array and passing != .const_array) return err;
@@ -78400,6 +78437,22 @@ fn pointerReflection(s: *Sema, ptr: @FieldType(Inst.Data, "ptr_type")) !pointer.
     if (ptr.flags.has_addrspace) return error.UnsupportedSignature;
     const extra = p.zir.extraData(Inst.PtrType, ptr.payload_index);
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const bits: ?PackedRange = if (ptr.flags.has_bit_range) blk: {
+        if (ptr.size != .one) return error.UnsupportedSignature;
+        const range = p.zir.refSlice(extra.end + 1, 2);
+        const offset = std.math.cast(u16, try query.length(range[0], 0)) orelse return error.TypeMismatch;
+        const host = std.math.cast(u16, try query.length(range[1], 0)) orelse return error.TypeMismatch;
+        if (host == 0) break :blk .{ .offset = offset, .host_size = 0 };
+        var elem = try s.localTypeOperand(extra.data.elem_type);
+        if (elem.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+            if (try declaredContainer(p, if (s.caller.enclosing) |e| e.container() else null, elem)) |owner| elem = owner.toRef();
+        };
+        if (aggregate.unpackable(&p.zir, elem)) |issue| {
+            const source = p.tree.fullPtrType(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.TypeMismatch;
+            try s.unpackableDiagnostic(s.file, elem, source.ast.child_type, issue, null);
+        }
+        break :blk .{ .offset = offset, .host_size = host };
+    } else null;
     const child = try s.pointerChild(extra.data.elem_type);
     const sentinel = if (ptr.flags.has_sentinel) blk: {
         const operand = p.zir.refSlice(extra.end, 1)[0];
@@ -78425,10 +78478,13 @@ fn pointerReflection(s: *Sema, ptr: @FieldType(Inst.Data, "ptr_type")) !pointer.
         .allow_zero = ptr.flags.is_allowzero,
         .alignment = alignment,
     }, sentinel);
-    if (ptr.flags.has_bit_range) {
-        if (ptr.size != .one) return error.UnsupportedSignature;
-        const range = p.zir.refSlice(extra.end + 1, 2);
-        result.bit_range = try PackedRange.init(try query.length(range[0], 0), try query.length(range[1], 0), try (try child.vectorLane()).bits());
+    if (bits) |range| {
+        const width = if (range.host_size == 0) 0 else try (try child.vectorLane()).bits();
+        if (range.host_size != 0) if (range.overrun(width)) |failure| {
+            const source = p.tree.fullPtrType(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.TypeMismatch;
+            return s.typeDiagnostic(source.ast.bit_range_start.unwrap().?, "packed type '{s}' at bit offset {d} {s} {d} bits after the end of a {d} byte host integer", .{ try s.typeSpelling(child), range.offset, @tagName(failure.edge), failure.bits, range.host_size }, &.{});
+        };
+        result.bit_range = range.canonical(width);
     }
     return result;
 }
@@ -82712,7 +82768,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             const cast = p.zir.extraData(Inst.As, p.data(operand).pl_node.payload_index).data;
             try s.switchDestination(i, cast.dest_type);
             if (cast.operand == .undef) if (try s.localUnion(cast.dest_type)) |u| {
-                try s.checkUndefinedUnion(operand, try p.typeOperand(cast.dest_type));
+                try s.checkUndefinedContainer(operand, try p.typeOperand(cast.dest_type));
                 _ = try u.switchTag(s, i);
                 return s.undefinedUse(s.file, p.tree.nodeToSpan(block.switch_src_node_offset.toAbsolute(s.baseline)));
             };
@@ -84673,6 +84729,24 @@ fn switchReturns(s: *Sema, i: Inst.Index, key: Operand, sw: *switch_cases.Switch
         }
     }
     if (live) |cases| sw.cases = cases[0..count];
+}
+
+fn explainBitPeers(s: *Sema, i: Inst.Index, sw: switch_cases.Switch) !void {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    var first: ?struct { view: PackedPointer.View, arm: switch_cases.Arm } = null;
+    for (0..sw.cases.len + 1) |n| {
+        const arm = if (n == sw.cases.len) sw.fallback else sw.cases[n].arm;
+        if (arm.result == .none) continue;
+        const view = try s.packedAddressView(arm.result, 0) orelse continue;
+        const bits = view.bitRange(s) orelse continue;
+        const prev = first orelse {
+            first = .{ .view = view, .arm = arm };
+            continue;
+        };
+        if (std.meta.eql(prev.view.bitRange(s).?, bits)) continue;
+        return s.incompatiblePeers(node, .{ try switch_cases.statement(prev.arm.index, p.tree, node), try switch_cases.statement(arm.index, p.tree, node) }, .{ try prev.view.bitName(s), try view.bitName(s) });
+    }
 }
 
 fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {

@@ -25,6 +25,66 @@ test "inferred tuple arguments preserve packed fields" {
     , "start", 42);
 }
 
+test "bit pointer layout checks survive discards and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn start() u8 { _ = *align(1:";
+    const tail = ":2) u8; return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "9" ++ tail, "start"));
+    try testing.expectEqualStrings("packed type 'u8' at bit offset 9 ends 1 bits after the end of a 2 byte host integer", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, head ++ "8" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(
+        \\const S = struct { x: u8 };
+        \\export fn start() u8 { _ = *align(1:0:2) S; return 42; }
+    , "start"));
+    try testing.expectEqualStrings("non-packed structs do not have a bit-packed representation", s.diagnostic.?.notes[0].message);
+    try testing.expectEqual(1, s.diagnostic.?.notes[1].location.line);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(
+        \\const S = packed struct { x: *u8 };
+        \\export fn start() u8 { _ = @as(S, undefined); return 42; }
+    , "start"));
+    try testing.expectEqualStrings("packed structs cannot contain fields of type '*u8'", s.diagnostic.?.reason.lowering);
+}
+
+test "bit pointer at offset zero still has a host" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    if (*align(1:0:1) u8 != *align(1) u8) return 1;
+        \\    if (*align(1:2:0) u8 == *align(1) u8) return 2;
+        \\    if (*align(1:0:1) u3 == *align(1) u3) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const P = packed struct { a: u3, b: u5 };
+        \\fn take(_: *const u3) void {}
+        \\export fn start() u8 { var p = P{ .a = 2, .b = 3 }; take(&p.a); return 0; }
+    , "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("expected type '*const u3', found '*align(1:0:1) u3'", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("pointer host size '1' cannot cast into pointer host size '0'", d.notes[0].message);
+    try testing.expectEqual(2, d.notes[1].location.line);
+}
+
+test "bit pointer switch peers can differ only in offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.begin(
+        \\const P = packed struct { a: u4, b: u4 };
+        \\export fn start() u8 {
+        \\    var p: P = undefined;
+        \\    var t: u8 = 0;
+        \\    _ = &t;
+        \\    const ptr = switch (t) { 0 => &p.a, else => &p.b };
+        \\    return ptr.*;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("incompatible types: '*align(1:0:1) u4' and '*align(1:4:1) u4'", s.diagnostic.?.reason.lowering);
+}
+
 test "a fallible generic preserves the packed payload through catch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

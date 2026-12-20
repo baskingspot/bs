@@ -20,10 +20,19 @@ pub const Range = struct {
         return .{ .offset = offset, .host_size = carrier.abiSize(target) };
     }
 
-    pub fn init(offset: u64, host_size: u64, width: u16) !Range {
-        if (host_size > std.math.maxInt(u16) or offset > std.math.maxInt(u16) or
-            offset >= host_size * 8 or width > host_size * 8 - offset) return error.TypeMismatch;
-        return .{ .offset = @intCast(offset), .host_size = @intCast(host_size) };
+    pub fn overrun(r: Range, width: u16) ?struct { edge: enum { starts, ends }, bits: u32 } {
+        const limit = @as(u32, r.host_size) * 8;
+        if (r.offset >= limit) return .{ .edge = .starts, .bits = r.offset - limit };
+        const end = @as(u32, r.offset) + width;
+        if (end > limit) return .{ .edge = .ends, .bits = end - limit };
+        return null;
+    }
+
+    /// A field covering the entire host needs no bit extraction. Compare
+    /// bit widths, not ABI sizes: a u3 still occupies only part of a byte.
+    pub fn canonical(r: Range, width: u16) ?Range {
+        if (r.offset == 0 and (r.host_size == 0 or @as(u32, r.host_size) * 8 == width)) return null;
+        return r;
     }
 };
 
@@ -40,11 +49,13 @@ test "a nested byte stays in the padded outer host" {
 
 test "packed pointer range fits the host including its last bit" {
     for (1..9) |bytes| for (0..66) |offset| for (0..66) |width| {
-        const range = Range.init(offset, bytes, @intCast(width));
-        if (offset + @max(1, width) <= bytes * 8) {
-            try testing.expectEqual(offset, (try range).offset);
-            try testing.expectEqual(bytes, (try range).host_size);
-        } else try testing.expectError(error.TypeMismatch, range);
+        const range: Range = .{ .offset = @intCast(offset), .host_size = @intCast(bytes) };
+        const excess = range.overrun(@intCast(width));
+        try testing.expectEqual(offset + @max(1, width) <= bytes * 8, excess == null);
+        if (excess) |e| {
+            try testing.expectEqual(offset / 8 >= bytes, e.edge == .starts);
+            try testing.expectEqual(if (e.edge == .starts) offset else offset + width, bytes * 8 + e.bits);
+        }
     };
 }
 

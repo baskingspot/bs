@@ -10757,7 +10757,7 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             .{ .record = self.? }
         else if (external or (decl.linkage == .@"export" and passing.isC()))
             try p.externType(ref, passing)
-        else if (passing.isSlice() and p.countType(ref) != null)
+        else if ((passing.isSlice() or (passing.isSingle() and decl.linkage == .normal)) and p.countType(ref) != null)
             .{ .scalar = .{ .integer = p.countType(ref).? } }
         else if ((ref.toIndex() != null and (passing == .slice or passing == .mutable_slice)) or p.namedMany(passing, ref)) blk: {
             if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
