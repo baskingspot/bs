@@ -4105,7 +4105,7 @@ pub fn returnsArray(p: *const Program, target: Decl) bool {
 
 // Recognize array initializers without executing scalar blocks or calls
 // speculatively. Sema checks the statements and the actual result type.
-pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
+pub fn arrayBlock(p: *const Program, decl: Decl, scope: ?names.Container) ?Inst.Index {
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const init_body = decl.value_body orelse return null;
     if (init_body.len == 4 and p.tag(init_body[0]) == .decl_val and p.tag(init_body[1]) == .dbg_stmt and p.tag(init_body[2]) == .call) {
@@ -4117,25 +4117,39 @@ pub fn arrayBlock(p: *const Program, decl: Decl) ?Inst.Index {
         if ((p.result(init_body) catch return null) != call.toRef()) return null;
         const callee = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index).data.callee;
         if (callee != init_body[0].toRef()) return null;
-        const target = p.decls.get(p.declName(callee) catch return null) orelse return null;
-        return if (p.returnsArray(target)) call else null;
+        return if (p.arrayCallee(callee, scope)) call else null;
     }
     if (init_body.len != 2 or p.tag(init_body[0]) != .block) return null;
     const root = init_body[0];
     if ((p.result(init_body) catch return null) != root.toRef()) return null;
     const body = p.blockBody(root);
     if (body.len == 0) return null;
-    var load = (p.result(body) catch return null).toIndex() orelse return null;
+    var value = (p.result(body) catch return null).toIndex() orelse return null;
     if (decl.type_body) |annotation| {
         const target = (p.result(annotation) catch return null).toIndex() orelse return null;
-        if (p.tag(target) != .array_type or p.tag(load) != .as_node) return null;
-        load = p.storeOperands(load).rhs.toIndex() orelse return null;
+        if (p.tag(target) != .array_type or p.tag(value) != .as_node) return null;
+        value = p.storeOperands(value).rhs.toIndex() orelse return null;
     }
-    if (p.tag(load) != .load) return null;
-    const alloc = p.data(load).un_node.operand.toIndex() orelse return null;
+    if (p.tag(value) == .call) {
+        const callee = p.zir.extraData(Inst.Call, p.data(value).pl_node.payload_index).data.callee;
+        return if (p.arrayCallee(callee, scope)) root else null;
+    }
+    if (p.tag(value) != .load) return null;
+    const alloc = p.data(value).un_node.operand.toIndex() orelse return null;
     if (p.tag(alloc) != .alloc_comptime_mut) return null;
     const ty = p.data(alloc).un_node.operand.toIndex() orelse return null;
     return if (p.tag(ty) == .array_type) root else null;
+}
+
+fn arrayCallee(p: *const Program, callee: Inst.Ref, scope: ?names.Container) bool {
+    if (p.tag(callee.toIndex() orelse return false) != .decl_val) return false;
+    const name = p.declName(callee) catch return false;
+    const target = switch (names.lookup(&p.zir, &p.decls, scope, name) catch return false) {
+        .file => |index| p.decls.values()[index],
+        .sibling => |index| p.zir.getDeclaration(index),
+        .missing => return false,
+    };
+    return p.returnsArray(target);
 }
 
 pub fn splatArray(p: *const Program, decl: Decl) !bool {

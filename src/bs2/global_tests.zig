@@ -750,6 +750,34 @@ test "runtime field addresses in a container constant array follow row edits" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "9" ++ body ++ "ptr.* = 4;" ++ end ++ "return S.read(0); }", "start"));
 }
 
+test "a labeled constant block passes its record array by address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Other = struct { n: u32 };
+        \\const Item = struct {
+        \\    n: u32,
+        \\    fn make(n: u32) [2]Item {
+        \\        var a: [2]Item = undefined;
+        \\        a[0] = .{ .n = 7 };
+        \\        a[1] = .{ .n = n };
+        \\        return a;
+        \\    }
+        \\    const table = init: {
+        \\        @setEvalBranchQuota(2000);
+        \\        break :init make(35);
+        \\    };
+        \\    fn read() u32 { return sum(&table); }
+        \\};
+        \\export fn start() u32 { return Item.read(); }
+        \\fn sum(a: *const
+    ;
+    const body = ") u32 { return a[0].n + a[1].n; }";
+    try tests.checkSource(&s, prefix ++ " [2]Item" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " [3]Item" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " [2]Other" ++ body, "start"));
+}
+
 test "constant record arrays track constructor edits and nominal element types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -3969,7 +3969,7 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
     if (try s.wrapStatements(work.items, body, 0)) return error.UnsupportedExpression;
     // A final array load with no cleanups can be frozen in place. The
     // interpreter checks each pointee before releasing its frame.
-    if (base == s.deferred.items.len and p.arrayBlock(s.caller.decl) == i) {
+    if (base == s.deferred.items.len and p.arrayBlock(s.caller.decl, if (s.caller.enclosing) |e| e.container() else null) == i) {
         const load = (try p.result(body)).toIndex().?;
         if (p.tag(load) == .load) if (s.locals.get(p.data(load).un_node.operand)) |local| {
             if (local == .sequence and local.sequence.array and local.sequence.elem == .record) return local;
@@ -6165,7 +6165,7 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             const value = if (decl.value_body) |body| (try p.result(body)).toIndex() else null;
             const literal = (e.source != null and (try p.constantString(decl) != null or (value != null and p.tag(value.?) == .splat))) or
                 ((e.source != null or decl.kind == .@"const") and try p.constantArray(decl) != null);
-            if (!literal and !isConcat(p, decl) and p.arrayBlock(decl) == null) return null;
+            if (!literal and !isConcat(p, decl) and p.arrayBlock(decl, e.container()) == null) return null;
             var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
             member.enclosing = e;
             break :blk member;
@@ -7384,7 +7384,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     }
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
     const str = try p.constantString(decl) orelse try s.computedString(query, owner);
-    const block = if (scope == .lexical) p.arrayBlock(decl) orelse try s.qualifiedArrayCall(bound) else null;
+    const block = if (scope == .lexical) p.arrayBlock(decl, if (bound.enclosing) |e| e.container() else null) orelse try s.qualifiedArrayCall(bound) else null;
     const cell = p.hasStorage(decl);
     var local_cell: ?Program.Global = null;
     const computed = if (block) |root| try s.blockArray(bound, root, query) else if (decl.kind == .@"var" and decl.type_body != null) blk: {
@@ -16725,7 +16725,7 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
                 s.next_order += 1;
                 return .typed(.{ .integer = usize_type }, try s.coerce(.{ .literal = binding.dependency.kind.string.bytes().len }, usize_type));
             }
-            if (fieldListInitializer(p, sibling) != null or p.arrayBlock(sibling) != null) return null;
+            if (fieldListInitializer(p, sibling) != null or p.arrayBlock(sibling, e.container()) != null) return null;
         }
         if (namespace.container(&p.zir, p.zir.getDeclaration(member))) |child| literal: {
             const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(child), path.fields[0]) orelse break :literal;
@@ -66513,7 +66513,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 {
                     // An initializer's selected arm also lacks dbg_var_*
                     // bindings. Match its locals at stores, as at the top level.
-                    const arm_result = if (p.arrayBlock(s.caller.decl) != null) null else result;
+                    const arm_result = if (p.arrayBlock(s.caller.decl, if (s.caller.enclosing) |e| e.container() else null) != null) null else result;
                     if (!try s.statementIf(guard, node, arm_result, 0)) continue;
                     closed = try s.closedRepeat(header);
                     break;
