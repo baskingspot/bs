@@ -3,6 +3,8 @@ const testing = std.testing;
 
 const Int = @import("types").Int;
 
+pub const Peers = @import("Peers.zig");
+
 pub const Passing = enum {
     value,
     minimal,
@@ -171,8 +173,6 @@ pub const Size = std.lang.Type.Pointer.Size;
 pub fn nullPeer(size: Size) enum { zero_address, optional } {
     return if (size == .c) .zero_address else .optional;
 }
-
-pub const Peers = @import("Peers.zig");
 
 test {
     _ = Peers;

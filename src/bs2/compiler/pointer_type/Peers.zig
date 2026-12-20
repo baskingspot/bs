@@ -1,8 +1,11 @@
 //! Resolve pointers with the same element type. Keep the source kinds until
 //! the last operand: unequal arrays can still decay to many, a slice cannot.
-const Peers = @This();
+
 const std = @import("std");
+
 const pointer = @import("root.zig");
+
+const Peers = @This();
 const Alignment = std.mem.Alignment;
 
 pub const Kind = enum { single, array, slice, many, c };

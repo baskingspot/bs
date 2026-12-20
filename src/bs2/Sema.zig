@@ -24,6 +24,7 @@ const enum_tags = @import("enum_tags");
 const error_flow = @import("error_flow");
 const error_sets = @import("error_sets");
 const expression_site = @import("expression_site");
+const extern_type = @import("extern_type");
 const float_coercion = @import("float_coercion");
 const widerFloat = float_coercion.wider;
 const frontend = @import("frontend");
@@ -49,7 +50,6 @@ const IntegerExtrema = @import("types").Extrema;
 const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
-const extern_type = @import("extern_type");
 const union_decl = @import("union_decl");
 const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
@@ -37984,7 +37984,7 @@ fn atomicEnum(s: *Sema, comptime T: type, ref: Inst.Ref, node: Ast.Node.Offset, 
     return err;
 }
 
-fn atomicIntName(alloc: std.mem.Allocator, ty: Int) ![]const u8 {
+fn atomicIntName(alloc: Allocator, ty: Int) ![]const u8 {
     return alloc.print("{s}{d}", .{ if (ty.signedness() == .signed) "i" else "u", ty.bits() });
 }
 

@@ -66,7 +66,7 @@ test "a published container reaches a loan through a later store only when the p
             .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 0, .value = link } } },
             .{ .width = .qword, .kind = .{ .constant = 0 } },
         }, &.{}, 8);
-        var node = Frame.Node.init(body, &.{});
+        var node: Frame.Node = .init(body, &.{});
         node.loan_roots = &.{2};
         const summary = (try Frame.solve(a, testing.allocator, &.{node}))[0];
         try testing.expect(!summary.unknown and !summary.closed());
@@ -108,7 +108,7 @@ fn checkLoan(words: [4]ir.Ref, published: ir.Ref, second: ?ir.Ref) !void {
     for (words, 0..) |word, i| {
         values[8 + i] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = @intCast(i), .offset = 0, .value = word } } };
     }
-    var node = Frame.Node.init(try analyze(a, &values, &.{}, 5), &.{});
+    var node: Frame.Node = .init(try analyze(a, &values, &.{}, 5), &.{});
     node.loan_roots = if (second) |root| &.{ 6, root } else &.{6};
     const summary = (try Frame.solve(a, a, &.{node}))[0];
     try testing.expect(!summary.unknown);
