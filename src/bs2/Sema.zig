@@ -203,7 +203,7 @@ const Sequence = struct {
     table: ?Table = null,
     // Only describes the initial contents, before any descriptor stores.
     nonlocal_children: bool = false,
-    // An immutable optional payload owns its slots, not the incoming bytes.
+    // An immutable snapshot owns its slots, not the incoming bytes.
     incoming_descriptors: bool = false,
     // A standalone array keeps its pointers local. A record can be copied
     // out of this frame even when its array storage is on our stack.
@@ -31403,7 +31403,11 @@ fn backedField(s: *Sema, attr: RecordAttributes, elem: Program.Element) !bool {
         ty.nominal_type.index == record.inst and std.mem.eql(u8, ty.nominal_type.file.path, record.file);
 }
 
-fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: Local, flags: Inst.FullPtrCastFlags) !Local {
+fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, operand: Local, flags: Inst.FullPtrCastFlags) !Local {
+    // A copied column can forward the raw bytes. Recovering a typed view
+    // still requires a matching declared field below.
+    var source = operand;
+    if (source == .slice_ptr and source.slice_ptr.column != null) source.slice_ptr.local_storage = true;
     const single = target.passing == .writable or target.passing == .read_only;
     const mode: pointer.Passing = if (single) .forMany(target.passing == .read_only, false) else target.passing;
     if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
@@ -39063,7 +39067,8 @@ fn elementValue(s: *Sema, source: Sequence, index: ir.Ref, owner: Inst.Ref) !Loc
             .result_ptr = try s.fieldPtr(ptr, v.storage.payload_offset),
         } },
         .address => |ty| blk: {
-            var value = try s.loadCursor(owner, &.element(ptr, ty, seq.local_storage));
+            const snapshot = seq.array and seq.writer == .none and seq.incoming_descriptors;
+            var value = try s.loadCursor(owner, &.element(ptr, ty, seq.local_storage and !snapshot));
             if (seq.columns) |fields| {
                 if (!seq.array or value != .slice_ptr or !value.slice_ptr.elem.same(.byte)) break :blk value;
                 const i = s.knownInt(.typed(usize_type, index)) orelse break :blk value;
@@ -72084,6 +72089,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             .alignment = record.ty.fieldPointer(record.field_alignment, f),
             .writer = if (record.writable(base)) owner else .none,
             .local_storage = record.borrow == .none or record.local_projection,
+            .incoming_descriptors = a.elem == .address and record.whole_parameter and !record.borrows_local,
             .columns = if (a.elem == .address) s.receiverColumns(record, base, a.len) else null,
         } },
         .tag => try s.loadTag(record.ptr, f.offset, try s.fieldEnum(record.ty, f.ty)),

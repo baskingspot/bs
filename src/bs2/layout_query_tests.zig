@@ -434,7 +434,14 @@ test "nested result sizes its pointer array from the factory and cannot publish 
         \\        n: u8,
         \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("wrong") };
         \\        const names = @typeInfo(Elem).@"struct".field_names;
-        \\        const Slice = struct { ptrs: [names.len][*]u8, len: u8 };
+        \\        const Slice = struct {
+        \\            ptrs: [names.len][*]u8,
+        \\            len: u8,
+        \\            fn last(self: Slice) Column {
+        \\                return .{ .bytes = self.ptrs[self.ptrs.len - 1] };
+        \\            }
+        \\            const Column = struct { bytes: [*]u8 };
+        \\        };
         \\        pub fn set(self: *Self, value: u8) void { self.n = value; }
         \\        fn slice(self: Self, bytes: []u8) Slice {
         \\            var result: Slice = .{ .ptrs = undefined, .len = self.n };
@@ -449,7 +456,8 @@ test "nested result sizes its pointer array from the factory and cannot publish 
         \\        }
         \\        pub fn read(self: Self, bytes: []u8) u8 {
         \\            const view = self.slice(bytes);
-        \\            return view.ptrs[view.ptrs.len - 1][1] + view.len;
+        \\            const column = view.last();
+        \\            return column.bytes[1] + view.len;
         \\        }
         \\    };
         \\}
