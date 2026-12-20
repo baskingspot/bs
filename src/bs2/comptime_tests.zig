@@ -11,6 +11,24 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime loop resets a splatted scratch array on each trip" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const table = blk: {
+        \\    var out: [3]u8 = undefined;
+        \\    for (0..3) |i| {
+        \\        var row: [2]u8 = @splat(7);
+        \\        row[0] += @intCast(i);
+        \\        out[i] = row[0] + row[1];
+        \\    }
+        \\    break :blk out;
+        \\};
+        \\export fn start() u8 { return table[0] + table[2]; }
+    ;
+    try tests.checkSource(&s, source, "start", 30);
+}
+
 test "inferred comptime variable keeps the integer width of a generic argument" {
     var s = Session.init(gpa);
     defer s.deinit();

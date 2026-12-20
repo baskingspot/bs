@@ -66373,7 +66373,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     const alloc = store.lhs.toIndex().?;
                     const target = p.data(alloc).un_node.operand;
                     if (store.rhs == .undef and p.tag(alloc) == .alloc_mut and try s.bindUndefinedPacked(store.lhs, target)) continue;
-                    const initial_value = if (store.rhs == .undef or p.tag(alloc) == .alloc_mut)
+                    // Implicit comptime locals need fresh aggregate storage on each trip too.
+                    const initial_value = if (store.rhs == .undef or p.tag(alloc) == .alloc_mut or
+                        (!debug_binding and p.tag(alloc) == .alloc_comptime_mut))
                         try s.typedAggregate(target, store.rhs, &components)
                     else
                         null;
