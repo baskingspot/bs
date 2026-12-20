@@ -2610,7 +2610,7 @@ external_fields: std.ArrayList(struct { projection: call_borrow.Projection, site
 snapshot_loop: bool,
 type_result: bool,
 optional_type_result: bool = false,
-inline_line: ?u32,
+inline_site: ?Location,
 inline_result: ?ir.Ref,
 inline_type_record: ?*const Comptime.RecordOutput = null,
 inline_undefined: ?ir.Ref = null,
@@ -2882,7 +2882,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .status_read = null,
         .snapshot_loop = false,
         .type_result = false,
-        .inline_line = null,
+        .inline_site = null,
         .inline_result = null,
         .trace = null,
         .trace_targets = .{},
@@ -40806,7 +40806,7 @@ fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, lite
     // Field operands and captures belong to the declaration's ZIR, not
     // the caller's locals. Emit fresh storage and its reads in the caller.
     var child = init(s.arena, s.symbols, s.files, source, s.evaluation);
-    child.inline_line = s.debugLine();
+    child.inline_site = s.debugSite();
     child.baseline = source.decl.src_node;
     child.location = s.location;
     child.resumeOutput(s);
@@ -70739,9 +70739,13 @@ fn runtimeCompare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: i
     return .{ .runtime = first - 1 };
 }
 
-fn debugLine(s: *const Sema) ?u32 {
+fn debugSite(s: *const Sema) ?Location {
     if (s.evaluation.depth != 0) return null;
-    return s.inline_line orelse (s.location.line - 1 - s.caller.decl.src_line);
+    return s.inline_site orelse .{ .line = s.location.line - 1 - s.caller.decl.src_line, .column = s.location.column };
+}
+
+fn debugLine(s: *const Sema) ?u32 {
+    return (s.debugSite() orelse return null).line;
 }
 
 fn emitter(s: *Sema) ir.Emitter {
@@ -77736,7 +77740,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
         plan.require_unused = .empty;
     }
     // Only emitted units participate in the session's retention graph.
-    if ((needs_proof or plan.check_table or plan.check_context or local_record_pointer) and s.query_depth == 0 and s.evaluation.depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
+    if ((needs_proof or plan.check_table or plan.check_context or local_record_pointer) and s.query_depth == 0) check = s.debugSite();
     var marks = plan.mark.iterator(.{});
     while (marks.next()) |i| {
         const marked = if (records[i].base) |base| s.locals.getPtr(base).?.record.borrowLocal(s.in_loop) else error.UnsupportedBody;
@@ -77749,7 +77753,7 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
                 s.retention.check_expanded = s.location;
                 continue;
             }
-            if (s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
+            if (s.query_depth == 0) check = s.debugSite();
         };
     }
     return .{
@@ -83918,7 +83922,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     var result_borrow = output.borrow;
     // A void union consumer cannot return the snapshot's backing, but it
     // can publish it. Recheck the resolved call graph on every revision.
-    if (local_union_slice or (union_frame and frame.local.data)) result_borrow.check = .{ .line = s.debugLine().?, .column = s.location.column };
+    if (local_union_slice or (union_frame and frame.local.data)) result_borrow.check = s.debugSite().?;
     const can_lend = result_borrow.local and runtime_result and
         s.query_depth == 0 and s.evaluation.depth == 0 and !sig.variadic and !sig.c_abi and spec == null and
         result_borrow.recovered_inputs.count() == 0;
@@ -84968,7 +84972,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     child.inline_parent = s;
     child.runtime_only_inline = named.runtime_only_inline;
     // An expanded body belongs to the caller's atom, even across files.
-    child.inline_line = s.debugLine();
+    child.inline_site = s.debugSite();
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
     const p = &decl.file.program;

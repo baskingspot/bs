@@ -9,6 +9,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned catch switch checks a scratch loan inside the expanded call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const State = struct { bytes: []const u8 = "", n: u8 = 0 };
+        \\fn read(state: *State, n: u8) !usize {
+        \\    const scratch = [1]u8{n};
+        \\    consume(state, &scratch);
+        \\    if (n == 1) return error.Read;
+        \\    if (n == 2) return error.Write;
+        \\    if (n == 3) return error.Invalid;
+        \\    return 17;
+        \\}
+        \\fn run(state: *State, n: u8) error{Read, Write}!usize {
+        \\    return read(state, n) catch |err| switch (err) {
+        \\        error.Read, error.Write => |e| return e,
+        \\        else => return error.Read,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{};
+        \\    if ((run(&state, 0) catch return 1) != 17) return 2;
+        \\    if (run(&state, 2)) |_| return 3 else |e| if (e != error.Write) return 4;
+        \\    if (run(&state, 3)) |_| return 5 else |e| if (e != error.Read) return 6;
+        \\    return state.n;
+        \\}
+        \\fn consume(state: *State, bytes: []const u8) void {
+    ;
+    try tests.checkSource(&s, source ++ " state.n = bytes[0] + 39; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ " state.bytes = bytes; }", "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+    try testing.expectEqual(12, s.diagnostic.?.location.column);
+}
+
 test "a union argument initializes a nested record with a qualified enum and error" {
     var s = Session.init(gpa);
     defer s.deinit();
