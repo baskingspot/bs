@@ -179,18 +179,73 @@ pub const Diagnostic = struct {
         if (siteOrder(a.file, a.location, b.file, b.location).differ()) |o| return o;
         var text: Io.Writer.Allocating = .init(scratch);
         defer text.deinit();
-        a.writeMessage(&text.writer) catch return error.OutOfMemory;
-        const end = text.written().len;
-        b.writeMessage(&text.writer) catch return error.OutOfMemory;
-        const bytes = text.written();
-        // writeMessage terminates each message with a newline.
-        if (std.mem.order(u8, bytes[0 .. end - 1], bytes[end .. bytes.len - 1]).differ()) |o| return o;
-        if (std.math.order(a.notes.len, b.notes.len).differ()) |o| return o;
-        for (a.notes, b.notes) |x, y| {
-            if (siteOrder(x.file orelse a.file, x.location, y.file orelse b.file, y.location).differ()) |o| return o;
-            if (std.mem.order(u8, x.message, y.message).differ()) |o| return o;
+        const left = try Key.render(a, &text);
+        const right = try Key.render(b, &text);
+        return left.compare(right, text.written());
+    }
+
+    // Offsets survive growth of the shared message buffer.
+    const Key = struct {
+        diag: Diagnostic,
+        start: usize,
+        end: usize,
+
+        fn render(d: Diagnostic, text: *Io.Writer.Allocating) !Key {
+            const start = text.written().len;
+            d.writeMessage(&text.writer) catch return error.OutOfMemory;
+            // Exclude only the newline added by writeMessage.
+            return .{ .diag = d, .start = start, .end = text.written().len - 1 };
         }
-        return .eq;
+
+        fn before(bytes: []const u8, a: Key, b: Key) bool {
+            return a.compare(b, bytes) == .lt;
+        }
+
+        fn compare(left: Key, right: Key, bytes: []const u8) std.math.Order {
+            if (std.mem.order(u8, bytes[left.start..left.end], bytes[right.start..right.end]).differ()) |o| return o;
+            const a = left.diag;
+            const b = right.diag;
+            if (std.math.order(a.notes.len, b.notes.len).differ()) |o| return o;
+            for (a.notes, b.notes) |x, y| {
+                if (siteOrder(x.file orelse a.file, x.location, y.file orelse b.file, y.location).differ()) |o| return o;
+                if (std.mem.order(u8, x.message, y.message).differ()) |o| return o;
+            }
+            return .eq;
+        }
+    };
+
+    fn earlier(_: void, a: Diagnostic, b: Diagnostic) bool {
+        return siteOrder(a.file, a.location, b.file, b.location) == .lt;
+    }
+
+    /// Stable by order, keeping the compilation log on the last diagnostic.
+    /// Only tied sites need scratch space. On OOM the batch can be partially sorted.
+    pub fn sort(items: []Diagnostic, scratch: Allocator) !void {
+        if (items.len < 2) return;
+        const last = &items[items.len - 1];
+        const log = last.compile_log;
+        last.compile_log = "";
+        defer last.compile_log = log;
+
+        std.mem.sort(Diagnostic, items, {}, earlier);
+        var keys: std.ArrayList(Key) = .empty;
+        defer keys.deinit(scratch);
+        var text: Io.Writer.Allocating = .init(scratch);
+        defer text.deinit();
+        var start: usize = 0;
+        while (start < items.len) {
+            var end = start + 1;
+            while (end < items.len and !earlier({}, items[start], items[end])) end += 1;
+            const group = items[start..end];
+            start = end;
+            if (group.len == 1) continue;
+            keys.clearRetainingCapacity();
+            text.clearRetainingCapacity();
+            try keys.ensureTotalCapacity(scratch, group.len);
+            for (group) |d| keys.appendAssumeCapacity(try Key.render(d, &text));
+            std.mem.sort(Key, keys.items, text.written(), Key.before);
+            for (group, keys.items) |*d, key| d.* = key.diag;
+        }
     }
 
     pub fn write(d: Diagnostic, w: *Io.Writer) !void {
@@ -320,6 +375,65 @@ test "errors at one site compare by message then notes, independent of the log" 
     try testing.expectEqual(.gt, try b.order(c, testing.allocator));
     c.reason = .{ .lowering = "division" };
     try testing.expectEqual(.gt, try a.order(c, testing.allocator));
+}
+
+test "shuffled errors follow hand-ranked sites, messages and notes, preserving ties and the final log" {
+    const loc: Location = .{ .line = 1, .column = 2 };
+    const d: Diagnostic = .at("a", loc, .division_by_zero);
+    const first: Diagnostic.Note = .{ .file = null, .location = loc, .span = d.span, .message = "a" };
+    const second: Diagnostic.Note = .{ .file = "a", .location = loc, .span = d.span, .message = "b" };
+    var ranked = [_]Diagnostic{
+        .at("a", loc, .{ .lowering = "d" }),
+        .at("a", loc, .{ .lowering = "d\x00" }),
+        d,
+        d,
+        d,
+        d,
+        .at("a", .{ .line = 1, .column = 3 }, .{ .syntax = "" }),
+        .at("a", .{ .line = 2, .column = 1 }, .{ .syntax = "" }),
+        .forFile("b", .{ .syntax = "" }),
+    };
+    ranked[3].notes = &.{first};
+    ranked[4].notes = &.{second};
+    ranked[5].notes = &.{ first, first };
+    for (&ranked, 0..) |*item, rank| item.span.main = @intCast(rank);
+    var rng: std.Random.DefaultPrng = .init(0xb52);
+    for (0..32) |_| {
+        var batch = ranked ++ ranked;
+        batch[ranked.len + 2].reason = .{ .lowering = "division by zero here causes illegal behavior" };
+        rng.random().shuffle(Diagnostic, &batch);
+        for (&batch, 0..) |*item, i| item.span.end = @intCast(i + ranked.len);
+        const input = batch;
+        batch[batch.len - 1].compile_log = "log";
+        try Diagnostic.sort(&batch, testing.allocator);
+        var i: usize = 0;
+        for (0..ranked.len) |rank| for (input) |item| {
+            if (item.span.main != rank) continue;
+            var expected = item;
+            if (i == batch.len - 1) expected.compile_log = "log";
+            try testing.expectEqualDeep(expected, batch[i]);
+            i += 1;
+        };
+    }
+}
+
+fn checkSortFailure(scratch: Allocator) !void {
+    const message: [1024]u8 = @splat('a');
+    var items = [_]Diagnostic{ .forFile("b", .division_by_zero), .forFile("a", .division_by_zero), .forFile("a", .{ .syntax = &message }) };
+    items[2].compile_log = "log";
+    Diagnostic.sort(&items, scratch) catch |err| {
+        try testing.expectEqualStrings("log", items[2].compile_log);
+        return err;
+    };
+    try testing.expectEqualStrings("b", items[2].file);
+    try testing.expectEqualStrings("log", items[2].compile_log);
+}
+
+test "sorting needs scratch only at shared sites and propagates allocation failures" {
+    var items = [_]Diagnostic{ .forFile("b", .division_by_zero), .forFile("a", .division_by_zero) };
+    try Diagnostic.sort(&items, testing.failing_allocator);
+    try testing.expectEqualStrings("a", items[0].file);
+    try testing.checkAllAllocationFailures(testing.allocator, checkSortFailure, .{});
 }
 
 test "only type mismatches cite the declared return type" {

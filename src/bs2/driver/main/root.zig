@@ -288,18 +288,7 @@ const Revision = struct {
     fn diagnostics(r: *Revision, session: *const Session) ![]const Diagnostic {
         var list: std.ArrayList(Diagnostic) = .empty;
         while (session.diagnosticAt(list.items.len)) |diag| try list.append(r.arena, try r.resolvePaths(diag));
-        const start = session.frontend_count;
-        if (list.items.len < start + 2) return list.items;
-        const last = &list.items[list.items.len - 1];
-        const log = last.compile_log;
-        last.compile_log = "";
-        for (start + 1..list.items.len) |end| {
-            var i = end;
-            while (i != start and try list.items[i].order(list.items[i - 1], r.arena) == .lt) : (i -= 1) {
-                std.mem.swap(Diagnostic, &list.items[i], &list.items[i - 1]);
-            }
-        }
-        last.compile_log = log;
+        try Diagnostic.sort(list.items[session.frontend_count..], r.arena);
         return list.items;
     }
 
