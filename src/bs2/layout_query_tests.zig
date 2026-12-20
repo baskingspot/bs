@@ -172,7 +172,9 @@ test "fieldParentPtr accounts for nested union factory captures and checks the c
         \\fn Storage(comptime T: type, comptime U: type, comptime skip: comptime_int) type {
         \\    return union {
         \\        wide: Wide, narrow: Narrow,
-        \\        const Wide = extern struct { bytes: [T.width - skip]u8 };
+        \\        const Format = T;
+        \\        const count = Format.width - skip;
+        \\        const Wide = extern struct { bytes: [count]u8 };
         \\        const Narrow = struct { bytes: [U.width]u8 };
         \\    };
         \\}

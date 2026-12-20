@@ -15063,7 +15063,8 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     if (lhs.toIndex()) |ptr| if (p.tag(ptr) == .decl_ref) {
         const alias = p.data(ptr).str_tok.get(p.zir);
         const index = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), alias) orelse return null;
-        if (first != selectors.len) return s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth);
+        if (try s.factoryAliasProjection(file, outer, index, selectors[first..], field, walk, depth)) |value| return value;
+        if (first != selectors.len) return null;
         // An alias of T.Child has one more selector than the use site.
         const decl = p.zir.getDeclaration(index);
         if (try Program.Factory.canAliasType(p, decl)) if (decl.value_body) |body| {
