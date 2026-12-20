@@ -1198,9 +1198,19 @@ const Scan = struct {
         try s.readLocal(p, .{ .load = into });
     }
 
+    // A matching callback may expect a larger enclosing record. Its
+    // trailing fields cannot alias even an indexed store to this receiver.
+    // Zero leaves synthetic allocations unbounded.
+    fn pastReceiver(s: *const Scan, p: Address) bool {
+        if (s.current.op != .call or @backingInt(p.offset) >= 0x10000) return false;
+        const size = s.allocations[p.allocation()].size;
+        return size != 0 and p.offset.residue() >= size;
+    }
+
     // A load collects values. A local copy also needs their positions,
     // before any destination write can change the source allocation.
     fn readLocal(s: *Scan, p: Address, request: union(enum) { load: *Set, copy: u32 }) !void {
+        if (request == .load and s.pastReceiver(p)) return;
         const checked = p.base & loan != 0 or s.allocations[p.allocation()].lent;
         for (s.memory[p.allocation()].items) |*e| {
             if (s.current.variant != null and e.variant != null and s.current.variant != e.variant) continue;
@@ -1431,13 +1441,7 @@ const Scan = struct {
         var from = source;
         if (from.allocator == .handle) from.allocator = .none;
         if (to.base >= local) {
-            // A matching callback may expect a larger enclosing record.
-            // Don't invent a trailing field that another call can reload.
-            // Zero leaves synthetic allocations unbounded.
-            if (s.current.op == .call and @backingInt(to.offset) < 0x10000) {
-                const size = s.allocations[to.allocation()].size;
-                if (size != 0 and to.offset.residue() >= size) return;
-            }
+            if (s.pastReceiver(to)) return;
             if (s.current.refinement == .allocator_handle) from.allocator = .handle;
             const header = if (s.current.refinement == .interior) to.relative else .any;
             if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant, header)) {

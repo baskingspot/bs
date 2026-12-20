@@ -479,6 +479,27 @@ test "a callback can publish through a trailing field only when the receiver has
     }
 }
 
+test "a callback cannot reload an indexed store beyond the receiver" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reader = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 32 } } },
+    }, &.{}, 1);
+    for ([_]u32{ 32, 40 }) |size| {
+        const caller = try analyze(a, &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .alloc = .{ .size = size, .alignment = 8 } } },
+            .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 0, .pointer_check = .offset } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 2, .offset = 0, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+        }, &.{1}, 4);
+        const summaries = try Frame.solve(a, testing.allocator, &.{ .init(caller, &.{&.{1}}), .init(reader, &.{}) });
+        try testing.expectEqual(size == 32, summaries[0].closed());
+    }
+}
+
 test "a nested receiver returns only the selected word of the borrowed record" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
