@@ -50357,6 +50357,23 @@ fn memberPtr(s: *Sema, owner: ir.Ref, offset: u32, key: u8) !ir.Ref {
     return ptr;
 }
 
+fn pointerMemberSlot(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
+    const alignment = record.ty.layout.fieldPointer(record.ty.kind, record.field_alignment, member.offset, 8, member.alignment);
+    try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, alignment, null);
+    const link = member.ty.single;
+    return .{ .address_slot = .{
+        .cursor = .{
+            .slot = try s.memberPtr(record.ptr, member.offset, fieldKey(record.ty, member.name)),
+            .elem = .{ .scalar = link.child },
+            .passing = link.passing,
+            .optional = false,
+            .field_alignment = link.alignment,
+            .local_storage = record.borrow == .none or record.local_projection or record.borrows_local,
+        },
+        .writable = record.writable(base),
+    } };
+}
+
 fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, base: Inst.Ref) !Local {
     if (member.ty == .optional_record) return .{ .optional_record_storage = .{
         .ty = member.ty.optional_record,
@@ -50380,6 +50397,8 @@ fn memberAddress(s: *Sema, record: RecordValue, member: Program.Record.Field, ba
         .writable = record.writable(base),
         .alignment = record.ty.fieldPointer(record.field_alignment, member),
     } };
+    // Element.Address cannot represent an explicit pointee alignment.
+    if (member.ty == .single and member.ty.single.child == .integer and member.ty.single.alignment != null) return s.pointerMemberSlot(record, member, base);
     const ptr = try s.memberPtr(record.ptr, member.offset, fieldKey(record.ty, member.name));
     if (member.ty == .record_pointer) {
         const link = member.ty.record_pointer;
@@ -50527,22 +50546,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             } };
         }
         if (member.ty == .array) return s.recordField(obj.record, member, base, i.toRef());
-        if (!member.fixed and member.ty == .single and member.ty.single.child == .integer) {
-            const alignment = ty.layout.fieldPointer(ty.kind, obj.record.field_alignment, member.offset, 8, member.alignment);
-            try checkAlignment(.{ .scalar = .{ .integer = usize_type } }, alignment, null);
-            const link = member.ty.single;
-            return .{ .address_slot = .{
-                .cursor = .{
-                    .slot = try s.memberPtr(obj.record.ptr, member.offset, fieldKey(ty, name)),
-                    .elem = .{ .scalar = link.child },
-                    .passing = link.passing,
-                    .optional = false,
-                    .field_alignment = link.alignment,
-                    .local_storage = obj.record.borrow == .none or obj.record.local_projection or obj.record.borrows_local,
-                },
-                .writable = obj.record.writable(base),
-            } };
-        }
+        if (!member.fixed and member.ty == .single and member.ty.single.child == .integer) return s.pointerMemberSlot(obj.record, member, base);
         if (!member.fixed and member.ty == .record_pointer and member.ty.record_pointer.local_child != null) return s.memberAddress(obj.record, member, base);
         if (!member.fixed and (member.ty == .record or member.ty == .optional_record or member.ty == .tag or member.ty == .scalar)) return s.memberAddress(obj.record, member, base);
     }

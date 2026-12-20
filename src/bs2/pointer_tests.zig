@@ -31,7 +31,7 @@ test "specialized function takes a pointer to a fixed array of records" {
     , "start", 42);
 }
 
-test "a reflected aligned pointer field is writable even when its pointee is const" {
+test "direct and reflected aligned pointer fields are writable even when the pointee is const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
@@ -41,14 +41,16 @@ test "a reflected aligned pointer field is writable even when its pointee is con
         \\    fresh.* += out.*.*;
         \\    out.* = fresh;
         \\}
-        \\fn update(s: *S, fresh: *align(8) u8) void {
+        \\fn update(s: *S, fresh: *align(8) u8, next: *align(8) u8) void {
         \\    inline for (@typeInfo(S).@"struct".field_names) |name| replace(&@field(s, name), fresh);
+        \\    replace(&s.v, next);
         \\}
         \\export fn start() u32 {
-        \\    const n: u8 align(8) = 39;
+        \\    const n: u8 align(8) = 34;
         \\    var x: u8 align(8) = 3;
+        \\    var y: u8 align(8) = 5;
         \\    var s: S = .{ .v = &n };
-        \\    update(&s, &x);
+        \\    update(&s, &x, &y);
         \\    return s.v.*;
         \\}
     , "start", 42);
