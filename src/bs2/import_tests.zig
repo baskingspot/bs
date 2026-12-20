@@ -2007,24 +2007,28 @@ test "the std test root runs file checks but uses the test runner's startup" {
     try testing.expectEqualStrings("root check", s.diagnostic.?.reason.lowering);
 }
 
-test "runner hooks follow the selected allocator and I/O cells across revisions" {
+test "runner hooks follow the selected allocator, environment and I/O cells across revisions" {
     const plain = "test { try @import(\"std\").testing.expect(true); }";
-    const user =
-        \\test {
+    const alloc_body =
         \\    if (@import("root").value != 42) return error.Bad;
         \\    const a = @import("std").testing.allocator;
         \\    if (a.n != 7) return error.Bad;
         \\    a.n = 0;
-        \\}
     ;
+    const user = "test {" ++ alloc_body ++ "}";
     const leak = "test { const a = @import(\"std\").testing.allocator; a.n = 1; }";
-    const io_user =
-        \\test {
+    const env_body =
+        \\    const t = @import("std").testing;
+        \\    if (t.environ.block.slice.len != 1) return error.Bad;
+        \\    if (t.environ.block.slice[0].?[0] != 'X') return error.Bad;
+    ;
+    const env_user = "test {" ++ env_body ++ "}";
+    const io_body =
         \\    const io = &@import("std").testing.io_instance;
         \\    if (io.initial != 7) return error.Bad;
         \\    io.initial = 0;
-        \\}
     ;
+    const io_user = "test {" ++ io_body ++ "}";
     const sources = std.StaticStringMap([:0]const u8).initComptime(.{
         .{ "compiler:test_runner.zig", "pub const value = @import(\"bs2_test_allocator.zig\").value;" },
         .{ "compiler:bs2_test_allocator.zig", "pub const value: u8 = 42;" },
@@ -2033,13 +2037,22 @@ test "runner hooks follow the selected allocator and I/O cells across revisions"
             \\pub const testing = @import("testing.zig");
             \\pub const heap = @import("heap.zig");
             \\pub const Io = @import("Io.zig");
-            \\pub const process = struct { pub const Init = struct { pub const Minimal = struct {}; }; };
+            \\pub const process = @import("process.zig");
+        },
+        .{
+            "std:process.zig",
+            \\pub const Init = struct { pub const Minimal = struct {}; };
+            \\pub const Environ = @import("Environ.zig");
+        },
+        .{
+            "std:Environ.zig",
+            \\block: Block,
+            \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
         },
         .{
             "std:Io.zig",
             \\const Allocator = @import("testing.zig").SafeAllocator;
-            \\const Block = struct { slice: [:null]const ?[*:0]const u8 };
-            \\const Environ = struct { block: Block };
+            \\const Environ = @import("process.zig").Environ;
             \\const Options = struct { environ: Environ };
             \\pub const Threaded = struct {
             \\    a: *Allocator,
@@ -2053,6 +2066,11 @@ test "runner hooks follow the selected allocator and I/O cells across revisions"
         },
         .{
             "std:testing.zig",
+            \\const builtin = @import("builtin");
+            \\const std = @import("std.zig");
+            \\const Environ = std.process.Environ;
+            \\pub var environ: Environ = if (builtin.is_test) undefined else @compileError("not testing");
+            \\pub fn empty() Environ { return .{ .block = .{ .slice = &.{} } }; }
             \\pub fn expect(ok: bool) !void { if (!ok) return error.Bad; }
             \\pub var io_instance: @import("Io.zig").Threaded = undefined;
             \\pub const allocator: *SafeAllocator = &allocator_instance;
@@ -2071,13 +2089,19 @@ test "runner hooks follow the selected allocator and I/O cells across revisions"
     });
     var s = Session.init(gpa);
     defer s.deinit();
-    const Step = enum { unrelated, reject, add, replay, leaking, io };
-    revisions: for ([_]Step{ .unrelated, .reject, .add, .reject, .replay, .io, .io, .leaking, .unrelated, .add }) |step| {
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("X", "42");
+    const Step = enum { unrelated, reject, add, replay, leaking, io, env_only, env_replay, env_alloc, env_io };
+    revisions: for ([_]Step{ .unrelated, .reject, .add, .reject, .replay, .io, .io, .env_io, .env_alloc, .env_only, .env_replay, .leaking, .unrelated, .add }) |step| {
         _ = try s.requestTests("root.zig", &.{});
         var requested = try s.supply(switch (step) {
             .unrelated => plain,
             .leaking => leak,
             .io => io_user ++ "\n" ++ io_user,
+            .env_io => "test {" ++ env_body ++ io_body ++ "t.environ = t.empty(); }\ntest {" ++ env_body ++ io_body ++ "}",
+            .env_alloc => "test {" ++ env_body ++ alloc_body ++ "}",
+            .env_only, .env_replay => env_user ++ "\n" ++ env_user,
             else => user,
         });
         while (requested) |path| {
@@ -2092,11 +2116,17 @@ test "runner hooks follow the selected allocator and I/O cells across revisions"
         const image = try s.finish();
         defer gpa.free(image);
         const snapshot = &s.committed.?;
-        try testing.expectEqual(step == .io, snapshot.files.by_path.contains("std:Io.zig"));
-        try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains("std:heap.zig"));
+        try testing.expectEqual(step == .io or step == .env_io, snapshot.files.by_path.contains("std:Io.zig"));
+        try testing.expectEqual(step != .unrelated and step != .env_only and step != .env_replay, snapshot.files.by_path.contains("std:heap.zig"));
         try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains(paths.test_allocator));
         if (step == .replay) try testing.expectEqual(snapshot.units.count(), snapshot.reused);
+        // Both readers replay. The hooks return an imported record and may need fresh analysis.
+        if (step == .env_replay) try testing.expect(snapshot.reused >= 2);
         const status: u8 = @intFromBool(step == .leaking);
-        if (helpers.native) try helpers.executeOutput(image, .{ .exited = status }, if (step == .io) &.{ 0, 0 } else &.{status});
+        const output: []const u8 = switch (step) {
+            .io, .env_io, .env_only, .env_replay => &.{ 0, 0 },
+            else => &.{status},
+        };
+        if (helpers.native) try helpers.executeEnv(image, .{ .exited = status }, output, &env);
     }
 }

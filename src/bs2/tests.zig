@@ -45,11 +45,15 @@ pub fn execute(image: []const u8, expected: std.process.Child.Term) !void {
 }
 
 pub fn executeOutput(image: []const u8, expected: std.process.Child.Term, output: ?[]const u8) !void {
+    return executeEnv(image, expected, output, null);
+}
+
+pub fn executeEnv(image: []const u8, expected: std.process.Child.Term, output: ?[]const u8, env: ?*const std.process.Environ.Map) !void {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
-    const result = try std.process.run(gpa, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+    const result = try std.process.run(gpa, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir }, .environ_map = env });
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
     try testing.expectEqual(expected, result.term);

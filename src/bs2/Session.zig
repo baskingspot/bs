@@ -667,17 +667,28 @@ const Snapshot = struct {
                 // Wait for the full data closure, including replayed globals.
                 if (queue.tests.items.len == 0 or s.test_allocator != null) break;
                 const io = s.data.contains(import_path.std_prefix ++ "testing.zig:io_instance");
-                if (!io and !s.data.contains(import_path.std_prefix ++ "testing.zig:allocator_instance")) break;
+                const allocator = io or s.data.contains(import_path.std_prefix ++ "testing.zig:allocator_instance");
+                const env = s.data.contains(import_path.std_prefix ++ "testing.zig:environ");
+                if (!allocator and !env) break;
                 const path = import_path.test_allocator;
                 try s.files.enqueue(a, path);
                 const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
                 try s.files.observe(session.gpa, a, .{ .bytes = @embedFile("test_allocator.zig") }, previous, &session.diagnostic);
                 const file = s.files.by_path.get(path).?;
-                const setup = file.declaration(file.program.decls.getIndex(if (io) "setupIo" else "setup").?);
-                const teardown = file.declaration(file.program.decls.getIndex(if (io) "teardownIo" else "teardown").?);
-                s.test_allocator = .{ .setup = setup.symbol, .teardown = teardown.symbol };
+                const name: []const u8 = if (io)
+                    (if (env) "setupIoEnv" else "setupIo")
+                else if (allocator)
+                    (if (env) "setupAllocatorEnv" else "setup")
+                else
+                    "setupEnv";
+                const setup = file.declaration(file.program.decls.getIndex(name).?);
+                s.test_allocator = .{ .setup = setup.symbol, .teardown = null };
                 try queue.demand(setup, 0);
-                try queue.demand(teardown, 0);
+                if (allocator) {
+                    const teardown = file.declaration(file.program.decls.getIndex(if (io) "teardownIo" else "teardown").?);
+                    s.test_allocator.?.teardown = teardown.symbol;
+                    try queue.demand(teardown, 0);
+                }
                 continue;
             };
             s.files.reads_output_mode = false;
@@ -1389,7 +1400,7 @@ const Snapshot = struct {
         for (queue.symbols.items) |test_symbol| try live.put(scratch, test_symbol, {});
         if (s.test_allocator) |hooks| {
             try live.put(scratch, hooks.setup, {});
-            try live.put(scratch, hooks.teardown, {});
+            if (hooks.teardown) |teardown| try live.put(scratch, teardown, {});
         }
         if (s.output == .object or s.output == .library) {
             try s.followSymbols(scratch, &live);

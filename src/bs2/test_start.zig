@@ -18,7 +18,7 @@ const startup = @embedFile("test_start.bin");
 const frames = protocol.exit ++ protocol.query_test_metadata ++ protocol.run_test ++
     protocol.greeting ++ protocol.started ++ protocol.result;
 
-pub const Hooks = struct { setup: []const u8, teardown: []const u8 };
+pub const Hooks = struct { setup: []const u8, teardown: ?[]const u8 };
 
 fn jump(code: []u8, at: usize, symbol: []const u8) TextReloc {
     @memcpy(code[at..][0..5], "\xe9\x00\x00\x00\x00"); // jmp rel32
@@ -32,7 +32,8 @@ pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []
     const table = startup.len + frames.len + metadata.len;
     if (table + symbols.len * 5 > std.math.maxInt(i32)) return error.ImageTooLarge;
     const code = try arena.alloc(u8, table + symbols.len * 5);
-    const calls = try arena.alloc(TextReloc, symbols.len + @as(usize, if (hooks != null) 2 else 0) + @intFromBool(logs != null));
+    const hook_count: usize = if (hooks) |h| (if (h.teardown != null) 2 else 1) else 0;
+    const calls = try arena.alloc(TextReloc, symbols.len + hook_count + @intFromBool(logs != null));
     @memcpy(code[0..startup.len], startup);
     @memcpy(code[startup.len..][0..frames.len], &frames);
     @memcpy(code[startup.len + frames.len .. table], metadata);
@@ -46,7 +47,7 @@ pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []
     }
     if (hooks) |h| {
         calls[next] = jump(code, startup.len - 10, h.setup);
-        calls[next + 1] = jump(code, startup.len - 5, h.teardown);
+        if (h.teardown) |symbol| calls[next + 1] = jump(code, startup.len - 5, symbol);
     }
     for (symbols, calls[calls.len - symbols.len ..], 0..) |symbol, *call, i| call.* = jump(code, table + 5 * i, symbol);
     return .{ .name = ":tests", .file = file, .line = 1, .code = code, .calls = calls };

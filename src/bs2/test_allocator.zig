@@ -14,6 +14,24 @@ pub fn teardown() usize {
     return testing.allocator_instance.deinit();
 }
 
+fn environ(env: [:null]const ?[*:0]const u8) std.process.Environ {
+    return .{ .block = .{ .slice = env } };
+}
+
+pub fn setupEnv(env: [:null]const ?[*:0]const u8) void {
+    testing.environ = environ(env);
+}
+
+pub fn setupAllocatorEnv(env: [:null]const ?[*:0]const u8) void {
+    setupEnv(env);
+    setup();
+}
+
+pub fn setupIoEnv(env: [:null]const ?[*:0]const u8) void {
+    setupEnv(env);
+    setupIo(env);
+}
+
 pub fn setupIo(env: [:null]const ?[*:0]const u8) void {
     setup();
     // Threaded.Argv0 is empty on Linux.

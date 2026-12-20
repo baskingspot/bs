@@ -2812,7 +2812,13 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
     const result_ref = try p.result(body);
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
     const init = if (block) |i| p.blockBody(i) else body;
-    if (block) |i| try p.checkGlobalBreak(init, i);
+    if (block) |i| {
+        if (@TypeOf(resolver) != @TypeOf(null) and init.len != 0 and p.tag(init[init.len - 1]) == .condbr) {
+            if (try resolver.globalConditional(i) != .undef) return error.UnsupportedExpression;
+            return .{ .operand = .undef, .evaluated = null };
+        }
+        try p.checkGlobalBreak(init, i);
+    }
     const value = try p.result(init);
     var evaluated: ?[]aggregate.InitField = null;
     for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {

@@ -8725,7 +8725,8 @@ const LayoutQuery = struct {
     pub fn staticContainer(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !?Program.Element {
         const p = &q.file.program;
         const i = ref.toIndex() orelse return null;
-        if (p.tag(i) == .field_ptr_load) {
+        const target = if (owner == null and p.tag(i) == .decl_val) p.unalias(ref, null) catch ref else ref;
+        if (target.toIndex() != null and p.tag(target.toIndex().?) == .field_ptr_load) {
             const s = q.sema;
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&p.zir, ref, null, &fields);
@@ -8817,6 +8818,10 @@ const LayoutQuery = struct {
         const fields = try q.sema.evaluation.symbols.alloc(aggregate.InitField, record.fields.len);
         const items = try q.file.program.recordFields(.{ .record = record }, value, fields, null);
         return fields[0..items.len];
+    }
+
+    pub fn globalConditional(q: LayoutQuery, i: Inst.Index) !Inst.Ref {
+        return q.sema.selectedScalar(q.file, i, q.scalar.?.walk, 0, q.scalar.?.baseline);
     }
 
     pub fn globalPredicate(q: LayoutQuery, i: Inst.Index) !bool {
