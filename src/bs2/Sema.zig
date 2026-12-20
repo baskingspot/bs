@@ -11965,6 +11965,11 @@ const LayoutQuery = struct {
 
     fn resolveType(q: LayoutQuery, operand: Inst.Ref, depth: u32) anyerror!Program.TypeValue {
         const p = &q.file.program;
+        // A comptime block's result survives its locals. Re-evaluating its
+        // final instruction would read those locals outside their scope.
+        if (q.scalar == null and q.file == q.sema.file) {
+            if (q.sema.locals.get(operand)) |local| if (local == .type_value) return local.type_value;
+        }
         const ref = try p.typeOperand(operand);
         const i = ref.toIndex() orelse return p.typeValue(ref);
         if (q.scalar) |ctx| {
@@ -27418,6 +27423,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, dis
         },
         .load => {
             const ptr = p.data(i).un_node.operand;
+            if (s.unionCell(ptr)) |cell| return cell.load(s);
             if (s.locals.get(ptr)) |obj| if (obj == .inline_slot) return .{ .runtime_inline = obj.inline_slot };
             if (s.locals.get(ptr)) |obj| if (obj == .record_states) {
                 const items = try s.arena.dupe(RecordState, obj.record_states.items);
@@ -48870,6 +48876,11 @@ const UnionCell = struct {
         else
             (try s.readStruct(p, i)).fields;
         cell.value = (try s.unionLiteral(i, cell.ty, fields, stores, 0)).union_value;
+    }
+
+    fn load(cell: *const UnionCell, s: *Sema) !Local {
+        const value = cell.value orelse return error.Uninitialized;
+        return value.snapshot(s);
     }
 
     fn access(cell: *const UnionCell, s: *Sema, i: Inst.Index, name: []const u8) !Local {
@@ -82361,6 +82372,7 @@ fn checkSliceMember(s: *Sema, i: Inst.Index, obj: Local, name: []const u8) !void
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    if (s.unionCell(i.toRef())) |cell| return cell.load(s);
     if (s.unionCell(field.lhs)) |cell| return cell.access(s, i, p.zir.nullTerminatedString(field.field_name_start));
     try s.checkWrappedMember(i, field.lhs);
     if (s.locals.get(referenceBase(p, field.lhs))) |obj| if (obj == .undef and obj.undef == .pointer)
@@ -85914,7 +85926,13 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const ptr = try s.findLocal(s.pointerBase(source)) orelse return error.UnsupportedExpression;
         if (ptr != .union_pointer) return error.UnsupportedExpression;
         break :blk Local{ .union_value = ptr.union_pointer };
-    } else try s.findLocal(source);
+    } else blk: {
+        // A bound load already captured its variant before any later store.
+        if (!by_ref and (p.tag(operand) == .load or p.tag(operand) == .field_ptr_load) and !s.locals.contains(block.main_operand)) {
+            if (s.unionCell(source)) |cell| break :blk try cell.load(s);
+        }
+        break :blk try s.findLocal(source);
+    };
     if (subject) |local| if (local == .union_value or local == .tagged_field or local == .union_slot) {
         if (block.has_under) try s.invalidSwitchUnderscore(p.data(i).pl_node.src_node.toAbsolute(s.baseline));
         // An allocation without the load is a pointer, not its contents.

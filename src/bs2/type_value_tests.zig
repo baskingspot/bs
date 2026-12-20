@@ -782,6 +782,34 @@ test "comptime payload writes distinguish undefined, inactive and initialized un
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s, head ++ "    pair.x.first = u16; return @sizeOf(pair.x.first); }", "f", 2);
+    try tests.checkSource(&s, head ++
+        \\    const before = pair.x;
+        \\    pair.x = .{ .second = u29 };
+        \\    const A = switch (before) { inline .first, .second => |v| v };
+        \\    const B = switch (pair.x) { inline .first, .second => |v| v };
+        \\    return @bitSizeOf(A) * 2 + @bitSizeOf(B);
+        \\}
+    , "f", 45);
+}
+
+test "inline switch reads the active type from mutable comptime storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: type, b: type };
+        \\    const T = comptime blk: {
+        \\        var u: U = .{ .a = u13 };
+        \\
+    ;
+    const tail =
+        \\        break :blk switch (u) { inline .a, .b => |v| v };
+        \\    };
+        \\    return @bitSizeOf(T);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "_ = &u;\n" ++ tail, "start", 13);
+    try tests.checkSource(&s, head ++ "u = .{ .b = u29 };\n" ++ tail, "start", 29);
 }
 
 test "comptime union diagnostics use the tag at the failing read" {
