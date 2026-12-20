@@ -60501,10 +60501,6 @@ fn restorePadding(s: *Sema, ty: Int, ref: ir.Ref, position: integer_ir.Position)
     return integer_ir.restorePadding(s.emitter(), ty, ref, position);
 }
 
-fn shiftPadding(s: *Sema, ty: Int, ref: ir.Ref, op: ir.Shift) !ir.Ref {
-    return integer_ir.shiftPadding(s.emitter(), ty, ref, op);
-}
-
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
     const index = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
@@ -77639,35 +77635,21 @@ fn saturatingWideShift(s: *Sema, ty: Int, lhs: Local, raw: ir.Ref) !Local {
 }
 
 fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
-    const ty = lhs.ty;
-    if (ty == Program.zero_bit) return .{ .value = lhs };
-    const width = Program.storageWidth(ty);
-    const signed = ty.signedness() == .signed;
-    const padded = ty.bits() != @backingInt(width);
-    const op: ir.Shift = switch (tag) {
+    const op: integer_ir.Shift = switch (tag) {
         .shl => .left,
-        .shr => if (signed) .right_signed else .right,
-        .shl_exact => if (signed) .left_exact_signed else .left_exact,
-        .shr_exact => if (signed) .right_exact_signed else .right_exact,
-        .shl_sat => if (signed) .left_sat_signed else .left_sat,
+        .shr => .right,
+        .shl_exact => .left_exact,
+        .shr_exact => .right_exact,
+        .shl_sat => .left_sat,
         else => unreachable,
     };
-    const right = s.values.items[count].kind;
-    // Align left shifts with the carrier's sign bit for exactness and
-    // saturation. Arithmetic right shifts already see sign extension.
-    const scale = padded and (tag == .shl_exact or tag == .shl_sat or (signed and tag == .shl));
-    const operand = if (scale) try s.shiftPadding(ty, lhs.ref, .left) else lhs.ref;
-    const left = s.values.items[operand].kind;
-    const shifted = if (left == .constant and right == .constant) folded: {
-        const n = op.eval(width, left.constant, right.constant) catch |err| {
-            if (tag == .shr_exact and err == error.Overflow) return s.inexactRightShift();
-            s.reason = integerOverflow(ty, if (tag == .shl_exact) @as(Literal, decode(ty, s.values.items[lhs.ref].kind.constant)) << @intCast(right.constant) else null);
-            return err;
-        };
-        break :folded try s.add(.{ .width = width, .kind = .{ .constant = n } });
-    } else try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = operand, .count = count } } });
-    if (scale) return .typed(ty, try s.shiftPadding(ty, shifted, if (signed) .right_signed else .right));
-    return Operand.typed(ty, if (padded and tag == .shl) try s.restorePadding(ty, shifted, .low) else shifted);
+    return integer_ir.shift(s.emitter(), op, lhs, count) catch |err| {
+        if (err != error.Overflow and err != error.InvalidShiftCount) return err;
+        if (tag == .shr_exact and err == error.Overflow) return s.inexactRightShift();
+        const n: Literal = decode(lhs.ty, s.values.items[lhs.ref].kind.constant);
+        s.reason = integerOverflow(lhs.ty, if (tag == .shl_exact) n << @intCast(s.values.items[count].kind.constant) else null);
+        return err;
+    };
 }
 
 fn arithmetic(s: *Sema, source: ?OverflowSite.Source, tag: Inst.Tag, lhs: Operand, rhs: Operand) !Operand {

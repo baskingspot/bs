@@ -51,7 +51,7 @@ pub fn restorePadding(e: ir.Emitter, ty: Int, ref: ir.Ref, position: Position) !
     return shiftPadding(e, ty, high, right);
 }
 
-pub fn shiftPadding(e: ir.Emitter, ty: Int, ref: ir.Ref, op: ir.Shift) !ir.Ref {
+fn shiftPadding(e: ir.Emitter, ty: Int, ref: ir.Ref, op: ir.Shift) !ir.Ref {
     const width = ir.Width.forBits(ty.bits()).?;
     const padding = @backingInt(width) - ty.bits();
     const input = e.values.items[ref].kind;
@@ -178,6 +178,36 @@ pub fn binary(e: ir.Emitter, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref
     return if (scale) restorePadding(e, ty, result, .high) else result;
 }
 
+pub const Shift = enum { left, right, left_exact, right_exact, left_sat };
+
+/// The caller checks the count against the logical width unless saturating.
+pub fn shift(e: ir.Emitter, operation: Shift, lhs: Typed, count: ir.Ref) !Operand {
+    const ty = lhs.ty;
+    if (ty.bits() == 0) return .{ .value = lhs };
+    const width = ir.Width.forBits(ty.bits()).?;
+    const signed = ty.signedness() == .signed;
+    const op: ir.Shift = switch (operation) {
+        .left => .left,
+        .right => if (signed) .right_signed else .right,
+        .left_exact => if (signed) .left_exact_signed else .left_exact,
+        .right_exact => if (signed) .right_exact_signed else .right_exact,
+        .left_sat => if (signed) .left_sat_signed else .left_sat,
+    };
+    // Align left shifts with the carrier's sign bit for exactness and
+    // saturation. Arithmetic right shifts already see sign extension.
+    const padded = ty.bits() != @backingInt(width);
+    const scale = padded and (operation == .left_exact or operation == .left_sat or (signed and operation == .left));
+    const operand = if (scale) try shiftPadding(e, ty, lhs.ref, .left) else lhs.ref;
+    const left = e.values.items[operand].kind;
+    const right = e.values.items[count].kind;
+    const shifted = if (left == .constant and right == .constant)
+        try e.add(.{ .width = width, .kind = .{ .constant = try op.eval(width, left.constant, right.constant) } })
+    else
+        try e.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = operand, .count = count } } });
+    if (scale) return .typed(ty, try restorePadding(e, ty, shifted, .high));
+    return .typed(ty, if (operation == .left) try restorePadding(e, ty, shifted, .low) else shifted);
+}
+
 const Range = struct {
     first: i128,
     last: i128,
@@ -256,6 +286,63 @@ test "folded and runtime arithmetic use the logical range for overflow, wrapping
                         try testing.expectEqual(@intFromBool(overflow), list.items[carry].kind.constant);
                     }
                 };
+            }
+        }
+    };
+}
+
+test "folded and runtime shifts agree with multiplication and floor division" {
+    var buf: [7]ir.Value = undefined;
+    var slots: [buf.len]u64 = undefined;
+    var values: std.ArrayList(ir.Value) = .initBuffer(&buf);
+    const e: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &values, .line = null };
+    var folded: [5]ir.Value = undefined;
+    var list: std.ArrayList(ir.Value) = .initBuffer(&folded);
+    const fold: ir.Emitter = .{ .arena = testing.failing_allocator, .values = &list, .line = null };
+    for ([_]std.lang.Signedness{ .unsigned, .signed }) |sign| for (1..65) |bits| {
+        const ty = try Int.init(sign, @intCast(bits));
+        const range: Range = .init(ty);
+        const width = ir.Width.forBits(ty.bits()).?;
+        for (std.enums.values(Shift)) |op| {
+            values.clearRetainingCapacity();
+            const lhs = try e.add(.{ .width = width, .kind = .{ .parameter = 0 } });
+            const rhs = try e.add(.{ .width = .byte, .kind = .{ .parameter = 1 } });
+            const result = try shift(e, op, .{ .ty = ty, .ref = lhs }, rhs);
+            const f: ir.Function = .{
+                .values = values.items,
+                .arguments = &.{},
+                .blocks = &.{.{ .end = @intCast(values.items.len), .exit = .{ .ret = result.value.ref } }},
+                .result = width,
+            };
+            const replay = try f.prepareReplay();
+            for ([_]usize{ 0, 1, bits / 2, bits - 1, bits }) |count| {
+                if (count >= bits and op != .left_sat) continue;
+                const factor = @as(i130, 1) << @intCast(count);
+                for ([_]i128{ range.first, range.first + 1, -1, 0, 1, range.last - 1, range.last }) |n| {
+                    if (n < range.first or n > range.last) continue;
+                    errdefer std.debug.print("{s} {s}{d} n={d} count={d}\n", .{ @tagName(op), @tagName(sign), bits, n, count });
+                    const actual = replay.execute(&.{ @intCast(n & range.mask), count }, &.{}, &slots, 1);
+                    list.clearRetainingCapacity();
+                    const l = try fold.add(try constant(n, ty));
+                    const r = try fold.add(.{ .width = .byte, .kind = .{ .constant = count } });
+                    const stored = shift(fold, op, .{ .ty = ty, .ref = l }, r);
+                    const product = n * factor;
+                    const expected: ?i130 = switch (op) {
+                        .left => range.first + @mod(product - range.first, range.last - range.first + 1),
+                        .left_exact => if (product < range.first or product > range.last) null else product,
+                        .left_sat => std.math.clamp(product, range.first, range.last),
+                        .right => @divFloor(n, factor),
+                        .right_exact => if (@rem(n, factor) != 0) null else @divExact(n, factor),
+                    };
+                    if (expected) |value| {
+                        const word: u64 = @intCast(value & range.mask);
+                        try testing.expectEqual(word, try actual);
+                        try testing.expectEqual(word, list.items[(try stored).value.ref].kind.constant);
+                    } else {
+                        try testing.expectError(error.Overflow, actual);
+                        try testing.expectError(error.Overflow, stored);
+                    }
+                }
             }
         }
     };
