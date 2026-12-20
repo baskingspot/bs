@@ -1060,7 +1060,7 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
     var decl = try union_decl.read(&p.zir, inst);
     const count = p.zir.getUnionDecl(inst).field_names.len;
     const external = @TypeOf(resolver) == @TypeOf(null) and decl.tag == .@"extern";
-    if ((!external and (decl.tag != .inferred or count < 2)) or count > 256) return error.UnsupportedSignature;
+    if ((!external and (decl.tag != .inferred or count == 0)) or count > 256) return error.UnsupportedSignature;
     const variants = try arena.alloc(Record.Tagged.Variant, count);
     var has_pointer = false;
     for (variants, 0..) |*variant, i| {
@@ -1094,7 +1094,8 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
             variant.resolved = resolved;
         }
     }
-    const tagged = try p.unionVariants(arena, name, inst, variants, if (external) null else byte_tag);
+    const tagged = try p.unionVariants(arena, name, inst, variants, if (external or count == 1) null else byte_tag);
+    tagged.implicit_tag = !external and count == 1;
     tagged.has_pointer = has_pointer;
     tagged.has_slice = tagged.has_slice or has_pointer;
     if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.specialization) |scope| {
@@ -2065,6 +2066,7 @@ pub const Record = struct {
         // A storage-only record may carry an address without being a pointer variant.
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
+        implicit_tag: bool = false, // A single inferred tag has type u0.
         layout: Layout,
 
         pub fn mayBorrowPointer(t: *const Tagged) bool {
@@ -2072,7 +2074,7 @@ pub const Record = struct {
         }
 
         pub fn declaredBy(t: *const Tagged, file: []const u8, inst: Inst.Index) bool {
-            return !t.bare and t.tag_offset != null and t.inst == inst and std.mem.eql(u8, t.file, file);
+            return !t.bare and (t.tag_offset != null or t.implicit_tag) and t.inst == inst and std.mem.eql(u8, t.file, file);
         }
 
         pub fn sameType(t: *const Tagged, other: *const Tagged) bool {
@@ -2193,6 +2195,7 @@ pub const Record = struct {
             error_offset: u32,
             integer: ?Int = null,
             record: ?*const Record = null,
+            void_payload: bool = false,
 
             pub fn payloadOffset(eu: @FieldType(FieldType, "error_union")) u32 {
                 return if (eu.error_offset == 0) ErrorSet.layout.size else 0;
@@ -2260,6 +2263,7 @@ pub const Record = struct {
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
                 if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
+                if (a.tagged.implicit_tag != b.tagged.implicit_tag) return false;
                 if (a.tagged.read_only_bytes != b.tagged.read_only_bytes) return false;
                 if (a.tagged.relocatable != b.tagged.relocatable) return false;
                 if (a.tagged.has_slice != b.tagged.has_slice or a.tagged.has_pointer != b.tagged.has_pointer or a.tagged.has_record_pointer != b.tagged.has_record_pointer) return false;
@@ -2287,6 +2291,7 @@ pub const Record = struct {
                 if (b != .error_union) return false;
                 const x = a.error_union;
                 const y = b.error_union;
+                if (x.void_payload != y.void_payload) return false;
                 if ((x.record == null) != (y.record == null)) return false;
                 if (x.record) |r| if (!r.same(y.record.?)) return false;
                 return x.integer == y.integer and x.error_offset == y.error_offset and std.meta.eql(x.layout, y.layout) and sameCodes(x.codes, y.codes);

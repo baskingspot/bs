@@ -5605,6 +5605,35 @@ test "a captured local union with error payloads returns through an optional met
     , "start", 42);
 }
 
+test "a fallible queue read preserves a single variant without a tag byte" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Closed = error{Closed};
+        \\const Cancelable = error{Canceled};
+        \\fn Queue(Elem: type) type {
+        \\    return struct {
+        \\        fn getOne(closed: bool) (Closed || Cancelable)!Elem {
+        \\            var buf: [1]Elem = undefined;
+        \\            if (closed) return error.Closed;
+        \\            buf[0] = .{ .sleeper = {} };
+        \\            return buf[0];
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const U = union(enum) { sleeper: error{Canceled}!void };
+        \\    const item = Queue(U).getOne(false) catch return 1;
+        \\    if (item != .sleeper) return 9;
+        \\    _ = Queue(U).getOne(true) catch |err| switch (err) {
+        \\        error.Closed => return @sizeOf(@TypeOf(item)),
+        \\        error.Canceled => return 3,
+        \\    };
+        \\    return 4;
+        \\}
+    , "start", 2);
+}
+
 test "a queue method returns a captured local tagged union or a named error" {
     var session = Session.init(gpa);
     defer session.deinit();

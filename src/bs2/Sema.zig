@@ -21553,7 +21553,7 @@ pub const NamedParams = struct {
             return v.sema.unionPayloadType(v.file, owner, ref);
         }
 
-        pub fn errorPayload(v: Variants, variant: *Program.Record.Tagged.Variant) anyerror!void {
+        pub fn errorPayload(v: Variants, variant: *Program.Record.Tagged.Variant) !void {
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const scope = if (v.enclosing) |e| e.container() else null;
             variant.layout_only = try PointerLayout.resultPayload(v.sema, v.file, scope, variant, &reached);
@@ -36638,7 +36638,7 @@ fn checkedElement(s: *Sema, access: Inst.Ref, target: Inst.Bin, depth: u32, purp
     }
     if (seq.elem == .enumeration) return .{ .enumeration = try s.enumElement(seq, target.lhs, index) };
     if (seq.elem == .packed_record) return .{ .packed_ptr = try s.packedElement(seq, target.lhs, index) };
-    if (seq.elem == .union_storage and use == .store) {
+    if (seq.elem == .union_storage and (use == .store or use == .init_record)) {
         if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
         return .{ .field = .{ .ptr = try s.elementPtr(seq, index), .elem = seq.elem, .writable = true, .local = seq.local_storage } };
     }
@@ -45275,6 +45275,7 @@ fn storeVariantTag(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Re
 fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, item: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, layout: ?u32) !bool {
     const p = &s.file.program;
     const index = try tagged.index(item.name);
+    if (tagged.implicit_tag) try s.clearVariant(ptr, offset, tagged.layout);
     if (tagged.tag_offset != null) try s.storeVariantTag(ptr, offset, tagged, try s.coerce(.{ .literal = index }, byte));
     const base = offset + tagged.payloadOffset();
     if (layout != null and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
@@ -45433,6 +45434,8 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
             const value = try s.infer(item.operand, depth + 1, null);
             if (value == .error_literal or value == .captured_error or value == .error_identity) {
                 try dest.storeStatus(s, try s.failureCode(value, dest.errors(), .implicit));
+            } else if (eu.void_payload) {
+                if (value != .void_value) return error.TypeMismatch;
             } else {
                 try dest.storeValue(s, try s.integerOperand(item.operand, value));
             }
@@ -53279,7 +53282,7 @@ const PointerLayout = struct {
         return builder.finish(s.arena);
     }
 
-    fn resultPayload(s: *Sema, file: *const Files.File, scope: ?names.Container, variant: *Program.Record.Tagged.Variant, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn resultPayload(s: *Sema, file: *const Files.File, scope: ?names.Container, variant: *Program.Record.Tagged.Variant, reached: *std.ArrayList(Files.Namespace)) anyerror!?Layout {
         const p = &file.program;
         const i = variant.ty.toIndex() orelse return null;
         if (p.tag(i) == .error_union_type) {
@@ -53309,6 +53312,7 @@ const PointerLayout = struct {
                 .error_offset = result.storage.error_offset,
                 .integer = int,
                 .record = record,
+                .void_payload = result.child == .void_type,
             } };
             variant.resolved = ty;
             return null;
@@ -54051,7 +54055,7 @@ const PointerLayout = struct {
             break :blk e;
         } else if (decl.tag == .inferred) null else return error.UnsupportedSignature;
         const arena = s.evaluation.symbols;
-        const variants = if (field != null and count >= 2 and count <= 256) try arena.alloc(Program.Record.Tagged.Variant, count) else null;
+        const variants = if (field != null and count != 0 and count <= 256) try arena.alloc(Program.Record.Tagged.Variant, count) else null;
         var borrows = false;
         var borrowed_record = false;
         var record_pointer = false;
@@ -54105,6 +54109,13 @@ const PointerLayout = struct {
                 payload.add(.{ .size = 0, .alignment = 1 }, null);
                 continue;
             }
+            if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+                var item: Program.Record.Tagged.Variant = .{ .name = variant.name, .ty = ref };
+                item.layout_only = try resultPayload(s, file, walk.container, &item, reached);
+                payload.add(item.layout_only orelse item.resolved.?.error_union.layout, null);
+                if (variants) |items| items[seen.count() - 1] = item;
+                continue;
+            };
             if (namespace.containerIndex(&p.zir, ref)) |inst| {
                 record = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
             } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) {
@@ -54284,6 +54295,7 @@ const PointerLayout = struct {
                 .relocatable = borrows and only_const_views,
                 .has_record_pointer = record_pointer,
                 .tag_offset = shape.tag_offset,
+                .implicit_tag = count == 1,
                 .layout = shape.layout,
             };
             field.?.* = .{ .tagged = tagged };
@@ -56323,6 +56335,11 @@ fn writableAggregate(s: *Sema, ref: Inst.Ref, use: ElementUse) !?Local {
     if (s.elementTarget(ref)) |target| {
         const addr = try s.checkedElement(ref, target, 0, use);
         if (addr == .packed_ptr) return .{ .packed_ptr = addr.packed_ptr };
+        if (use == .init_record and addr == .field and addr.field.elem == .union_storage) return .{ .tagged_field = .{
+            .ptr = addr.field.ptr,
+            .ty = addr.field.elem.union_storage.tagged orelse return error.TypeMismatch,
+            .borrows_local = addr.field.local,
+        } };
         if (use == .init_record and addr == .incomplete_store) return .{ .tagged_field = .{
             .ptr = addr.incomplete_store.ptr,
             .ty = addr.incomplete_store.tagged orelse return error.TypeMismatch,
@@ -68719,8 +68736,9 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
                 return .{ .known = (tag.index == index) == (op == .eq) };
             }
             const field = value.tagged_field;
-            const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
             const index = try field.ty.index(other.enum_literal);
+            if (field.ty.implicit_tag) return .{ .known = op == .eq };
+            const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
             if (frozenTag(value)) |active| return .{ .known = (active == index) == (op == .eq) };
             const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
             return s.compare(op, tag, try s.coerce(.{ .literal = index }, byte), byte);
