@@ -37029,14 +37029,15 @@ fn argumentMethodScope(s: *Sema, file: *const Files.File, ty: Program.Argument.R
 // belongs to the defining file, even when a union capture crosses an import.
 fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
     if (record.fileOwned()) return .{ .file_record = try s.observeRecord(record) };
-    // An anonymous anytype argument has no path from the file namespace.
+    // A caller-local anytype argument has no path from the file namespace.
     // A local wrapper keeps its original specialization in the captures.
     const file = s.files.by_path.get(record.file) orelse return error.UnknownNamespace;
     if (file != s.file) if (s.caller.enclosing) |outer| if (outer.factory) |factory| {
         for (factory.args) |arg| {
             if (arg != .inferred_record or arg.inferred_record.ty.record != record) continue;
             const decl = file.program.zir.getStructDecl(record.inst);
-            if (decl.name_strategy != .anon or decl.captures.len != 0) break;
+            if (decl.captures.len != 0) break;
+            if (decl.name_strategy != .anon and !std.mem.startsWith(u8, arg.inferred_record.ty.symbol, ":local:")) break;
             return s.argumentMethodScope(file, arg.inferred_record.ty);
         }
     };

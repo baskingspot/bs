@@ -8317,9 +8317,18 @@ test "a local method iterates reflected field types from its enclosing factory" 
     , "start", 33);
 }
 
-test "a local wrapper calls an anonymous context method from another file" {
+test "a local wrapper calls anonymous and named local context methods from another file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn apply(ctx: anytype) u8 {
+        \\    const wrap: struct {
+        \\        sub: @TypeOf(ctx),
+        \\        fn read(self: @This()) u8 { return self.sub.score(); }
+        \\    } = .{ .sub = ctx };
+        \\    return wrap.read();
+        \\}
+    };
     try tests.checkFiles(&s, &.{
         .{ .path = "root.zig", .bytes =
         \\export fn start() u8 {
@@ -8329,16 +8338,19 @@ test "a local wrapper calls an anonymous context method from another file" {
         \\    }{ .x = 36 });
         \\}
         },
-        .{ .path = "lib.zig", .bytes =
-        \\pub fn apply(ctx: anytype) u8 {
-        \\    const wrap: struct {
-        \\        sub: @TypeOf(ctx),
-        \\        fn read(self: @This()) u8 { return self.sub.score(); }
-        \\    } = .{ .sub = ctx };
-        \\    return wrap.read();
-        \\}
-        },
+        lib,
     }, "start", 43);
+    const head =
+        \\export fn start() u8 {
+        \\    const C = struct {
+        \\        x: u8,
+        \\        pub fn score(self: @This())
+    ;
+    const tail = " }; return @import(\"lib.zig\").apply(C{ .x = 36 }); }";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ " u8 { return self.x + 3; }" ++ tail }, lib }, "start", 39);
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ " u8 { return self.x - 3; }" ++ tail }, lib }, "start", 33);
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = head ++ " bool { return self.x == 3; }" ++ tail }, lib }, "start"));
+    try testing.expectEqual(8, s.diagnostic.?.reason.found_bool.bits);
 }
 
 test "generic methods keep captured record parameters including empty contexts" {
