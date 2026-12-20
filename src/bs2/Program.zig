@@ -9159,6 +9159,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
             if (!c_abi and @TypeOf(resolver) != @TypeOf(null)) if (try resolver.parentSelf(i.toRef())) |r| return .{ .record = r };
             const arg = try c.factory.capture(p, slot);
+            if (!c_abi and @TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, false);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi and arg == .type_arg) if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };

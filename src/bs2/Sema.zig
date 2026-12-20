@@ -13766,7 +13766,13 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
         }
         return .{ .record_type = ty };
     }
-    if (e.factory) |f| if (try f.memberType(p, index)) |ty| return .{ .type_value = ty };
+    if (e.factory) |f| {
+        if (try Program.Factory.memberInitializer(p, index)) |initial| if (Program.generic.captureSlot(p.zir, initial)) |slot| {
+            const arg = try f.capture(p, slot);
+            if (arg == .inline_enum) return .{ .enum_type = arg.inline_enum };
+        };
+        if (try f.memberType(p, index)) |ty| return .{ .type_value = ty };
+    }
     return null;
 }
 
@@ -66537,6 +66543,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         return err;
     };
+    if (pending.kind == .type_value and expanded == .layout_factory) {
+        const factory = try s.arena.create(Program.Factory);
+        factory.* = expanded.layout_factory.*;
+        factory.scope = .checked;
+        const file = pending.decl.file;
+        const scope = (try s.borrowedMethod(file, factory, i)).factory;
+        try s.checkNamespace(file, scope.*);
+        expanded = .{ .factory = scope };
+    }
     const dispatch: Dispatch = if (expanded == .emitted) expanded.emitted.dispatch else .none;
     if (dispatch == .checked) s.dispatch = dispatch;
     var checked_storage = false;
@@ -70196,7 +70211,11 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
     if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
     const last = (returned orelse return error.UnsupportedBody).toIndex().?;
     var operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
-    if (kind == .layout_factory) {
+    // An enum specialization can borrow the selected struct until the caller
+    // checks its namespace. Extern wrappers still need their nominal carrier.
+    const borrowed = kind == .type_value and decl.enclosing == null and input_count == 0 and borrowsEnum(decl.instance) and
+        (if (namespace.structIndex(&p.zir, operand)) |owner| p.zir.getStructDecl(owner).layout == .auto else false);
+    if (kind == .layout_factory or borrowed) {
         // Layout-only calls borrow enum arguments. Freeze the selected
         // return's locals without creating a persistent method namespace.
         const owner = namespace.structIndex(&p.zir, operand) orelse {
@@ -70209,6 +70228,9 @@ fn expandFolded(s: *Sema, child: *Sema, info: frontend.Zir.FnInfo, sig: *const P
             try child.finishFold(s, body_start);
             if (value == .layout_factory) return value;
             return .{ .layout_factory = value.factory.factory orelse return error.UnsupportedSignature };
+        };
+        if (borrowed) for (decl.instance) |arg| {
+            if (arg != .inline_enum) try checkFactoryArgs(&.{arg});
         };
         const index = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)).?;
         const factory = try s.arena.create(Program.Factory);

@@ -9,6 +9,48 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an index method returns its captured enum with a signed offset" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime E: type) type {
+        \\    return struct {
+        \\        pub fn key(i: usize) E {
+        \\            const n = @as(isize, @bitCast(i)) - 3;
+        \\            return @as(E, @fromBackingInt(@intCast(@as(@typeInfo(E).@"enum".tag_type, @intCast(n)))));
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = enum(i4) { b = -2, a = -3 };
+        \\    const I = Index(E);
+        \\    return if (I.key(1) == E.b and I.key(0) == E.a) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "enum index factory selects an empty namespace before accessing tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime E: type) type {
+        \\    const len = @typeInfo(E).@"enum".field_names.len;
+        \\    @setEvalBranchQuota(10 + len);
+        \\    if (@typeInfo(E).@"enum".mode == .nonexhaustive) return struct { pub const Key = E; pub const count = 13; };
+        \\    if (len == 0) return struct { pub const Key = E; pub const count = 29; };
+        \\    @compileError("unexpected enum");
+        \\}
+        \\export fn start() usize {
+        \\    const A = enum {};
+        \\    const B = enum(u4) { a, _ };
+        \\    const Empty = Index(A);
+        \\    const Open = Index(B);
+        \\    if (Empty.Key != A or Open.Key != B) return 1;
+        \\    return Empty.count + Open.count;
+        \\}
+    , "start", 42);
+}
+
 test "mutable locals use the imported switch-selected enum" {
     var s = Session.init(gpa);
     defer s.deinit();
