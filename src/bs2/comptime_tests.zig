@@ -188,6 +188,49 @@ test "comptime return diagnostics follow the reached call and runtime argument" 
     try tests.checkSource(&s, ok, "start", 7);
 }
 
+test "runtime peers need a concrete type only when both arms reach the join" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn choose(b: bool) u8 {
+        \\    const n = if (b) 17 else
+    ;
+    const tail = "; return n; }\nexport fn start() u8 { return choose(true); }";
+    try tests.checkSource(&s, head ++ " unreachable" ++ tail, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " 42" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("value with comptime-only type 'comptime_int' depends on runtime control flow", d.reason.lowering);
+    try testing.expectEqual(2, d.location.line);
+    try testing.expectEqual(15, d.location.column);
+    try testing.expectEqual(1, d.notes.len);
+    try testing.expectEqualStrings("runtime control flow here", d.notes[0].message);
+    try testing.expectEqual(19, d.notes[0].location.column);
+    try tests.checkSource(&s, head ++ " @as(u8, 42)" ++ tail, "start", 17);
+}
+
+test "runtime peers in a type argument distinguish evaluation from resolution" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn take(comptime T: type, _: T) void {}
+        \\fn yes() bool { return true; }
+        \\export fn start() u8 { take(type, if (
+    ;
+    const tail = ") u8 else u32); return 7; }";
+    try tests.checkSource(&s, head ++ "true" ++ tail, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "yes()" ++ tail, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("value with comptime-only type 'type' depends on runtime control flow", d.reason.lowering);
+    try testing.expectEqual(2, d.notes.len);
+    try testing.expectEqualStrings("runtime control flow here", d.notes[0].message);
+    try testing.expectEqualStrings("types are not available at runtime", d.notes[1].message);
+    try tests.checkSource(&s,
+        \\fn take(comptime T: type, comptime _: T) void {}
+        \\fn yes() bool { return true; }
+        \\export fn start() u8 { take(type, if (yes()) u8 else u32); return 7; }
+    , "start", 7);
+}
+
 test "anytype keeps a known comptime record and blames the runtime field by name" {
     var s = Session.init(gpa);
     defer s.deinit();

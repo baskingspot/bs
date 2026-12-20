@@ -55552,7 +55552,7 @@ fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Progra
     }
     const last = cond.action;
     const edge = try s.conditionBranch(inst, cond.condition, 0);
-    if (edge == .runtime and s.folded_return != null) return error.RuntimeArgument;
+    if (edge == .runtime and s.folded_return != null) return if (p.tag(last) == .ret_node) error.RuntimeReturn else error.RuntimeArgument;
     if (edge == .known and !edge.known) return false;
     if (p.tag(last) == .store_node) {
         try s.assign(p.storeOperands(last), if (edge == .runtime) .{ .split = edge.runtime } else null);
@@ -56288,6 +56288,7 @@ const ForInputs = struct {
             };
             const base = s.recordSource(elem.iterable);
             const iterable = s.loopInput(base, input, f.unroll) catch |err| {
+                if (err == error.ExpectedName and f.unroll and runtimeSlice(p, base)) return s.inlineCondition(node);
                 if (err == error.UnsupportedExpression and s.diagnostic == null) return notIndexable(s, node, elem.iterable, null);
                 return err;
             };
@@ -56858,7 +56859,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         limit = try captures.prepare(s, inputs, syntax.?);
         if (captures.unroll) {
             if (field != null) return error.UnsupportedBody;
-            const count = s.knownInt(.typed(usize_type, limit.?)) orelse return error.UnsupportedCondition;
+            const count = s.knownInt(.typed(usize_type, limit.?)) orelse {
+                if (p.tag(block) == .block_inline) return s.inlineCondition(syntax.?.ast.inputs[0]);
+                return error.UnsupportedCondition;
+            };
             if (count != 0) try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
             return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures, .handler = handler }, value);
         }
@@ -56938,6 +56942,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
+    const outer_condition = s.runtime_condition;
+    defer s.runtime_condition = outer_condition;
+    if (syntax) |loop| {
+        s.runtime_condition = loop.ast.inputs[0];
+    } else if (p.tree.fullWhile(stmt)) |loop| s.runtime_condition = loop.ast.cond_expr;
     const outer_loop = s.in_loop;
     s.in_loop = true;
     defer s.in_loop = outer_loop;
@@ -57831,9 +57840,7 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
             if (offset == r.count) break;
             try r.captures.bind(s, .{ .literal = offset });
         } else {
-            const edge = try s.conditionBranch(updates.block, updates.condition_ref, 0);
-            if (edge != .known) return error.UnsupportedCondition;
-            if (!edge.known) break;
+            if (!try s.unrollCondition(updates)) break;
         }
         var scope: BreakScope = .{ .target = updates.block, .continue_block = updates.continue_block, .ends_break = updates.ends_break };
         {
@@ -58969,6 +58976,66 @@ fn inlineControl(s: *Sema, body: []const Inst.Index) ?Ast.Node.Index {
     return null;
 }
 
+// A mutable slice's length is runtime even when its initializer cannot
+// yet be lowered as global data. A mutable array has a static length.
+fn runtimeSlice(p: *const Program, ref: Inst.Ref) bool {
+    const decl = p.decls.get(p.declName(ref) catch return false) orelse return false;
+    if (decl.kind != .@"var") return false;
+    const ty = p.result(decl.type_body orelse return false) catch return false;
+    const ptr = (pointer.decode(&p.zir, ty) catch return false) orelse return false;
+    return ptr.passing.isSlice();
+}
+
+fn runtimeLengthTest(p: *const Program, ref: Inst.Ref) bool {
+    const i = ref.toIndex() orelse return false;
+    switch (p.tag(i)) {
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        else => return false,
+    }
+    const bin = p.storeOperands(i);
+    for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |operand| {
+        const idx = operand.toIndex() orelse continue;
+        if (p.tag(idx) != .field_ptr_load) continue;
+        const field = p.zir.extraData(Inst.Field, p.data(idx).pl_node.payload_index).data;
+        if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len") and runtimeSlice(p, field.lhs)) return true;
+    }
+    return false;
+}
+
+fn unrollCondition(s: *Sema, updates: Program.LoopUpdates) anyerror!bool {
+    const p = &s.file.program;
+    if (s.conditionBranch(updates.block, updates.condition_ref, 0)) |edge| {
+        if (edge == .known) return edge.known;
+    } else |err| {
+        if (err != error.ExpectedName or !runtimeLengthTest(p, updates.condition_ref)) return err;
+    }
+    if (p.tag(updates.block) != .block_inline) return error.UnsupportedCondition;
+    const node = p.data(updates.block).pl_node.src_node.toAbsolute(s.baseline);
+    return s.inlineCondition(p.tree.fullWhile(node).?.ast.cond_expr);
+}
+
+// Zig points at the start of a for range, not the `..` operator.
+fn conditionSpan(tree: Ast, node: Ast.Node.Index) Ast.Span {
+    return if (tree.nodeTag(node) == .for_range) tree.tokenToSpan(tree.firstToken(node)) else tree.nodeToSpan(node);
+}
+
+fn inlineCondition(s: *Sema, node: Ast.Node.Index) anyerror {
+    const span = conditionSpan(s.file.program.tree, node);
+    s.report(s.file, span, .{ .lowering = "unable to resolve comptime value" });
+    try s.addNote(&s.diagnostic.?, s.file, span, "inline loop condition must be comptime-known");
+    return error.UnsupportedCondition;
+}
+
+fn runtimePeer(s: *Sema, node: Ast.Node.Index, file: *const Files.File, condition: Ast.Node.Index, ty: []const u8) anyerror {
+    const span = s.file.program.tree.nodeToSpan(node);
+    const message = try s.evaluation.scratch.print("value with comptime-only type '{s}' depends on runtime control flow", .{ty});
+    var d = sourceDiagnostic(s.file, span, .{ .lowering = message });
+    try s.addNote(&d, file, conditionSpan(file.program.tree, condition), "runtime control flow here");
+    if (std.mem.eql(u8, ty, "type")) try s.addNote(&d, s.file, span, "types are not available at runtime");
+    s.diagnostic = d;
+    return error.TypeMismatch;
+}
+
 fn invalidControl(s: *Sema, action: Ast.Node.Index, condition: Ast.Node.Index) anyerror {
     const tree = s.file.program.tree;
     var d = sourceDiagnostic(s.file, tree.nodeToSpan(action), .{ .lowering = "comptime control flow inside runtime block" });
@@ -59201,7 +59268,12 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const p = &s.file.program;
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const edge = split.edge;
-    if (edge == .runtime and s.folded_return != null) return error.RuntimeArgument;
+    if (edge == .runtime and s.folded_return != null) {
+        for ([_][]const Inst.Index{ cond.yes, cond.no }) |body| {
+            if (body.len != 0 and p.tag(body[body.len - 1]) == .ret_node) return error.RuntimeReturn;
+        }
+        return error.RuntimeArgument;
+    }
     if (edge == .known) {
         // Keep writes in the current scope and never demand the other arm.
         try split.bindSuccess(s);
@@ -71432,7 +71504,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const budget = if (pending.runtime_call) s.evaluation.budget.beginDeclaration(if (pending.instance.len == 0) Comptime.default_quota else s.evaluation.budget.branches.quota) else null;
     const left = s.evaluation.budget.branches.left;
     var expanded = s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result) catch |err| {
-        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and err == error.TypeMismatch)) and s.diagnostic != null) {
+        // The inline call owns the return join, even across files. Keep
+        // the condition in the callee and the primary span in the caller.
+        const failure = if (err == error.RuntimeReturn) failure: {
+            if (!pending.inline_result or s.evaluation.depth != 0) return error.RuntimeArgument;
+            const ty: []const u8 = switch (pending.kind) {
+                .literal => "comptime_int",
+                .float_literal => "comptime_float",
+                .type_value => "type",
+                else => return error.RuntimeArgument,
+            };
+            const stmt = s.failed_stmt orelse return error.RuntimeArgument;
+            const branch_ast = stmt.file.program.tree.fullIf(stmt.node) orelse return error.RuntimeArgument;
+            const node = s.file.program.data(i).pl_node.src_node.toAbsolute(s.baseline);
+            break :failure s.runtimePeer(node, stmt.file, branch_ast.ast.cond_expr, ty);
+        } else err;
+        if ((s.naked_ops != null or (pending.declared_inline and s.evaluation.depth == 0 and failure == error.TypeMismatch)) and s.diagnostic != null) {
             const p = &s.file.program;
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called inline here");
@@ -71442,7 +71529,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
             try s.addNote(&s.diagnostic.?, s.file, p.tree.nodeToSpan(node), "called at comptime here");
         }
-        return err;
+        return failure;
     };
     if (budget) |saved| s.evaluation.budget.restore(saved);
     if (pending.field_type_key) |key| if (expanded == .type_value and left == s.evaluation.budget.branches.left) {
@@ -72402,16 +72489,36 @@ const ArgumentBinding = struct {
             }
             break :blk .fixed;
         } else if (sig.typeArgument(param)) blk: {
+            const ref = try Program.generic.castTarget(p.zir, arg);
+            if (ref.toIndex()) |block| if (p.tag(block) == .block) {
+                const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+                if (p.tree.fullIf(node)) |syntax| {
+                    // Only an explicit comptime parameter forces evaluation.
+                    const cond = try p.conditional(block);
+                    const previous = s.comptime_argument;
+                    defer s.comptime_argument = previous;
+                    if (param.is_comptime) s.comptime_argument = true;
+                    const edge = try s.conditionBranch(block, cond.condition, depth);
+                    if (edge == .runtime) {
+                        if (param.is_comptime) return error.RuntimeArgument;
+                        if (valueTarget(p, cond.yes) != @backingInt(block) or valueTarget(p, cond.no) != @backingInt(block)) return error.UnsupportedExpression;
+                        return s.runtimePeer(node, s.file, s.runtime_condition orelse syntax.ast.cond_expr, "type");
+                    }
+                    const arm = if (edge.known) cond.yes else cond.no;
+                    const selected = try p.scalarResult(arm, try p.result(arm));
+                    break :blk try s.typeArgument(i, s.armOperand(selected), returns_names, &named.inline_locals[index], depth + 1);
+                }
+            };
             // When T is type, a forwarded value of T needs its factory identity,
             // not a record layout (which may contain zero-bit fields).
-            if (param.ty == .parameter) if (try s.findLocal(try Program.generic.castTarget(p.zir, arg))) |value| {
+            if (param.ty == .parameter) if (try s.findLocal(ref)) |value| {
                 if (value == .factory) break :blk try named.inlineLocal(index, value);
             };
             if (call_context.field_owner) |owner| {
                 // The default runs in a separate evaluator. Borrow the declaring
                 // analysis's record so the result retains its local identity.
                 var lexical: NamedParams = .{ .sema = owner.parent, .file = s.file, .enclosing = s.caller.enclosing };
-                if (try lexical.siblingStruct(owner.inst, try Program.generic.castTarget(p.zir, arg))) |child| {
+                if (try lexical.siblingStruct(owner.inst, ref)) |child| {
                     const sibling = try owner.parent.localMethodScope(child);
                     if (sibling != .factory) return error.UnsupportedSignature;
                     break :blk .{ .record_type = .{ .record = try owner.parent.bodyRecord(child) orelse return error.UnsupportedSignature, .symbol = sibling.factory.prefix } };
@@ -85289,7 +85396,13 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (enumeration != null) return error.TypeMismatch;
         if (other == .boolean or other == .optional or other == .float) break :fallback try s.localWord(other);
         if (other != .integer) return error.UnsupportedExpression;
-        const ty = try commonType(peer, other.integer) orelse if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else return error.UnsupportedExpression;
+        const ty = try commonType(peer, other.integer) orelse if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else {
+            if (sw.cases.len == 0 or sw.fallback.body.len == 0) return error.UnsupportedExpression;
+            const block = try p.breakTarget(sw.fallback.body[sw.fallback.body.len - 1]);
+            const node = p.data(block).pl_node.src_node.toAbsolute(s.baseline);
+            const syntax = p.tree.fullSwitch(node) orelse return error.UnsupportedExpression;
+            return s.runtimePeer(node, s.file, s.runtime_condition orelse syntax.ast.condition, "comptime_int");
+        };
         break :fallback .{ Program.Scalar{ .integer = ty }, try s.coerce(other.integer, ty) };
     };
     if (nulls != 0 and result != .optional) return error.TypeMismatch;
@@ -86302,7 +86415,7 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         const live = try s.coerce(.{ .literal = 0 }, byte);
         const empty = try s.coerce(.{ .literal = 0 }, width);
         const words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, .{ live, empty, a.ref }, s.variables);
-        return s.joinIntegerPeer(split, Operand.typed(a.ty, words[2]), second, depth, arg_type, words);
+        return s.joinIntegerPeer(i, split, Operand.typed(a.ty, words[2]), second, depth, arg_type, words);
     }
     const guarded = attempt and s.early_returns.items.len != pending;
     if (guarded and second.ref == .null_value and first == .enum_value)
@@ -86702,11 +86815,21 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const no = try s.endArm(try s.scalarValue(ty, else_ref, depth + 1));
         return .typed(ty, try s.merge(split, yes, no, ty.storage()));
     }
-    if (arm_value != .integer) return error.UnsupportedExpression;
-    return s.joinIntegerPeer(split, arm_value.integer, second, depth, arg_type, null);
+    if (arm_value != .integer) {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const syntax = p.tree.fullIf(node) orelse return error.UnsupportedExpression;
+        const condition = s.runtime_condition orelse syntax.ast.cond_expr;
+        if (arm_value == .type_value and literalType(p, else_ref) != null) return s.runtimePeer(node, s.file, condition, "type");
+        if (arm_value == .float_literal) {
+            _ = try floatMagnitude(p, else_ref.toIndex() orelse return error.UnsupportedExpression);
+            return s.runtimePeer(node, s.file, condition, "comptime_float");
+        }
+        return error.UnsupportedExpression;
+    }
+    return s.joinIntegerPeer(i, split, arm_value.integer, second, depth, arg_type, null);
 }
 
-fn joinIntegerPeer(s: *Sema, split: ir.Ref, left: Operand, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, guarded: ?[3]ir.Ref) !Local {
+fn joinIntegerPeer(s: *Sema, i: Inst.Index, split: ir.Ref, left: Operand, second: ValueArm, depth: u32, arg_type: ?Program.Scalar, guarded: ?[3]ir.Ref) !Local {
     const width = if (s.inline_depth != 0 and s.body_result != null) s.body_result.?.storage().integer() else null;
     // An untyped true arm gets its width from the false arm. Reserve
     // its definition here so it stays inside the correct block.
@@ -86720,7 +86843,12 @@ fn joinIntegerPeer(s: *Sema, split: ir.Ref, left: Operand, second: ValueArm, dep
     const unused = if (width != null) try s.coerce(.{ .literal = 0 }, byte) else undefined;
     try second.bind(s);
     const right = try s.expression(if (arg_type == null) s.armOperand(second.ref) else second.ref, depth + 1, if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else null);
-    const ty = try commonType(left, right) orelse return error.UnsupportedExpression;
+    const ty = try commonType(left, right) orelse {
+        const p = &s.file.program;
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+        const syntax = p.tree.fullIf(node) orelse return error.UnsupportedExpression;
+        return s.runtimePeer(node, s.file, s.runtime_condition orelse syntax.ast.cond_expr, "comptime_int");
+    };
     if (left == .literal) s.values.items[first] = try s.constant(left.literal, ty);
     if (guarded != null or s.early_returns.items.len != pending) {
         const w = width orelse return error.UnsupportedBody;
