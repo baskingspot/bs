@@ -73950,11 +73950,11 @@ const CallArguments = struct {
     // track the owner's own borrows in the caller's frame.
     // The session can therefore check their publication, including through
     // the hidden return slot, against the resolved graph on every edit.
-    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, signature: ?*const Program.Signature) bool {
+    fn lendsInlineStorage(a: *const CallArguments, s: *const Sema, sig: *const Program.Signature, mode: enum { direct, expanded }) bool {
         if (s.in_loop or a.local.table or a.local.writable_table or a.local_scalar) return false;
-        var accounted = a.records.items.len + 1;
+        var accounted = a.records.items.len + @as(usize, @intFromBool(sig.result.indirectLayout() != null));
         var storage = false;
-        if (signature) |sig| {
+        if (mode == .direct) {
             if (a.local.data or sig.count + 1 != a.layout.count) return false;
             for (0..sig.count) |i| {
                 if (sig.runtime(i) and sig.passing[i] == .value and sig.parameter(i).elem == .scalar) accounted += 1;
@@ -73973,14 +73973,14 @@ const CallArguments = struct {
         if (accounted != a.layout.count) return false;
         for (a.records.items) |arg| {
             if (arg.ty == null or arg.temporary_slot != null) return false;
-            if (arg.local and (signature != null or arg.value_slot != null)) return false;
+            if (arg.local and (mode == .direct or arg.value_slot != null)) return false;
             if (arg.value_slot != null) continue;
             const slot = arg.address_slot orelse return false;
             if (!arg.local_address or !arg.owned) return false;
             const base = arg.base orelse return false;
             const owner = s.locals.getPtr(base).?.record;
             if (owner.writer != base or owner.local_projection or owner.ptr != a.inputs[slot]) return false;
-            if (signature != null and s.values.items[owner.ptr].kind != .alloc) return false;
+            if (mode == .direct and s.values.items[owner.ptr].kind != .alloc) return false;
             storage = storage or arg.ty.?.hasInlineArray();
         }
         return storage;
@@ -75579,15 +75579,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
             // An incoming pointer can name a caller's stack. Closing this
             // frame alone does not prove the callback leaves it unpublished.
-            if ((sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
-                result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, null))
+            const scalar = sig.result == .scalar or sig.result == .error_scalar;
+            if ((scalar or sig.result.recordPayload() != null or sig.result.taggedPayload() != null) and
+                result_borrow.recovered_inputs.count() == 0 and frame.lendsInlineStorage(s, sig, .expanded))
             {
                 // An owned record can point outside this frame. Keep its
                 // borrow on the result and check incoming addresses too.
-                checked_storage = for (frame.records.items) |arg| {
+                checked_storage = scalar or for (frame.records.items) |arg| {
                     if (arg.local) break false;
                 } else true;
-                if (!checked_storage) s.retention.lent_inputs = .full;
+                if (scalar or !checked_storage) s.retention.lent_inputs = .full;
             } else if (!s.in_loop and result_borrow.recovered_inputs.count() == 0 and frame.lendsSnapshot(proof, sig)) {
                 s.retention.lent_inputs = .full;
             } else if (pending.has_receiver and result_borrow.recovered_inputs.count() == 0 and frame.lendsReceiverStorage(s, sig.result)) {
@@ -78952,7 +78953,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     // Both an expanded constructor and a separate call can fill the same
     // indirect result. Defer the lifetime decision to the caller's frame
     // analysis, which follows stores through helpers on every revision.
-    if (can_lend and sig.result == .error_record and frame.lendsInlineStorage(s, &sig)) {
+    if (can_lend and sig.result == .error_record and frame.lendsInlineStorage(s, &sig, .direct)) {
         // Only the records supplied to this constructor can lend their
         // inline arrays. An unrelated local can escape in the same frame.
         for (frame.records.items) |arg| {

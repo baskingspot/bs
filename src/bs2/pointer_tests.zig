@@ -11580,6 +11580,35 @@ test "an expanded loop forwards bytes but cannot publish the writer through a ha
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
 }
 
+test "an expanded reader call lends a copied handle alongside options" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Reader = struct { bytes: [2]u8 };
+        \\const Options = struct { offset: u8 };
+        \\var saved: usize = 0;
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    return run(.{ .ctx = &n });
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    var reader = Reader{ .bytes = .{ 65, 33 } };
+        \\    return parse(h, &reader, .{ .offset = 2 }) catch return 1;
+        \\}
+        \\inline fn parse(h: Handle, r: *Reader, opts: Options) error{Empty}!u8 {
+        \\    if (r.bytes[0] == 0) return error.Empty;
+        \\    return read(h, r) + opts.offset;
+        \\}
+        \\fn read(h: Handle, r: *Reader) u8 {
+        \\    const n: *u8 = @ptrCast(h.ctx);
+    ;
+    const tail = "return n.* + r.bytes[1]; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(r);" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+}
+
 test "an expanded call lends a named reader beside a copied handle" {
     const head =
         \\const Io = struct { ctx: *anyopaque, send: *const fn (*anyopaque, []const u8) void };
