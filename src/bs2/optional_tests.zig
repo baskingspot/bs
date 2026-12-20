@@ -2788,6 +2788,30 @@ test "forwarding an optional pointer through anytype retains its type and borrow
     , "start", 42);
 }
 
+test "a labeled fallback joins nested breaks but forwards inline returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) ?u8 { return if (n < 3) null else n; }
+        \\inline fn pick(a: u8, b: u8) u8 {
+        \\    const x = get(a) orelse blk: {
+        \\        if (a == 0) {
+        \\            if (get(b)) |n| break :blk n;
+        \\            return 20;
+        \\        }
+        \\        if (b == 0) return 40 else return 50;
+        \\    };
+        \\    return x + 1;
+        \\}
+        \\fn run(a: u8, b: u8) u8 { return pick(a, b); }
+        \\export fn start() u8 {
+        \\    if (run(0, 5) != 6 or run(3, 5) != 4) return 1;
+        \\    if (run(0, 0) != 20 or run(2, 0) != 40) return 2;
+        \\    return run(1, 3);
+        \\}
+    , "start", 50);
+}
+
 test "orelse break joins an absent record with the final wide payload" {
     var s = Session.init(gpa);
     defer s.deinit();

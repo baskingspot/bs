@@ -57739,7 +57739,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var index: ir.Ref = undefined;
     // A labeled initializer uses the same multi-exit join as a loop, but
     // all its edges leave, including its final result-location break.
-    const labeled = field != null and p.tag(block) == .block;
+    const labeled = (field != null or value != null) and p.tag(block) == .block;
     var updates: Program.LoopUpdates = if (labeled) .{
         .block = block,
         .continue_block = block,
@@ -57823,7 +57823,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         len = 1;
     } else if (labeled) {
         if (s.folded_return != null or s.evaluation.depth != 0) return error.UnsupportedBody;
-        field_exit = try field.?.start(p, updates.parts[0]);
+        if (field) |f| field_exit = try f.start(p, updates.parts[0]);
     } else if (updates.condition_ref == .bool_false and value == null) {
         if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
         return false;
@@ -57905,7 +57905,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const breaks = writes.local_break or writes.outer_break or transfer != null;
     // A known switch can select a return as the loop's final edge.
     // Save it like a terminal return so the last block still repeats.
-    const returns = ends_return or writes.switch_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
+    const returns = (labeled and value != null) or ends_return or writes.switch_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
     const has_break = breaks or returns;
     // Reserve even nested declarations before taking pointers into the
     // variable table. Only definitions live on entry cross this header.
@@ -58079,7 +58079,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     s.loop_continue = &current_loop;
     var closed: ?ir.Ref = null;
     var pos: usize = 0;
-    if (labeled) {
+    if (labeled and value != null) {
+        // The final void break is synthetic. Only explicit breaks supply
+        // the value; every other path must leave the function.
+        if (!try s.lowerStatements(statements, parts[0], result, value.?.depth + 1)) return error.UnsupportedBody;
+        closed = try s.closedRepeat(header);
+    } else if (labeled) {
         const first = field_exit.?;
         if (try s.statementsBeforeReturn(statements[0 .. statements.len - 1], parts[0][0..first], result, field.?.depth, null)) {
             closed = try s.closedRepeat(header);
@@ -58432,7 +58437,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     if (!labeled and (updates.ends_break or transfer != null) and value == null and terminal == null and closed == null) {
         try s.voidBreakOperand(parts[0][parts[0].len - 1]);
     }
-    if (tail == .save) {
+    if (tail == .save and !labeled) {
         const v = value.?;
         const exit = terminal orelse parts[0][parts[0].len - 1];
         v.ref = try v.arm(s, p.data(exit).@"break".operand);
@@ -87645,9 +87650,11 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         if (p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") {
             if (p.tree.fullSwitch(stmts[stmts.len - 1]) != null and arg_type == null and slice == null)
                 return s.scopedValueBlock(i, all, depth);
+            if (s.armOperand(fallback) != .void_value) return error.UnsupportedExpression;
+            if (s.evaluation.depth == 0 and slice == null and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"if")
+                return s.loopValue(i, .{ .depth = depth, .arg_type = arg_type });
             // A chain of comptime guards can fall through to AstGen's
             // implicit void break. Only demand the first taken operand.
-            if (s.armOperand(fallback) != .void_value) return error.UnsupportedExpression;
             var count: usize = 0;
             for (body) |inst| {
                 if (p.tag(inst) != .ensure_result_used) continue;
