@@ -308,6 +308,35 @@ test "a local array of const pointers checks its nominal pointee on store and re
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " Cpu.Model" ++ store ++ "array[1].n = 3;" ++ tail, "start"));
 }
 
+test "a const pointer array literal follows imported members across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const members =
+        \\pub const Cpu = struct { pub const Model = struct { n: u8 }; };
+        \\const Other = struct { n: u8 };
+        \\pub const list = struct {
+        \\    pub const a: Cpu.Model = .{ .n = 10 };
+        \\    pub const b:
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const M = @import("models.zig");
+        \\export fn start() u8 {
+        \\    const items = [_]*const M.Cpu.Model{ &M.list.a, &M.list.b };
+        \\    var total: u8 = 0;
+        \\    for (items) |item| total += item.n;
+        \\    return total;
+        \\}
+        },
+        .{ .path = "models.zig", .bytes = members ++ " Cpu.Model = .{ .n = 32 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = members ++ " Cpu.Model = .{ .n = 17 }; };";
+    try tests.checkFiles(&s, &files, "start", 27);
+    files[1].bytes = members ++ " Other = .{ .n = 17 }; };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "reflected addresses preserve the member's type, value and initializer quota" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

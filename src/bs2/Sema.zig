@@ -43080,6 +43080,12 @@ fn typeList(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
     return .{ .type_list = .{ .values = values, .kind = .array } };
 }
 
+fn storeNamedAddress(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Element, operand: Inst.Ref, depth: u32) !void {
+    const target = elem.named_address;
+    const addr = try s.recordAddress(operand, .{ .incomplete = target.identity }, target.writable, false, null, depth);
+    _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = addr.ptr } } });
+}
+
 fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     const elem = array.elem;
     if (elem == .type_value and s.evaluation.depth == 0) return s.typeList(array.storage.operands, depth);
@@ -43099,7 +43105,8 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
                 if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
             },
-            .record_address, .named_address, .const_indirect, .packed_record, .optional_vector, .error_vector, .error_record => return error.UnsupportedBody,
+            .record_address, .const_indirect, .packed_record, .optional_vector, .error_vector, .error_record => return error.UnsupportedBody,
+            .named_address => try s.storeNamedAddress(ptr, offset, elem, operand, depth + 1),
             .optional_address, .optional_record_address => {
                 const value = if (elem == .optional_record_address)
                     try s.optionalSingleValue(.recordPointer(elem.optional_record_address, true), operand, depth)
@@ -56525,10 +56532,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             const ptr = try s.elementPtr(seq, index);
             if (seq.elem == .named_address) {
                 if (!seq.local_storage) return error.UnsupportedBody;
-                const child: Program.Element = .{ .incomplete = seq.elem.named_address.identity };
-                const addr = try s.recordAddress(store.rhs, child, seq.elem.named_address.writable, false, null, 0);
-                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = addr.ptr } } });
-                return;
+                return s.storeNamedAddress(ptr, 0, seq.elem, store.rhs, 0);
             }
             if (seq.elem == .extended) return s.storeExtended(ptr, seq.elem.extended, try s.infer(store.rhs, 0, null));
             return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
