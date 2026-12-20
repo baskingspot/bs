@@ -717,6 +717,29 @@ test "extended float fields survive assignment and a record return" {
     , "start", 42);
 }
 
+test "a defaulted factory receiver can borrow layout storage even with scalar arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("cell.zig");
+        \\const Inner = struct { map: lib.Cell(u8, u8) = .empty };
+        \\const Outer = struct { value: Inner };
+        \\fn check(arg: *Outer) u8 { return arg.value.map.get(25); }
+        \\export fn start() u8 { var o: Outer = .{ .value = .{} }; return check(&o); }
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        size: V = 17,
+        \\        pub const empty: @This() = .{};
+        \\        pub fn get(self: @This(), k: K) V { return self.size + k; }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a method on a defaulted factory field borrows its enum argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

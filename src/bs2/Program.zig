@@ -5627,6 +5627,8 @@ pub const Factory = struct {
     // need the declaring file and container instead of that address.
     pointee: ?*const Files.Namespace = null,
     optional_element: ?struct { index: usize, child: *const Record } = null,
+    // Layout queries may own the receiver even when its arguments are stable.
+    scratch_receiver: bool = false,
     origin: Origin,
     owner: Inst.Index,
     params: []const Inst.Index,

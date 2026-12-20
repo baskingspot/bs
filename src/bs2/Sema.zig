@@ -49309,7 +49309,10 @@ const PointerLayout = struct {
         }
         const dest = destination.?;
         dest.scalar_factory = try scalarStorage(s, record);
-        if (dest.raw.default_body != null) dest.default_factory = record;
+        if (dest.raw.default_body != null) {
+            factory.scratch_receiver = true;
+            dest.default_factory = record;
+        }
         if (record.fields.len == 1 and record.fields[0].ty == .optional_records) {
             if (!std.meta.eql(record.fields[0].ty.optional_records.layout, record.layout)) return error.UnsupportedSignature;
             dest.value = record.fields[0].ty;
@@ -73028,6 +73031,7 @@ fn frozenCapture(s: *Sema, factory: *const Program.Factory, i: Inst.Index) !Prog
 }
 
 fn borrowsScope(factory: *const Program.Factory) bool {
+    if (factory.scratch_receiver) return true;
     for (factory.args) |arg| switch (arg) {
         .inline_enum, .inline_local => return true,
         .options => |o| if (o.borrowed) return true,
