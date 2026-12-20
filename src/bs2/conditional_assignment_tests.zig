@@ -7,6 +7,24 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional slice arm runs stores and calls before the break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(p: *u8) void { p.* += 2; }
+        \\fn run(full: bool) u8 {
+        \\    var buf = [1]u8{1};
+        \\    const data: []const u8 = if (full) "A" else block: {
+        \\        buf[0] = 7;
+        \\        bump(&buf[0]);
+        \\        break :block &buf;
+        \\    };
+        \\    return data[0] + buf[0];
+        \\}
+        \\export fn start() u8 { return run(false) + run(true); }
+    , "start", 84);
+}
+
 test "a deferred scalar write reaches the loop step and the next iteration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

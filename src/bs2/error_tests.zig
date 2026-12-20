@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional return with an empty success block preserves deferred cleanup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(fail: bool, n: *u8) error{Bad}!void {
+        \\    defer n.* += 1;
+        \\    return if (fail) error.Bad else {};
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    check(false, &n) catch return 0;
+        \\    check(true, &n) catch return n;
+        \\    return 3;
+        \\}
+    , "start", 2);
+}
+
 test "a captured catch can continue before initializing a mutable loop local" {
     var s = Session.init(gpa);
     defer s.deinit();

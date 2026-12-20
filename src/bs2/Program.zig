@@ -5435,6 +5435,11 @@ pub const Argument = union(enum) {
         }
     };
     pub const Field = union(CallLayout.Field) { void_value, literal: Int.Literal, runtime: Scalar, indirect: TypeValue, slice: pointer.Info, array_ptr: ArrayInfo };
+
+    pub fn packedDeclaration(arg: Argument) bool {
+        return arg == .inline_struct and arg.inline_struct == .declared and arg.inline_struct.declared.schema().layout == .@"packed";
+    }
+
     // Only type and scalar arguments, so replay can copy the bindings
     // and re-read the returned member from this revision's ZIR.
     pub const Callback = struct {
@@ -8061,7 +8066,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param) or (param.ty == .any_type and (arg == .type_arg or arg == .record_type))) {
-            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum) return;
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum or arg.packedDeclaration()) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) try arg.type_arg.checkBuiltin();
             return;
@@ -8638,6 +8643,10 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
+        if (@TypeOf(resolver) != @TypeOf(null) and spec.wrapper == .plain and spec.result == .parameter and sig.instance[spec.result.parameter].packedDeclaration()) {
+            sig.result = try resolver.packedTypeResult(spec.result, sig.instance);
+            return;
+        }
         if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
             const ptr = spec.result.pointer;
             if (ptr.many or ptr.aligned != null) return error.UnsupportedSignature;
@@ -11364,10 +11373,11 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
             };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
-            if (!c_abi and names.isThis(&p.zir, ref)) {
-                if (resolver.enclosing) |scope| if (p.data(scope.owner).extended.opcode == .union_decl)
+            if (!c_abi) if (resolver.enclosing) |scope| {
+                if (p.data(scope.owner).extended.opcode == .union_decl and
+                    (names.isThis(&p.zir, ref) or (p.tag(i) == .decl_val and scope.nestedUnionSelf(p, try p.declName(ref)))))
                     break :blk try resolver.resolve(&sig, index, ref, &passing);
-            }
+            };
             if (p.tag(i) == .decl_val or namespace.structIndex(&p.zir, ref) != null)
                 if (try p.recordType(i)) |record| break :blk .{ .record = record };
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;

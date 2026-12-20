@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a noinline generic returns a local packed type across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn unpack(T: anytype, bits: u8) T { return @bitCast(bits); }
+        \\noinline fn decode(T: type, bits: u8) T { return unpack(T, bits); }
+        \\export fn start() u8 {
+        \\    const Op = packed struct {
+    ;
+    const suffix =
+        \\    };
+        \\    const op = decode(Op, 42);
+        \\    return op.n;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "flag: bool, n: u7," ++ suffix, "start", 21);
+    try tests.checkSource(&s, prefix ++ "n: u7, flag: bool," ++ suffix, "start", 42);
+}
+
+test "a generic argument resolves a declaration literal in a local packed type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn value(T: type, x: T, n: u8) u8 { return @as(u8, @bitCast(x)) + n; }
+        \\export fn start() u8 {
+        \\    const Op = packed struct {
+        \\        first: bool = false, second: bool = false, extra: u6 = 0,
+        \\        pub const select: @This() = .{ .second = true, .extra = 3 };
+        \\    };
+        \\    return value(Op, .select, 5);
+        \\}
+    , "start", 19);
+}
+
 test "a fallible record result contains a nested array of packed values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

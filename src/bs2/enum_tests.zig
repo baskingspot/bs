@@ -45,7 +45,7 @@ test "an imported enum namespaces a union tagged by the enum" {
         \\const lib = @import("lib.zig");
         \\export fn start() u8 {
         \\    var v: lib.Kind.Value = .init(.data);
-        \\    v.data += 2;
+        \\    v.update(2);
         \\    return v.data;
         \\}
         },
@@ -57,11 +57,30 @@ test "an imported enum namespaces a union tagged by the enum" {
         \\        pub fn init(k: Kind) Value {
         \\            return switch (k) { .empty => .empty, .data => .{ .data = 37 } };
         \\        }
+        \\        pub fn update(v: *Value, n: u8) void { v.data += n; }
         \\    };
         \\};
         },
     };
     try tests.checkFiles(&s, &files, "start", 39);
+}
+
+test "a union method mutates a field through a record pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) {
+        \\    empty: void, data: u8,
+        \\    fn update(v: *@This()) void { v.data += 2; }
+        \\};
+        \\const Holder = struct { v: Value };
+        \\fn change(h: *Holder) void { h.v.update(); }
+        \\export fn start() u8 {
+        \\    var h: Holder = .{ .v = .{ .data = 7 } };
+        \\    change(&h);
+        \\    return h.v.data;
+        \\}
+    , "start", 9);
 }
 
 test "a tagged payload lays out a re-exported factory record" {
@@ -73,7 +92,11 @@ test "a tagged payload lays out a re-exported factory record" {
         \\const Tag = enum { empty, data };
         \\const Value = union(Tag) { empty: void, data: struct { item: api.Word } };
         \\fn make() Value { return .empty; }
-        \\export fn start() u8 { const v = make(); return @sizeOf(@TypeOf(v)); }
+        \\export fn start() u8 {
+        \\    var v = make();
+        \\    switch (v) { .empty => {}, .data => |*d| d.item.value += 1 }
+        \\    return @sizeOf(@TypeOf(v));
+        \\}
         },
         .{ .path = "api.zig", .bytes = "pub const Word = @import(\"box.zig\").Word;" },
         .{ .path = "box.zig", .bytes =
