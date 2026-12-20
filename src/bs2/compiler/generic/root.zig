@@ -245,6 +245,9 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
                 if (body.len == 2 and (captureSlot(zir, body[0]) != null or
                     (tags[@backingInt(body[0])] == .optional_type and (inst.tag == .param or zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand.toIndex() == null))) and
                     try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };
+                if (inst.tag == .param and body.len == 3 and tags[@backingInt(body[0])] == .decl_val and
+                    tags[@backingInt(body[1])] == .optional_type and zir.instructions.items(.data)[@backingInt(body[1])].un_node.operand == body[0].toRef() and
+                    try operand(zir, param, body[2]) == body[1].toRef()) break :blk .{ .ref = body[1].toRef() };
                 if (inst.tag == .param_comptime and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;

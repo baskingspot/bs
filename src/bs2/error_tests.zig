@@ -1433,6 +1433,33 @@ test "a guarded record break shares its fallback with a recovered error" {
     , "start", 27);
 }
 
+test "a conditional view propagates a failed copy only on the selected arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: []const u8 };
+        \\fn append(dest: []u8, src: []const u8) !void {
+        \\    if (dest.len < src.len) return error.Short;
+        \\    @memcpy(dest[0..src.len], src);
+        \\}
+        \\fn pick(dest: []u8, src: View, copy: bool) !u8 {
+        \\    const v = if (copy) blk: {
+        \\        const start = dest.len - 1;
+        \\        try append(dest[start..], src.bytes);
+        \\        break :blk View{ .bytes = dest[start..] };
+        \\    } else src;
+        \\    return v.bytes[0];
+        \\}
+        \\export fn entry() u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    if ((pick(&buf, .{ .bytes = "ab" }, false) catch return 1) != 'a' or buf[1] != 3) return 2;
+        \\    if ((pick(&buf, .{ .bytes = "x" }, true) catch return 3) != 'x' or buf[1] != 'x') return 4;
+        \\    _ = pick(&buf, .{ .bytes = "ab" }, true) catch return 42;
+        \\    return 5;
+        \\}
+    , "entry", 42);
+}
+
 test "conditional try joins a labeled array block with a literal" {
     var s = Session.init(gpa);
     defer s.deinit();

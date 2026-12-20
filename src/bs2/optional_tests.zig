@@ -1229,6 +1229,29 @@ test "reset through a pointer restores nested defaults and clears a cached recor
     , "start", 42);
 }
 
+test "optional record parameters forward external storage but reject local borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const View = struct { bytes: []const u8 };
+        \\fn read(comptime absent: u8, v: ?View) u8 { const view = v orelse return absent; return view.bytes[1]; }
+        \\fn forward(v: ?View) u8 { return read(5, v); }
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn entry() u8 {
+        \\    const view = View{ .bytes = "a%" };
+        \\    return forward(view) + forward(null);
+        \\}
+    , "entry", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn local(n: u8) u8 {
+        \\    const a = [_]u8{ 0, n };
+        \\    return forward(.{ .bytes = &a });
+        \\}
+        \\export fn entry() u8 { return local(4); }
+    , "entry"));
+}
+
 test "optional record peers retain their payload through a generic call" {
     var s = Session.init(gpa);
     defer s.deinit();

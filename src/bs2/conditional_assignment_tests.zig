@@ -24,6 +24,30 @@ test "a comptime-selected trap in a typed initializer terminates only the path r
     try tests.checkSource(&s, head ++ "false, false); }", "start", 4);
 }
 
+test "a conditional copy joins the updated offset with its record view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: []const u8 };
+        \\fn pick(dest: []u8, src: View, copy: bool) usize {
+        \\    var used: usize = 1;
+        \\    const v = if (copy) blk: {
+        \\        const start = used;
+        \\        @memcpy(dest[used..][0..src.bytes.len], src.bytes);
+        \\        used += src.bytes.len;
+        \\        break :blk View{ .bytes = dest[start..used] };
+        \\    } else src;
+        \\    dest[1] = 10;
+        \\    return used + v.bytes[0];
+        \\}
+        \\export fn entry() usize {
+        \\    var buf: [3]u8 = undefined;
+        \\    const view = View{ .bytes = "ab" };
+        \\    return pick(&buf, view, false) + pick(&buf, view, true);
+        \\}
+    , "entry", 111);
+}
+
 test "an inline return can skip the first store without defining the continuing edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

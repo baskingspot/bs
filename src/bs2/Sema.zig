@@ -83942,6 +83942,7 @@ fn breakPair(tree: Ast, stmts: []const Ast.Node.Index) bool {
 const ValueArm = struct {
     ref: Inst.Ref,
     success: ?*const ValueBranch = null,
+    incoming: ?*const Variables = null,
     body: []const Inst.Index = &.{},
     label: ?*const Label = null,
     unwrap: ?struct { binding: Inst.Ref, payload: Inst.Ref } = null,
@@ -84235,11 +84236,18 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return value;
         };
         const loop = p.tree.fullFor(effect) != null or p.tree.fullWhile(effect) != null;
-        const discarded_try = if (discardRhs(p.tree, effect)) |rhs| p.tree.nodeTag(rhs) == .@"try" else false;
+        const discarded_try = p.tree.nodeTag(discardRhs(p.tree, effect) orelse effect) == .@"try";
         if (binding or discarded_try or return_guard or loop_guard or loop or p.tree.fullSwitch(effect) != null or guardedValueBreak(p.tree, stmts) != null or (arg_type != null and arg_type.? == .boolean))
             return s.scopedValueBlock(i, all, depth);
         const prefix = stmts[0 .. stmts.len - 2];
-        for (prefix) |stmt| if (p.tree.nodeTag(stmt) != .simple_var_decl or p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return error.UnsupportedExpression;
+        for (prefix) |stmt| {
+            if (p.tree.nodeTag(stmt) == .simple_var_decl and p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) == .keyword_const) continue;
+            // Earlier effects and the assignment must share the record arm's scope.
+            if (!iteration.assignment(p.tree, effect)) return error.UnsupportedExpression;
+            const value = try s.scopedValueBlock(i, all, depth);
+            if (value == .record and value.record.borrow == .none) return value;
+            return error.UnsupportedBody;
+        }
         for (body, 0..) |inst, pos| {
             switch (p.tag(inst)) {
                 .validate_ptr_array_init, .validate_ptr_struct_init => {
@@ -84456,6 +84464,7 @@ fn joinArms(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: ValueArm, else_v
         return .{ .optional = .{ .ty = a.ty, .ref = words[2], .status = if (a.status != null) words[3] else null } };
     }
     if (second.ref == .null_value and first == .record) first.record.resolveAddress(s.armOperand(first_arm.ref));
+    if (scoped) second.incoming = &incoming;
     return s.joinPeer(i, split, first, second, depth, arg_type, slice);
 }
 
@@ -84740,7 +84749,10 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     }
     if (arm_value == .record or arm_value == .optional_record) {
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;
-        const yes = try s.endArm(try s.recordArgument(a));
+        const left = s.variables;
+        const first_ptr = try s.recordArgument(a);
+        const yes = try s.endArm(first_ptr);
+        if (second.incoming) |incoming| s.variables = try incoming.clone(s.arena);
         try second.beginElse(s, split);
         // An anonymous initializer can name its enclosing field or call as
         // its result type. The enclosing use still checks the peer's identity.
@@ -84765,7 +84777,13 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
             else => return error.TypeMismatch,
         };
         if (b) |r| if (!a.ty.sameType(r.ty)) return error.TypeMismatch;
-        const no = try s.endArm(if (b) |r| try s.recordArgument(r) else try s.coerce(.{ .literal = 0 }, usize_type));
+        const second_ptr = if (b) |r| try s.recordArgument(r) else try s.coerce(.{ .literal = 0 }, usize_type);
+        const no = try s.endArm(second_ptr);
+        if (second.incoming) |incoming| {
+            var plan = try assignment_join.plan(incoming.*, left, s.variables);
+            s.variables = incoming.*;
+            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ first_ptr, second_ptr }});
+        }
         const joined: RecordValue = .{
             .ty = a.ty,
             .ptr = try s.merge(split, yes, no, .qword),

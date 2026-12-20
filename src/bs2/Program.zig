@@ -7900,6 +7900,10 @@ pub const Signature = struct {
                     sig.aggregate_info[index] = .{ .error_type = saved };
                     break :blk scalar;
                 }
+                if (p.tag(i) == .optional_type) if (try p.resultRecord(p.data(i).un_node.operand, resolver, null)) |record| {
+                    sig.optional_records.set(index);
+                    return sig.setElement(index, .{ .record = record });
+                };
                 if (try p.optionalPayload(param.ty.ref)) |payload| break :blk .{ .optional = payload };
             };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
@@ -10423,7 +10427,8 @@ fn parameters(p: *const Program, columns: Allocator, decl: Decl, info: Zir.FnInf
                 continue;
             };
             if (try p.resultRecord(child, resolver, context)) |record| {
-                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                // The argument check rejects a frame-local borrow. A null or
+                // externally backed payload needs only the usual address slot.
                 sig.optional_records.set(index);
                 nested = .{ .record = record };
             } else if (@TypeOf(resolver) != @TypeOf(null) and try p.optionalName(ref) != null) {
